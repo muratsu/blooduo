@@ -19,7 +19,7 @@ blood lint          # finish gate
 | --- | --- | --- |
 | `packages/utility` | `src/ClassicUO.Utility` | Started: StringHelper/CP1252, HuesHelper, UInt16Converter, TextFileParser, MathHelper, ClientVersion, Easings, AverageOverTime, FileSystemHelper |
 | `packages/collections` | `src/ClassicUO.Utility/Collections` | Started: CollectionHelper, ReadOnlyArrayView, Bag, Deque, PooledList, OrderedDictionary |
-| `packages/io` | `src/ClassicUO.IO` | Started: StackDataReader, StackDataWriter, UOFileIndex, UOP hash/index, DefReader, UOFilesOverrideMap |
+| `packages/io` | `src/ClassicUO.IO` | Started: StackDataReader/Writer, UOFileIndex, UOP hash/index/fill, DefReader, UOFilesOverrideMap, file-backed FileReader/FileBacked/UOFile/UOFileMul |
 | `packages/assets` | `src/ClassicUO.Assets` | Started: headless decoders for URL cache, string dictionary, hues, lights, texmaps, skills, speeches |
 | `packages/network` | `src/ClassicUO.Client/Network` | Started: CircularBuffer, Huffman, NetStatistics, PacketsTable, LoginCrypt, encryption calibration |
 

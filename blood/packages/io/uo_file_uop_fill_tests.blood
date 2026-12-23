@@ -1,0 +1,139 @@
+// Tests for classicuo.io.UOFileUop (stateful UOP FillEntries over FileReader).
+
+namespace classicuo.io
+
+priv fn uop_fill_test_bytes(with_extra: bool, third_hash: u64) -> Vec<u8> {
+    let w = StackDataWriter.new(256)
+    w.write_u32_le(0x0050_594D)
+    w.write_u32_le(1)
+    w.write_u32_le(2)
+    w.write_i64_le(28)
+    w.write_u32_le(64)
+    w.write_i32_le(3)
+
+    w.write_i32_le(3)
+    w.write_i64_le(0)
+
+    // Entry 1: flag 3 (ZlibBwt), never reads extra dimensions.
+    w.write_i64_le(100)
+    w.write_i32_le(10)
+    w.write_i32_le(50)
+    w.write_i32_le(70)
+    w.write_u64_le(0x1111_2222_3333_4444)
+    w.write_u32_le(0xAAAA)
+    w.write_i16_le(3)
+
+    // Entry 2: offset 0 is skipped.
+    w.write_i64_le(0)
+    w.write_i32_le(0)
+    w.write_i32_le(1)
+    w.write_i32_le(1)
+    w.write_u64_le(0x5555)
+    w.write_u32_le(0)
+    w.write_i16_le(0)
+
+    // Entry 3: flag 1 (Zlib), hash matches pattern index 2.
+    w.write_i64_le(200)
+    w.write_i32_le(0)
+    w.write_i32_le(60)
+    w.write_i32_le(80)
+    w.write_u64_le(third_hash)
+    w.write_u32_le(0)
+    w.write_i16_le(1)
+
+    if with_extra {
+        w.seek(200, .Begin)
+        w.write_i32_le(16)
+        w.write_i32_le(32)
+    }
+    w.buffer_written().to_vec()
+}
+
+test "uo file uop fill entries walks blocks and maps pattern hashes" {
+    let pattern = "build/test/{0:D8}.bin"
+    let hash = create_hash("build/test/00000002.bin")
+    let u = UOFileUop.from_bytes(uop_fill_test_bytes(false, hash), pattern)
+    assert u.pattern() == pattern
+    assert !u.has_extra()
+    assert u.try_get_uop_data(hash).is_none()
+
+    u.fill_entries()?
+    assert u.file.entries_len() == 0xFFFF + 0x4000
+    assert u.file.entries[0].is_invalid()
+    assert !u.file.entries[2].is_invalid()
+    assert u.file.entries[2].offset == 200
+    assert u.file.entries[2].length == 60
+    assert u.file.entries[2].decompressed_length == 80
+    assert u.file.entries[2].compression_flag is CompressionType.Zlib
+    assert u.file.entries[2].width == 0 && u.file.entries[2].height == 0
+
+    let first = u.try_get_uop_data(0x1111_2222_3333_4444) ?? UOFileIndex.invalid()
+    assert first.is_valid()
+    assert first.offset == 110 && first.length == 50 && first.decompressed_length == 70
+    assert first.compression_flag is CompressionType.ZlibBwt
+    assert u.try_get_uop_data(0x5555).is_none()
+    let mapped = u.try_get_uop_data(hash) ?? UOFileIndex.invalid()
+    assert mapped.offset == 200 && mapped.length == 60
+}
+
+test "uo file uop fill entries reads extra dimensions" {
+    let pattern = "build/test/{0:D8}.bin"
+    let hash = create_hash("build/test/00000002.bin")
+    let u = UOFileUop.from_bytes(uop_fill_test_bytes(true, hash), pattern, true)
+    assert u.has_extra()
+    u.fill_entries()?
+
+    let first = u.try_get_uop_data(0x1111_2222_3333_4444) ?? UOFileIndex.invalid()
+    assert first.offset == 110 && first.compression_flag is CompressionType.ZlibBwt
+    assert first.width == 0 && first.height == 0
+
+    let third = u.try_get_uop_data(hash) ?? UOFileIndex.invalid()
+    assert third.offset == 208 && third.length == 52 && third.decompressed_length == 80
+    assert third.compression_flag is CompressionType.Zlib
+    assert third.width == 16 && third.height == 32
+    assert u.file.entries[2].offset == 208 && u.file.entries[2].width == 16
+}
+
+test "uo file uop rejects bad magic and truncated input" {
+    let bad_uop = UOFileUop.from_bytes(b"NOT A UOP HEADER", "x")
+    let bad = try {
+        bad_uop.fill_entries()?
+        false
+    } catch {
+        UopError.BadMagic => true,
+        UopError.Truncated => false,
+        UopError.BadBlock => false,
+        UopError.BadOffset => false,
+        UopError.DuplicateHash => false,
+    }
+    assert bad
+
+    let short_uop = UOFileUop.from_bytes(b"MY", "x")
+    let truncated = try {
+        short_uop.fill_entries()?
+        false
+    } catch {
+        UopError.Truncated => true,
+        UopError.BadMagic => false,
+        UopError.BadBlock => false,
+        UopError.BadOffset => false,
+        UopError.DuplicateHash => false,
+    }
+    assert truncated
+}
+
+test "uo file uop loads from file system and clears hashes" {
+    provide { std.sys.MemFs } {
+        let pattern = "build/test/{0:D8}.bin"
+        let hash = create_hash("build/test/00000002.bin")
+        let bytes = uop_fill_test_bytes(false, hash)
+        std.sys.Fs.write("/art.uop", bytes)?
+        let u = UOFileUop.new("/art.uop", pattern)?
+        assert u.file.path() == "/art.uop"
+        u.fill_entries()?
+        assert u.try_get_uop_data(hash).is_some()
+        assert u.file.get_valid_ref_entry(2).length == 60
+        u.clear_hashes()
+        assert u.try_get_uop_data(hash).is_none()
+    }
+}

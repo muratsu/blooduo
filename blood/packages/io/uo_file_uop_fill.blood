@@ -1,0 +1,223 @@
+// Port of ClassicUO.IO.UOFileUop (full block walk and pattern/hash lookup) over the Blood
+// `UOFile` / `FileReader` stack.
+//
+// The sibling `uo_file_uop.blood` exposes pure slice helpers (`parse_entries`, `fill_entries`,
+// `create_hash`, `format_pattern`, `UopError`); this file adds the stateful `UOFileUop` type
+// that walks the UOP block chain through `FileReader` seeks/reads, stores the hash table, and
+// materializes the sparse entry array. `try_get_uop_data` replaces C#'s `out` parameter with
+// `Option<UOFileIndex>`.
+//
+// Entries keep `file_id = 0` to match both ClassicUO's `UOFileIndex(null, ...)` construction
+// and the existing slice parser in `uo_file_uop.blood`.
+
+namespace classicuo.io
+
+const UOP_FILL_MAGIC_NUMBER: u32 = 0x0050_594D
+const UOP_FILL_MIN_ENTRIES: u64 = 0xFFFF
+const UOP_FILL_ENTRY_SLACK: u64 = 0x4000
+
+pub struct UOFileUop {
+    pub file: UOFile
+    priv pattern: str
+    priv has_extra: bool
+    priv hashes: Map<u64, UOFileIndex>
+}
+
+pub fn UOFileUop.new(
+    path: str,
+    pattern: str,
+    has_extra: bool = false,
+) -> UOFileUop needs { std.sys.Fs } fails { std.sys.IoError } {
+    UOFileUop {
+        file: UOFile.from_file(path)?,
+        pattern: pattern.clone(),
+        has_extra,
+        hashes: Map.new(),
+    }
+}
+
+pub fn UOFileUop.from_bytes(
+    data: [u8],
+    pattern: str,
+    has_extra: bool = false,
+) -> UOFileUop {
+    UOFileUop {
+        file: UOFile.from_bytes(data),
+        pattern: pattern.clone(),
+        has_extra,
+        hashes: Map.new(),
+    }
+}
+
+pub fn UOFileUop.from_vec(
+    move data: Vec<u8>,
+    pattern: str,
+    has_extra: bool = false,
+) -> UOFileUop {
+    UOFileUop {
+        file: UOFile.from_vec(move data),
+        pattern: pattern.clone(),
+        has_extra,
+        hashes: Map.new(),
+    }
+}
+
+pub fn UOFileUop.pattern(u: UOFileUop) -> str {
+    u.pattern.clone()
+}
+
+pub fn UOFileUop.has_extra(u: UOFileUop) -> bool {
+    u.has_extra
+}
+
+pub fn UOFileUop.clear_hashes(mut u: UOFileUop) {
+    u.hashes = Map.new()
+}
+
+/// Looks up a parsed UOP hash (`TryGetUOPData` with an `Option` result).
+pub fn UOFileUop.try_get_uop_data(u: UOFileUop, hash: u64) -> Option<UOFileIndex> {
+    u.hashes.get_cloned(hash)
+}
+
+priv fn uop_fill_read_u32(mut f: UOFile) -> u32 fails { UopError } {
+    if f.remaining() < 4 {
+        fail UopError.Truncated
+    }
+    f.read_uint32()
+}
+
+priv fn uop_fill_read_i32(mut f: UOFile) -> i32 fails { UopError } {
+    if f.remaining() < 4 {
+        fail UopError.Truncated
+    }
+    f.read_int32()
+}
+
+priv fn uop_fill_read_i64(mut f: UOFile) -> i64 fails { UopError } {
+    if f.remaining() < 8 {
+        fail UopError.Truncated
+    }
+    f.read_int64()
+}
+
+priv fn uop_fill_read_u64(mut f: UOFile) -> u64 fails { UopError } {
+    if f.remaining() < 8 {
+        fail UopError.Truncated
+    }
+    f.read_uint64()
+}
+
+priv fn uop_fill_read_i16(mut f: UOFile) -> i16 fails { UopError } {
+    if f.remaining() < 2 {
+        fail UopError.Truncated
+    }
+    f.read_int16()
+}
+
+@overflow(wrap)
+pub fn UOFileUop.fill_entries(mut u: UOFileUop) fails { UopError } {
+    u.hashes = Map.new()
+    u.file.seek(0, .Begin)
+    if u.file.length() < 4 {
+        fail UopError.Truncated
+    }
+    let magic = uop_fill_read_u32(mut u.file)?
+    if magic != UOP_FILL_MAGIC_NUMBER {
+        fail UopError.BadMagic
+    }
+
+    let _version = uop_fill_read_u32(mut u.file)?
+    let _timestamp = uop_fill_read_u32(mut u.file)?
+    let first_block = uop_fill_read_i64(mut u.file)?
+    let _block_size = uop_fill_read_u32(mut u.file)?
+    let _count = uop_fill_read_i32(mut u.file)?
+
+    let data_len = u.file.length()
+    let total: u64 = 0
+    let seen: Set<u64> = Set.new()
+    let block = first_block
+
+    loop {
+        if block < 0 || block > data_len {
+            fail UopError.BadBlock
+        }
+        if !seen.insert(block.to_u64()) {
+            fail UopError.BadBlock
+        }
+        u.file.seek(block, .Begin)
+
+        let files_count = uop_fill_read_i32(mut u.file)?
+        let next_block = uop_fill_read_i64(mut u.file)?
+        if files_count < 0 {
+            fail UopError.BadBlock
+        }
+        total += files_count.to_u64()
+
+        for _ in 0..files_count.to_u64() {
+            let offset = uop_fill_read_i64(mut u.file)?
+            let header_length = uop_fill_read_i32(mut u.file)?
+            let compressed_length = uop_fill_read_i32(mut u.file)?
+            let decompressed_length = uop_fill_read_i32(mut u.file)?
+            let hash = uop_fill_read_u64(mut u.file)?
+            let _data_hash = uop_fill_read_u32(mut u.file)?
+            let flag = uop_fill_read_i16(mut u.file)?
+
+            if offset == 0 {
+                continue
+            }
+            let adjusted = offset + header_length.to_i64()
+            if u.hashes.contains(hash) {
+                fail UopError.DuplicateHash
+            }
+            let compression = CompressionType.from_code(flag.to_u16()) ?? .None
+
+            if u.has_extra && flag != 3 {
+                if adjusted < 0 || adjusted > data_len - 8 {
+                    fail UopError.BadOffset
+                }
+                let saved = u.file.position()
+                u.file.seek(adjusted, .Begin)
+                let extra1 = uop_fill_read_i32(mut u.file)?
+                let extra2 = uop_fill_read_i32(mut u.file)?
+                u.file.seek(saved, .Begin)
+                u.hashes.insert(
+                    hash,
+                    UOFileIndex.new(
+                        0,
+                        adjusted + 8,
+                        compressed_length - 8,
+                        decompressed_length,
+                        compression,
+                        extra1,
+                        extra2,
+                    ),
+                )
+            } else {
+                u.hashes.insert(
+                    hash,
+                    UOFileIndex.new(
+                        0,
+                        adjusted,
+                        compressed_length,
+                        decompressed_length,
+                        compression,
+                    ),
+                )
+            }
+        }
+
+        block = next_block
+        if block == 0 {
+            break
+        }
+    }
+
+    let count = std.num.max(total, UOP_FILL_MIN_ENTRIES) + UOP_FILL_ENTRY_SLACK
+    let entries: Vec<UOFileIndex> = Vec.with_capacity(count)
+    for i in 0..count {
+        let name = format_pattern(u.pattern, i)
+        let hash = create_hash(name)
+        entries.push(u.hashes.get_cloned(hash).unwrap_or(UOFileIndex.invalid()))
+    }
+    u.file.set_entries(entries)
+}
