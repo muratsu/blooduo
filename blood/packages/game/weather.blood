@@ -1,0 +1,429 @@
+// Headless port of ClassicUO.Game.Weather.
+//
+// The C# weather state machine mixes simulation with `GameActions.Print`, audio and
+// `UltimaBatcher2D` drawing. This module keeps the state and transitions: messages and
+// sounds become `WeatherEvent` flags, the clock is supplied as a tick value, the viewport
+// size and draw origin are parameters, and an explicit deterministic `WeatherRng` replaces
+// `RandomHelper`. Effect positions and speeds remain readable for a renderer/adapter.
+
+namespace classicuo.game
+
+pub const WEATHER_TIMER_MS: u64 = 360_000
+pub const MAX_WEATHER_EFFECT: u64 = 70
+pub const WEATHER_EFFECT_COUNT: u64 = 255
+pub const SIMULATION_TIME: f32 = 37.0
+
+@derive(Copy, Eq)
+pub enum WeatherType {
+    Rain
+    StormApproach
+    Snow
+    StormBrewing
+    Invalid0
+    Invalid1
+}
+
+pub fn WeatherType.code(t: WeatherType) -> u8 {
+    match t {
+        .Rain => 0,
+        .StormApproach => 1,
+        .Snow => 2,
+        .StormBrewing => 3,
+        .Invalid0 => 0xFE,
+        .Invalid1 => 0xFF,
+    }
+}
+
+pub fn WeatherType.from_code(code: u8) -> Option<WeatherType> {
+    match code {
+        0 => .Some(.Rain),
+        1 => .Some(.StormApproach),
+        2 => .Some(.Snow),
+        3 => .Some(.StormBrewing),
+        0xFE => .Some(.Invalid0),
+        0xFF => .Some(.Invalid1),
+        _ => .None,
+    }
+}
+
+/// The system messages the C# `Generate` call prints (resource strings adapt here).
+@derive(Copy, Eq)
+pub enum WeatherMessage {
+    ItBeginsToRain
+    FierceStormApproaches
+    ItBeginsToSnow
+    StormIsBrewing
+}
+
+@derive(Copy, Eq)
+pub struct WeatherEvent {
+    pub message: Option<WeatherMessage>
+    pub thunder: bool
+    pub wind: bool
+    pub reset: bool
+}
+
+priv fn empty_event() -> WeatherEvent {
+    WeatherEvent { message: .None, thunder: false, wind: false, reset: false }
+}
+
+@derive(Copy, Eq)
+pub struct WeatherEffect {
+    pub speed_x: f32
+    pub speed_y: f32
+    pub x: f32
+    pub y: f32
+    pub scale_ratio: f32
+    pub speed_angle: f32
+    pub speed_magnitude: f32
+    pub id: u32
+}
+
+/// Deterministic replacement for `RandomHelper`. The sequence is a small xorshift and is
+/// not meant to match C# `System.Random`; it only makes simulation testable.
+@derive(Copy)
+pub struct WeatherRng {
+    state: u64
+}
+
+pub fn WeatherRng.new(seed: u64) -> WeatherRng {
+    WeatherRng { state: (seed ^ 0x9E37_79B9_7F4A_7C15) | 1 }
+}
+
+pub fn WeatherRng.next_u32(mut r: WeatherRng) -> u32 {
+    let x = r.state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    r.state = x
+    (x >> 16).to_u32()
+}
+
+/// Inclusive range, mirroring `RandomHelper.GetValue(low, high)`.
+pub fn WeatherRng.value(mut r: WeatherRng, low: i32, high: i32) -> i32 {
+    if high <= low {
+        return low
+    }
+    let span = (high - low + 1).to_u64()
+    low + (r.next_u32().to_u64() % span).to_i32()
+}
+
+pub fn WeatherRng.boolean(mut r: WeatherRng) -> bool {
+    (r.next_u32() & 1) == 1
+}
+
+pub struct Weather {
+    pub current_weather: Option<WeatherType>
+    pub weather_type: WeatherType
+    pub count: u8
+    pub scaled_count: u8
+    pub current_count: u8
+    pub temperature: u8
+    pub wind: i8
+    pub timer: u64
+    pub wind_timer: u64
+    pub last_tick: u64
+    pub effects: Vec<WeatherEffect>
+}
+
+pub fn Weather.new() -> Weather {
+    let effects: Vec<WeatherEffect> = Vec.with_capacity(WEATHER_EFFECT_COUNT)
+    for _ in 0..WEATHER_EFFECT_COUNT {
+        effects.push(WeatherEffect {
+            speed_x: 0.0,
+            speed_y: 0.0,
+            x: 0.0,
+            y: 0.0,
+            scale_ratio: 0.0,
+            speed_angle: 0.0,
+            speed_magnitude: 0.0,
+            id: 0,
+        })
+    }
+    Weather {
+        current_weather: .None,
+        weather_type: .Rain,
+        count: 0,
+        scaled_count: 0,
+        current_count: 0,
+        temperature: 0,
+        wind: 0,
+        timer: 0,
+        wind_timer: 0,
+        last_tick: 0,
+        effects,
+    }
+}
+
+pub fn calculate_scaled_count(count: u8, width: i32, height: i32) -> u8 {
+    if count == 0 {
+        return 0
+    }
+    let area = width.to_i64() * height.to_i64()
+    if area < 0 {
+        area = 0
+    }
+    let scaled = count.to_i64() * area / 307200
+    if scaled < 1 {
+        return 1
+    }
+    if scaled > 255 {
+        return 255
+    }
+    scaled.to_u8()
+}
+
+pub fn Weather.reset(mut w: Weather) {
+    w.weather_type = .Rain
+    w.count = 0
+    w.current_count = 0
+    w.temperature = 0
+    w.wind = 0
+    w.wind_timer = 0
+    w.timer = 0
+    w.current_weather = .None
+}
+
+pub fn Weather.generate(
+    mut w: Weather,
+    weather_type: WeatherType,
+    count: u8,
+    temp: u8,
+    tick: u64,
+    width: i32,
+    height: i32,
+    mut rng: WeatherRng,
+) -> WeatherEvent {
+    let extended = match w.current_weather {
+        .Some(current) => current == weather_type,
+        .None => false,
+    }
+    if !extended {
+        w.reset()
+    }
+
+    w.weather_type = weather_type
+    w.count = if count.to_u64() > MAX_WEATHER_EFFECT {
+        MAX_WEATHER_EFFECT.to_u8()
+    } else {
+        count
+    }
+    w.temperature = temp
+    w.timer = tick + WEATHER_TIMER_MS
+    w.last_tick = tick
+
+    if weather_type is .Invalid0 | .Invalid1 {
+        w.timer = 0
+        w.current_weather = .None
+        return empty_event()
+    }
+
+    let show_message = w.count > 0 && !extended
+    let event = empty_event()
+    if show_message {
+        match weather_type {
+            .Rain => {
+                event.message = .Some(.ItBeginsToRain)
+                w.current_weather = .Some(weather_type)
+            }
+            .StormApproach => {
+                event.message = .Some(.FierceStormApproaches)
+                w.current_weather = .Some(weather_type)
+                event.thunder = true
+            }
+            .Snow => {
+                event.message = .Some(.ItBeginsToSnow)
+                w.current_weather = .Some(weather_type)
+                event.wind = true
+            }
+            .StormBrewing => {
+                event.message = .Some(.StormIsBrewing)
+                w.current_weather = .Some(weather_type)
+                event.thunder = true
+            }
+            _ => {}
+        }
+    }
+
+    w.wind_timer = 0
+    w.scaled_count = calculate_scaled_count(w.count, width, height)
+    w.current_count = w.scaled_count
+
+    for i in 0..WEATHER_EFFECT_COUNT {
+        let rx = rng.value(0, width)
+        let ry = rng.value(0, height)
+        let items = w.effects.view_of_mut()
+        items[i].x = rx.to_f32()
+        items[i].y = ry.to_f32()
+    }
+    event
+}
+
+priv fn to_radians(deg: f32) -> f32 {
+    deg * (std.f32.PI / 180.0)
+}
+
+priv fn to_degrees(rad: f32) -> f32 {
+    rad * (180.0 / std.f32.PI)
+}
+
+priv fn sin_oscillate(freq: f32, range: i32, current_tick: u64) -> f32 {
+    let angle_i = (current_tick.to_f32() / 2.7777_f32 * freq).to_i32()
+    let anglef = angle_i % 360
+    let radians = to_radians(anglef.to_f32())
+    let sign = if radians < 0.0 {
+        -1.0_f32
+    } else if radians > 0.0 {
+        1.0_f32
+    } else {
+        0.0_f32
+    }
+    sign * range.to_f32()
+}
+
+pub fn Weather.update(
+    mut w: Weather,
+    tick: u64,
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    mut rng: WeatherRng,
+) -> WeatherEvent {
+    let event = empty_event()
+    let remove_effects = false
+
+    if w.timer < tick {
+        if w.current_count == 0 {
+            w.reset()
+            event.reset = true
+            return event
+        }
+        remove_effects = true
+    } else if w.weather_type is .Invalid0 | .Invalid1 {
+        return event
+    }
+
+    let new_scaled = calculate_scaled_count(w.count, width, height)
+    if new_scaled != w.scaled_count {
+        if w.scaled_count == 0 {
+            w.current_count = 0
+        } else {
+            let rescaled = w.current_count.to_i64() * new_scaled.to_i64() / w.scaled_count.to_i64()
+            w.current_count = if rescaled > 255 { 255 } else { rescaled.to_u8() }
+        }
+        w.scaled_count = new_scaled
+    }
+
+    let passed = if tick > w.last_tick { tick - w.last_tick } else { 0 }
+    if passed > 7000 {
+        w.last_tick = tick
+        passed = 25
+    }
+
+    let wind_changed = false
+    if w.wind_timer < tick {
+        if w.wind_timer == 0 {
+            wind_changed = true
+        }
+        w.wind_timer = tick + rng.value(13, 19).to_u64() * 1000
+        let last_wind = w.wind
+        let new_wind = rng.value(0, 4).to_i8()
+        if rng.value(0, 2) != 0 {
+            new_wind = -new_wind
+        }
+        if new_wind < 0 && last_wind > 0 {
+            new_wind = 0
+        } else if new_wind > 0 && last_wind < 0 {
+            new_wind = 0
+        }
+        w.wind = new_wind
+        if last_wind != w.wind {
+            wind_changed = true
+        }
+    }
+
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    let fw = width.to_f32()
+    let fh = height.to_f32()
+    let speed_offset = passed.to_f32() / SIMULATION_TIME
+
+    let i: u64 = 0
+    while i < w.current_count.to_u64() {
+        let effect = w.effects[i]
+        if effect.x < fx || effect.x > fx + fw || effect.y < fy || effect.y > fy + fh {
+            if remove_effects {
+                if w.current_count > 0 {
+                    w.current_count -= 1
+                } else {
+                    w.current_count = 0
+                }
+                continue
+            }
+            effect.x = (x + rng.value(0, width)).to_f32()
+            effect.y = (y + rng.value(0, height)).to_f32()
+        }
+
+        match w.weather_type {
+            .Rain => {
+                let ratio = effect.scale_ratio
+                effect.speed_x = -4.5 - ratio
+                effect.speed_y = 5.0 + ratio
+            }
+            .StormBrewing => {
+                effect.speed_x = w.wind.to_f32() * 1.5
+                effect.speed_y = 1.5
+                if wind_changed {
+                    event.thunder = true
+                }
+            }
+            .Snow | .StormApproach => {
+                if w.weather_type is .Snow {
+                    effect.speed_x = w.wind.to_f32()
+                    effect.speed_y = 1.0
+                } else {
+                    effect.speed_x = w.wind.to_f32()
+                    effect.speed_y = 6.0
+                }
+                if wind_changed {
+                    effect.speed_angle = to_degrees(std.f32.atan2(effect.speed_x, effect.speed_y))
+                    let mag = effect.speed_x * effect.speed_x + effect.speed_y * effect.speed_y
+                    effect.speed_magnitude = std.f32.sqrt(mag)
+                    if w.weather_type is .Snow {
+                        event.wind = true
+                    } else {
+                        event.thunder = true
+                    }
+                }
+                let speed_angle = effect.speed_angle
+                let speed_magnitude = effect.speed_magnitude
+                speed_magnitude += effect.scale_ratio
+                speed_angle += sin_oscillate(0.4, 20, tick + effect.id.to_u64())
+                let rad = to_radians(speed_angle)
+                effect.speed_x = speed_magnitude * std.f32.sin(rad)
+                effect.speed_y = speed_magnitude * std.f32.cos(rad)
+            }
+            _ => {}
+        }
+
+        match w.weather_type {
+            .Rain | .StormApproach => {
+                effect.x += effect.speed_x * speed_offset
+                effect.y += effect.speed_y * speed_offset
+            }
+            .Snow => {
+                effect.x += effect.speed_x * speed_offset
+                effect.y += effect.speed_y * speed_offset
+            }
+            _ => {}
+        }
+
+        let items = w.effects.view_of_mut()
+        items[i] = effect
+        i += 1
+    }
+
+    w.last_tick = tick
+    event
+}
