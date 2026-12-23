@@ -18,6 +18,7 @@ blood lint          # finish gate
 | Blood package | C# source | Status |
 | --- | --- | --- |
 | `packages/utility` | `src/ClassicUO.Utility` | Started: StringHelper/CP1252, HuesHelper, UInt16Converter, TextFileParser, MathHelper, ClientVersion, Easings, AverageOverTime, FileSystemHelper |
+| `packages/collections` | `src/ClassicUO.Utility/Collections` | Started: CollectionHelper, ReadOnlyArrayView, Bag, Deque, PooledList, OrderedDictionary |
 | `packages/io` | `src/ClassicUO.IO` | Started: StackDataReader, StackDataWriter, UOFileIndex, UOP hash/index, DefReader, UOFilesOverrideMap |
 | `packages/assets` | `src/ClassicUO.Assets` | Started: headless decoders for URL cache, string dictionary, hues, lights, texmaps, skills, speeches |
 

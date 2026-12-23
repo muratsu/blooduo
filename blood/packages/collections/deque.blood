@@ -1,0 +1,310 @@
+// Port of ClassicUO.Utility.Collections.Deque<T>.
+//
+// The C# deque is a circular buffer with a 8-slot default capacity, O(1) front/back access, and
+// index-addressed insert/remove. Blood's `Vec<Option<T>>` ring representation cannot project a
+// borrowed `view T` through an enum slot (the checker refuses `view_escapes`), so this port uses
+// two dense stacks, the same shape as Blood's standard `VecDeque`:
+//
+//   front: stores the front half reversed (its last element is logical index 0)
+//   back:  stores the back half in logical order
+//
+// That preserves the observable deque behavior: logical order, O(1) front/back access and
+// amortized insertion, indexed access/update, exact C# capacity rules (default 8, doubling on a
+// full single-element push, 0 -> 1 growth, exact `len + added` growth on `insert_range`, and
+// shrinking `set_capacity` as long as the new capacity is not below `len`).
+
+namespace classicuo.collections
+
+const DEFAULT_DEQUE_CAPACITY: u64 = 8
+
+pub struct Deque<T> {
+    front: Vec<T>
+    back: Vec<T>
+    capacity: u64
+}
+
+/// Creates an empty deque with the default capacity of 8.
+pub fn Deque.new<T: ?Discard>() -> Deque<T> {
+    Deque.with_capacity(DEFAULT_DEQUE_CAPACITY)
+}
+
+/// Creates an empty deque with the requested initial capacity.
+pub fn Deque.with_capacity<T: ?Discard>(capacity: u64) -> Deque<T> {
+    Deque { front: Vec.new(), back: Vec.new(), capacity }
+}
+
+/// Moves every element of `source` into a new deque.
+///
+/// Matches the C# collection constructor: a non-empty source starts with capacity equal to its
+/// length, while an empty source uses the default capacity of 8.
+pub fn Deque.from_vec<T: ?Discard>(move source: Vec<T>) -> Deque<T> {
+    let capacity = if source.len() > 0 { source.len() } else { DEFAULT_DEQUE_CAPACITY }
+    Deque { front: Vec.new(), back: source, capacity }
+}
+
+/// Clones every element of `source` into a new deque.
+pub fn Deque.from_slice<T: std.Clone>(source: [T]) -> Deque<T> {
+    let out: Vec<T> = Vec.with_capacity(source.len())
+    for item in source {
+        out.push(item.clone())
+    }
+    Deque.from_vec(move out)
+}
+
+pub fn Deque.capacity<T: ?Discard>(d: Deque<T>) -> u64 {
+    d.capacity
+}
+
+pub fn Deque.len<T: ?Discard>(d: Deque<T>) -> u64 {
+    d.front.len() + d.back.len()
+}
+
+pub fn Deque.is_empty<T: ?Discard>(d: Deque<T>) -> bool {
+    d.front.len() + d.back.len() == 0
+}
+
+/// Resizes the logical ring capacity, rejecting a capacity smaller than the current length.
+pub fn Deque.set_capacity<T: ?Discard>(mut d: Deque<T>, capacity: u64) {
+    assert capacity >= d.front.len() + d.back.len()
+    d.capacity = capacity
+}
+
+/// Removes all elements while keeping the current capacity.
+pub fn Deque.clear<T>(mut d: Deque<T>) {
+    d.front.clear()
+    d.back.clear()
+}
+
+/// Inserts `value` at the back of the deque.
+pub fn Deque.add_to_back<T: ?Discard>(mut d: Deque<T>, move value: T) {
+    ensure_capacity_for_one(mut d)
+    d.back.push(move value)
+}
+
+/// Inserts `value` at the front of the deque.
+pub fn Deque.add_to_front<T: ?Discard>(mut d: Deque<T>, move value: T) {
+    ensure_capacity_for_one(mut d)
+    d.front.push(move value)
+}
+
+/// Borrows the last element, or returns `.None` when empty.
+pub fn Deque.back<T: ?Discard>(d: Deque<T>) -> Option<view T> {
+    if d.back.len() > 0 {
+        return view_at(d.back, d.back.len() - 1)
+    }
+    if d.front.len() > 0 {
+        return view_at(d.front, 0)
+    }
+    .None
+}
+
+/// Borrows the first element, or returns `.None` when empty.
+pub fn Deque.front<T: ?Discard>(d: Deque<T>) -> Option<view T> {
+    if d.front.len() > 0 {
+        return view_at(d.front, d.front.len() - 1)
+    }
+    if d.back.len() > 0 {
+        return view_at(d.back, 0)
+    }
+    .None
+}
+
+/// Borrows the element at `index`, or returns `.None` when out of range.
+pub fn Deque.get_view<T: ?Discard>(d: Deque<T>, index: u64) -> Option<view T> {
+    let front_len = d.front.len()
+    if index < front_len {
+        return view_at(d.front, front_len - 1 - index)
+    }
+    view_at(d.back, index - front_len)
+}
+
+/// Clones the element at `index`, or returns `.None` when out of range.
+pub fn Deque.get_cloned<T: std.Clone>(d: Deque<T>, index: u64) -> Option<T> {
+    let front_len = d.front.len()
+    if index < front_len {
+        return d.front.get_cloned(front_len - 1 - index)
+    }
+    d.back.get_cloned(index - front_len)
+}
+
+/// Clones the element at `index`, or fails `NotFound`.
+pub fn Deque.get<T: std.Clone>(d: Deque<T>, index: u64) -> T fails { std.NotFound } {
+    match d.get_cloned(index) {
+        .Some(v) => v,
+        .None => fail std.NotFound {},
+    }
+}
+
+/// Replaces the existing element at `index`, failing `NotFound` when out of range.
+pub fn Deque.set<T>(mut d: Deque<T>, index: u64, move value: T) fails { std.NotFound } {
+    if index >= d.len() {
+        fail std.NotFound {}
+    }
+    let front_len = d.front.len()
+    if index < front_len {
+        d.front.set(front_len - 1 - index, move value)?
+        return
+    }
+    d.back.set(index - front_len, move value)?
+}
+
+/// Inserts one element at `index`, failing `NotFound` unless `index <= len`.
+pub fn Deque.insert<T>(mut d: Deque<T>, index: u64, move value: T) fails { std.NotFound } {
+    if index > d.len() {
+        fail std.NotFound {}
+    }
+    ensure_capacity_for_one(mut d)
+    normalize(mut d)?
+    d.back.insert(index, move value)?
+}
+
+/// Inserts every element of `items` starting at `index`, in order.
+///
+/// The capacity grows to exactly `len + items.len()` when it is too small, matching C#'s
+/// `InsertRange` rather than the doubling used by single-element insertions.
+pub fn Deque.insert_range<T>(mut d: Deque<T>, index: u64, move items: Vec<T>) fails { std.NotFound } {
+    if index > d.len() {
+        fail std.NotFound {}
+    }
+    let count = items.len()
+    if count == 0 {
+        return
+    }
+    if count > d.capacity - d.len() {
+        d.capacity = d.len() + count
+    }
+    normalize(mut d)?
+    let at = index
+    for item in move items {
+        d.back.insert(at, move item)?
+        at += 1
+    }
+}
+
+/// Removes and returns the last element, failing `NotFound` when empty.
+pub fn Deque.remove_from_back<T>(mut d: Deque<T>) -> T fails { std.NotFound } {
+    if d.len() == 0 {
+        fail std.NotFound {}
+    }
+    if d.back.len() == 0 {
+        while (d.front.try_pop()) is .Some(item) {
+            d.back.push(move item)
+        }
+    }
+    d.back.pop()?
+}
+
+/// Removes and returns the first element, failing `NotFound` when empty.
+pub fn Deque.remove_from_front<T>(mut d: Deque<T>) -> T fails { std.NotFound } {
+    if d.len() == 0 {
+        fail std.NotFound {}
+    }
+    if d.front.len() == 0 {
+        while (d.back.try_pop()) is .Some(item) {
+            d.front.push(move item)
+        }
+    }
+    d.front.pop()?
+}
+
+/// Removes and returns the element at `index`, failing `NotFound` when out of range.
+pub fn Deque.remove_at<T>(mut d: Deque<T>, index: u64) -> T fails { std.NotFound } {
+    if index >= d.len() {
+        fail std.NotFound {}
+    }
+    if index == 0 {
+        return d.remove_from_front()?
+    }
+    if index == d.len() - 1 {
+        return d.remove_from_back()?
+    }
+    normalize(mut d)?
+    d.back.remove(index)?
+}
+
+/// Removes `count` elements starting at `offset` and returns them in order.
+pub fn Deque.remove_range<T>(mut d: Deque<T>, offset: u64, count: u64) -> Vec<T> fails { std.NotFound } {
+    if offset > d.len() || count > d.len() - offset {
+        fail std.NotFound {}
+    }
+    let out: Vec<T> = Vec.with_capacity(count)
+    if count == 0 {
+        return out
+    }
+    normalize(mut d)?
+    for _ in 0..count {
+        out.push(d.back.remove(offset)?)
+    }
+    out
+}
+
+/// Removes the first element equal to `value`, returning true when found.
+pub fn Deque.remove<T: std.Eq>(mut d: Deque<T>, value: T) -> bool {
+    match d.index_of(value) {
+        .Some(index) => {
+            let _ = d.remove_at(index) catch {
+                std.NotFound { .. } => return false
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Returns the first index of `value` within the deque.
+pub fn Deque.index_of<T: std.Eq + ?Discard>(d: Deque<T>, value: T) -> Option<u64> {
+    let i: u64 = 0
+    while i < d.len() {
+        if d.get_view(i) is .Some(item) {
+            if item == value {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reports whether the deque contains `value`.
+pub fn Deque.contains<T: std.Eq + ?Discard>(d: Deque<T>, value: T) -> bool {
+    d.index_of(value).is_some()
+}
+
+/// Copies the deque elements into a fresh vector in logical order.
+pub fn Deque.to_vec<T: std.Clone>(d: Deque<T>) -> Vec<T> {
+    let out = Vec.with_capacity(d.len())
+    let front_len = d.front.len()
+    let i = front_len
+    while i > 0 {
+        i -= 1
+        out.push(d.front[i].clone())
+    }
+    for item in d.back.view_of() {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn view_at<T: ?Discard>(v: Vec<T>, at: u64) -> Option<view T> {
+    let items = v.view_of()
+    if at >= items.len() {
+        return .None
+    }
+    .Some(items[at])
+}
+
+/// Moves every front-stack element into `back` in logical order, leaving `front` empty.
+priv fn normalize<T>(mut d: Deque<T>) fails { std.NotFound } {
+    let at: u64 = 0
+    while (d.front.try_pop()) is .Some(item) {
+        d.back.insert(at, move item)?
+        at += 1
+    }
+}
+
+priv fn ensure_capacity_for_one<T: ?Discard>(mut d: Deque<T>) {
+    if d.len() == d.capacity {
+        let next = if d.capacity == 0 { 1 } else { d.capacity * 2 }
+        d.capacity = next
+    }
+}
