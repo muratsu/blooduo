@@ -1,0 +1,866 @@
+// Headless port of ClassicUO.Client/Game/UI/Gumps/ShopGump.cs.
+// Shop/vendor item lists, transaction list, scroll/layout geometry, totals and the
+// buy/sell request + clear/dispose data flow. Art lookups are replaced by explicit
+// `ShopMetrics`; network sends become `ShopRequest` records.
+
+namespace classicuo.gumps
+
+pub const G5_SHOP_LEFT_TOP_HEIGHT: i32 = 64
+pub const G5_SHOP_LEFT_BOTTOM_HEIGHT: i32 = 116
+pub const G5_SHOP_RIGHT_OFFSET: i32 = 32
+pub const G5_SHOP_RIGHT_BOTTOM_HEIGHT: i32 = 93
+pub const G5_SHOP_SCROLL_DELAY: u64 = 60
+pub const G5_SHOP_LINE_HEIGHT: i32 = 2
+pub const G5_SHOP_ITEM_WIDTH: i32 = 220
+pub const G5_SHOP_TRANSACTION_WIDTH: i32 = 245
+
+/// Headless replacement for the four gump art UV sizes used by `ShopGump`.
+@derive(Copy, Eq)
+pub struct ShopMetrics {
+    pub left_width: i32 = 282
+    pub left_height: i32 = 240
+    pub right_width: i32 = 210
+    pub right_height: i32 = 240
+}
+
+@derive(Copy, Eq)
+pub enum ShopButtonScroll {
+    None
+    LeftScrollUp
+    LeftScrollDown
+    RightScrollUp
+    RightScrollDown
+}
+
+@derive(Copy, Eq)
+pub enum ShopEventKind {
+    AddItem
+    SelectItem
+    TransactionAdded
+    TransactionRemoved
+    TransactionIncreased
+    TransactionDecreased
+    Accept
+    Clear
+    ScrollLeftUp
+    ScrollLeftDown
+    ScrollRightUp
+    ScrollRightDown
+    Resized
+    DisposeEmpty
+}
+
+@derive(Copy, Eq)
+pub struct ShopRequestItem {
+    pub serial: u32
+    pub amount: u16
+}
+
+pub struct ShopRequest {
+    pub is_buy: bool
+    pub serial: u32
+    pub items: Vec<ShopRequestItem>
+}
+
+pub struct ShopItemState {
+    pub serial: u32
+    pub graphic: u16
+    pub hue: u16
+    pub price: u32
+    pub name: str
+    pub name_from_cliloc: bool
+    pub in_buy_gump: bool
+    pub amount: i32
+    pub is_selected: bool
+    pub control_id: u64
+    pub line_id: u64
+    pub name_label_id: u64
+    pub amount_label_id: u64
+    pub height: i32
+}
+
+pub struct TransactionItemState {
+    pub serial: u32
+    pub graphic: u16
+    pub hue: u16
+    pub price: u32
+    pub amount: i32
+    pub control_id: u64
+    pub name_label_id: u64
+    pub amount_label_id: u64
+    pub add_button_id: u64
+    pub remove_button_id: u64
+    pub pressed_add: bool
+    pub pressed_remove: bool
+    pub status: i32
+    pub step_changer: i32
+    pub steps_done: i32
+    pub t0: u64,
+}
+
+pub struct ShopGump {
+    pub id: u64
+    pub serial: u32
+    pub is_buy_gump: bool
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub metrics: ShopMetrics
+    pub vendor_gump_height: i32
+    pub left_top: u64
+    pub left_middle: u64
+    pub left_bottom: u64
+    pub right_top: u64
+    pub right_middle: u64
+    pub right_bottom: u64
+    pub right_x: i32
+    pub right_y: i32
+    pub shop_scroll: u64
+    pub transaction_scroll: u64
+    pub transaction_data_box: u64
+    pub total_label: u64
+    pub player_gold_label: Option<u64>
+    pub expander: u64
+    pub accept: u64
+    pub clear: u64
+    pub left_up: u64
+    pub left_down: u64
+    pub right_up: u64
+    pub right_down: u64
+    pub initial_height: i32
+    pub initial_height_right: i32
+    pub min_height: i32
+    pub min_height_right: i32
+    pub is_pressing: bool
+    pub button_scroll: ShopButtonScroll
+    pub last_mouse_event_time: u64
+    pub update_total: bool
+    pub shop_items: Vec<ShopItemState>
+    pub transaction_items: Vec<TransactionItemState>
+    pub events: Vec<ShopEventKind>
+    pub requests: Vec<ShopRequest>
+}
+
+priv fn g5_shop_find_shop_index(g: ShopGump, serial: u32) -> i64 {
+    for i in 0..g.shop_items.len() {
+        if g.shop_items[i].serial == serial {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn g5_shop_find_transaction_index(g: ShopGump, serial: u32) -> i64 {
+    for i in 0..g.transaction_items.len() {
+        if g.transaction_items[i].serial == serial {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn g5_shop_update_labels(mut g: ShopGump, mut ui: classicuo.ui.Ui) {
+    for si in 0..g.shop_items.len() {
+        let label = g.shop_items[si].amount_label_id
+        let hue: u16 = if g.shop_items[si].is_selected { 0x0021 } else { 0x0219 }
+        if label != 0 {
+            let text = "${g.shop_items[si].amount}"
+            ui.set_label_text(label, text, g5_approx_text_width(text, 7), 14)
+            ui.set_label_hue(label, hue)
+        }
+        let name_label = g.shop_items[si].name_label_id
+        if name_label != 0 {
+            ui.set_label_hue(name_label, hue)
+        }
+    }
+    for ti in 0..g.transaction_items.len() {
+        let label = g.transaction_items[ti].amount_label_id
+        let text = "${g.transaction_items[ti].amount}"
+        ui.set_label_text(label, text, g5_approx_text_width(text, 7), 14)
+    }
+}
+
+priv fn g5_shop_make_transaction(
+    mut g: ShopGump,
+    mut ui: classicuo.ui.Ui,
+    shop: ShopItemState,
+    amount: i32,
+) {
+    let cid = ui.new_control()
+    ui.add(g.transaction_data_box, cid, 0)
+    ui.controls[cid].x = 0
+    ui.controls[cid].y = 0
+    ui.controls[cid].width = G5_SHOP_TRANSACTION_WIDTH
+    ui.controls[cid].height = 16
+    ui.controls[cid].want_update_size = false
+    ui.controls[cid].local_serial = shop.serial
+    ui.controls[cid].tag = shop.serial.to_i64()
+
+    let name_label = ui.new_label(cid, 50, 0, shop.name, 0x021F, 140, 16)
+    ui.controls[name_label].label.font = 1
+    ui.controls[name_label].label.is_html = true
+
+    let amount_label = ui.new_label(cid, 10, 0, "${amount}", 0x021F, 35, 16)
+    ui.controls[amount_label].label.font = 1
+    ui.controls[amount_label].label.align = .Right
+
+    let add_button = ui.new_button(cid, 190, 5, 16, 16, 0, .Activate, 0)
+    ui.set_button_graphics(add_button, 0x0037, 0x0037, 0x0037, 16, 16)
+    ui.controls[add_button].button.contains_by_bounds = true
+    let remove_button = ui.new_button(cid, 210, 5, 16, 16, 1, .Activate, 0)
+    ui.set_button_graphics(remove_button, 0x0038, 0x0038, 0x0038, 16, 16)
+    ui.controls[remove_button].button.contains_by_bounds = true
+
+    g.transaction_items.push(TransactionItemState {
+        serial: shop.serial,
+        graphic: shop.graphic,
+        hue: shop.hue,
+        price: shop.price,
+        amount,
+        control_id: cid,
+        name_label_id: name_label,
+        amount_label_id: amount_label,
+        add_button_id: add_button,
+        remove_button_id: remove_button,
+        pressed_add: false,
+        pressed_remove: false,
+        status: 0,
+        step_changer: 1,
+        steps_done: 1,
+        t0: 0,
+    })
+    ui.controls[g.transaction_data_box].want_update_size = true
+    ui.data_box_rearrange(g.transaction_data_box)
+}
+
+priv fn g5_shop_add_shop_item(
+    mut g: ShopGump,
+    mut ui: classicuo.ui.Ui,
+    serial: u32,
+    graphic: u16,
+    hue: u16,
+    amount: u16,
+    price: u32,
+    name: str,
+    from_cliloc: bool,
+) {
+    let count = ui.controls[g.shop_scroll].children.len()
+    let mut_y: i32 = 0
+    if count > 1 {
+        let last = ui.controls[g.shop_scroll].children[count - 1]
+        mut_y = ui.controls[last].y + ui.controls[last].height
+    }
+    let cid = ui.new_control()
+    ui.add(g.shop_scroll, cid, 0)
+    ui.controls[cid].x = 5
+    ui.controls[cid].y = mut_y + 2
+    ui.controls[cid].width = G5_SHOP_ITEM_WIDTH
+    ui.controls[cid].height = 52
+    ui.controls[cid].want_update_size = false
+    ui.controls[cid].local_serial = serial
+    ui.controls[cid].tag = serial.to_i64()
+
+    let line = ui.new_resize_pic(cid, 10, 0, 190, G5_SHOP_LINE_HEIGHT, 0x0039, 2)
+    ui.controls[line].accept_mouse_input = false
+    if !classicuo.game.is_valid(serial) {
+        // ClassicUO ShopItem returns right after adding the line for invalid serials.
+        ui.controls[cid].height = G5_SHOP_LINE_HEIGHT
+        g.shop_items.push(ShopItemState {
+            serial,
+            graphic,
+            hue,
+            price,
+            name: name.clone(),
+            name_from_cliloc: from_cliloc,
+            in_buy_gump: g.is_buy_gump,
+            amount: amount.to_i32(),
+            is_selected: false,
+            control_id: cid,
+            line_id: line,
+            name_label_id: 0,
+            amount_label_id: 0,
+            height: G5_SHOP_LINE_HEIGHT,
+        })
+        g.events.push(.AddItem)
+        return
+    }
+    let off_y: i32 = 15
+    let item_name = classicuo.utility.capitalize_all_words(name)
+    let subname = "$item_name at ${price}gp"
+    let name_label = ui.new_label(cid, 55, off_y, subname, 0x0219, 110, 14)
+    ui.controls[name_label].label.font = 1
+    ui.controls[name_label].label.is_html = true
+
+    let name_height = ui.controls[name_label].height
+    let base = if name_height > 35 { name_height } else { 35 }
+    let height = base + 10
+    let amount_label = ui.new_label(
+        cid,
+        168,
+        off_y + (height >> 2),
+        "${amount}",
+        0x0219,
+        35,
+        16,
+    )
+    ui.controls[amount_label].label.font = 1
+    ui.controls[amount_label].label.align = .Right
+    ui.controls[cid].height = (if height > 50 { height } else { 50 }) + ui.controls[line].height
+
+    g.shop_items.push(ShopItemState {
+        serial,
+        graphic,
+        hue,
+        price,
+        name: name.clone(),
+        name_from_cliloc: from_cliloc,
+        in_buy_gump: g.is_buy_gump,
+        amount: amount.to_i32(),
+        is_selected: false,
+        control_id: cid,
+        line_id: line,
+        name_label_id: name_label,
+        amount_label_id: amount_label,
+        height: ui.controls[cid].height,
+    })
+    g.events.push(.AddItem)
+}
+
+priv fn g5_shop_remove_transaction(mut g: ShopGump, mut ui: classicuo.ui.Ui, serial: u32) {
+    let ti = g5_shop_find_transaction_index(g, serial)
+    if ti < 0 {
+        return
+    }
+    let t = g.transaction_items[ti.to_u64()].clone()
+    let si = g5_shop_find_shop_index(g, serial)
+    if si >= 0 {
+        g.shop_items[si.to_u64()].amount += t.amount
+    }
+    let _ = g.transaction_items.try_remove(ti.to_u64())
+    ui.dispose(t.control_id)
+    ui.controls[g.transaction_data_box].want_update_size = true
+    ui.data_box_rearrange(g.transaction_data_box)
+    g.update_total = true
+    g.events.push(.TransactionRemoved)
+}
+
+pub fn ShopGump.new(
+    mut ui: classicuo.ui.Ui,
+    serial: u32,
+    is_buy_gump: bool,
+    x: i32,
+    y: i32,
+    vendor_height: i32,
+    player_gold: u32,
+    now: u64,
+    metrics: ShopMetrics = ShopMetrics {},
+) -> ShopGump {
+    let gid = ui.new_gump(ui.root, x, y, 1, 1, .None, serial, 0)
+    ui.controls[gid].accept_mouse_input = false
+    ui.controls[gid].accept_keyboard_input = true
+    ui.controls[gid].can_move = true
+    ui.controls[gid].can_close_with_right_click = true
+    ui.controls[gid].want_update_size = true
+
+    let buy = is_buy_gump
+    let graphic_left: u16 = if buy { 0x0870 } else { 0x0872 }
+    let graphic_right: u16 = if buy { 0x0871 } else { 0x0873 }
+
+    let left_top = ui.new_gump_pic(gid, 0, 0, metrics.left_width, G5_SHOP_LEFT_TOP_HEIGHT, graphic_left, 0)
+    ui.controls[left_top].want_update_size = false
+
+    let left_mid_heights = metrics.left_height - G5_SHOP_LEFT_TOP_HEIGHT - G5_SHOP_LEFT_BOTTOM_HEIGHT
+    let diff = vendor_height - left_mid_heights
+    let left_middle = ui.new_gump_pic_tiled(
+        gid,
+        0,
+        G5_SHOP_LEFT_TOP_HEIGHT,
+        metrics.left_width,
+        vendor_height,
+        graphic_left,
+        0,
+        16,
+        16,
+    )
+    ui.controls[left_middle].want_update_size = false
+
+    let left_bottom = ui.new_gump_pic(
+        gid,
+        0,
+        G5_SHOP_LEFT_TOP_HEIGHT + vendor_height,
+        metrics.left_width,
+        G5_SHOP_LEFT_BOTTOM_HEIGHT,
+        graphic_left,
+        0,
+    )
+    ui.controls[left_bottom].want_update_size = false
+
+    let right_x = metrics.left_width - G5_SHOP_RIGHT_OFFSET
+    let right_y = metrics.left_height / 2 - G5_SHOP_RIGHT_OFFSET
+    let right_top = ui.new_gump_pic(gid, right_x, right_y, metrics.right_width, G5_SHOP_LEFT_TOP_HEIGHT, graphic_right, 0)
+    ui.controls[right_top].want_update_size = false
+
+    let right_mid_height = metrics.right_height - G5_SHOP_RIGHT_BOTTOM_HEIGHT - G5_SHOP_LEFT_TOP_HEIGHT + diff
+    let right_middle = ui.new_gump_pic_tiled(
+        gid,
+        right_x,
+        right_y + G5_SHOP_LEFT_TOP_HEIGHT,
+        metrics.right_width,
+        right_mid_height,
+        graphic_right,
+        0,
+        16,
+        16,
+    )
+    ui.controls[right_middle].want_update_size = false
+
+    let right_bottom = ui.new_gump_pic(
+        gid,
+        right_x,
+        right_y + G5_SHOP_LEFT_TOP_HEIGHT + right_mid_height,
+        metrics.right_width,
+        G5_SHOP_RIGHT_BOTTOM_HEIGHT,
+        graphic_right,
+        0,
+    )
+    ui.controls[right_bottom].want_update_size = false
+
+    let shop_scroll = ui.new_scroll_area(
+        gid,
+        G5_SHOP_RIGHT_OFFSET,
+        G5_SHOP_LEFT_TOP_HEIGHT,
+        metrics.left_width - G5_SHOP_RIGHT_OFFSET * 2 + 5,
+        vendor_height + 50,
+        false,
+        vendor_height,
+    )
+    let trans_x = right_x + G5_SHOP_RIGHT_OFFSET / 2
+    let trans_scroll = ui.new_scroll_area(
+        gid,
+        trans_x,
+        G5_SHOP_LEFT_TOP_HEIGHT + right_y,
+        metrics.right_width - G5_SHOP_RIGHT_OFFSET * 2 + G5_SHOP_RIGHT_OFFSET / 2 + 5,
+        right_mid_height,
+        false,
+        -1,
+    )
+    let trans_box = ui.new_data_box(trans_scroll, 0, 0, 1, 1)
+    ui.controls[trans_box].want_update_size = true
+
+    let total_x = if buy {
+        G5_SHOP_RIGHT_OFFSET + right_x + 32 + 4
+    } else {
+        (right_x + metrics.right_width) - G5_SHOP_RIGHT_OFFSET * 3
+    }
+    let total_y = right_y + G5_SHOP_LEFT_TOP_HEIGHT + right_mid_height + G5_SHOP_RIGHT_BOTTOM_HEIGHT - 32 * 3 + 15
+    let total_label = ui.new_label(gid, total_x, total_y, "0", 0x0386, 20, 16)
+    ui.controls[total_label].label.font = 1
+    ui.controls[total_label].label.unicode = true
+
+    let mut_gold_label: Option<u64> = .None
+    if buy {
+        let gold_label = ui.new_label(gid, total_x + 120, total_y, "${player_gold}", 0x0386, 30, 16)
+        ui.controls[gold_label].label.font = 1
+        mut_gold_label = .Some(gold_label)
+    }
+
+    let expander = ui.new_button(
+        gid,
+        metrics.left_width / 2 - 10,
+        G5_SHOP_LEFT_TOP_HEIGHT + vendor_height + G5_SHOP_LEFT_BOTTOM_HEIGHT - 5,
+        20,
+        20,
+        2,
+        .Activate,
+        0,
+    )
+    ui.set_button_graphics(expander, 0x082E, 0x082F, 0x082F, 20, 20)
+
+    let accept_y = (right_y + G5_SHOP_LEFT_TOP_HEIGHT + right_mid_height + G5_SHOP_RIGHT_BOTTOM_HEIGHT) - 50
+    let accept = ui.new_hit_box(gid, G5_SHOP_RIGHT_OFFSET + right_x, accept_y, 34, 30, "Accept")
+    ui.controls[accept].alpha = 0.0f32
+    let clear = ui.new_hit_box(gid, ui.controls[accept].x + 175, accept_y, 20, 20, "Clear")
+    ui.controls[clear].alpha = 0.0f32
+
+    let left_up = ui.new_hit_box(gid, metrics.left_width - 50, G5_SHOP_LEFT_TOP_HEIGHT - 18, 18, 16, "Scroll Up")
+    ui.controls[left_up].alpha = 0.0f32
+    let left_down = ui.new_hit_box(
+        gid,
+        ui.controls[left_up].x,
+        G5_SHOP_LEFT_TOP_HEIGHT + vendor_height,
+        18,
+        16,
+        "Scroll Down",
+    )
+    ui.controls[left_down].alpha = 0.0f32
+
+    let right_up = ui.new_hit_box(
+        gid,
+        right_x + metrics.right_width - 50,
+        right_y + G5_SHOP_LEFT_TOP_HEIGHT - 18,
+        18,
+        16,
+        "Scroll Up",
+    )
+    ui.controls[right_up].alpha = 0.0f32
+    let right_down = ui.new_hit_box(
+        gid,
+        ui.controls[right_up].x,
+        right_y + G5_SHOP_LEFT_TOP_HEIGHT + right_mid_height,
+        18,
+        16,
+        "Scroll Down",
+    )
+    ui.controls[right_down].alpha = 0.0f32
+
+    let min_height = metrics.left_height - (G5_SHOP_LEFT_BOTTOM_HEIGHT + G5_SHOP_LEFT_TOP_HEIGHT)
+    let min_height_right = metrics.right_height - (G5_SHOP_RIGHT_BOTTOM_HEIGHT + G5_SHOP_LEFT_TOP_HEIGHT)
+
+    let width = {
+        let right_edge = right_x + metrics.right_width
+        if right_edge > metrics.left_width { right_edge } else { metrics.left_width }
+    }
+    let height = G5_SHOP_LEFT_TOP_HEIGHT + vendor_height + G5_SHOP_LEFT_BOTTOM_HEIGHT
+    ui.controls[gid].width = width
+    ui.controls[gid].height = height
+
+    ShopGump {
+        id: gid,
+        serial,
+        is_buy_gump: buy,
+        x,
+        y,
+        width,
+        height,
+        metrics,
+        vendor_gump_height: vendor_height,
+        left_top,
+        left_middle,
+        left_bottom,
+        right_top,
+        right_middle,
+        right_bottom,
+        right_x,
+        right_y,
+        shop_scroll,
+        transaction_scroll: trans_scroll,
+        transaction_data_box: trans_box,
+        total_label,
+        player_gold_label: mut_gold_label,
+        expander,
+        accept,
+        clear,
+        left_up,
+        left_down,
+        right_up,
+        right_down,
+        initial_height: vendor_height,
+        initial_height_right: right_mid_height,
+        min_height,
+        min_height_right,
+        is_pressing: false,
+        button_scroll: .None,
+        last_mouse_event_time: now,
+        update_total: false,
+        shop_items: Vec.new(),
+        transaction_items: Vec.new(),
+        events: Vec.new(),
+        requests: Vec.new(),
+    }
+}
+
+pub fn ShopGump.add_item(
+    mut g: ShopGump,
+    mut ui: classicuo.ui.Ui,
+    serial: u32,
+    graphic: u16,
+    hue: u16,
+    amount: u16,
+    price: u32,
+    name: str,
+    from_cliloc: bool,
+) {
+    g5_shop_add_shop_item(mut g, mut ui, serial, graphic, hue, amount, price, name, from_cliloc)
+}
+
+pub fn ShopGump.set_name_to(mut g: ShopGump, mut ui: classicuo.ui.Ui, serial: u32, name: str) {
+    if name.is_empty() {
+        return
+    }
+    let i = g5_shop_find_shop_index(g, serial)
+    if i < 0 {
+        return
+    }
+    let idx = i.to_u64()
+    let text = "$name at ${g.shop_items[idx].price}gp"
+    g.shop_items[idx].name = name.clone()
+    let label = g.shop_items[idx].name_label_id
+    if label != 0 {
+        ui.set_label_text(label, text, g5_approx_text_width(text, 6), 14)
+        ui.controls[label].label.max_width = 110
+    }
+}
+
+pub fn ShopGump.set_shop_item_name(mut g: ShopGump, mut ui: classicuo.ui.Ui, serial: u32, name: str, new_name: bool) {
+    let i = g5_shop_find_shop_index(g, serial)
+    if i < 0 {
+        return
+    }
+    let idx = i.to_u64()
+    let text = if new_name {
+        "$name: ${g.shop_items[idx].price}"
+    } else {
+        "$name at ${g.shop_items[idx].price}gp"
+    }
+    g.shop_items[idx].name = name.clone()
+    let label = g.shop_items[idx].name_label_id
+    if label != 0 {
+        ui.set_label_text(label, text, g5_approx_text_width(text, 6), 14)
+        ui.controls[label].label.max_width = 110
+    }
+}
+
+pub fn ShopGump.on_shop_item_click(mut g: ShopGump, mut ui: classicuo.ui.Ui, serial: u32) {
+    let changed = false
+    for i in 0..g.shop_items.len() {
+        let selected = g.shop_items[i].serial == serial
+        if g.shop_items[i].is_selected != selected {
+            g.shop_items[i].is_selected = selected
+            changed = true
+        }
+    }
+    if changed {
+        g5_shop_update_labels(mut g, mut ui)
+        g.events.push(.SelectItem)
+    }
+}
+
+pub fn ShopGump.on_shop_item_double_click(
+    mut g: ShopGump,
+    mut ui: classicuo.ui.Ui,
+    serial: u32,
+    shift: bool,
+) {
+    let i = g5_shop_find_shop_index(g, serial)
+    if i < 0 {
+        return
+    }
+    let idx = i.to_u64()
+    if g.shop_items[idx].amount <= 0 {
+        return
+    }
+    let total = if shift { g.shop_items[idx].amount } else { 1 }
+    let ti = g5_shop_find_transaction_index(g, serial)
+    if ti >= 0 {
+        let t_idx = ti.to_u64()
+        g.transaction_items[t_idx].amount += total
+    } else {
+        let shop = g.shop_items[idx].clone()
+        g5_shop_make_transaction(mut g, mut ui, shop, total)
+        g.events.push(.TransactionAdded)
+    }
+    g.shop_items[idx].amount -= total
+    g.update_total = true
+    g5_shop_update_labels(mut g, mut ui)
+}
+
+pub fn ShopGump.on_transaction_increase(mut g: ShopGump, mut ui: classicuo.ui.Ui, serial: u32) {
+    let si = g5_shop_find_shop_index(g, serial)
+    let ti = g5_shop_find_transaction_index(g, serial)
+    if si < 0 || ti < 0 {
+        return
+    }
+    if g.shop_items[si.to_u64()].amount > 0 {
+        g.shop_items[si.to_u64()].amount -= 1
+        g.transaction_items[ti.to_u64()].amount += 1
+        g.update_total = true
+        g.events.push(.TransactionIncreased)
+        g5_shop_update_labels(mut g, mut ui)
+    }
+}
+
+pub fn ShopGump.on_transaction_decrease(
+    mut g: ShopGump,
+    mut ui: classicuo.ui.Ui,
+    serial: u32,
+    shift: bool,
+) {
+    let ti = g5_shop_find_transaction_index(g, serial)
+    if ti < 0 {
+        return
+    }
+    let t_idx = ti.to_u64()
+    let total = if shift { g.transaction_items[t_idx].amount } else { 1 }
+    if g.transaction_items[t_idx].amount > 0 {
+        let si = g5_shop_find_shop_index(g, serial)
+        if si >= 0 {
+            g.shop_items[si.to_u64()].amount += total
+        }
+        g.transaction_items[t_idx].amount -= total
+    }
+    if g.transaction_items[t_idx].amount <= 0 {
+        g5_shop_remove_transaction(mut g, mut ui, serial)
+        g.events.push(.TransactionDecreased)
+    } else {
+        g.update_total = true
+        g.events.push(.TransactionDecreased)
+        g5_shop_update_labels(mut g, mut ui)
+    }
+}
+
+pub fn ShopGump.on_transaction_button_click(mut g: ShopGump, mut ui: classicuo.ui.Ui, serial: u32, button_id: i32, shift: bool) {
+    if button_id == 0 {
+        g.on_transaction_increase(mut ui, serial)
+    } else if button_id == 1 {
+        g.on_transaction_decrease(mut ui, serial, shift)
+    }
+}
+
+pub fn ShopGump.on_button_click(mut g: ShopGump, mut ui: classicuo.ui.Ui, button_id: i32) {
+    if button_id == 0 {
+        let items = Vec.new<ShopRequestItem>()
+        for t in g.transaction_items {
+            items.push(ShopRequestItem { serial: t.serial, amount: t.amount.to_u16() })
+        }
+        g.requests.push(ShopRequest { is_buy: g.is_buy_gump, serial: g.serial, items })
+        g.events.push(.Accept)
+        ui.dispose(g.id)
+    } else if button_id == 1 {
+        let serials = Vec.new<u32>()
+        for t in g.transaction_items {
+            serials.push(t.serial)
+        }
+        for s in serials {
+            g5_shop_remove_transaction(mut g, mut ui, s)
+        }
+        g.events.push(.Clear)
+    }
+}
+
+pub fn ShopGump.set_button_scroll(mut g: ShopGump, kind: ShopButtonScroll) {
+    g.button_scroll = kind
+}
+
+pub fn ShopGump.on_expander_mouse_down(mut g: ShopGump, mut ui: classicuo.ui.Ui) {
+    g.is_pressing = true
+    g.initial_height = ui.controls[g.left_middle].height
+    g.initial_height_right = ui.controls[g.right_middle].height
+}
+
+pub fn ShopGump.on_expander_mouse_up(mut g: ShopGump) {
+    g.is_pressing = false
+}
+
+priv fn g5_shop_process_scroll(mut g: ShopGump, mut ui: classicuo.ui.Ui, now: u64) {
+    if now - g.last_mouse_event_time < G5_SHOP_SCROLL_DELAY {
+        return
+    }
+    match g.button_scroll {
+        .LeftScrollUp => {
+            ui.scroll_area_scroll(g.shop_scroll, true)
+            g.events.push(.ScrollLeftUp)
+        }
+        .LeftScrollDown => {
+            ui.scroll_area_scroll(g.shop_scroll, false)
+            g.events.push(.ScrollLeftDown)
+        }
+        .RightScrollUp => {
+            ui.scroll_area_scroll(g.transaction_scroll, true)
+            g.events.push(.ScrollRightUp)
+        }
+        .RightScrollDown => {
+            ui.scroll_area_scroll(g.transaction_scroll, false)
+            g.events.push(.ScrollRightDown)
+        }
+        .None => {}
+    }
+    g.last_mouse_event_time = now
+}
+
+pub fn ShopGump.update(
+    mut g: ShopGump,
+    mut ui: classicuo.ui.Ui,
+    now: u64,
+    in_game: bool,
+    drag_offset_y: i32,
+    player_gold: u32,
+) {
+    if !in_game || ui.controls[g.id].is_disposed {
+        return
+    }
+    let steps = drag_offset_y
+    if g.is_pressing && steps != 0 {
+        let mut_lh = g.initial_height + steps
+        mut_lh = g5_clamp_i32(mut_lh, g.min_height, 640)
+        ui.controls[g.left_middle].height = mut_lh
+        let mut_rh = g.initial_height_right + steps
+        mut_rh = g5_clamp_i32(mut_rh, g.min_height_right, 640 - G5_SHOP_LEFT_TOP_HEIGHT)
+        ui.controls[g.right_middle].height = mut_rh
+        g.vendor_gump_height = mut_lh
+
+        ui.controls[g.left_bottom].y = ui.controls[g.left_middle].y + mut_lh
+        ui.controls[g.expander].y = ui.controls[g.left_bottom].y + ui.controls[g.left_bottom].height - 5
+        ui.controls[g.right_bottom].y = ui.controls[g.right_middle].y + mut_rh
+        ui.controls[g.shop_scroll].height = mut_lh + 50
+        ui.controls[g.shop_scroll].scroll_area.scroll_max_height = mut_lh
+        let trans_height = mut_rh
+        ui.controls[g.transaction_data_box].height = trans_height
+        ui.controls[g.transaction_scroll].height = trans_height
+        ui.controls[g.total_label].y = ui.controls[g.right_bottom].y + ui.controls[g.right_bottom].height - G5_SHOP_RIGHT_OFFSET * 3 + 15
+        let accept_y = (ui.controls[g.right_bottom].y + ui.controls[g.right_bottom].height) - 50
+        ui.controls[g.accept].y = accept_y
+        ui.controls[g.clear].y = accept_y
+        ui.controls[g.left_down].y = ui.controls[g.left_bottom].y
+        ui.controls[g.right_down].y = ui.controls[g.right_bottom].y
+        if g.player_gold_label is .Some(gl) {
+            ui.controls[gl].y = ui.controls[g.total_label].y
+        }
+        ui.data_box_rearrange(g.transaction_data_box)
+        ui.controls[g.id].want_update_size = true
+        g.height = G5_SHOP_LEFT_TOP_HEIGHT + mut_lh + G5_SHOP_LEFT_BOTTOM_HEIGHT
+        g.events.push(.Resized)
+    }
+
+    if g.shop_items.len() == 0 {
+        g.events.push(.DisposeEmpty)
+        ui.dispose(g.id)
+    }
+
+    if g.button_scroll != .None {
+        g5_shop_process_scroll(mut g, mut ui, now)
+    }
+
+    if g.update_total {
+        let sum: i64 = 0
+        for t in g.transaction_items {
+            sum += t.amount.to_i64() * t.price.to_i64()
+        }
+        let text = "$sum"
+        ui.set_label_text(g.total_label, text.clone(), g5_approx_text_width(text, 7), 16)
+        g.update_total = false
+    }
+
+    if g.player_gold_label is .Some(gl) {
+        let text = "$player_gold"
+        ui.set_label_text(gl, text.clone(), g5_approx_text_width(text, 7), 16)
+    }
+    ui.update(now)
+}
+
+/// Builds the outgoing buy or sell request bytes for the current transaction list.
+pub fn ShopGump.request_payload(g: ShopGump) -> Option<Vec<u8>> {
+    if g.requests.len() == 0 {
+        return .None
+    }
+    let req = g.requests[g.requests.len() - 1]
+    let items = Vec.new<(u32, u16)>()
+    for it in req.items {
+        items.push((it.serial, it.amount))
+    }
+    if req.is_buy {
+        .Some(classicuo.network.build_buy_request(-1, req.serial, items.view_of()))
+    } else {
+        .Some(classicuo.network.build_sell_request(-1, req.serial, items.view_of()))
+    }
+}

@@ -1,0 +1,1103 @@
+// Headless port of ClassicUO.Client/Game/UI/Gumps/SystemChatControl.cs.
+// Keeps the chat mode state machine, line-time list, multiline split, mode prefixes,
+// key handling, send routing and history. Rendering and static-global message history
+// are replaced by explicit state (history is per-control) and recorded events.
+
+namespace classicuo.gumps
+
+pub const G5_CHAT_MAX_MESSAGE_LENGTH: u64 = 100
+pub const G5_CHAT_TEXTBOX_LENGTH: i64 = 500
+pub const G5_CHAT_X_OFFSET: i32 = 3
+pub const G5_CHAT_HEIGHT: i32 = 15
+pub const G5_CHAT_MAX_LINES: u64 = 30
+
+@derive(Copy, Eq)
+pub enum ChatMode {
+    Default
+    Whisper
+    Emote
+    Yell
+    Party
+    Guild
+    Alliance
+    ClientCommand
+    UoamChat
+    Prompt
+    UoChat
+}
+
+@derive(Copy, Eq)
+pub struct ChatKeyModifiers {
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum ChatOutgoingKind {
+    Say
+    SayParty
+    SendPromptResponse
+    CancelServerPrompt
+    Command
+    UoamSignal
+    ChatMessageCommand
+    PartyInviteByTarget
+    PartyQuit
+    PartyAccept
+    PartyDecline
+    PartyRemoveMemberByTarget
+    Print
+    ClearText
+}
+
+pub struct ChatOutgoing {
+    pub kind: ChatOutgoingKind
+    pub text: str
+    pub command: str
+    pub hue: u16
+    pub message_type: classicuo.game.MessageType
+    pub serial: u32
+}
+
+@derive(Copy, Eq)
+pub struct ChatSettings {
+    pub speech_hue: u16 = 0x02B2
+    pub whisper_hue: u16 = 0x0033
+    pub emote_hue: u16 = 0x0021
+    pub yell_hue: u16 = 0x0021
+    pub party_message_hue: u16 = 0x0044
+    pub guild_message_hue: u16 = 0x0044
+    pub ally_message_hue: u16 = 0x0057
+    pub chat_message_hue: u16 = 0x0256
+    pub hide_chat_gradient: bool = false
+    pub activate_chat_after_enter: bool = false
+    pub disable_ctrl_qw_btn: bool = false
+    pub chat_font: u8 = 1
+}
+
+pub fn ChatSettings.from_profile(p: classicuo.configuration.Profile) -> ChatSettings {
+    ChatSettings {
+        speech_hue: p.speech_hue,
+        whisper_hue: p.whisper_hue,
+        emote_hue: p.emote_hue,
+        yell_hue: p.yell_hue,
+        party_message_hue: p.party_message_hue,
+        guild_message_hue: p.guild_message_hue,
+        ally_message_hue: p.ally_message_hue,
+        chat_message_hue: p.chat_message_hue,
+        hide_chat_gradient: p.hide_chat_gradient,
+        activate_chat_after_enter: p.activate_chat_after_enter,
+        disable_ctrl_qw_btn: p.disable_ctrl_qw_btn,
+        chat_font: p.chat_font,
+    }
+}
+
+pub struct ChatLineTime {
+    pub text: str
+    pub font: u8
+    pub is_unicode: bool
+    pub hue: u16
+    pub created_time: u64
+    pub is_disposed: bool
+}
+
+pub struct ChatHistoryEntry {
+    pub mode: ChatMode
+    pub text: str
+}
+
+pub struct ChatBeforeTextChangedResult {
+    pub text: str
+    pub caret_index: i64
+}
+
+pub struct ChatMessageSplit {
+    pub did_split: bool
+    pub message: str
+    pub remainder: str
+}
+
+pub struct ChatMessageEvent {
+    pub text: str
+    pub font: u8
+    pub hue: u16
+    pub is_unicode: bool
+    pub message_type: classicuo.game.MessageType
+    pub text_type: classicuo.game.TextType
+    pub name: str
+    pub parent_serial: u32
+}
+
+pub struct SystemChatControl {
+    pub id: u64
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub textbox: classicuo.textedit.StbTextBox
+    pub textbox_ui: u64
+    pub mode_label_ui: u64
+    pub trans_ui: u64
+    pub is_active: bool
+    pub mode: ChatMode
+    pub mode_label_text: str
+    pub mode_label_visible: bool
+    pub trans_alpha: f32
+    pub entries: Vec<ChatLineTime>
+    pub history: Vec<ChatHistoryEntry>
+    pub history_index: i64
+    pub settings: ChatSettings
+    pub events: Vec<ChatOutgoing>
+}
+
+priv fn g5_chat_hue(mode: ChatMode, settings: ChatSettings) -> u16 {
+    match mode {
+        .Default => settings.speech_hue,
+        .Whisper => settings.whisper_hue,
+        .Emote => settings.emote_hue,
+        .Yell => settings.yell_hue,
+        .Party => settings.party_message_hue,
+        .Guild => settings.guild_message_hue,
+        .Alliance => settings.ally_message_hue,
+        .ClientCommand => 1161,
+        .UoamChat => 83,
+        .UoChat => settings.chat_message_hue,
+        .Prompt => 946,
+    }
+}
+
+priv fn g5_chat_single_line(mode: ChatMode) -> bool {
+    mode == .ClientCommand || mode == .Prompt
+}
+
+priv fn g5_chat_parse_i32(text: str) -> Option<i32> {
+    let v = std.num.parse_i64(text.trim()) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v.to_i32())
+}
+
+priv fn g5_chat_mode_prefix(mode: ChatMode) -> str {
+    match mode {
+        .Whisper => "[Whisper]: ",
+        .Emote => "[Emote]: ",
+        .Yell => "[Yell]: ",
+        .Party => "[Party]: ",
+        .Guild => "[Guild]: ",
+        .Alliance => "[Alliance]: ",
+        .ClientCommand => "[Command]: ",
+        .UoamChat => "[UOAM]: ",
+        .UoChat => "Chat",
+        .Prompt => "[Prompt]:",
+        .Default => "",
+    }
+}
+
+priv fn g5_chat_append_multiline_part(result: str, message: str) -> str {
+    if result.len() > 0 {
+        let out = result.clone()
+        out.push("\n")
+        out.push(message)
+        out
+    } else {
+        message.clone()
+    }
+}
+
+/// Mirrors `SystemChatControl.TrySplitMessage`.
+pub fn chat_try_split_message(text: str, mode: ChatMode) -> ChatMessageSplit {
+    if text.len() <= G5_CHAT_MAX_MESSAGE_LENGTH || g5_chat_single_line(mode) {
+        return ChatMessageSplit { did_split: false, message: text.clone(), remainder: "" }
+    }
+    let max: u64 = G5_CHAT_MAX_MESSAGE_LENGTH
+    let search_from = if text.len() > max { max + 1 } else { text.len() }
+    let last_space: i64 = -1
+    let at: u64 = 0
+    while at < search_from && at < text.len() {
+        let b = text.byte(at)
+        if b == ' ' || b == '\n' {
+            last_space = at.to_i64()
+        }
+        at += 1
+    }
+    let split_at: u64 = if last_space < 0 { max } else { last_space.to_u64() }
+    let message = text[0..split_at].clone()
+    let remainder = text[split_at..].trim_start().clone()
+    ChatMessageSplit { did_split: true, message, remainder }
+}
+
+/// Mirrors `SystemChatControl.AppendChatModePrefix`: updates mode label visibility/text.
+pub fn SystemChatControl.append_chat_mode_prefix(
+    mut c: SystemChatControl,
+    mut ui: classicuo.ui.Ui,
+    label_text: str,
+    text: str,
+) -> bool {
+    if c.mode_label_visible {
+        return false
+    }
+    c.mode_label_text = label_text.clone()
+    c.mode_label_visible = true
+    c.resize(mut ui)
+    let idx: i64 = if text.is_empty() {
+        -1
+    } else if text.contains(c.textbox.text()) {
+        (text.find(c.textbox.text()) ?? 0).to_i64()
+    } else {
+        -1
+    }
+    let out = ""
+    if idx > 0 && idx.to_u64() < c.textbox.text().len() {
+        let start = idx.to_u64()
+        let current = c.textbox.text()
+        let label_len = label_text.len()
+        let end = if current.len() > label_len + 1 {
+            current.len() - label_len - 1
+        } else {
+            current.len()
+        }
+        if start < end {
+            out = current[start..end].clone()
+        }
+    }
+    c.set_textbox_text(mut ui, out)
+    true
+}
+
+pub fn SystemChatControl.dispose_chat_mode_prefix(mut c: SystemChatControl, mut ui: classicuo.ui.Ui) {
+    c.mode_label_visible = false
+    c.recalculate_hues_and_sizes(mut ui)
+}
+
+pub fn SystemChatControl.resize(mut c: SystemChatControl, mut ui: classicuo.ui.Ui) {
+    let text = c.textbox.text()
+    let lines: i64 = 1
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == '\n' {
+            lines += 1
+        }
+    }
+    let mode_x = G5_CHAT_X_OFFSET
+    let mode_y = c.height - G5_CHAT_HEIGHT - G5_CHAT_X_OFFSET
+    ui.controls[c.mode_label_ui].x = mode_x
+    ui.controls[c.mode_label_ui].y = mode_y
+    let mode_width = if c.mode_label_visible {
+        g5_approx_text_width(c.mode_label_text, 7)
+    } else {
+        0
+    }
+    ui.controls[c.mode_label_ui].width = mode_width
+    ui.controls[c.mode_label_ui].is_visible = c.mode_label_visible
+    ui.controls[c.mode_label_ui].label.text = c.mode_label_text.clone()
+    let chat_mode_offset = if c.mode_label_visible { mode_width } else { 0 }
+    let tb_x = G5_CHAT_X_OFFSET + chat_mode_offset
+    let tb_y = c.height - lines.to_i32() * G5_CHAT_HEIGHT - G5_CHAT_X_OFFSET
+    let tb_w = c.width - G5_CHAT_X_OFFSET - chat_mode_offset
+    let tb_h = lines.to_i32() * G5_CHAT_HEIGHT + G5_CHAT_X_OFFSET
+    ui.controls[c.textbox_ui].x = tb_x
+    ui.controls[c.textbox_ui].y = tb_y
+    ui.controls[c.textbox_ui].width = tb_w
+    ui.controls[c.textbox_ui].height = tb_h
+    let trans_x = ui.controls[c.textbox_ui].x - G5_CHAT_X_OFFSET - chat_mode_offset
+    ui.controls[c.trans_ui].x = trans_x
+    ui.controls[c.trans_ui].y = tb_y
+    ui.controls[c.trans_ui].width = c.width
+    ui.controls[c.trans_ui].height = tb_h
+    c.textbox.width = tb_w.to_i64()
+    c.textbox.height = tb_h.to_i64()
+}
+
+pub fn SystemChatControl.recalculate_hues_and_sizes(mut c: SystemChatControl, mut ui: classicuo.ui.Ui) {
+    let hue = g5_chat_hue(c.mode, c.settings)
+    ui.controls[c.textbox_ui].label.hue = hue
+    ui.controls[c.mode_label_ui].label.hue = hue
+    c.resize(mut ui)
+}
+
+pub fn SystemChatControl.set_focus(mut c: SystemChatControl, mut ui: classicuo.ui.Ui) {
+    c.textbox.is_editable = true
+    c.textbox.is_editable = c.is_active
+    ui.controls[c.textbox_ui].is_visible = c.is_active
+    ui.controls[c.textbox_ui].is_editable = c.is_active
+    ui.controls[c.trans_ui].is_visible = c.is_active
+    if c.is_active {
+        ui.set_keyboard_focus(c.textbox_ui)
+    } else {
+        ui.clear_keyboard_focus()
+    }
+}
+
+pub fn SystemChatControl.set_active(mut c: SystemChatControl, mut ui: classicuo.ui.Ui, value: bool) {
+    c.is_active = value
+    c.textbox.is_editable = value
+    ui.controls[c.textbox_ui].is_visible = value
+    ui.controls[c.textbox_ui].is_editable = value
+    if c.is_active {
+        c.textbox.width = (ui.controls[c.trans_ui].width - G5_CHAT_X_OFFSET).to_i64()
+        classicuo.textedit.StbTextBox.clear_text(mut c.textbox)
+        c.sync_text_ui(mut ui)
+    }
+    c.set_focus(mut ui)
+}
+
+pub fn SystemChatControl.toggle_chat_visibility(mut c: SystemChatControl, mut ui: classicuo.ui.Ui) {
+    c.set_active(mut ui, !c.is_active)
+}
+
+pub fn SystemChatControl.set_mode(mut c: SystemChatControl, mut ui: classicuo.ui.Ui, value: ChatMode) {
+    let previous = c.mode
+    c.mode = value
+    if previous == .Prompt && previous != value {
+        c.push_simple_event(.CancelServerPrompt, "", 0)
+    }
+    if c.is_active {
+        if value == .Default {
+            c.dispose_chat_mode_prefix(mut ui)
+            classicuo.textedit.StbTextBox.clear_text(mut c.textbox)
+            c.sync_text_ui(mut ui)
+        } else if value == .UoamChat || value == .UoChat {
+            c.dispose_chat_mode_prefix(mut ui)
+            let text = c.textbox.text()
+            let _ = c.append_chat_mode_prefix(mut ui, g5_chat_mode_prefix(value), text)
+        } else {
+            let text = c.textbox.text()
+            let _ = c.append_chat_mode_prefix(mut ui, g5_chat_mode_prefix(value), text)
+        }
+    }
+    c.recalculate_hues_and_sizes(mut ui)
+}
+
+pub fn SystemChatControl.on_server_prompt_changed(
+    mut c: SystemChatControl,
+    mut ui: classicuo.ui.Ui,
+    prompt: classicuo.game.ConsolePrompt,
+) {
+    if prompt == .None {
+        if c.mode == .Prompt {
+            c.set_mode(mut ui, .Default)
+        }
+    } else {
+        if c.mode != .Prompt {
+            c.set_mode(mut ui, .Prompt)
+        }
+    }
+}
+
+pub fn SystemChatControl.sync_text_ui(mut c: SystemChatControl, mut ui: classicuo.ui.Ui) {
+    let text = c.textbox.text()
+    ui.controls[c.textbox_ui].label.text = text.clone()
+    ui.controls[c.textbox_ui].label.text_width = g5_approx_text_width(text, 7)
+    ui.controls[c.textbox_ui].label.text_height = 15
+    ui.controls[c.textbox_ui].width = c.textbox.width.to_i32()
+    ui.controls[c.textbox_ui].height = c.textbox.height.to_i32()
+}
+
+/// Sets the underlying StbTextBox text (as `SetText` would) and triggers the
+/// TextChanged recalculation. BeforeTextChanged is applied via `apply_text_change`.
+pub fn SystemChatControl.set_textbox_text(mut c: SystemChatControl, mut ui: classicuo.ui.Ui, text: str) {
+    classicuo.textedit.StbTextBox.set_text(mut c.textbox, text)
+    c.sync_text_ui(mut ui)
+    c.recalculate_hues_and_sizes(mut ui)
+}
+
+pub fn SystemChatControl.push_simple_event(mut c: SystemChatControl, kind: ChatOutgoingKind, text: str, hue: u16) {
+    c.events.push(ChatOutgoing {
+        kind,
+        text: text.clone(),
+        command: "",
+        hue,
+        message_type: .Regular,
+        serial: 0,
+    })
+}
+
+/// Mirrors `TextBoxControl_BeforeTextChanged`.
+pub fn chat_before_text_changed(
+    new_text: str,
+    new_caret_index: i64,
+    mode: ChatMode,
+) -> ChatBeforeTextChangedResult {
+    let text = new_text.replace("\n", " ")
+    let result = ""
+    let caret = new_caret_index
+    let relative = new_caret_index
+    let done = false
+    while !done {
+        let split = chat_try_split_message(text, mode)
+        if !split.did_split {
+            result = g5_chat_append_multiline_part(result, split.message)
+            break
+        }
+        result = g5_chat_append_multiline_part(result, split.message)
+        let msg_len = split.message.len().to_i64()
+        if relative >= msg_len {
+            let delta = (split.message.len() + 1 + split.remainder.len()).to_i64() - text.len().to_i64()
+            caret += delta
+            relative += delta
+        }
+        relative -= msg_len
+        text = split.remainder
+    }
+    ChatBeforeTextChangedResult { text: result, caret_index: caret }
+}
+
+/// Applies BeforeTextChanged then stores the normalized text and caret.
+pub fn SystemChatControl.apply_text_change(
+    mut c: SystemChatControl,
+    mut ui: classicuo.ui.Ui,
+    new_text: str,
+    new_caret_index: i64,
+) {
+    let res = chat_before_text_changed(new_text, new_caret_index, c.mode)
+    classicuo.textedit.StbTextBox.set_text(mut c.textbox, res.text)
+    classicuo.textedit.StbTextBox.set_caret_index(mut c.textbox, res.caret_index)
+    c.sync_text_ui(mut ui)
+    c.recalculate_hues_and_sizes(mut ui)
+}
+
+pub fn SystemChatControl.add_line(
+    mut c: SystemChatControl,
+    text: str,
+    font: u8,
+    hue: u16,
+    is_unicode: bool,
+    now: u64,
+) {
+    if c.entries.len() >= G5_CHAT_MAX_LINES {
+        let _ = c.entries.try_remove(0)
+    }
+    c.entries.push(ChatLineTime {
+        text: text.clone(),
+        font,
+        is_unicode,
+        hue,
+        created_time: now + classicuo.game.TIME_DISPLAY_SYSTEM_MESSAGE_TEXT.to_u64(),
+        is_disposed: false,
+    })
+}
+
+pub fn SystemChatControl.on_message_received(
+    mut c: SystemChatControl,
+    event: ChatMessageEvent,
+    now: u64,
+) {
+    if event.text_type == .Client {
+        return
+    }
+    let parent_valid = event.parent_serial != 0
+    match event.message_type {
+        .Regular if (!parent_valid) || event.text_type == .System => {
+            if !event.name.is_empty() && !std.text.eq_ignore_ascii_case(event.name, "system") {
+                let line = "${event.name}: ${event.text}"
+                c.add_line(line, event.font, event.hue, event.is_unicode, now)
+            } else {
+                c.add_line(event.text, event.font, event.hue, event.is_unicode, now)
+            }
+        }
+        .System => {
+            if !event.name.is_empty() && !std.text.eq_ignore_ascii_case(event.name, "system") {
+                let line = "${event.name}: ${event.text}"
+                c.add_line(line, event.font, event.hue, event.is_unicode, now)
+            } else {
+                c.add_line(event.text, event.font, event.hue, event.is_unicode, now)
+            }
+        }
+        .Label if !parent_valid => {
+            c.add_line(event.text, event.font, event.hue, event.is_unicode, now)
+        }
+        .Party => {
+            let line = "[Party][${event.name}]: ${event.text}"
+            c.add_line(line, event.font, c.settings.party_message_hue, event.is_unicode, now)
+        }
+        .Guild => {
+            let line = "[Guild][${event.name}]: ${event.text}"
+            c.add_line(line, event.font, c.settings.guild_message_hue, event.is_unicode, now)
+        }
+        .Alliance => {
+            let line = "[Alliance][${event.name}]: ${event.text}"
+            c.add_line(line, event.font, c.settings.ally_message_hue, event.is_unicode, now)
+        }
+        _ => {
+            if !parent_valid && (event.name.is_empty() || std.text.eq_ignore_ascii_case(event.name, "system")) {
+                c.add_line(event.text, event.font, event.hue, event.is_unicode, now)
+            }
+        }
+    }
+}
+
+pub fn SystemChatControl.update(
+    mut c: SystemChatControl,
+    mut ui: classicuo.ui.Ui,
+    now: u64,
+    chat_enabled: classicuo.game.ChatStatus,
+    party: classicuo.game.PartyManager,
+) {
+    // Expire chat lines.
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if now > c.entries[i].created_time {
+            c.entries[i].is_disposed = true
+            let _ = c.entries.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+
+    let text = c.textbox.text()
+    if c.mode == .Default && c.is_active {
+        if text.len() > 0 {
+            let first = text.byte(0)
+            if first == '/' {
+                let pos: u64 = 1
+                while pos < text.len() && text.byte(pos) != ' ' {
+                    pos += 1
+                }
+                let parsed = false
+                let index: i32 = 0
+                if pos < text.len() {
+                    let token = text[1..pos + 1]
+                    if g5_chat_parse_i32(token) is .Some(v) {
+                        index = v
+                        parsed = true
+                    }
+                }
+                if parsed && index > 0 && index < 11 && party.member_serial((index - 1).to_u64()) is .Some(serial) && serial != 0 {
+                    let name = party.member_name((index - 1).to_u64()) ?? ""
+                    let label = "[Tell] [$name]: "
+                    c.dispose_chat_mode_prefix(mut ui)
+                    let _ = c.append_chat_mode_prefix(mut ui, label, "")
+                    c.set_mode(mut ui, .Party)
+                    c.set_textbox_text(mut ui, "${index} ")
+                } else if parsed && index > 0 && index < 11 {
+                    c.dispose_chat_mode_prefix(mut ui)
+                    let _ = c.append_chat_mode_prefix(mut ui, "[Tell] []: ", "")
+                    c.set_mode(mut ui, .Party)
+                    c.set_textbox_text(mut ui, "${index} ")
+                } else {
+                    c.set_mode(mut ui, .Party)
+                }
+            } else if first == '\\' {
+                c.set_mode(mut ui, .Guild)
+            } else if first == '|' {
+                c.set_mode(mut ui, .Alliance)
+            } else if first == '-' {
+                c.set_mode(mut ui, .ClientCommand)
+            } else if first == ',' && chat_enabled == .Enabled {
+                c.set_mode(mut ui, .UoChat)
+            } else if first == ':' && text.len() > 1 && text.byte(1) == ' ' {
+                c.set_mode(mut ui, .Emote)
+            } else if first == ';' && text.len() > 1 && text.byte(1) == ' ' {
+                c.set_mode(mut ui, .Whisper)
+            } else if first == '!' && text.len() > 1 && text.byte(1) == ' ' {
+                c.set_mode(mut ui, .Yell)
+            }
+        }
+    } else if c.mode == .ClientCommand && text.len() == 1 && text.byte(0) == '-' {
+        c.set_mode(mut ui, .UoamChat)
+    }
+
+    c.trans_alpha = if c.settings.hide_chat_gradient { 0.0f32 } else { 0.5f32 }
+    ui.controls[c.trans_ui].alpha = c.trans_alpha
+}
+
+/// Port of `OnKeyDown`; returns true when the control consumed the key.
+pub fn SystemChatControl.on_key_down(
+    mut c: SystemChatControl,
+    mut ui: classicuo.ui.Ui,
+    key: u32,
+    mods: ChatKeyModifiers,
+) -> bool {
+    if key == classicuo.input.KEY_Q && mods.ctrl && c.history_index > -1 && !c.settings.disable_ctrl_qw_btn {
+        if !c.is_active {
+            return true
+        }
+        if c.history_index > 0 {
+            c.history_index -= 1
+        }
+        let idx = c.history_index.to_u64()
+        if idx < c.history.len() {
+            let mode = c.history[idx].mode
+            let text = c.history[idx].text.clone()
+            c.set_mode(mut ui, mode)
+            c.set_textbox_text(mut ui, text)
+        }
+        return true
+    }
+    if key == classicuo.input.KEY_W && mods.ctrl && !c.settings.disable_ctrl_qw_btn {
+        if !c.is_active {
+            return true
+        }
+        if c.history_index < c.history.len().to_i64() - 1 {
+            c.history_index += 1
+            let idx = c.history_index.to_u64()
+            let mode = c.history[idx].mode
+            let text = c.history[idx].text.clone()
+            c.set_mode(mut ui, mode)
+            c.set_textbox_text(mut ui, text)
+        } else {
+            classicuo.textedit.StbTextBox.clear_text(mut c.textbox)
+            c.sync_text_ui(mut ui)
+        }
+        return true
+    }
+    if key == classicuo.input.KEY_BACKSPACE && mods.ctrl && !mods.alt && !mods.shift {
+        if !c.is_active {
+            return true
+        }
+        let text = c.textbox.text()
+        if text.is_empty() {
+            c.set_mode(mut ui, .Default)
+            return true
+        }
+        let caret = classicuo.textedit.StbTextBox.caret_index(c.textbox)
+        let search_end = if caret > 1 { caret.to_u64() - 1 } else { 0 }
+        let found: i64 = -1
+        let at: u64 = 0
+        while at <= search_end && at < text.len() {
+            if text.byte(at) == ' ' {
+                found = at.to_i64()
+            }
+            at += 1
+        }
+        if found >= 0 {
+            let cut = found.to_u64() + 1
+            let combined = text[0..cut].clone()
+            if caret.to_u64() <= text.len() {
+                combined.push(text[caret.to_u64()..])
+            }
+            c.set_textbox_text(mut ui, combined)
+            classicuo.textedit.StbTextBox.set_caret_index(mut c.textbox, found + 1)
+        } else {
+            classicuo.textedit.StbTextBox.clear_text(mut c.textbox)
+            c.sync_text_ui(mut ui)
+        }
+        if c.textbox.text().is_empty() {
+            c.set_mode(mut ui, .Default)
+        }
+        return true
+    }
+    if key == classicuo.input.KEY_BACKSPACE && !mods.ctrl && !mods.alt && !mods.shift && c.textbox.text().is_empty() {
+        if !c.is_active {
+            return true
+        }
+        c.set_mode(mut ui, .Default)
+        return true
+    }
+    if key == classicuo.input.KEY_ESCAPE && c.mode == .Prompt {
+        c.set_mode(mut ui, .Default)
+        return true
+    }
+    false
+}
+
+/// Mirrors `ExtractSendableTextSubstring`: returns (to_return, remainder).
+pub fn chat_extract_sendable_text_substring(text_box_text: str) -> (str, str) {
+    if text_box_text.len() <= G5_CHAT_MAX_MESSAGE_LENGTH {
+        return (text_box_text.clone(), "")
+    }
+    let max = G5_CHAT_MAX_MESSAGE_LENGTH
+    let search_end = if text_box_text.len() > max { max + 1 } else { text_box_text.len() }
+    let last_space: i64 = -1
+    let at: u64 = 0
+    while at < search_end && at <= max && at < text_box_text.len() {
+        if text_box_text.byte(at) == ' ' {
+            last_space = at.to_i64()
+        }
+        at += 1
+    }
+    let cut: u64 = if last_space < 0 { max } else { last_space.to_u64() }
+    (text_box_text[0..cut].clone(), text_box_text[cut..].trim_start().clone())
+}
+
+pub fn SystemChatControl.extract_sendable_text_substring(text_box_text: str) -> (str, str) {
+    chat_extract_sendable_text_substring(text_box_text)
+}
+
+pub fn SystemChatControl.reset_textbox(mut c: SystemChatControl, mut ui: classicuo.ui.Ui) {
+    classicuo.textedit.StbTextBox.clear_text(mut c.textbox)
+    c.sync_text_ui(mut ui)
+    c.set_mode(mut ui, .Default)
+    c.dispose_chat_mode_prefix(mut ui)
+}
+
+pub fn SystemChatControl.is_composing(c: SystemChatControl) -> bool {
+    c.is_active && c.textbox.text().len() > 0
+}
+
+pub fn SystemChatControl.handle_message_send(
+    mut c: SystemChatControl,
+    mode: ChatMode,
+    text: str,
+    now: u64,
+    player_serial: u32,
+    mut party: classicuo.game.PartyManager,
+) {
+    c.history.push(ChatHistoryEntry { mode: c.mode, text: text.clone() })
+    c.history_index = c.history.len().to_i64()
+    let sent_mode = mode
+    match sent_mode {
+        .Default => {
+            c.events.push(ChatOutgoing {
+                kind: .Say,
+                text: text.clone(),
+                command: "",
+                hue: c.settings.speech_hue,
+                message_type: .Regular,
+                serial: 0,
+            })
+        }
+        .Whisper => {
+            c.events.push(ChatOutgoing {
+                kind: .Say,
+                text: text.clone(),
+                command: "",
+                hue: c.settings.whisper_hue,
+                message_type: .Whisper,
+                serial: 0,
+            })
+        }
+        .Emote => {
+            c.events.push(ChatOutgoing {
+                kind: .Say,
+                text: "*${text}*",
+                command: "",
+                hue: c.settings.emote_hue,
+                message_type: .Emote,
+                serial: 0,
+            })
+        }
+        .Yell => {
+            c.events.push(ChatOutgoing {
+                kind: .Say,
+                text: text.clone(),
+                command: "",
+                hue: c.settings.yell_hue,
+                message_type: .Yell,
+                serial: 0,
+            })
+        }
+        .Prompt => {
+            c.events.push(ChatOutgoing {
+                kind: .SendPromptResponse,
+                text: text.clone(),
+                command: "",
+                hue: 0,
+                message_type: .Regular,
+                serial: 0,
+            })
+        }
+        .Party => {
+            let lower = std.text.ascii_lower_str(text)
+            let trimmed = lower.trim()
+            if trimmed == "add" {
+                if party.leader == 0 || party.leader == player_serial {
+                    c.events.push(ChatOutgoing {
+                        kind: .PartyInviteByTarget,
+                        text: "",
+                        command: "",
+                        hue: 0,
+                        message_type: .Regular,
+                        serial: 0,
+                    })
+                } else {
+                    c.print_system("You are not party leader.")
+                }
+            } else if trimmed == "loot" {
+                if party.leader != 0 {
+                    party.can_loot = !party.can_loot
+                } else {
+                    c.print_system("You are not in a party.")
+                }
+            } else if trimmed == "quit" {
+                if party.leader == 0 {
+                    c.print_system("You are not in a party.")
+                } else {
+                    c.events.push(ChatOutgoing {
+                        kind: .PartyQuit,
+                        text: "",
+                        command: "",
+                        hue: 0,
+                        message_type: .Regular,
+                        serial: player_serial,
+                    })
+                }
+            } else if trimmed == "accept" {
+                if party.leader == 0 && party.inviter != 0 {
+                    c.events.push(ChatOutgoing {
+                        kind: .PartyAccept,
+                        text: "",
+                        command: "",
+                        hue: 0,
+                        message_type: .Regular,
+                        serial: party.inviter,
+                    })
+                    party.leader = party.inviter
+                    party.inviter = 0
+                } else {
+                    c.print_system("No one has invited you to be in a party.")
+                }
+            } else if trimmed == "decline" {
+                if party.leader == 0 && party.inviter != 0 {
+                    c.events.push(ChatOutgoing {
+                        kind: .PartyDecline,
+                        text: "",
+                        command: "",
+                        hue: 0,
+                        message_type: .Regular,
+                        serial: party.inviter,
+                    })
+                    party.leader = 0
+                    party.inviter = 0
+                } else {
+                    c.print_system("No one has invited you to be in a party.")
+                }
+            } else if trimmed == "rem" {
+                if party.leader != 0 && party.leader == player_serial {
+                    c.events.push(ChatOutgoing {
+                        kind: .PartyRemoveMemberByTarget,
+                        text: "",
+                        command: "",
+                        hue: 0,
+                        message_type: .Regular,
+                        serial: 0,
+                    })
+                } else {
+                    c.print_system("You are not party leader.")
+                }
+            } else {
+                if party.leader != 0 {
+                    let serial: u32 = 0
+                    let pos: u64 = 0
+                    while pos < text.len() && text.byte(pos) != ' ' {
+                        pos += 1
+                    }
+                    if pos < text.len() {
+                        let token = text[0..pos]
+                        if g5_chat_parse_i32(token) is .Some(v) {
+                            let index = v
+                            if index > 0 && index < 11 {
+                                if party.member_serial((index - 1).to_u64()) is .Some(ms) {
+                                    if ms != 0 {
+                                        serial = ms
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    c.events.push(ChatOutgoing {
+                        kind: .SayParty,
+                        text: text.clone(),
+                        command: "",
+                        hue: c.settings.party_message_hue,
+                        message_type: .Party,
+                        serial,
+                    })
+                } else {
+                    c.events.push(ChatOutgoing {
+                        kind: .Print,
+                        text: "Note to self: ${text}",
+                        command: "",
+                        hue: c.settings.speech_hue,
+                        message_type: .System,
+                        serial: 0,
+                    })
+                }
+            }
+        }
+        .Guild => {
+            c.events.push(ChatOutgoing {
+                kind: .Say,
+                text: text.clone(),
+                command: "",
+                hue: c.settings.guild_message_hue,
+                message_type: .Guild,
+                serial: 0,
+            })
+        }
+        .Alliance => {
+            c.events.push(ChatOutgoing {
+                kind: .Say,
+                text: text.clone(),
+                command: "",
+                hue: c.settings.ally_message_hue,
+                message_type: .Alliance,
+                serial: 0,
+            })
+        }
+        .ClientCommand => {
+            let parts = text.split(" ")
+            let first = ""
+            for p in parts {
+                if !p.is_empty() {
+                    first = p.clone()
+                    break
+                }
+            }
+            if !first.is_empty() {
+                c.events.push(ChatOutgoing {
+                    kind: .Command,
+                    text: text.clone(),
+                    command: first,
+                    hue: 0,
+                    message_type: .Command,
+                    serial: 0,
+                })
+            }
+        }
+        .UoamChat => {
+            c.events.push(ChatOutgoing {
+                kind: .UoamSignal,
+                text: text.clone(),
+                command: "",
+                hue: 0,
+                message_type: .Regular,
+                serial: 0,
+            })
+        }
+        .UoChat => {
+            c.events.push(ChatOutgoing {
+                kind: .ChatMessageCommand,
+                text: text.clone(),
+                command: "",
+                hue: 0,
+                message_type: .Regular,
+                serial: 0,
+            })
+        }
+    }
+    let _ = now
+}
+
+pub fn SystemChatControl.print_system(mut c: SystemChatControl, text: str) {
+    c.events.push(ChatOutgoing {
+        kind: .Print,
+        text: text.clone(),
+        command: "",
+        hue: 0xFFFF,
+        message_type: .Regular,
+        serial: 0,
+    })
+}
+
+pub fn SystemChatControl.try_handle_message_multipart_send(
+    mut c: SystemChatControl,
+    text: str,
+    mode: ChatMode,
+    now: u64,
+    player_serial: u32,
+    mut party: classicuo.game.PartyManager,
+) -> (bool, str) {
+    let split = chat_try_split_message(text, mode)
+    if !split.did_split {
+        return (false, split.message)
+    }
+    c.handle_message_send(mode, split.message, now, player_serial, mut party)
+    let remainder = split.remainder.clone()
+    if mode == .Party && text.len() >= 2 {
+        let head = text[0..2]
+        let maybe_num = head.trim()
+        if g5_chat_parse_i32(maybe_num) is .Some(v) {
+            let idx = v
+            if idx > 0 && idx < 11 {
+                remainder = "${idx} ${remainder}"
+            }
+        }
+    }
+    (true, remainder)
+}
+
+pub fn SystemChatControl.on_keyboard_return(
+    mut c: SystemChatControl,
+    mut ui: classicuo.ui.Ui,
+    text: str,
+    now: u64,
+    player_serial: u32,
+    mut party: classicuo.game.PartyManager,
+) {
+    if (!c.is_active && c.settings.activate_chat_after_enter) || text.is_empty() {
+        c.reset_textbox(mut ui)
+    }
+    let handled = c.try_handle_message_multipart_send(text, c.mode, now, player_serial, mut party)
+    if handled.0 {
+        c.set_textbox_text(mut ui, handled.1)
+    } else {
+        c.handle_message_send(c.mode, text, now, player_serial, mut party)
+        classicuo.textedit.StbTextBox.clear_text(mut c.textbox)
+        c.sync_text_ui(mut ui)
+    }
+    if classicuo.textedit.StbTextBox.length(c.textbox) == 0 {
+        c.reset_textbox(mut ui)
+    }
+}
+
+pub fn SystemChatControl.new(
+    mut ui: classicuo.ui.Ui,
+    parent: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    settings: ChatSettings,
+) -> SystemChatControl {
+    let id = ui.new_control()
+    ui.add(parent, id, 0)
+    ui.controls[id].x = x
+    ui.controls[id].y = y
+    ui.controls[id].width = w
+    ui.controls[id].height = h
+    ui.controls[id].can_close_with_right_click = false
+    ui.controls[id].accept_mouse_input = false
+    ui.controls[id].accept_keyboard_input = false
+    ui.controls[id].want_update_size = false
+
+    let gradient = if settings.hide_chat_gradient { 0.0f32 } else { 0.5f32 }
+    let trans_ui = ui.new_alpha_blend(id, 0, 0, w, h, gradient)
+    ui.controls[trans_ui].is_visible = !settings.activate_chat_after_enter
+    ui.controls[trans_ui].accept_mouse_input = true
+
+    let textbox_ui = ui.new_label(id, 0, 0, "", g5_chat_hue(.Default, settings), 0, 15)
+    ui.controls[textbox_ui].accept_mouse_input = true
+    ui.controls[textbox_ui].accept_keyboard_input = true
+    ui.controls[textbox_ui].handles_keyboard_focus = true
+    ui.controls[textbox_ui].is_editable = true
+
+    let mode_label_ui = ui.new_label(id, 0, 0, "", 0, 0, 15)
+    ui.controls[mode_label_ui].is_visible = false
+    ui.controls[mode_label_ui].label.style.black_border = true
+
+    let textbox = classicuo.textedit.StbTextBox.new(G5_CHAT_TEXTBOX_LENGTH)
+    classicuo.textedit.StbTextBox.set_multiline(mut textbox, true)
+    textbox.pass_enter_to_parent = true
+    textbox.width = w.to_i64()
+    textbox.height = 15
+    textbox.is_editable = true
+
+    let c = SystemChatControl {
+        id,
+        x,
+        y,
+        width: w,
+        height: h,
+        textbox,
+        textbox_ui,
+        mode_label_ui,
+        trans_ui,
+        is_active: !settings.activate_chat_after_enter,
+        mode: .Default,
+        mode_label_text: "",
+        mode_label_visible: false,
+        trans_alpha: gradient,
+        entries: Vec.new(),
+        history: Vec.new(),
+        history_index: -1,
+        settings,
+        events: Vec.new(),
+    }
+    ui.controls[trans_ui].alpha = gradient
+    c.set_focus(mut ui)
+    c.recalculate_hues_and_sizes(mut ui)
+    c
+}
