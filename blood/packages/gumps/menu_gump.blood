@@ -1,0 +1,380 @@
+// Headless port of ClassicUO.Game.UI.Gumps.MenuGump and GrayMenuGump.
+// The horizontal container/slider and item double-click are state-only; network
+// responses are returned as values (and helper packet builders are provided).
+
+namespace classicuo.gumps
+
+pub const MENU_PIC_WIDTH: i32 = 300
+pub const MENU_PIC_HEIGHT: i32 = 160
+pub const MENU_LABEL_HEIGHT: i32 = 18
+
+@derive(Copy, Eq)
+pub struct MenuResponse {
+    pub local_serial: u32
+    pub server_serial: u32
+    pub index: i32
+    pub graphic: u16
+    pub hue: u16
+}
+
+/// Builds the 0x7D menu response packet (`NetClient.Send_MenuResponse`).
+pub fn menu_response_packet(resp: MenuResponse, packet_length: i64) -> Vec<u8> {
+    classicuo.network.build_menu_response(
+        packet_length,
+        resp.local_serial,
+        resp.server_serial.to_u16(),
+        resp.index,
+        resp.graphic,
+        resp.hue,
+    )
+}
+
+pub struct MenuGumpItem {
+    pub control_id: u64
+    pub graphic: u16
+    pub hue: u16
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub index: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub struct MenuGumpState {
+    pub id: u64
+    pub pic: u64
+    pub container: u64
+    pub name_label: u64
+    pub left_hitbox: u64
+    pub right_hitbox: u64
+    pub slider_x: i32
+    pub slider_y: i32
+    pub slider_width: i32
+    pub slider_min: i32
+    pub slider_max: i32 = 1
+    pub slider_value: i32 = 0
+    pub container_value: i32 = 0
+    pub max_value: i32 = 0
+    pub is_down: bool = false
+    pub is_left: bool = false
+    pub items: Vec<MenuGumpItem> = Vec.new()
+}
+
+pub fn menu_gump_build(
+    mut ui: classicuo.ui.Ui,
+    parent: u64,
+    serial: u32,
+    server: u32,
+    name: str,
+) -> MenuGumpState {
+    let id = ui.new_gump(parent, 0, 0, MENU_PIC_WIDTH, MENU_PIC_HEIGHT, .None, serial, server)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = true
+    ui.controls[id].is_from_server = true
+
+    let pic = ui.new_gump_pic(id, 0, 0, MENU_PIC_WIDTH, MENU_PIC_HEIGHT, 0x0910, 0)
+    let _color = ui.new_color_box(id, 40, 42, 217, 49, 1)
+    let name_label = ui.new_label(id, 39, 18, name, 0x0386, 200, MENU_LABEL_HEIGHT)
+
+    let container = ui.new_control()
+    ui.add(id, container, 0)
+    ui.set_bounds(container, 40, 42, 217, 49)
+    ui.controls[container].want_update_size = false
+
+    let slider_x = 40
+    let slider_y = 42 + 49 + 12
+    let slider_width = 217
+
+    let left = ui.new_hit_box(id, 25, 60, 10, 15, "")
+    ui.controls[left].alpha = 0.0f32
+    let right = ui.new_hit_box(id, 260, 60, 10, 15, "")
+    ui.controls[right].alpha = 0.0f32
+
+    MenuGumpState {
+        id,
+        pic,
+        container,
+        name_label,
+        left_hitbox: left,
+        right_hitbox: right,
+        slider_x,
+        slider_y,
+        slider_width,
+        slider_min: 0,
+        slider_max: 1,
+        slider_value: 0,
+        container_value: 0,
+        max_value: 0,
+        is_down: false,
+        is_left: false,
+        items: Vec.new(),
+    }
+}
+
+/// `ContainerHorizontal.Value` setter: clamps to `0..MaxValue`.
+pub fn menu_set_container_value(mut state: MenuGumpState, value: i32) -> i32 {
+    let v = g3_clamp_i32(value, 0, state.max_value)
+    state.container_value = v
+    v
+}
+
+/// `HSliderBar.ValueChanged` handler: slider value drives the container value.
+pub fn menu_set_slider_value(mut state: MenuGumpState, value: i32) -> bool {
+    let v = g3_clamp_i32(value, state.slider_min, state.slider_max)
+    if v == state.slider_value {
+        return false
+    }
+    state.slider_value = v
+    let _ = menu_set_container_value(mut state, v)
+    true
+}
+
+/// `ContainerHorizontal.CalculateWidth`: `MaxValue = max(0, sum(Width) - Width)`.
+pub fn menu_calculate_width(mut ui: classicuo.ui.Ui, mut state: MenuGumpState) -> i32 {
+    let sum: i32 = 0
+    let n = ui.controls[state.container].children.len()
+    for i in 0..n {
+        let cid = ui.controls[state.container].children[i]
+        if !ui.controls[cid].is_disposed && ui.controls[cid].is_visible {
+            sum += ui.controls[cid].width
+        }
+    }
+    let max_v = sum - ui.controls[state.container].width
+    state.max_value = if max_v < 0 { 0 } else { max_v }
+    state.slider_max = state.max_value
+    if state.slider_value > state.slider_max {
+        state.slider_value = state.slider_max
+    }
+    let _ = menu_set_container_value(mut state, state.container_value)
+    state.max_value
+}
+
+/// `AddItem`: adds an ItemView child (adapted to a StaticPic with art size),
+/// sets its tooltip and recalculates the horizontal max value.
+pub fn menu_add_item(
+    mut ui: classicuo.ui.Ui,
+    mut state: MenuGumpState,
+    graphic: u16,
+    hue: u16,
+    name: str,
+    x: i32,
+    y: i32,
+    index: i32,
+    width: i32,
+    height: i32,
+) -> u64 {
+    let cid = ui.new_static_pic(state.container, x, y, width, height, graphic, hue)
+    ui.controls[cid].accept_mouse_input = true
+    ui.controls[cid].want_update_size = true
+    ui.set_tooltip_text(cid, name, 0)
+    state.items.push(MenuGumpItem {
+        control_id: cid,
+        graphic,
+        hue,
+        name: name.clone(),
+        x,
+        y,
+        index,
+        width,
+        height,
+    })
+    let _ = menu_calculate_width(mut ui, mut state)
+    cid
+}
+
+/// `Update`: while a hitbox is held, step the container value by +/-1.
+pub fn menu_gump_update(mut state: MenuGumpState) -> i32 {
+    if state.is_down {
+        let delta = if state.is_left { -1 } else { 1 }
+        let _ = menu_set_container_value(mut state, state.container_value + delta)
+    }
+    state.container_value
+}
+
+pub fn menu_on_hitbox_down(mut state: MenuGumpState, control_id: u64) -> bool {
+    if control_id == state.left_hitbox {
+        state.is_down = true
+        state.is_left = true
+        return true
+    }
+    if control_id == state.right_hitbox {
+        state.is_down = true
+        state.is_left = false
+        return true
+    }
+    false
+}
+
+pub fn menu_on_hitbox_up(mut state: MenuGumpState, control_id: u64) -> bool {
+    if control_id == state.left_hitbox || control_id == state.right_hitbox {
+        state.is_down = false
+        return true
+    }
+    false
+}
+
+/// `ItemView.MouseDoubleClick`: sends the item response and disposes the gump.
+pub fn menu_on_item_double_click(
+    mut ui: classicuo.ui.Ui,
+    mut state: MenuGumpState,
+    control_id: u64,
+    button: classicuo.input.MouseButtonType,
+) -> Option<MenuResponse> {
+    if button != .Left {
+        return .None
+    }
+    for i in 0..state.items.len() {
+        let item = state.items[i]
+        if item.control_id == control_id {
+            let response = MenuResponse {
+                local_serial: ui.controls[state.id].local_serial,
+                server_serial: ui.controls[state.id].server_serial,
+                index: item.index,
+                graphic: item.graphic,
+                hue: item.hue,
+            }
+            ui.dispose(state.id)
+            return .Some(response)
+        }
+    }
+    .None
+}
+
+/// `CloseWithRightClick`: closes through the UI dispatcher and returns the
+/// zero-item MenuResponse that the C# override sends afterwards.
+pub fn menu_close_with_right_click(
+    mut ui: classicuo.ui.Ui,
+    state: MenuGumpState,
+) -> MenuResponse {
+    let response = MenuResponse {
+        local_serial: ui.controls[state.id].local_serial,
+        server_serial: ui.controls[state.id].server_serial,
+        index: 0,
+        graphic: 0,
+        hue: 0,
+    }
+    if !ui.controls[state.id].is_disposed {
+        ui.close_with_right_click(state.id)
+    }
+    response
+}
+
+// ---------------------------------------------------------------------------
+// GrayMenuGump
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct GrayMenuResponse {
+    pub local_serial: u32
+    pub server_serial: u32
+    pub code: u16
+}
+
+pub fn gray_menu_response_packet(resp: GrayMenuResponse, packet_length: i64) -> Vec<u8> {
+    classicuo.network.build_gray_menu_response(
+        packet_length,
+        resp.local_serial,
+        resp.server_serial.to_u16(),
+        resp.code,
+    )
+}
+
+pub struct GrayMenuGumpState {
+    pub id: u64
+    pub resize_pic: u64
+    pub name_label: u64
+    pub radios: Vec<u64> = Vec.new()
+    pub width: i32
+    pub height: i32
+}
+
+pub fn gray_menu_build(
+    mut ui: classicuo.ui.Ui,
+    parent: u64,
+    local: u32,
+    server: u32,
+    name: str,
+) -> GrayMenuGumpState {
+    let id = ui.new_gump(parent, 0, 0, 400, MENU_LABEL_HEIGHT, .None, local, server)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = false
+    ui.controls[id].is_from_server = true
+
+    let resize_pic = ui.new_resize_pic(id, 0, 0, 400, 111111, 0x13EC, 9)
+    let name_label = ui.new_label(id, 20, 16, name, 0x0386, 370, MENU_LABEL_HEIGHT)
+    ui.controls[id].width = 400
+    ui.controls[id].height = MENU_LABEL_HEIGHT
+    GrayMenuGumpState {
+        id,
+        resize_pic,
+        name_label,
+        radios: Vec.new(),
+        width: 400,
+        height: MENU_LABEL_HEIGHT,
+    }
+}
+
+/// `SetHeight`: resizes the background and the gump bounds.
+pub fn gray_menu_set_height(
+    mut ui: classicuo.ui.Ui,
+    mut state: GrayMenuGumpState,
+    height: i32,
+) {
+    ui.controls[state.resize_pic].height = height
+    ui.controls[state.id].width = ui.controls[state.resize_pic].width
+    ui.controls[state.id].height = height
+    state.width = ui.controls[state.id].width
+    state.height = height
+}
+
+/// `AddItem`: adds a radio button at (50, y) and returns its row height.
+pub fn gray_menu_add_item(
+    mut ui: classicuo.ui.Ui,
+    mut state: GrayMenuGumpState,
+    name: str,
+    y: i32,
+) -> i32 {
+    let rid = ui.new_radio(state.id, 50, y, 1, 15, 15, name, 330, MENU_LABEL_HEIGHT, 0x138A, 0x138B)
+    ui.controls[rid].checkbox.color = 0x0386
+    ui.controls[rid].checkbox.font = 0
+    state.radios.push(rid)
+    ui.controls[rid].height
+}
+
+/// `OnButtonClick`: 0 cancels with code 0; 1 sends the first checked radio's
+/// 1-based index. Both dispose the gump. Returns None when no radio is checked.
+pub fn gray_menu_on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut state: GrayMenuGumpState,
+    button_id: i32,
+) -> Option<GrayMenuResponse> {
+    let response: Option<GrayMenuResponse> = .None
+    if button_id == 0 {
+        response = .Some(GrayMenuResponse {
+            local_serial: ui.controls[state.id].local_serial,
+            server_serial: ui.controls[state.id].server_serial,
+            code: 0,
+        })
+    } else if button_id == 1 {
+        let index: u16 = 1
+        for i in 0..state.radios.len() {
+            let rid = state.radios[i]
+            if ui.controls[rid].checkbox.is_checked {
+                response = .Some(GrayMenuResponse {
+                    local_serial: ui.controls[state.id].local_serial,
+                    server_serial: ui.controls[state.id].server_serial,
+                    code: index,
+                })
+                break
+            }
+            index += 1
+        }
+    }
+    if response is .Some(_) {
+        ui.dispose(state.id)
+    }
+    response
+}

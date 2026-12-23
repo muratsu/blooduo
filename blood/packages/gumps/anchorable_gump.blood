@@ -1,0 +1,280 @@
+// Headless port of ClassicUO.Game.UI.Gumps.AnchorableGump.
+// Anchor metadata lives in AnchorableState; geometry/grouping lives in
+// classicuo.game.AnchorManager. Profile flags are passed explicitly and events
+// (lock click, detach, group disposal) are returned to the caller.
+
+namespace classicuo.gumps
+
+pub const ANCHOR_LOCK_GRAPHIC: u16 = 0x082C
+pub const ANCHOR_DEFAULT_MATRIX_SIZE: i32 = 44
+
+/// `ANCHOR_TYPE` from AnchorableGump.cs.
+@derive(Copy, Eq)
+pub enum AnchorType {
+    None
+    Spell
+    HealthBar
+}
+
+pub fn AnchorType.code(t: AnchorType) -> i32 {
+    match t {
+        .None => 0
+        .Spell => 1
+        .HealthBar => 2
+    }
+}
+
+pub fn AnchorType.from_code(code: i32) -> Option<AnchorType> {
+    match code {
+        0 => .Some(.None),
+        1 => .Some(.Spell),
+        2 => .Some(.HealthBar),
+        _ => .None
+    }
+}
+
+/// The three profile booleans read by AnchorableGump.
+@derive(Copy, Eq)
+pub struct AnchorProfile {
+    pub hold_alt_to_move_gumps: bool = false
+    pub hold_down_key_alt_to_close_anchored: bool = true
+    pub close_all_anchored_gumps_in_group_with_right_click: bool = false
+}
+
+pub fn AnchorProfile.from_profile(p: classicuo.configuration.Profile) -> AnchorProfile {
+    AnchorProfile {
+        hold_alt_to_move_gumps: p.hold_alt_to_move_gumps,
+        hold_down_key_alt_to_close_anchored: p.hold_down_key_alt_to_close_anchored,
+        close_all_anchored_gumps_in_group_with_right_click: p.close_all_anchored_gumps_in_group_with_right_click,
+    }
+}
+
+/// Explicit result of the `AnchorableGump.CloseWithRightClick` override.
+@derive(Copy, Eq)
+pub enum AnchorClosePlan {
+    /// Call `Control.CloseWithRightClick` on the gump.
+    CloseSelf
+    /// The anchored group is kept because Alt is held and the profile asks for that.
+    KeepOpen
+    /// `CloseAllAnchoredGumpsInGroupWithRightClick` is set: dispose the whole group.
+    DisposeGroup
+}
+
+@derive(Copy)
+pub struct AnchorableState {
+    pub control_id: u32
+    pub anchor_type: AnchorType = .None
+    pub group_matrix_width: i32 = ANCHOR_DEFAULT_MATRIX_SIZE
+    pub group_matrix_height: i32 = ANCHOR_DEFAULT_MATRIX_SIZE
+    pub width_multiplier: i32 = 1
+    pub height_multiplier: i32 = 1
+    pub prev_x: i32 = 0
+    pub prev_y: i32 = 0
+    pub anchor_candidate: Option<u32> = .None
+    pub is_disposed: bool = false
+}
+
+pub fn AnchorableState.new(
+    control_id: u32,
+    anchor_type: AnchorType,
+    group_matrix_width: i32,
+    group_matrix_height: i32,
+    width_multiplier: i32,
+    height_multiplier: i32,
+) -> AnchorableState {
+    AnchorableState {
+        control_id,
+        anchor_type,
+        group_matrix_width,
+        group_matrix_height,
+        width_multiplier,
+        height_multiplier,
+        prev_x: 0,
+        prev_y: 0,
+        anchor_candidate: .None,
+        is_disposed: false,
+    }
+}
+
+/// Registers the gump skeleton in `AnchorManager` using its control id as identity.
+pub fn anchorable_register(
+    mut manager: classicuo.game.AnchorManager,
+    state: AnchorableState,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) {
+    let ctrl = classicuo.game.AnchorControl.new(
+        state.control_id,
+        x,
+        y,
+        width,
+        height,
+        state.width_multiplier,
+        state.height_multiplier,
+        state.group_matrix_width,
+        state.group_matrix_height,
+        state.anchor_type.code(),
+    )
+    manager.add_control(ctrl)
+}
+
+/// `ShowLock => Keyboard.Alt && AnchorManager[this] != null`.
+pub fn anchorable_show_lock(
+    state: AnchorableState,
+    alt: bool,
+    manager: classicuo.game.AnchorManager,
+) -> bool {
+    alt && manager.group_for(state.control_id).is_some()
+}
+
+/// `OnMouseDown`: makes the group top-most (adapter hook omitted) and snapshots
+/// the location used by `OnMove` to compute drag deltas.
+pub fn anchorable_on_mouse_down(mut state: AnchorableState, x: i32, y: i32) {
+    state.prev_x = x
+    state.prev_y = y
+}
+
+/// `OnMove`: Alt detaches instead of dragging the group when allowed; otherwise
+/// the other group members follow the delta from `_prevX/_prevY`.
+/// Returns true when the control was detached.
+pub fn anchorable_on_move(
+    mut state: AnchorableState,
+    mut manager: classicuo.game.AnchorManager,
+    x: i32,
+    y: i32,
+    alt: bool,
+    profile: AnchorProfile,
+) -> bool {
+    // Keep the manager's snapshot of the moved control in sync with the gump.
+    if manager.control(state.control_id) is .Some(c) {
+        let updated = c
+        updated.x = x
+        updated.y = y
+        manager.add_control(updated)
+    }
+    let detached = false
+    if alt && !profile.hold_alt_to_move_gumps {
+        manager.detach_control(state.control_id)
+        detached = true
+    } else if manager.group_for(state.control_id) is .Some(gid) {
+        manager.update_group_location(gid, state.control_id, x - state.prev_x, y - state.prev_y)
+    }
+    state.prev_x = x
+    state.prev_y = y
+    detached
+}
+
+/// `OnMouseOver`: while this gump is the dragged control, refresh the anchor
+/// candidate from the overlapping gump search.
+pub fn anchorable_on_mouse_over(
+    mut state: AnchorableState,
+    manager: classicuo.game.AnchorManager,
+    is_dragging: bool,
+    dragging_control: Option<u32>,
+) {
+    if !state.is_disposed && is_dragging && dragging_control == .Some(state.control_id) {
+        state.anchor_candidate = manager.closest_overlapping_control(state.control_id)
+    }
+}
+
+/// `TryAttacheToExist`: refresh the candidate and immediately attempt attachment.
+pub fn anchorable_try_attach_to_exist(
+    mut state: AnchorableState,
+    mut manager: classicuo.game.AnchorManager,
+) {
+    state.anchor_candidate = manager.closest_overlapping_control(state.control_id)
+    anchorable_attach(mut state, mut manager)
+}
+
+/// `Attache`: move to the candidate drop location and anchor there.
+pub fn anchorable_attach(mut state: AnchorableState, mut manager: classicuo.game.AnchorManager) {
+    if state.anchor_candidate is .Some(host) {
+        let (cx, cy) = manager.candidate_drop_location(state.control_id, host)
+        if manager.control(state.control_id) is .Some(c) {
+            let updated = c
+            updated.x = cx
+            updated.y = cy
+            // AnchorManager has no public setter; re-adding replaces the record.
+            manager.add_control(updated)
+        }
+        let _ = manager.drop_control(state.control_id, host)
+        state.anchor_candidate = .None
+    }
+}
+
+/// `OnMouseUp` left-click on the lock corner while `ShowLock` is true.
+/// `lock_width`/`lock_height` adapt the lock gump's UV size. Returns true when detached.
+pub fn anchorable_on_mouse_up_lock(
+    mut state: AnchorableState,
+    mut manager: classicuo.game.AnchorManager,
+    x: i32,
+    y: i32,
+    gump_width: i32,
+    lock_width: i32,
+    lock_height: i32,
+    button: classicuo.input.MouseButtonType,
+    alt: bool,
+) -> bool {
+    if button != .Left || !anchorable_show_lock(state, alt, manager) {
+        return false
+    }
+    if x >= gump_width - lock_width && x < gump_width && y >= 0 && y <= lock_height {
+        manager.detach_control(state.control_id)
+        return true
+    }
+    false
+}
+
+/// `CloseWithRightClick` profile/alt decision before calling the base close.
+pub fn anchorable_close_plan(
+    state: AnchorableState,
+    manager: classicuo.game.AnchorManager,
+    alt: bool,
+    profile: AnchorProfile,
+) -> AnchorClosePlan {
+    let anchored = manager.group_for(state.control_id).is_some()
+    if !anchored || alt || !profile.hold_down_key_alt_to_close_anchored {
+        if profile.close_all_anchored_gumps_in_group_with_right_click && anchored {
+            return .DisposeGroup
+        }
+        return .CloseSelf
+    }
+    .KeepOpen
+}
+
+/// Applies `CloseWithRightClick`: returns whether the caller should call the
+/// base right-click close on the UI gump (when not KeepOpen/DisposeGroup).
+pub fn anchorable_apply_close(
+    mut ui: classicuo.ui.Ui,
+    mut state: AnchorableState,
+    mut manager: classicuo.game.AnchorManager,
+    ui_gump_id: u64,
+    alt: bool,
+    profile: AnchorProfile,
+) -> AnchorClosePlan {
+    let plan = anchorable_close_plan(state, manager, alt, profile)
+    match plan {
+        .CloseSelf => {
+            ui.close_with_right_click(ui_gump_id)
+        }
+        .DisposeGroup => {
+            manager.dispose_all_controls(state.control_id)
+        }
+        .KeepOpen => {}
+    }
+    plan
+}
+
+/// `Dispose`: always detaches from the anchor group before the base disposal.
+pub fn anchorable_dispose(
+    mut state: AnchorableState,
+    mut manager: classicuo.game.AnchorManager,
+    mut ui: classicuo.ui.Ui,
+    ui_gump_id: u64,
+) {
+    manager.detach_control(state.control_id)
+    state.is_disposed = true
+    ui.dispose(ui_gump_id)
+}
