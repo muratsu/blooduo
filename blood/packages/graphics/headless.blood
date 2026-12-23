@@ -1,0 +1,298 @@
+// Deterministic headless command-audit backend.
+//
+// `AuditBackend` executes no pixels. It validates resource lifetimes and frame
+// transitions, keeps compact counters and an ordered `CommandKind` history, and
+// implements `CommandSink` so command encoding can be tested in CI without a GPU
+// or window server.
+
+namespace classicuo.graphics
+
+@derive(Eq, Show)
+pub struct AuditSummary {
+    pub commands: u64
+    pub begin_frames: u64
+    pub end_frames: u64
+    pub presents: u64
+    pub clears: u64
+    pub draw_calls: u64
+    pub quads: u64
+    pub triangles: u64
+    pub scissor_sets: u64
+    pub render_target_sets: u64
+    pub blend_sets: u64
+    pub sampler_sets: u64
+    pub create_textures: u64
+    pub update_textures: u64
+    pub destroy_textures: u64
+    pub create_targets: u64
+    pub destroy_targets: u64
+    pub bytes_uploaded: u64
+    pub live_textures: u64
+    pub live_targets: u64
+    pub frame_width: u32
+    pub frame_height: u32
+}
+
+pub struct AuditBackend {
+    priv live_textures: Map<u64, u64>
+    priv live_targets: Map<u64, u64>
+    priv frame_active: bool
+    priv active_target: u64
+    priv summary: AuditSummary
+    priv history: Vec<CommandKind>
+}
+
+pub fn AuditBackend.new() -> AuditBackend {
+    AuditBackend {
+        live_textures: Map.new(),
+        live_targets: Map.new(),
+        frame_active: false,
+        active_target: 0,
+        summary: AuditSummary {
+            commands: 0,
+            begin_frames: 0,
+            end_frames: 0,
+            presents: 0,
+            clears: 0,
+            draw_calls: 0,
+            quads: 0,
+            triangles: 0,
+            scissor_sets: 0,
+            render_target_sets: 0,
+            blend_sets: 0,
+            sampler_sets: 0,
+            create_textures: 0,
+            update_textures: 0,
+            destroy_textures: 0,
+            create_targets: 0,
+            destroy_targets: 0,
+            bytes_uploaded: 0,
+            live_textures: 0,
+            live_targets: 0,
+            frame_width: 0,
+            frame_height: 0,
+        },
+        history: [],
+    }
+}
+
+pub fn AuditBackend.summary(s: AuditBackend) -> AuditSummary {
+    let out = s.summary.clone()
+    out.live_textures = s.live_textures.len()
+    out.live_targets = s.live_targets.len()
+    out
+}
+
+pub fn AuditBackend.history(s: AuditBackend) -> Vec<CommandKind> {
+    s.history.clone()
+}
+
+pub fn AuditBackend.frame_active(s: AuditBackend) -> bool {
+    s.frame_active
+}
+
+
+priv fn audit_source_ok(s: AuditBackend, source: TextureSource) -> bool {
+    match source {
+        .Texture(id) => !id.is_none() && s.live_textures.contains(id.raw),
+        .RenderTarget(id) => !id.is_none() && s.live_targets.contains(id.raw),
+    }
+}
+
+fn pack_dims(width: u32, height: u32) -> u64 {
+    (width.to_u64() << 32) | height.to_u64()
+}
+
+impl CommandSink for AuditBackend {
+    fn apply_command(mut s: AuditBackend, move cmd: Command) -> () fails { GraphicsError } {
+        let kind = cmd.kind()
+        match move cmd {
+            .CreateTexture { id, width, height, pixels } => {
+                if id.is_none() {
+                    fail .InvalidTexture
+                }
+                if width == 0 || height == 0 {
+                    fail .ZeroSize
+                }
+                if pixels.len() != (rgba8_tight_bytes(width, height) ?? 0u64) {
+                    fail .InvalidPixels
+                }
+                if s.live_textures.contains(id.raw) {
+                    fail .TextureExists
+                }
+                s.live_textures.insert(id.raw, pack_dims(width, height))
+                s.summary.create_textures += 1
+                s.summary.bytes_uploaded += pixels.len()
+            }
+            .UpdateTexture { id, x, y, width, height, pixels } => {
+                if id.is_none() {
+                    fail .InvalidTexture
+                }
+                if width == 0 || height == 0 {
+                    fail .ZeroSize
+                }
+                if pixels.len() != (rgba8_tight_bytes(width, height) ?? 0u64) {
+                    fail .InvalidPixels
+                }
+                let .Some(dims) = s.live_textures.lookup(id.raw) else {
+                    fail .TextureMissing
+                }
+                let tex_w = (dims >> 32).to_u32()
+                let tex_h = (dims & 0xFFFF_FFFFu64).to_u32()
+                if x.to_u64() + width.to_u64() > tex_w.to_u64() || y.to_u64() + height.to_u64() > tex_h.to_u64() {
+                    fail .InvalidPixels
+                }
+                s.summary.update_textures += 1
+                s.summary.bytes_uploaded += pixels.len()
+            }
+            .DestroyTexture { id } => {
+                if id.is_none() {
+                    fail .InvalidTexture
+                }
+                if !s.live_textures.contains(id.raw) {
+                    fail .TextureMissing
+                }
+                let _ = s.live_textures.remove(id.raw)
+                s.summary.destroy_textures += 1
+            }
+            .CreateRenderTarget { id, width, height } => {
+                if id.is_none() {
+                    fail .InvalidRenderTarget
+                }
+                if width == 0 || height == 0 {
+                    fail .ZeroSize
+                }
+                if s.live_targets.contains(id.raw) {
+                    fail .RenderTargetExists
+                }
+                s.live_targets.insert(id.raw, pack_dims(width, height))
+                s.summary.create_targets += 1
+            }
+            .DestroyRenderTarget { id } => {
+                if id.is_none() {
+                    fail .InvalidRenderTarget
+                }
+                if !s.live_targets.contains(id.raw) {
+                    fail .RenderTargetMissing
+                }
+                let _ = s.live_targets.remove(id.raw)
+                if s.active_target == id.raw {
+                    s.active_target = 0
+                }
+                s.summary.destroy_targets += 1
+            }
+            .BeginFrame { width, height, clear: _ } => {
+                if s.frame_active {
+                    fail .FrameActive
+                }
+                if width == 0 || height == 0 {
+                    fail .ZeroSize
+                }
+                s.frame_active = true
+                s.active_target = 0
+                s.summary.begin_frames += 1
+                s.summary.frame_width = width
+                s.summary.frame_height = height
+            }
+            .SetRenderTarget { target } => {
+                if !s.frame_active {
+                    fail .NoActiveFrame
+                }
+                if target is .Some(id) {
+                    if id.is_none() || !s.live_targets.contains(id.raw) {
+                        fail .RenderTargetMissing
+                    }
+                    s.active_target = id.raw
+                } else {
+                    s.active_target = 0
+                }
+                s.summary.render_target_sets += 1
+            }
+            .SetViewport { rect: _ } => {
+                if !s.frame_active {
+                    fail .NoActiveFrame
+                }
+            }
+            .Clear { color: _ } => {
+                if !s.frame_active {
+                    fail .NoActiveFrame
+                }
+                s.summary.clears += 1
+            }
+            .SetScissor { rect: _ } => {
+                if !s.frame_active {
+                    fail .NoActiveFrame
+                }
+                s.summary.scissor_sets += 1
+            }
+            .SetBlend { mode: _ } => {
+                s.summary.blend_sets += 1
+            }
+            .SetSampler { state: _ } => {
+                s.summary.sampler_sets += 1
+            }
+            .DrawQuad { source, quad: _, depth: _ } => {
+                if !s.frame_active {
+                    fail .NoActiveFrame
+                }
+                if !audit_source_ok(s, source) {
+                    fail .TextureMissing
+                }
+                s.summary.draw_calls += 1
+                s.summary.quads += 1
+                s.summary.triangles += 2
+            }
+            .DrawSpriteBatch { source, quads, depth: _ } => {
+                if !s.frame_active {
+                    fail .NoActiveFrame
+                }
+                if !audit_source_ok(s, source) {
+                    fail .TextureMissing
+                }
+                if quads.len() == 0 {
+                    fail .InvalidCommand
+                }
+                s.summary.draw_calls += 1
+                s.summary.quads += quads.len()
+                s.summary.triangles += quads.len() * 2u64
+            }
+            .DrawTriangle { source, v0: _, v1: _, v2: _ } => {
+                if !s.frame_active {
+                    fail .NoActiveFrame
+                }
+                if !audit_source_ok(s, source) {
+                    fail .TextureMissing
+                }
+                s.summary.draw_calls += 1
+                s.summary.triangles += 1
+            }
+            .EndFrame => {
+                if !s.frame_active {
+                    fail .NoActiveFrame
+                }
+                s.frame_active = false
+                s.summary.end_frames += 1
+            }
+            .Present => {
+                if s.frame_active {
+                    fail .FrameNotEnded
+                }
+                if s.summary.end_frames == 0 {
+                    fail .NoCompletedFrame
+                }
+                s.summary.presents += 1
+            }
+        }
+        s.summary.commands += 1
+        s.history.push(kind)
+    }
+
+    fn apply_all(mut s: AuditBackend, move commands: Vec<Command>) -> u64 fails { GraphicsError } {
+        let count: u64 = 0
+        for c in move commands {
+            s.apply_command(move c)?
+            count += 1
+        }
+        count
+    }
+}

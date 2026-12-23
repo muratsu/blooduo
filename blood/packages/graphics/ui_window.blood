@@ -1,0 +1,164 @@
+// Blood `pkg/ui` window backend for the graphics surface.
+//
+// Presents each CPU-rendered `SoftwareFrame` by uploading/replacing a straight-alpha
+// RGBA image on a native `ui.Window`, stepping a one-node `ui.Scene` whose only
+// child is `v.image("frame", viewport_size, image)`, and flushing through
+// `ui.Window.present`. Host `HostEvent`s are normalized into `WindowEvent`s.
+// The real window requires `ui.WindowHost` (FFI, macOS/Linux/Windows); tests and
+// CI use `HeadlessWindow` / `SoftwareBackend` instead.
+
+namespace classicuo.graphics
+
+@derive(Copy)
+priv struct UiFrameState {
+    image: ui.ImageId
+    size: ui.Size
+}
+
+priv fn uiframe_draw(state: UiFrameState, mut v: ui.View<u64>) {
+    v.image("frame", state.size, state.image)
+}
+
+pub struct UiWindowBackend {
+    priv sh: ui.Window
+    priv scene: ui.Scene<u64>
+    priv image: ui.ImageId
+    priv width: u32
+    priv height: u32
+    priv open: bool
+    priv present_count: u64
+}
+
+/// Opens a native dark standard `ui.Window` and prepares a one-image scene of the
+/// same logical size. A zero dimension is clamped to 1.
+pub fn UiWindowBackend.open(desc: WindowDesc) -> UiWindowBackend needs { ui.WindowHost } {
+    let w = if desc.width == 0 { 1u32 } else { desc.width }
+    let h = if desc.height == 0 { 1u32 } else { desc.height }
+    let sh = ui.Window.open(w.to_f32(), h.to_f32(), desc.title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let scene = ui.Scene.new<u64>(w.to_f32(), h.to_f32())
+    let open = sh.is_open()
+    UiWindowBackend {
+        sh,
+        scene,
+        image: ui.ImageId.none(),
+        width: w,
+        height: h,
+        open,
+        present_count: 0,
+    }
+}
+
+pub fn UiWindowBackend.is_open(s: UiWindowBackend) -> bool {
+    s.open && s.sh.is_open()
+}
+
+pub fn UiWindowBackend.window_size(s: UiWindowBackend) -> (u32, u32) {
+    (s.width, s.height)
+}
+
+pub fn UiWindowBackend.present_count(s: UiWindowBackend) -> u64 {
+    s.present_count
+}
+
+/// Uploads/replaces `frame` as the window image and presents it. Returns false when
+/// the window is closed or image upload fails.
+pub fn UiWindowBackend.present_frame(mut s: UiWindowBackend, frame: SoftwareFrame) -> bool needs { ui.WindowHost } {
+    if !s.open || !s.sh.is_open() {
+        return false
+    }
+    if frame.width == 0 || frame.height == 0 {
+        return false
+    }
+    if frame.width != s.width || frame.height != s.height {
+        s.width = frame.width
+        s.height = frame.height
+        s.scene = ui.Scene.new<u64>(s.width.to_f32(), s.height.to_f32())
+    }
+    if s.image.is_none() {
+        s.image = s.sh.upload_image(frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+    } else {
+        s.image = s.sh.replace_image(s.image, frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+    }
+    if s.image.is_none() {
+        return false
+    }
+    let size = ui.Scene.vp(s.scene)
+    let state = UiFrameState { image: s.image, size }
+    let kind = s.scene.step_with(state, mut s.sh, ui.OutlineText {}, uiframe_draw)
+    let _ = ui.Window.present(mut s.sh, mut s.scene, kind, true)
+    s.present_count += 1
+    true
+}
+
+/// Drains pending host events, mapping the `ui.engine.EV_*` wire kinds into
+/// backend-neutral `WindowEvent`s and appending them to `out`.
+pub fn UiWindowBackend.poll_events(
+    mut s: UiWindowBackend,
+    wait_ms: u64,
+    mut out: Vec<WindowEvent>,
+) -> u64 needs { ui.WindowHost } {
+    if !s.open || !s.sh.is_open() {
+        return 0
+    }
+    let evs: Vec<ui.engine.HostEvent> = Vec.filled(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let n = ui.Window.poll(s.sh, wait_ms, mut evs.slice_mut(0, 32))
+    for i in 0..n {
+        map_host_event(mut s, evs[i], mut out)
+    }
+    n
+}
+
+priv fn map_host_event(mut s: UiWindowBackend, ev: ui.engine.HostEvent, mut out: Vec<WindowEvent>) {
+    let kind = ev.kind
+    let mods = ev.mods
+    let x = ev.a.to_f32() / 16.0f32
+    let y = ev.b.to_f32() / 16.0f32
+    if kind == ui.engine.EV_RESIZE {
+        let w = (ev.a / 16).to_u32()
+        let h = (ev.b / 16).to_u32()
+        s.width = if w == 0 { 1u32 } else { w }
+        s.height = if h == 0 { 1u32 } else { h }
+        out.push(.Resize { width: s.width, height: s.height })
+    } else if kind == ui.engine.EV_MOVE {
+        out.push(.Move { x, y })
+    } else if kind == ui.engine.EV_DOWN {
+        let button = button_of(mods)
+        out.push(.ButtonDown { button, x, y })
+    } else if kind == ui.engine.EV_UP {
+        let button = button_of(mods)
+        out.push(.ButtonUp { button, x, y })
+    } else if kind == ui.engine.EV_SCROLL {
+        out.push(.Wheel { dx: x, dy: y })
+    } else if kind == ui.engine.EV_KEY {
+        out.push(.KeyDown { key: ev.a.to_u32(), mods: mods & 0xFu32 })
+    } else if kind == ui.engine.EV_KEY_UP {
+        out.push(.KeyUp { key: ev.a.to_u32(), mods: mods & 0xFu32 })
+    } else if kind == ui.engine.EV_TEXT {
+        out.push(.Text { scalar: ev.b.to_u32() })
+    } else if kind == ui.engine.EV_FOCUS {
+        out.push(.Focus { focused: true })
+    } else if kind == ui.engine.EV_BLUR {
+        out.push(.Focus { focused: false })
+    } else if kind == ui.engine.EV_QUIT {
+        out.push(.Quit)
+    }
+}
+
+priv fn button_of(mods: u32) -> PointerButton {
+    match (mods >> ui.engine.BUTTON_SHIFT) & 3u32 {
+        1u32 => .Right
+        2u32 => .Middle
+        _ => .Left,
+    }
+}
+
+pub fn UiWindowBackend.close(mut s: UiWindowBackend) needs { ui.WindowHost } {
+    if s.open && s.sh.is_open() {
+        if !s.image.is_none() {
+            s.sh.release_image(s.image)
+            s.image = ui.ImageId.none()
+        }
+        s.sh.close()
+    }
+    s.open = false
+}

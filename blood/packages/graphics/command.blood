@@ -1,0 +1,477 @@
+// Pure command encoding and state tracking for the backend-neutral graphics surface.
+//
+// `CommandEncoder` owns the renderer-facing state that FNA's GraphicsDevice and
+// UltimaBatcher2D used to mutate directly: bound render target, viewport, scissor
+// stack, blend/sampler state, active-frame flag and texture/target handle allocation.
+// It emits a plain `Command` stream that any backend (audit, software, ui, future
+// Metal/Vulkan/D3D12/WebGPU driver) can execute without touching FNA/XNA types.
+
+namespace classicuo.graphics
+
+@derive(Copy, Eq, Show)
+pub enum CommandKind {
+    CreateTexture
+    UpdateTexture
+    DestroyTexture
+    CreateRenderTarget
+    DestroyRenderTarget
+    BeginFrame
+    SetRenderTarget
+    SetViewport
+    Clear
+    SetScissor
+    SetBlend
+    SetSampler
+    DrawQuad
+    DrawSpriteBatch
+    DrawTriangle
+    EndFrame
+    Present
+}
+
+/// One primitive backend-neutral command. Pixels are tightly packed straight-alpha
+/// RGBA8 (`width * height * 4` bytes).
+pub enum Command {
+    CreateTexture { id: TextureId, width: u32, height: u32, pixels: Vec<u8> }
+    UpdateTexture { id: TextureId, x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8> }
+    DestroyTexture { id: TextureId }
+    CreateRenderTarget { id: RenderTargetId, width: u32, height: u32 }
+    DestroyRenderTarget { id: RenderTargetId }
+    BeginFrame { width: u32, height: u32, clear: color.Rgba }
+    SetRenderTarget { target: Option<RenderTargetId> }
+    SetViewport { rect: Rect }
+    Clear { color: color.Rgba }
+    /// Absolute scissor after clipping; `.None` disables scissor clipping.
+    SetScissor { rect: Option<Rect> }
+    SetBlend { mode: BlendMode }
+    SetSampler { state: SamplerState }
+    DrawQuad { source: TextureSource, quad: SpriteQuad, depth: f32 }
+    DrawSpriteBatch { source: TextureSource, quads: Vec<SpriteQuad>, depth: f32 }
+    DrawTriangle { source: TextureSource, v0: SpriteVertex, v1: SpriteVertex, v2: SpriteVertex }
+    EndFrame
+    Present
+}
+
+pub fn Command.kind(c: Command) -> CommandKind {
+    match c {
+        .CreateTexture { .. } => .CreateTexture
+        .UpdateTexture { .. } => .UpdateTexture
+        .DestroyTexture { .. } => .DestroyTexture
+        .CreateRenderTarget { .. } => .CreateRenderTarget
+        .DestroyRenderTarget { .. } => .DestroyRenderTarget
+        .BeginFrame { .. } => .BeginFrame
+        .SetRenderTarget { .. } => .SetRenderTarget
+        .SetViewport { .. } => .SetViewport
+        .Clear { .. } => .Clear
+        .SetScissor { .. } => .SetScissor
+        .SetBlend { .. } => .SetBlend
+        .SetSampler { .. } => .SetSampler
+        .DrawQuad { .. } => .DrawQuad
+        .DrawSpriteBatch { .. } => .DrawSpriteBatch
+        .DrawTriangle { .. } => .DrawTriangle
+        .EndFrame => .EndFrame
+        .Present => .Present
+    }
+}
+
+@derive(Copy, Eq)
+priv struct TargetSize {
+    id: RenderTargetId
+    width: u32
+    height: u32
+}
+
+/// Stateful command encoder mirroring the GPU-side hooks the ported renderer expects.
+pub struct CommandEncoder {
+    pub width: u32
+    pub height: u32
+    pub commands: Vec<Command>
+    pub frame_active: bool
+    pub has_frame: bool
+    pub next_texture: u64
+    pub next_target: u64
+    pub current_target: Option<RenderTargetId>
+    pub target_width: u32
+    pub target_height: u32
+    pub scissor_stack: Vec<Rect>
+    pub current_scissor: Option<Rect>
+    pub blend: BlendMode
+    pub sampler: SamplerState
+    pub viewport: Rect
+    priv targets: Vec<TargetSize>
+}
+
+pub fn CommandEncoder.new(width: u32, height: u32) -> CommandEncoder {
+    CommandEncoder {
+        width,
+        height,
+        commands: [],
+        frame_active: false,
+        has_frame: false,
+        next_texture: 1,
+        next_target: 1,
+        current_target: .None,
+        target_width: width,
+        target_height: height,
+        scissor_stack: [],
+        current_scissor: .None,
+        blend: .AlphaBlend,
+        sampler: SamplerState.point_clamp(),
+        viewport: Rect.new(0, 0, width.to_i32(), height.to_i32()),
+        targets: [],
+    }
+}
+
+pub fn CommandEncoder.take_commands(mut e: CommandEncoder) -> Vec<Command> {
+    std.mem.take(mut e.commands)
+}
+
+pub fn CommandEncoder.begin_frame(mut e: CommandEncoder, clear: color.Rgba) -> () fails { GraphicsError } {
+    if e.frame_active {
+        fail .FrameActive
+    }
+    if e.width == 0 || e.height == 0 {
+        fail .ZeroSize
+    }
+    e.frame_active = true
+    e.has_frame = false
+    e.current_target = .None
+    e.target_width = e.width
+    e.target_height = e.height
+    e.viewport = Rect.new(0, 0, e.width.to_i32(), e.height.to_i32())
+    e.scissor_stack.clear()
+    e.current_scissor = .None
+    e.blend = .AlphaBlend
+    e.sampler = SamplerState.point_clamp()
+    e.commands.push(.BeginFrame { width: e.width, height: e.height, clear })
+}
+
+pub fn CommandEncoder.end_frame(mut e: CommandEncoder) -> () fails { GraphicsError } {
+    if !e.frame_active {
+        fail .NoActiveFrame
+    }
+    if e.scissor_stack.len() > 0 {
+        fail .FrameNotEnded
+    }
+    e.commands.push(.EndFrame)
+    e.frame_active = false
+    e.has_frame = true
+}
+
+pub fn CommandEncoder.present(mut e: CommandEncoder) -> () fails { GraphicsError } {
+    if e.frame_active {
+        fail .FrameNotEnded
+    }
+    if !e.has_frame {
+        fail .NoCompletedFrame
+    }
+    e.commands.push(.Present)
+}
+
+pub fn CommandEncoder.create_texture(
+    mut e: CommandEncoder,
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+) -> TextureId fails { GraphicsError } {
+    if width == 0 || height == 0 {
+        fail .ZeroSize
+    }
+    if pixels.len() != (rgba8_tight_bytes(width, height) ?? 0u64) {
+        fail .InvalidPixels
+    }
+    let id = TextureId { raw: e.next_texture }
+    e.next_texture += 1
+    e.commands.push(.CreateTexture { id, width, height, pixels })
+    id
+}
+
+pub fn CommandEncoder.create_texture_solid(
+    mut e: CommandEncoder,
+    width: u32,
+    height: u32,
+    c: color.Rgba,
+) -> TextureId fails { GraphicsError } {
+    if width == 0 || height == 0 {
+        fail .ZeroSize
+    }
+    let rgba = clear_rgba8(c)
+    let count = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4u64)
+    let i: u64 = 0
+    while i < count {
+        pixels.push(rgba[0])
+        pixels.push(rgba[1])
+        pixels.push(rgba[2])
+        pixels.push(rgba[3])
+        i += 1
+    }
+    let id = TextureId { raw: e.next_texture }
+    e.next_texture += 1
+    e.commands.push(.CreateTexture { id, width, height, pixels })
+    id
+}
+
+pub fn CommandEncoder.update_texture(
+    mut e: CommandEncoder,
+    id: TextureId,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+) -> () fails { GraphicsError } {
+    if id.is_none() {
+        fail .InvalidTexture
+    }
+    if width == 0 || height == 0 {
+        fail .ZeroSize
+    }
+    if pixels.len() != (rgba8_tight_bytes(width, height) ?? 0u64) {
+        fail .InvalidPixels
+    }
+    e.commands.push(.UpdateTexture { id, x, y, width, height, pixels })
+}
+
+pub fn CommandEncoder.destroy_texture(mut e: CommandEncoder, id: TextureId) -> () fails { GraphicsError } {
+    if id.is_none() {
+        fail .InvalidTexture
+    }
+    e.commands.push(.DestroyTexture { id })
+}
+
+pub fn CommandEncoder.create_render_target(mut e: CommandEncoder, width: u32, height: u32) -> RenderTargetId fails { GraphicsError } {
+    if width == 0 || height == 0 {
+        fail .ZeroSize
+    }
+    let id = RenderTargetId { raw: e.next_target }
+    e.next_target += 1
+    e.targets.push(TargetSize { id, width, height })
+    e.commands.push(.CreateRenderTarget { id, width, height })
+    id
+}
+
+pub fn CommandEncoder.destroy_render_target(mut e: CommandEncoder, id: RenderTargetId) -> () fails { GraphicsError } {
+    if id.is_none() {
+        fail .InvalidRenderTarget
+    }
+    let .Some(ix) = find_target(e.targets, id) else {
+        fail .RenderTargetMissing
+    }
+    let _ = e.targets.remove(ix) ?? TargetSize { id, width: 0, height: 0 }
+    if e.current_target is .Some(cur) && cur == id {
+        e.current_target = .None
+        e.target_width = e.width
+        e.target_height = e.height
+        if e.frame_active {
+            e.scissor_stack.clear()
+            e.current_scissor = .None
+            e.commands.push(.SetRenderTarget { target: .None })
+            e.viewport = Rect.new(0, 0, e.width.to_i32(), e.height.to_i32())
+            e.commands.push(.SetViewport { rect: e.viewport })
+            e.commands.push(.SetScissor { rect: .None })
+        }
+    }
+    e.commands.push(.DestroyRenderTarget { id })
+}
+
+priv fn find_target(targets: [TargetSize], id: RenderTargetId) -> Option<u64> {
+    for i in 0..targets.len() {
+        if targets[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn CommandEncoder.set_render_target(mut e: CommandEncoder, target: Option<RenderTargetId>) -> () fails { GraphicsError } {
+    if !e.frame_active {
+        fail .NoActiveFrame
+    }
+    let new_w: u32 = e.width
+    let new_h: u32 = e.height
+    if target is .Some(id) {
+        let .Some(ix) = find_target(e.targets, id) else {
+            fail .RenderTargetMissing
+        }
+        let t = e.targets[ix]
+        new_w = t.width
+        new_h = t.height
+    }
+    e.current_target = target
+    e.target_width = new_w
+    e.target_height = new_h
+    e.viewport = Rect.new(0, 0, new_w.to_i32(), new_h.to_i32())
+    e.scissor_stack.clear()
+    e.current_scissor = .None
+    e.commands.push(.SetRenderTarget { target })
+    e.commands.push(.SetViewport { rect: e.viewport })
+    e.commands.push(.SetScissor { rect: .None })
+}
+
+pub fn CommandEncoder.clear(mut e: CommandEncoder, c: color.Rgba) -> () fails { GraphicsError } {
+    if !e.frame_active {
+        fail .NoActiveFrame
+    }
+    e.commands.push(.Clear { color: c })
+}
+
+pub fn CommandEncoder.push_scissor(mut e: CommandEncoder, rect: Rect) -> bool fails { GraphicsError } {
+    if !e.frame_active {
+        fail .NoActiveFrame
+    }
+    if rect.is_empty() {
+        return false
+    }
+    let viewport = Rect.new(0, 0, e.target_width.to_i32(), e.target_height.to_i32())
+    let clipped = match rect.intersect(viewport) {
+        .Some(r) => r
+        .None => return false,
+    }
+    let final_rect = if e.scissor_stack.len() > 0 {
+        let parent = e.scissor_stack[e.scissor_stack.len() - 1u64]
+        match clipped.intersect(parent) {
+            .Some(r) => r
+            .None => return false,
+        }
+    } else {
+        clipped
+    }
+    e.scissor_stack.push(final_rect)
+    e.current_scissor = .Some(final_rect)
+    e.commands.push(.SetScissor { rect: .Some(final_rect) })
+    true
+}
+
+pub fn CommandEncoder.pop_scissor(mut e: CommandEncoder) -> () fails { GraphicsError } {
+    if !e.frame_active {
+        fail .NoActiveFrame
+    }
+    if e.scissor_stack.len() == 0 {
+        fail .ScissorUnderflow
+    }
+    let _ = e.scissor_stack.pop() ?? Rect.empty()
+    if e.scissor_stack.len() == 0 {
+        e.current_scissor = .None
+    } else {
+        e.current_scissor = .Some(e.scissor_stack[e.scissor_stack.len() - 1u64])
+    }
+    e.commands.push(.SetScissor { rect: e.current_scissor })
+}
+
+pub fn CommandEncoder.set_blend(mut e: CommandEncoder, mode: BlendMode) -> () {
+    e.blend = mode
+    e.commands.push(.SetBlend { mode })
+}
+
+pub fn CommandEncoder.set_sampler(mut e: CommandEncoder, state: SamplerState) -> () {
+    e.sampler = state
+    e.commands.push(.SetSampler { state })
+}
+
+pub fn CommandEncoder.draw_quad_source(
+    mut e: CommandEncoder,
+    source: TextureSource,
+    move quad: SpriteQuad,
+    depth: f32,
+) -> () fails { GraphicsError } {
+    if !e.frame_active {
+        fail .NoActiveFrame
+    }
+    if source.is_none() {
+        fail .InvalidTexture
+    }
+    e.commands.push(.DrawQuad { source, quad, depth })
+}
+
+pub fn CommandEncoder.draw_quad(
+    mut e: CommandEncoder,
+    texture: TextureId,
+    move quad: SpriteQuad,
+    depth: f32,
+) -> () fails { GraphicsError } {
+    e.draw_quad_source(TextureSource.Texture(texture), move quad, depth)?
+}
+
+pub fn CommandEncoder.draw_sprite_batch_source(
+    mut e: CommandEncoder,
+    source: TextureSource,
+    move quads: Vec<SpriteQuad>,
+    depth: f32,
+) -> bool fails { GraphicsError } {
+    if !e.frame_active {
+        fail .NoActiveFrame
+    }
+    if source.is_none() {
+        fail .InvalidTexture
+    }
+    if quads.len() == 0 {
+        return false
+    }
+    e.commands.push(.DrawSpriteBatch { source, quads, depth })
+    true
+}
+
+pub fn CommandEncoder.draw_sprite_batch(
+    mut e: CommandEncoder,
+    texture: TextureId,
+    move quads: Vec<SpriteQuad>,
+    depth: f32,
+) -> bool fails { GraphicsError } {
+    e.draw_sprite_batch_source(TextureSource.Texture(texture), quads, depth)?
+}
+
+/// Convenience: axis-aligned sprite draw using normalized source UVs.
+pub fn CommandEncoder.draw_sprite(
+    mut e: CommandEncoder,
+    texture: TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    hue_params: HueParams,
+    depth: f32,
+) -> () fails { GraphicsError } {
+    let q = SpriteQuad.axis_aligned(dest_x, dest_y, dest_w, dest_h, u0, v0, u1, v1, hue_params)
+    e.draw_quad(texture, move q, depth)?
+}
+
+pub fn CommandEncoder.draw_triangle_source(
+    mut e: CommandEncoder,
+    source: TextureSource,
+    v0: SpriteVertex,
+    v1: SpriteVertex,
+    v2: SpriteVertex,
+) -> () fails { GraphicsError } {
+    if !e.frame_active {
+        fail .NoActiveFrame
+    }
+    if source.is_none() {
+        fail .InvalidTexture
+    }
+    e.commands.push(.DrawTriangle { source, v0, v1, v2 })
+}
+
+pub fn CommandEncoder.draw_triangle(
+    mut e: CommandEncoder,
+    texture: TextureId,
+    v0: SpriteVertex,
+    v1: SpriteVertex,
+    v2: SpriteVertex,
+) -> () fails { GraphicsError } {
+    e.draw_triangle_source(TextureSource.Texture(texture), v0, v1, v2)?
+}
+
+/// Backend-neutral executor contract implemented by the audit, software and window backends.
+pub trait CommandSink {
+    fn apply_command(mut s: Self, move cmd: Command) -> () fails { GraphicsError }
+    fn apply_all(mut s: Self, move commands: Vec<Command>) -> u64 fails { GraphicsError }
+}
+
+pub fn submit<S: CommandSink>(mut sink: S, move commands: Vec<Command>) -> u64 fails { GraphicsError } {
+    sink.apply_all(commands)?
+}

@@ -1,0 +1,137 @@
+// Minimal deterministic PNG encoder for `SoftwareFrame` snapshots.
+//
+// Uses uncompressed (stored) zlib/deflate blocks, filter 0 rows and RGBA8 color
+// type 6. Small, dependency-free and byte-for-byte reproducible; intended for
+// smoke tests and CI artifacts rather than asset compression. `pkg/image` lacks
+// a public constructor for its `Image` (fields are package-private), so the
+// graphics package emits PNG directly and tests validate it with `image.inspect`
+// and `image.decode`.
+
+namespace classicuo.graphics
+
+priv fn crc32(bytes: [u8], seed: u32 = 0xFFFF_FFFFu32) -> u32 {
+    let crc = seed
+    for i in 0..bytes.len() {
+        crc ^= bytes[i].to_u32()
+        let k: u32 = 0
+        while k < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = 0xEDB8_8320u32 ^ (crc >> 1u32)
+            } else {
+                crc = crc >> 1u32
+            }
+            k += 1u32
+        }
+    }
+    crc
+}
+
+priv fn adler32(bytes: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for i in 0..bytes.len() {
+        a = (a + bytes[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+    }
+    (b << 16u32) | a
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+priv fn push_le16(mut out: Vec<u8>, v: u16) {
+    let x = v.to_u32()
+    out.push((x & 255u32).to_u8())
+    out.push(((x >> 8u32) & 255u32).to_u8())
+}
+
+priv fn push_chunk(mut out: Vec<u8>, kind: [u8; 4], data: [u8]) {
+    push_be32(mut out, data.len().to_u32())
+    let crc = crc32(kind, 0xFFFF_FFFFu32)
+    for i in 0..4u64 {
+        out.push(kind[i])
+    }
+    crc = crc32(data, crc)
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    push_be32(mut out, crc ^ 0xFFFF_FFFFu32)
+}
+
+/// Encodes `frame` as a valid 8-bit RGBA PNG (stored deflate, filter 0).
+pub fn encode_png(frame: SoftwareFrame) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(frame.height.to_u64() * (1u64 + frame.width.to_u64() * 4u64))
+    let y: u32 = 0
+    while y < frame.height {
+        raw.push(0u8)
+        let start = y.to_u64() * frame.width.to_u64() * 4u64
+        let row_bytes = frame.width.to_u64() * 4u64
+        let i: u64 = 0
+        while i < row_bytes {
+            if start + i < frame.pixels.len() {
+                raw.push(frame.pixels[start + i])
+            } else {
+                raw.push(0u8)
+            }
+            i += 1u64
+        }
+        y += 1u32
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 128u64)
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0..8u64 {
+        out.push(sig[i])
+    }
+
+    let ihdr: [u8; 13] = [
+        ((frame.width >> 24u32) & 255u32).to_u8(),
+        ((frame.width >> 16u32) & 255u32).to_u8(),
+        ((frame.width >> 8u32) & 255u32).to_u8(),
+        (frame.width & 255u32).to_u8(),
+        ((frame.height >> 24u32) & 255u32).to_u8(),
+        ((frame.height >> 16u32) & 255u32).to_u8(),
+        ((frame.height >> 8u32) & 255u32).to_u8(),
+        (frame.height & 255u32).to_u8(),
+        8,
+        6,
+        0,
+        0,
+        0,
+    ]
+    push_chunk(mut out, [73, 72, 68, 82], ihdr)
+
+    let zlib: Vec<u8> = Vec.with_capacity(raw.len() + 32u64)
+    zlib.push(0x78u8)
+    zlib.push(0x01u8)
+    let total = raw.len()
+    let at: u64 = 0
+    if total == 0u64 {
+        zlib.push(0x01u8)
+        push_le16(mut zlib, 0u16)
+        push_le16(mut zlib, 0xFFFFu16)
+    } else {
+        while at < total {
+            let remaining = total - at
+            let len = if remaining > 65535u64 { 65535u64 } else { remaining }
+            let is_last = at + len >= total
+            zlib.push(if is_last { 0x01u8 } else { 0x00u8 })
+            push_le16(mut zlib, len.to_u16())
+            push_le16(mut zlib, (len.to_u32() ^ 0xFFFFu32).to_u16())
+            let i: u64 = 0
+            while i < len {
+                zlib.push(raw[at + i])
+                i += 1u64
+            }
+            at += len
+        }
+    }
+    push_be32(mut zlib, adler32(raw.view_of()))
+    push_chunk(mut out, [73, 68, 65, 84], zlib.view_of())
+    push_chunk(mut out, [73, 69, 78, 68], [])
+    out
+}

@@ -29,6 +29,7 @@ blood lint          # finish gate
 | `packages/packets` | `src/ClassicUO.Client/Network/PacketHandlers.cs` | Started: headless packet dispatch + handlers (parts 1, 3 & 4: dispatch, TargetCursor..DropItemAccepted, DisplayDeath..DisplayClilocString, UnicodePrompt..BoatMoving) |
 | `packages/resources` | `src/ClassicUO.Client/Resources` | Started: all 680 resource strings, culture table lookup, formatting, embedded asset names |
 | `packages/bootstrap` | `src/ClassicUO.Bootstrap` | Started: bootstrap plugin host, library loader adapters, internal plugin/reflection model, startup/crash flow |
+| `packages/graphics` | FNA/renderer backend | GPU command encoder, software rasterizer, headless audit backend, `pkg/ui` window backend, PNG smoke output |
 | `packages/app` | runnable integration | Headless CLI app (`blood run classicuo.app.main -- --self-check`) wiring config, assets, network, world, scenes, UI/gumps |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |

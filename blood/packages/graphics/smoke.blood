@@ -1,0 +1,166 @@
+// Minimal runnable headless smoke app:
+//   blood run classicuo.graphics.main
+// Renders a tiled checkerboard sprite batch plus an overlaid triangle/sprite into
+// a 64x48 RGBA frame with `SoftwareBackend`, presents it, encodes a PNG with the
+// deterministic encoder, and writes `classicuo_graphics_smoke.png`.
+//
+// The real-window variant lives in `window_smoke.blood`.
+
+namespace classicuo.graphics
+
+priv fn smoke_scene(mut enc: CommandEncoder) -> () fails { GraphicsError } {
+    let dim = color.Rgba.new(0.08f32, 0.10f32, 0.16f32, 1.0f32)
+    let checker: Vec<u8> = [
+        209, 214, 232, 255, 61, 70, 96, 255,
+        61, 70, 96, 255, 209, 214, 232, 255,
+    ]
+    let checker_tex = enc.create_texture(2, 2, checker)?
+    let white_tex = enc.create_texture_solid(1, 1, color.Rgba.new(1.0f32, 1.0f32, 1.0f32, 1.0f32))?
+    let red_tex = enc.create_texture_solid(1, 1, color.Rgba.new(1.0f32, 0.15f32, 0.15f32, 1.0f32))?
+
+    // Exercise texture update/destroy on a temporary 1x1 marker.
+    let marker = enc.create_texture(1, 1, [0, 0, 0, 255])?
+    let green: Vec<u8> = [0, 255, 0, 255]
+    enc.update_texture(marker, 0, 0, 1, 1, green)?
+    enc.destroy_texture(marker)?
+
+    // Render an off-screen target through scissor/blend/sampler state, then
+    // composite that target as a texture onto the main frame.
+    let rt = enc.create_render_target(16, 16)?
+    enc.begin_frame(dim)?
+    enc.set_render_target(.Some(rt))?
+    enc.clear(color.Rgba.new(0.0f32, 0.25f32, 0.5f32, 1.0f32))?
+    enc.set_blend(.AlphaBlend)
+    enc.set_sampler(SamplerState.linear_clamp())
+    let _ = enc.push_scissor(Rect.new(0, 0, 12, 12))?
+    enc.draw_sprite(checker_tex, 0.0f32, 0.0f32, 16.0f32, 16.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(), 0.0f32)?
+    enc.pop_scissor()?
+    enc.set_sampler(SamplerState.point_clamp())
+    enc.set_render_target(.None)?
+    enc.draw_quad_source(
+        TextureSource.RenderTarget(rt),
+        SpriteQuad.axis_aligned(0.0f32, 0.0f32, 16.0f32, 16.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none()),
+        0.0f32,
+    )?
+
+    let tiles: Vec<SpriteQuad> = []
+    let ty: u32 = 0
+    while ty < 6u32 {
+        let tx: u32 = 0
+        while tx < 8u32 {
+            tiles.push(SpriteQuad.axis_aligned(
+                (tx * 8u32).to_f32(),
+                (ty * 8u32).to_f32(),
+                8.0f32,
+                8.0f32,
+                0.0f32,
+                0.0f32,
+                1.0f32,
+                1.0f32,
+                HueParams.none(),
+            ))
+            tx += 1u32
+        }
+        ty += 1u32
+    }
+    let _ = enc.draw_sprite_batch(checker_tex, move tiles, 0.0f32)?
+
+    // Triangle (white texture) using an explicit vertex list.
+    let v0 = SpriteVertex.new(32.0f32, 8.0f32, 0.0f32, 0.5f32, 0.5f32, 0.0f32, SHADER_NONE, 1.0f32)
+    let v1 = SpriteVertex.new(56.0f32, 40.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, SHADER_NONE, 1.0f32)
+    let v2 = SpriteVertex.new(8.0f32, 40.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, SHADER_NONE, 1.0f32)
+    enc.draw_triangle(white_tex, v0, v1, v2)?
+
+    // Semi-transparent red sprite over the checkerboard.
+    let tint = HueParams.from_vector(0.0f32, 0.0f32, 0.55f32)
+    enc.draw_sprite(red_tex, 40.0f32, 20.0f32, 18.0f32, 18.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tint, 0.0f32)?
+    enc.end_frame()?
+    enc.present()?
+}
+
+/// Renders the deterministic smoke scene into a presented software frame plus
+/// the software stats and audit summary for the same command stream.
+pub fn render_smoke_frame() -> (SoftwareFrame, SoftwareStats, AuditSummary) fails { GraphicsError } {
+    let enc = CommandEncoder.new(64, 48)
+    smoke_scene(mut enc)?
+    let commands = enc.take_commands()
+    let audit = AuditBackend.new()
+    let _ = submit(mut audit, commands.clone())?
+    let summary = audit.summary()
+    let history = audit.history()
+    if history.len() != summary.commands || history[0u64] != .CreateTexture {
+        fail .InvalidCommand
+    }
+    let sw = SoftwareBackend.new(64, 48)
+    let lut: Vec<u8> = Vec.filled(HUE_COLUMNS.to_u64() * HUE_WIDTH.to_u64() * HUE_ROWS.to_u64() * 4u64, 255u8)
+    if !sw.set_hue_lut(lut) {
+        fail .InvalidCommand
+    }
+    let _ = submit(mut sw, commands)?
+    let .Some(frame) = sw.presented() else {
+        fail .InvalidCommand
+    }
+    // Present through the headless window hook surface and verify round-trip state.
+    let win = HeadlessWindow.new(WindowDesc { title: "smoke", width: frame.width, height: frame.height })
+    if !win.is_open() || win.id() != (WindowId { raw: 1 }) {
+        fail .InvalidCommand
+    }
+    let (ww, wh) = win.window_size()
+    if ww != frame.width || wh != frame.height || win.events_len() != 0 {
+        fail .InvalidCommand
+    }
+    win.push_event(.Resize { width: frame.width, height: frame.height })
+    let events: Vec<WindowEvent> = []
+    let polled = win.poll_events(0u64, mut events)
+    if polled != 1 || events.len() != 1 {
+        fail .InvalidCommand
+    }
+    if !win.present_frame(frame.clone()) || win.present_count() != 1 {
+        fail .InvalidCommand
+    }
+    let .Some(shown) = win.presented_frame() else {
+        fail .InvalidCommand
+    }
+    if shown.pixel(0, 0) is .None {
+        fail .InvalidCommand
+    }
+    win.close()
+    if win.is_open() {
+        fail .InvalidCommand
+    }
+    (shown, sw.stats(), summary)
+}
+
+/// Renders the deterministic smoke scene and returns the PNG bytes plus the
+/// software stats and audit summary for the same command stream.
+pub fn render_smoke_png() -> (Vec<u8>, SoftwareStats, AuditSummary) fails { GraphicsError } {
+    let (frame, stats, summary) = render_smoke_frame()?
+    (encode_png(frame), stats, summary)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let outcome: Result<str, str> = try {
+        let (png, stats, audit) = render_smoke_png()?
+        std.sys.Fs.write("classicuo_graphics_smoke.png", png)?
+        .Ok("classicuo.graphics smoke: ${stats.width}x${stats.height}, ${stats.quads} quads, ${stats.triangles} triangles, ${audit.commands} audited commands -> classicuo_graphics_smoke.png\n")
+    } catch {
+        std.sys.IoError { .. } => .Err("classicuo.graphics smoke: failed to write classicuo_graphics_smoke.png\n"),
+        _ => .Err("classicuo.graphics smoke: graphics command failed\n"),
+    }
+    match outcome {
+        .Ok(msg) => {
+            let ok = true
+            std.sys.Stdio.write_out(msg) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("classicuo.graphics smoke: failed to write summary\n")
+                    ok = false
+                }
+            }
+            if ok { 0u8 } else { 1u8 }
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            1u8
+        }
+    }
+}
