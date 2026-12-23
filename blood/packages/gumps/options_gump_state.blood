@@ -1,0 +1,783 @@
+// Draft option values, binding reads, validation and per-tab presets for OptionsGump.
+
+namespace classicuo.gumps
+
+@derive(Copy, Eq)
+pub struct OptionsEnvironment {
+    /// Client version used by the version-gated controls (CV_70796 etc.).
+    pub version: u32 = classicuo.utility.CV_7010400
+    /// Current game viewport bounds (`Client.Game.Scene.Camera.Bounds`).
+    pub camera_x: i32 = 0
+    pub camera_y: i32 = 0
+    pub camera_width: i32 = 600
+    pub camera_height: i32 = 480
+    pub camera_zoom: f32 = 1.0
+    pub camera_zoom_min: f32 = 0.5
+    pub camera_zoom_max: f32 = 2.5
+    pub camera_zoom_step: f32 = 0.1
+    /// Client window bounds used by the fullsize game-window preset.
+    pub window_client_width: i32 = 1024
+    pub window_client_height: i32 = 768
+    /// Bit i set when font i exists in the font manager (20 fonts max).
+    pub available_fonts_mask: u32 = 0x000F_FFFF
+}
+
+pub fn OptionsEnvironment.new() -> OptionsEnvironment {
+    OptionsEnvironment {}
+}
+
+pub struct OptionChange {
+    pub id: OptionControlId
+    pub old: OptionValue
+    pub new: OptionValue
+}
+
+@derive(Copy, Eq)
+pub enum OptionError {
+    UnknownControl
+    TypeMismatch
+    InvalidText
+    FontUnavailable
+}
+
+pub struct OptionsState {
+    priv values: Map<OptionControlId, OptionValue>
+    pub env: OptionsEnvironment
+    pub active_tab: OptionsTab
+    pub changes: Vec<OptionChange>
+    pub info_bar_items: Vec<classicuo.game.InfoBarItem>
+}
+
+priv fn g6_i64_text(v: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, v)
+    out
+}
+
+priv fn g6_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn g6_combo_clamp(v: i64, count: i64) -> i64 {
+    if count <= 0 {
+        return 0
+    }
+    g6_clamp_i64(v, 0, count - 1)
+}
+
+pub fn camera_zoom_count(env: OptionsEnvironment) -> i64 {
+    if env.camera_zoom_step <= 0.0f32 {
+        return 0
+    }
+    let count = ((env.camera_zoom_max - env.camera_zoom_min) / env.camera_zoom_step).to_i32()
+    if count < 0 { 0 } else { count.to_i64() }
+}
+
+pub fn camera_zoom_index(env: OptionsEnvironment) -> i64 {
+    let count = camera_zoom_count(env)
+    if env.camera_zoom_step <= 0.0f32 {
+        return 0
+    }
+    let index = count.to_f32() - ((env.camera_zoom_max - env.camera_zoom) / env.camera_zoom_step)
+    g6_clamp_i64(index.to_i32().to_i64(), 0, count)
+}
+
+pub fn camera_zoom_for_index(env: OptionsEnvironment, index: i64) -> f32 {
+    let count = camera_zoom_count(env)
+    let i = g6_clamp_i64(index, 0, count)
+    i.to_f32() * env.camera_zoom_step + env.camera_zoom_min
+}
+
+/// `OptionsGump.GetScreenScale`.
+pub fn screen_scale_from_zoom(zoom_slider_value: i64) -> f32 {
+    let steps = OPTIONS_SCREEN_ZOOM_STEPS.to_f32()
+    let x = zoom_slider_value.to_f32()
+    if zoom_slider_value > 0 {
+        x / steps + 1.0f32
+    } else {
+        1.0f32 + 0.025f32 * x
+    }
+}
+
+/// `OptionsGump.GetScreenZoom` (Math.Round is ties-to-even).
+pub fn screen_zoom_from_scale(screen_scale: f32) -> i64 {
+    let steps = OPTIONS_SCREEN_ZOOM_STEPS.to_f32()
+    if screen_scale > 1.0f32 {
+        std.f32.round_ties_even(steps * (screen_scale - 1.0f32)).to_i64()
+    } else {
+        std.f32.round_ties_even(-steps * 2.0f32 * (1.0f32 - screen_scale)).to_i64()
+    }
+}
+
+pub fn option_effective_max(env: OptionsEnvironment, d: OptionDescriptor) -> i64 {
+    match d.dynamic_max {
+        .None => d.max,
+        .CameraWidth => env.camera_width.to_i64(),
+        .CameraHeight => env.camera_height.to_i64(),
+        .CameraZoomCount => camera_zoom_count(env),
+    }
+}
+
+priv fn g6_font_available(env: OptionsEnvironment, font: i64) -> bool {
+    if font < 0 || font >= 20 {
+        return false
+    }
+    (env.available_fonts_mask & (1u32 << font.to_u32())) != 0
+}
+
+priv fn g6_initial_value(
+    id: OptionControlId,
+    p: classicuo.configuration.Profile,
+    g: classicuo.configuration.GlobalProfile,
+    s: classicuo.configuration.Settings,
+    env: OptionsEnvironment,
+) -> OptionValue {
+    match id {
+        // General
+        .HighlightObjects => .Bool(p.highlight_game_objects),
+        .EnablePathfind => .Bool(p.enable_pathfind),
+        .UseShiftPathfind => .Bool(p.use_shift_to_pathfind),
+        .AlwaysRun => .Bool(p.always_run),
+        .AlwaysRunUnlessHidden => .Bool(p.always_run_unless_hidden),
+        .FastRotation => .Bool(p.fast_rotation),
+        .AutoOpenDoors => .Bool(p.auto_open_doors),
+        .SmoothDoors => .Bool(p.smooth_doors),
+        .AutoOpenCorpse => .Bool(p.auto_open_corpses),
+        .AutoOpenCorpseRange => .Text(g6_i64_text(p.auto_open_corpse_range)),
+        .SkipEmptyCorpse => .Bool(p.skip_empty_corpse),
+        .AutoOpenCorpseOptions => .Int(g6_combo_clamp(p.corpse_open_options, 4)),
+        .NoColorOutOfRangeObjects => .Bool(p.no_color_objects_out_of_range),
+        .SallosEasyGrab => .Bool(p.sallos_easy_grab),
+        .ShowHouseContent => .Bool(p.show_house_content),
+        .UseSmoothBoatMovement => .Bool(p.use_smooth_boat_movement),
+        .ShowHpMobile => .Bool(p.show_mobiles_hp),
+        .HpCombo => .Int(g6_combo_clamp(p.mobile_hp_type, 3)),
+        .HpComboShowWhen => .Int(g6_combo_clamp(p.mobile_hp_show_when, 3)),
+        .HighlightByPoisoned => .Bool(p.highlight_mobiles_by_poisoned),
+        .PoisonColor => .Hue(p.poison_hue),
+        .HighlightByParalyzed => .Bool(p.highlight_mobiles_by_paralize),
+        .ParalyzedColor => .Hue(p.paralyzed_hue),
+        .HighlightByInvul => .Bool(p.highlight_mobiles_by_invul),
+        .InvulnerableColor => .Hue(p.invulnerable_hue),
+        .ShowMobileNameIncoming => .Bool(p.show_new_mobile_name_incoming),
+        .ShowCorpseNameIncoming => .Bool(p.show_new_corpse_name_incoming),
+        .AuraType => .Int(g6_combo_clamp(p.aura_under_feet_type, 4)),
+        .PartyAura => .Bool(p.party_aura),
+        .PartyAuraColor => .Hue(p.party_aura_hue),
+        .EnableTopbar => .Bool(p.topbar_gump_is_disabled),
+        .HoldDownKeyAlt => .Bool(p.hold_down_key_alt_to_close_anchored),
+        .HoldAltToMoveGumps => .Bool(p.hold_alt_to_move_gumps),
+        .CloseAllAnchoredGumpsWithRClick => .Bool(p.close_all_anchored_gumps_in_group_with_right_click),
+        .UseStandardSkillsGump => .Bool(p.standard_skills_gump),
+        .UseOldStatusGump => .Bool(p.use_old_status_gump),
+        .StatusGumpBarMutuallyExclusive => .Bool(p.status_gump_bar_mutually_exclusive),
+        .PartyInviteGump => .Bool(p.party_invite_gump),
+        .CustomBars => .Bool(p.custom_bars_toggled),
+        .CustomBarsBBG => .Bool(p.cb_black_bg_toggled),
+        .SaveHealthbars => .Bool(p.save_healthbars),
+        .HealthbarType => .Int(g6_combo_clamp(p.close_health_bar_type, 3)),
+        .GridLoot => .Int(g6_combo_clamp(p.grid_loot_type, 3)),
+        .HoldShiftForContext => .Bool(p.hold_shift_for_context),
+        .HoldShiftToSplitStack => .Bool(p.hold_shift_to_split_stack),
+        .UseCircleOfTransparency => .Bool(p.use_circle_of_transparency),
+        .CircleOfTransparencyRadius => .Int(g6_clamp_i64(p.circle_of_transparency_radius, 50, 200)),
+        .CotType => .Int(g6_combo_clamp(p.circle_of_transparency_type, 2)),
+        .HideScreenshotStoredInMessage => .Bool(p.hide_screenshot_stored_in_message),
+        .ObjectsFading => .Bool(p.use_objects_fading),
+        .TextFading => .Bool(p.text_fading),
+        .ShowTargetRangeIndicator => .Bool(p.show_target_range_indicator),
+        .NameOverheadAlwaysOn => .Bool(p.name_overhead_toggled),
+        .NameOverheadShowHpBar => .Bool(p.name_overhead_show_hp_bar),
+        .EnableDragSelect => .Bool(p.enable_drag_select),
+        .DragSelectModifierKey => .Int(g6_combo_clamp(p.drag_select_modifier_key, 3)),
+        .DragSelectHumanoidsOnly => .Bool(p.drag_select_humanoids_only),
+        .DragSelectHostileOnly => .Bool(p.drag_select_hostile_only),
+        .DragSelectStartX => .Int(g6_clamp_i64(p.drag_select_start_x, 0, env.camera_width.to_i64())),
+        .DragSelectStartY => .Int(g6_clamp_i64(p.drag_select_start_y, 0, env.camera_height.to_i64())),
+        .DragSelectAsAnchor => .Bool(p.drag_select_as_anchor),
+        .ShowStatsMessage => .Bool(p.show_stats_changed_message),
+        .ShowSkillsMessage => .Bool(p.show_skills_changed_message),
+        .ShowSkillsMessageDelta => .Int(g6_clamp_i64(p.show_skills_changed_delta_value, 0, 100)),
+        .DrawRoofs => .Bool(!p.draw_roofs),
+        .TreeToStumps => .Bool(p.tree_to_stumps),
+        .HideVegetation => .Bool(p.hide_vegetation),
+        .EnableCaveBorder => .Bool(p.enable_cave_border),
+        .FieldsType => .Int(g6_combo_clamp(p.fields_type, 3)),
+        // Sound
+        .EnableSounds => .Bool(p.enable_sound),
+        .EnableMusic => .Bool(p.enable_music),
+        .LoginMusic => .Bool(s.login_music),
+        .SoundsVolume => .Int(g6_clamp_i64(p.sound_volume, 0, 100)),
+        .MusicVolume => .Int(g6_clamp_i64(p.music_volume, 0, 100)),
+        .LoginMusicVolume => .Int(g6_clamp_i64(s.login_music_volume, 0, 100)),
+        .FootStepsSound => .Bool(p.enable_footsteps_sound),
+        .CombatMusic => .Bool(p.enable_combat_music),
+        .MusicInBackground => .Bool(p.reproduce_sounds_in_background),
+        // Video
+        .SliderFps => .Int(g6_clamp_i64(s.fps, classicuo.game.MIN_FPS.to_i64(), classicuo.game.MAX_FPS.to_i64())),
+        .ReduceFpsWhenInactive => .Bool(p.reduce_fps_when_inactive),
+        .GameWindowFullsize => .Bool(p.game_window_full_size),
+        .WindowBorderless => .Bool(p.window_borderless),
+        .GameWindowLock => .Bool(p.game_window_lock),
+        .GameWindowPositionX => .Text(g6_i64_text(env.camera_x.to_i64())),
+        .GameWindowPositionY => .Text(g6_i64_text(env.camera_y.to_i64())),
+        .GameWindowWidth => .Text(g6_i64_text(env.camera_width.to_i64())),
+        .GameWindowHeight => .Text(g6_i64_text(env.camera_height.to_i64())),
+        .SliderScreenZoom => .Int(g6_clamp_i64(screen_zoom_from_scale(s.screen_scale), -20, 20)),
+        .SliderZoom => .Int(camera_zoom_index(env)),
+        .ZoomCheckbox => .Bool(p.enable_mousewheel_scale_zoom),
+        .RestoreZoomCheckbox => .Bool(p.restore_scale_after_unpress_ctrl),
+        .AltLights => .Bool(p.use_alternative_lights),
+        .EnableLight => .Bool(p.use_custom_light_level),
+        .LightBar => .Int(g6_clamp_i64(LIGHT_LEVEL_MAX - p.light_level.to_i64(), 0, LIGHT_LEVEL_MAX)),
+        .LightLevelType => .Int(g6_combo_clamp(p.light_level_type, 2)),
+        .DarkNights => .Bool(p.use_dark_nights),
+        .UseColoredLights => .Bool(p.use_colored_lights),
+        .EnableDeathScreen => .Bool(p.enable_death_screen),
+        .EnableBlackWhiteEffect => .Bool(p.enable_black_white_effect),
+        .RunMouseInSeparateThread => .Bool(s.run_mouse_in_a_separate_thread),
+        .AuraMouse => .Bool(p.aura_on_mouse),
+        .AnimatedWaterEffect => .Bool(p.animated_water_effect),
+        .EnableShadows => .Bool(p.shadows_enabled),
+        .EnableShadowsStatics => .Bool(p.shadows_statics),
+        .TerrainShadowLevel => .Int(g6_clamp_i64(p.terrain_shadows_level, classicuo.game.MIN_TERRAIN_SHADOWS_LEVEL.to_i64(), classicuo.game.MAX_TERRAIN_SHADOWS_LEVEL.to_i64())),
+        // Tooltip
+        .UseTooltip => .Bool(p.use_tooltip),
+        .DelayBeforeDisplayTooltip => .Int(g6_clamp_i64(p.tooltip_delay_before_display, 0, 1000)),
+        .TooltipZoom => .Int(g6_clamp_i64(p.tooltip_display_zoom, 100, 200)),
+        .TooltipBackgroundOpacity => .Int(g6_clamp_i64(p.tooltip_background_opacity, 0, 100)),
+        .TooltipFontHue => .Hue(p.tooltip_text_hue),
+        .TooltipFontSelector => .Int(p.tooltip_font.to_i64()),
+        // Fonts
+        .OverrideAllFonts => .Bool(p.override_all_fonts),
+        .OverrideAllFontsIsUnicode => .Int(if p.override_all_fonts_is_unicode { 1 } else { 0 }),
+        .ForceUnicodeJournal => .Bool(p.force_unicode_journal),
+        .FontSelectorChat => .Int(p.chat_font.to_i64()),
+        // Speech
+        .ScaleSpeechDelay => .Bool(p.scale_speech_delay),
+        .SliderSpeechDelay => .Int(g6_clamp_i64(p.speech_delay, 0, 1000)),
+        .SaveJournalCheckbox => .Bool(p.save_journal_to_file),
+        .MaxJournalFilesEnabled => .Bool(g.max_journal_files >= 0),
+        .MaxJournalFiles => .Text(if g.max_journal_files < 0 { g6_i64_text(MAX_JOURNAL_FILES_FALLBACK) } else { g6_i64_text(g.max_journal_files) }),
+        .JournalFileWithSerial => .Bool(g.journal_file_with_serial),
+        .ChatAfterEnter => .Bool(p.activate_chat_after_enter),
+        .ChatAdditionalButtons => .Bool(p.activate_chat_additional_buttons),
+        .ChatShiftEnter => .Bool(p.activate_chat_shift_enter_support),
+        .HideChatGradient => .Bool(p.hide_chat_gradient),
+        .IgnoreGuildMessages => .Bool(p.ignore_guild_messages),
+        .IgnoreAllianceMessages => .Bool(p.ignore_alliance_messages),
+        .UseAlternateJournal => .Bool(p.use_alternate_journal),
+        .PartyMessagesOverhead => .Bool(p.overhead_party_messages),
+        .SpeechColor => .Hue(p.speech_hue),
+        .EmoteColor => .Hue(p.emote_hue),
+        .YellColor => .Hue(p.yell_hue),
+        .WhisperColor => .Hue(p.whisper_hue),
+        .PartyMessageColor => .Hue(p.party_message_hue),
+        .GuildMessageColor => .Hue(p.guild_message_hue),
+        .AllyMessageColor => .Hue(p.ally_message_hue),
+        .ChatMessageColor => .Hue(p.chat_message_hue),
+        // Combat
+        .NewTargetSystem => .Bool(p.use_new_target_system),
+        .HoldDownKeyTab => .Bool(p.hold_down_key_tab),
+        .QueryBeforeAttack => .Bool(p.enabled_criminal_action_query),
+        .QueryBeforeBeneficial => .Bool(p.enabled_beneficial_criminal_action_query),
+        .SpellFormatCheckbox => .Bool(p.enabled_spell_format),
+        .SpellColoringCheckbox => .Bool(p.enabled_spell_hue),
+        .UiButtonsSingleClick => .Bool(p.cast_spells_by_one_click),
+        .BuffBarTime => .Bool(p.buff_bar_time),
+        .EnableFastSpellsAssign => .Bool(p.fast_spells_assign),
+        .ShowDpsCheckbox => .Bool(p.show_dps_with_damage_numbers),
+        .InnocentColor => .Hue(p.innocent_hue),
+        .FriendColor => .Hue(p.friend_hue),
+        .CriminalColor => .Hue(p.criminal_hue),
+        .CanAttackColor => .Hue(p.can_attack_hue),
+        .MurdererColor => .Hue(p.murderer_hue),
+        .EnemyColor => .Hue(p.enemy_hue),
+        .BeneficColor => .Hue(p.benefic_hue),
+        .HarmfulColor => .Hue(p.harmful_hue),
+        .NeutralColor => .Hue(p.neutral_hue),
+        .SpellFormatBox => .Text(p.spell_display_format.clone()),
+        // Counters
+        .EnableCounters => .Bool(p.counter_bar_enabled),
+        .HighlightOnChange => .Bool(p.counter_bar_highlight_on_change),
+        .EnableAbbreviatedAmount => .Bool(p.counter_bar_display_abbreviated_amount),
+        .AbbreviatedAmount => .Text(g6_i64_text(p.counter_bar_abbreviated_amount)),
+        .HighlightOnAmount => .Bool(p.counter_bar_highlight_on_amount),
+        .HighlightAmount => .Text(g6_i64_text(p.counter_bar_highlight_amount)),
+        .CellSize => .Int(g6_clamp_i64(p.counter_bar_cell_size, 30, 80)),
+        // Info bar
+        .ShowInfoBar => .Bool(p.show_info_bar),
+        .InfoBarHighlightType => .Int(g6_combo_clamp(p.info_bar_highlight_type, 2)),
+        // Containers
+        .BackpackStyle => .Int(g6_combo_clamp(p.backpack_style, 4)),
+        .ContainersScale => .Int(g6_clamp_i64(p.containers_scale.to_i64(), classicuo.game.MIN_CONTAINER_SIZE_PERC.to_i64(), classicuo.game.MAX_CONTAINER_SIZE_PERC.to_i64())),
+        .ContainerScaleItems => .Bool(p.scale_items_inside_containers),
+        .UseLargeContainersGumps => .Bool(p.use_large_container_gumps),
+        .ContainerDoubleClickToLoot => .Bool(p.double_click_to_loot_inside_containers),
+        .RelativeDragAndDropItems => .Bool(p.relative_drag_and_drop_items),
+        .HighlightContainersWhenMouseIsOver => .Bool(p.highlight_container_when_selected),
+        .HueContainerGumps => .Bool(p.hue_container_gumps),
+        .OverrideContainerLocation => .Bool(p.override_container_location),
+        .OverrideContainerLocationSetting => .Int(g6_combo_clamp(p.override_container_location_setting, 4)),
+        // Experimental
+        .DisableDefaultHotkeys => .Bool(p.disable_default_hotkeys),
+        .DisableArrowBtn => .Bool(p.disable_arrow_btn),
+        .DisableTabBtn => .Bool(p.disable_tab_btn),
+        .DisableCtrlQwBtn => .Bool(p.disable_ctrl_qw_btn),
+        .DisableAutoMove => .Bool(p.disable_auto_move),
+    }
+}
+
+/// Creates the gump draft from the current profile, global profile and settings.
+pub fn OptionsState.new(
+    profile: classicuo.configuration.Profile,
+    global: classicuo.configuration.GlobalProfile,
+    settings: classicuo.configuration.Settings,
+    env: OptionsEnvironment,
+) -> OptionsState {
+    let values = Map.new<OptionControlId, OptionValue>()
+    for d in option_catalog() {
+        values.insert(d.id, g6_initial_value(d.id, profile, global, settings, env))
+    }
+    OptionsState {
+        values,
+        env,
+        active_tab: .General,
+        changes: Vec.new<OptionChange>(),
+        info_bar_items: Vec.new(),
+    }
+}
+
+pub fn OptionsState.with_info_bars(
+    profile: classicuo.configuration.Profile,
+    global: classicuo.configuration.GlobalProfile,
+    settings: classicuo.configuration.Settings,
+    env: OptionsEnvironment,
+    move items: Vec<classicuo.game.InfoBarItem>,
+) -> OptionsState {
+    let state = OptionsState.new(profile, global, settings, env)
+    state.info_bar_items = items
+    state
+}
+
+pub fn OptionsState.get_value(state: OptionsState, id: OptionControlId) -> Option<OptionValue> {
+    state.values.get_cloned(id)
+}
+
+pub fn OptionsState.get_bool(state: OptionsState, id: OptionControlId) -> bool {
+    match state.values.get_view(id) {
+        .Some(.Bool(v)) => v,
+        _ => false,
+    }
+}
+
+pub fn OptionsState.get_int(state: OptionsState, id: OptionControlId) -> i64 {
+    match state.values.get_view(id) {
+        .Some(.Int(v)) => v,
+        _ => 0,
+    }
+}
+
+pub fn OptionsState.get_text(state: OptionsState, id: OptionControlId) -> str {
+    match state.values.get_view(id) {
+        .Some(.Text(v)) => v.clone(),
+        _ => "",
+    }
+}
+
+pub fn OptionsState.get_hue(state: OptionsState, id: OptionControlId) -> u16 {
+    match state.values.get_view(id) {
+        .Some(.Hue(v)) => v,
+        _ => 0,
+    }
+}
+
+priv fn g6_normalize_text(d: OptionDescriptor, text: str) -> OptionValue fails { OptionError } {
+    let out: str = if d.max_chars >= 0 && text.len() > d.max_chars.to_u64() {
+        let cut = text.floor_char_boundary(d.max_chars.to_u64())
+        text[..cut].clone()
+    } else {
+        text.clone()
+    }
+    if d.numeric && !out.is_empty() {
+        let n = out.len()
+        let start: u64 = if out.byte(0) == '-' { 1 } else { 0 }
+        if start == n && n == 1 {
+            fail .InvalidText
+        }
+        let i = start
+        while i < n {
+            let b = out.byte(i)
+            if b < '0' || b > '9' {
+                fail .InvalidText
+            }
+            i += 1
+        }
+    }
+    .Text(out)
+}
+
+priv fn g6_normalize_value(d: OptionDescriptor, value: OptionValue, env: OptionsEnvironment) -> OptionValue fails { OptionError } {
+    match d.kind {
+        .Checkbox => match value {
+            .Bool(b) => .Bool(b),
+            _ => fail .TypeMismatch,
+        },
+        .Slider => match value {
+            .Int(i) => .Int(g6_clamp_i64(i, d.min, option_effective_max(env, d))),
+            _ => fail .TypeMismatch,
+        },
+        .Combobox => match value {
+            .Int(i) => .Int(g6_combo_clamp(i, d.choices.len().to_i64())),
+            _ => fail .TypeMismatch,
+        },
+        .FontSelector => match value {
+            .Int(i) => {
+                if i < 0 || i > d.max {
+                    fail .FontUnavailable
+                }
+                if !g6_font_available(env, i) {
+                    fail .FontUnavailable
+                }
+                .Int(i)
+            },
+            _ => fail .TypeMismatch,
+        },
+        .InputField => match value {
+            .Text(s) => g6_normalize_text(d, s)?,
+            _ => fail .TypeMismatch,
+        },
+        .ColorPicker => match value {
+            .Hue(h) => .Hue(h),
+            _ => fail .TypeMismatch,
+        },
+    }
+}
+
+/// Validates, clamps (sliders and combos), truncates text and records a change event.
+pub fn OptionsState.set_value(
+    mut state: OptionsState,
+    id: OptionControlId,
+    value: OptionValue,
+) -> OptionChange fails { OptionError } {
+    let d = match option_descriptor(id) {
+        .Some(d) => d,
+        .None => fail .UnknownControl,
+    }
+    let normalized = g6_normalize_value(d, value, state.env)?
+    let old = match state.values.get_cloned(id) {
+        .Some(v) => v,
+        .None => normalized.clone(),
+    }
+    let changed = old != normalized
+    state.values.insert(id, normalized.clone())
+    let change = OptionChange { id, old, new: normalized }
+    if changed {
+        state.changes.push(change.clone())
+    }
+    change
+}
+
+pub fn OptionsState.set_bool(
+    mut state: OptionsState,
+    id: OptionControlId,
+    value: bool,
+) -> OptionChange fails { OptionError } {
+    state.set_value(id, .Bool(value))?
+}
+
+pub fn OptionsState.set_int(
+    mut state: OptionsState,
+    id: OptionControlId,
+    value: i64,
+) -> OptionChange fails { OptionError } {
+    state.set_value(id, .Int(value))?
+}
+
+pub fn OptionsState.set_text(
+    mut state: OptionsState,
+    id: OptionControlId,
+    value: str,
+) -> OptionChange fails { OptionError } {
+    state.set_value(id, .Text(value.clone()))?
+}
+
+pub fn OptionsState.set_hue(
+    mut state: OptionsState,
+    id: OptionControlId,
+    value: u16,
+) -> OptionChange fails { OptionError } {
+    state.set_value(id, .Hue(value))?
+}
+
+pub fn OptionsState.select_tab(mut state: OptionsState, tab: OptionsTab) {
+    state.active_tab = tab
+}
+
+pub fn OptionsState.take_changes(mut state: OptionsState) -> Vec<OptionChange> {
+    std.mem.replace(mut state.changes, [])
+}
+
+/// Applies the C# visibility rules (version gates and sound/music volume visibility).
+pub fn option_visible(state: OptionsState, id: OptionControlId) -> bool {
+    let d = match option_descriptor(id) {
+        .Some(d) => d,
+        .None => return false,
+    }
+    match d.visibility {
+        .Always => true,
+        .MinClientVersion(v) => state.env.version >= v,
+        .EnabledBy(dep) => state.get_bool(dep),
+    }
+}
+
+pub fn visible_option_ids(state: OptionsState, tab: OptionsTab) -> Vec<OptionControlId> {
+    let out = Vec.new<OptionControlId>()
+    for id in option_ids() {
+        if option_descriptor(id) is .Some(d) {
+            if d.tab == tab && option_visible(state, id) {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+/// The value `SetDefault` assigns to a control on `tab`; `.None` leaves it unchanged.
+pub fn preset_value(tab: OptionsTab, id: OptionControlId) -> Option<OptionValue> {
+    match tab {
+        .General => match id {
+            .SliderFps => .Some(.Int(60)),
+            .ReduceFpsWhenInactive => .Some(.Bool(true)),
+            .HighlightObjects => .Some(.Bool(true)),
+            .EnableTopbar => .Some(.Bool(false)),
+            .NewTargetSystem => .Some(.Bool(true)),
+            .HoldDownKeyTab => .Some(.Bool(true)),
+            .HoldDownKeyAlt => .Some(.Bool(true)),
+            .CloseAllAnchoredGumpsWithRClick => .Some(.Bool(false)),
+            .HoldShiftForContext => .Some(.Bool(false)),
+            .HoldAltToMoveGumps => .Some(.Bool(false)),
+            .HoldShiftToSplitStack => .Some(.Bool(false)),
+            .EnablePathfind => .Some(.Bool(false)),
+            .UseShiftPathfind => .Some(.Bool(false)),
+            .AlwaysRun => .Some(.Bool(false)),
+            .AlwaysRunUnlessHidden => .Some(.Bool(false)),
+            .ShowHpMobile => .Some(.Bool(false)),
+            .HpCombo => .Some(.Int(0)),
+            .HpComboShowWhen => .Some(.Int(0)),
+            .HighlightByPoisoned => .Some(.Bool(true)),
+            .HighlightByParalyzed => .Some(.Bool(true)),
+            .HighlightByInvul => .Some(.Bool(true)),
+            .PoisonColor => .Some(.Hue(0x0044)),
+            .ParalyzedColor => .Some(.Hue(0x014C)),
+            .InvulnerableColor => .Some(.Hue(0x0030)),
+            .DrawRoofs => .Some(.Bool(false)),
+            .EnableCaveBorder => .Some(.Bool(false)),
+            .TreeToStumps => .Some(.Bool(false)),
+            .HideVegetation => .Some(.Bool(false)),
+            .NoColorOutOfRangeObjects => .Some(.Bool(false)),
+            .CircleOfTransparencyRadius => .Some(.Int(classicuo.game.MIN_CIRCLE_OF_TRANSPARENCY_RADIUS.to_i64())),
+            .CotType => .Some(.Int(0)),
+            .UseCircleOfTransparency => .Some(.Bool(false)),
+            .HealthbarType => .Some(.Int(0)),
+            .FieldsType => .Some(.Int(0)),
+            .UseStandardSkillsGump => .Some(.Bool(true)),
+            .ShowCorpseNameIncoming => .Some(.Bool(true)),
+            .ShowMobileNameIncoming => .Some(.Bool(true)),
+            .GridLoot => .Some(.Int(0)),
+            .SallosEasyGrab => .Some(.Bool(false)),
+            .PartyInviteGump => .Some(.Bool(false)),
+            .ShowHouseContent => .Some(.Bool(false)),
+            .ObjectsFading => .Some(.Bool(true)),
+            .TextFading => .Some(.Bool(true)),
+            .EnableDragSelect => .Some(.Bool(false)),
+            .DragSelectHumanoidsOnly => .Some(.Bool(false)),
+            .DragSelectHostileOnly => .Some(.Bool(false)),
+            .ShowTargetRangeIndicator => .Some(.Bool(false)),
+            .NameOverheadAlwaysOn => .Some(.Bool(false)),
+            .NameOverheadShowHpBar => .Some(.Bool(true)),
+            .CustomBars => .Some(.Bool(false)),
+            .CustomBarsBBG => .Some(.Bool(false)),
+            .AutoOpenCorpse => .Some(.Bool(false)),
+            .AutoOpenDoors => .Some(.Bool(false)),
+            .SmoothDoors => .Some(.Bool(false)),
+            .SkipEmptyCorpse => .Some(.Bool(false)),
+            .SaveHealthbars => .Some(.Bool(false)),
+            .UseSmoothBoatMovement => .Some(.Bool(false)),
+            .HideScreenshotStoredInMessage => .Some(.Bool(false)),
+            .UseOldStatusGump => .Some(.Bool(false)),
+            .StatusGumpBarMutuallyExclusive => .Some(.Bool(true)),
+            .AuraType => .Some(.Int(0)),
+            .ShowSkillsMessage => .Some(.Bool(true)),
+            .ShowSkillsMessageDelta => .Some(.Int(1)),
+            .ShowStatsMessage => .Some(.Bool(true)),
+            .DragSelectStartX => .Some(.Int(100)),
+            .DragSelectStartY => .Some(.Int(100)),
+            .DragSelectAsAnchor => .Some(.Bool(false)),
+            _ => .None,
+        },
+        .Sound => match id {
+            .EnableSounds => .Some(.Bool(true)),
+            .EnableMusic => .Some(.Bool(true)),
+            .CombatMusic => .Some(.Bool(true)),
+            .SoundsVolume => .Some(.Int(100)),
+            .MusicVolume => .Some(.Int(100)),
+            .MusicInBackground => .Some(.Bool(false)),
+            .FootStepsSound => .Some(.Bool(true)),
+            .LoginMusicVolume => .Some(.Int(100)),
+            .LoginMusic => .Some(.Bool(true)),
+            _ => .None,
+        },
+        .Video => match id {
+            .WindowBorderless => .Some(.Bool(false)),
+            .ZoomCheckbox => .Some(.Bool(false)),
+            .RestoreZoomCheckbox => .Some(.Bool(false)),
+            .GameWindowWidth => .Some(.Text("600")),
+            .GameWindowHeight => .Some(.Text("480")),
+            .GameWindowPositionX => .Some(.Text("20")),
+            .GameWindowPositionY => .Some(.Text("20")),
+            .GameWindowLock => .Some(.Bool(false)),
+            .GameWindowFullsize => .Some(.Bool(false)),
+            .EnableDeathScreen => .Some(.Bool(true)),
+            .EnableBlackWhiteEffect => .Some(.Bool(true)),
+            .SliderScreenZoom => .Some(.Int(0)),
+            .LightBar => .Some(.Int(0)),
+            .EnableLight => .Some(.Bool(false)),
+            .LightLevelType => .Some(.Int(0)),
+            .UseColoredLights => .Some(.Bool(false)),
+            .DarkNights => .Some(.Bool(false)),
+            .EnableShadows => .Some(.Bool(true)),
+            .EnableShadowsStatics => .Some(.Bool(true)),
+            .TerrainShadowLevel => .Some(.Int(15)),
+            .RunMouseInSeparateThread => .Some(.Bool(true)),
+            .AuraMouse => .Some(.Bool(true)),
+            .PartyAura => .Some(.Bool(true)),
+            .AnimatedWaterEffect => .Some(.Bool(false)),
+            .PartyAuraColor => .Some(.Hue(0x0044)),
+            _ => .None,
+        },
+        .Tooltip => match id {
+            .UseTooltip => .Some(.Bool(true)),
+            .TooltipFontHue => .Some(.Hue(0xFFFF)),
+            .DelayBeforeDisplayTooltip => .Some(.Int(200)),
+            .TooltipBackgroundOpacity => .Some(.Int(70)),
+            .TooltipZoom => .Some(.Int(100)),
+            .TooltipFontSelector => .Some(.Int(1)),
+            _ => .None,
+        },
+        .Fonts => match id {
+            .FontSelectorChat => .Some(.Int(0)),
+            .OverrideAllFonts => .Some(.Bool(false)),
+            .OverrideAllFontsIsUnicode => .Some(.Int(1)),
+            _ => .None,
+        },
+        .Speech => match id {
+            .ScaleSpeechDelay => .Some(.Bool(true)),
+            .SliderSpeechDelay => .Some(.Int(100)),
+            .SpeechColor => .Some(.Hue(0x02B2)),
+            .EmoteColor => .Some(.Hue(0x0021)),
+            .YellColor => .Some(.Hue(0x0021)),
+            .WhisperColor => .Some(.Hue(0x0033)),
+            .PartyMessageColor => .Some(.Hue(0x0044)),
+            .GuildMessageColor => .Some(.Hue(0x0044)),
+            .AllyMessageColor => .Some(.Hue(0x0057)),
+            .ChatMessageColor => .Some(.Hue(0x0256)),
+            .ChatAfterEnter => .Some(.Bool(false)),
+            .ChatAdditionalButtons => .Some(.Bool(true)),
+            .ChatShiftEnter => .Some(.Bool(true)),
+            .SaveJournalCheckbox => .Some(.Bool(false)),
+            .HideChatGradient => .Some(.Bool(false)),
+            .IgnoreGuildMessages => .Some(.Bool(false)),
+            .IgnoreAllianceMessages => .Some(.Bool(false)),
+            .UseAlternateJournal => .Some(.Bool(false)),
+            .PartyMessagesOverhead => .Some(.Bool(false)),
+            _ => .None,
+        },
+        .CombatSpells => match id {
+            .ShowDpsCheckbox => .Some(.Bool(false)),
+            .InnocentColor => .Some(.Hue(0x005A)),
+            .FriendColor => .Some(.Hue(0x0044)),
+            .CriminalColor => .Some(.Hue(0x03B2)),
+            .CanAttackColor => .Some(.Hue(0x03B2)),
+            .MurdererColor => .Some(.Hue(0x0023)),
+            .EnemyColor => .Some(.Hue(0x0031)),
+            .QueryBeforeAttack => .Some(.Bool(true)),
+            .QueryBeforeBeneficial => .Some(.Bool(false)),
+            .UiButtonsSingleClick => .Some(.Bool(false)),
+            .BuffBarTime => .Some(.Bool(false)),
+            .EnableFastSpellsAssign => .Some(.Bool(false)),
+            .BeneficColor => .Some(.Hue(0x0059)),
+            .HarmfulColor => .Some(.Hue(0x0020)),
+            .NeutralColor => .Some(.Hue(0x03B2)),
+            .SpellFormatBox => .Some(.Text(SPELL_FORMAT_DEFAULT)),
+            .SpellColoringCheckbox => .Some(.Bool(false)),
+            .SpellFormatCheckbox => .Some(.Bool(false)),
+            _ => .None,
+        },
+        .Counters => match id {
+            .EnableCounters => .Some(.Bool(false)),
+            .HighlightOnChange => .Some(.Bool(false)),
+            .EnableAbbreviatedAmount => .Some(.Bool(false)),
+            .CellSize => .Some(.Int(40)),
+            .HighlightOnAmount => .Some(.Bool(false)),
+            .HighlightAmount => .Some(.Text("5")),
+            .AbbreviatedAmount => .Some(.Text("1000")),
+            _ => .None,
+        },
+        .Containers => match id {
+            .ContainersScale => .Some(.Int(100)),
+            .ContainerScaleItems => .Some(.Bool(false)),
+            .UseLargeContainersGumps => .Some(.Bool(false)),
+            .ContainerDoubleClickToLoot => .Some(.Bool(false)),
+            .RelativeDragAndDropItems => .Some(.Bool(false)),
+            .HighlightContainersWhenMouseIsOver => .Some(.Bool(false)),
+            .OverrideContainerLocation => .Some(.Bool(false)),
+            .OverrideContainerLocationSetting => .Some(.Int(0)),
+            .BackpackStyle => .Some(.Int(0)),
+            .HueContainerGumps => .Some(.Bool(true)),
+            _ => .None,
+        },
+        .Experimental => match id {
+            .DisableDefaultHotkeys => .Some(.Bool(false)),
+            .DisableArrowBtn => .Some(.Bool(false)),
+            .DisableTabBtn => .Some(.Bool(false)),
+            .DisableCtrlQwBtn => .Some(.Bool(false)),
+            .DisableAutoMove => .Some(.Bool(false)),
+            _ => .None,
+        },
+        .Macros | .InfoBar => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PresetEffects {
+    /// C# SetDefault directly assigns camera.Zoom = 1 and profile.DefaultScale = 1 on Video.
+    pub camera_zoom: Option<f32>
+    /// C# SetDefault directly sets UIManager.SystemChat.IsActive = !chatAfterEnter on Speech.
+    pub system_chat_active: Option<bool>
+}
+
+pub fn default_preset_effects(tab: OptionsTab) -> PresetEffects {
+    match tab {
+        .Video => PresetEffects { camera_zoom: .Some(1.0f32), system_chat_active: .None },
+        .Speech => PresetEffects { camera_zoom: .None, system_chat_active: .Some(true) },
+        _ => PresetEffects { camera_zoom: .None, system_chat_active: .None },
+    }
+}
+
+/// Applies the SetDefault preset for one tab to the draft and returns the change events.
+pub fn apply_defaults(mut state: OptionsState, tab: OptionsTab) -> Vec<OptionChange> {
+    let before = state.changes.len()
+    for id in option_ids() {
+        if preset_value(tab, id) is .Some(v) {
+            let fallback = OptionChange { id, old: v.clone(), new: v.clone() }
+            let _ = state.set_value(id, v) ?? fallback
+        }
+    }
+    let out = Vec.new<OptionChange>()
+    let n = state.changes.len()
+    for i in before..n {
+        out.push(state.changes[i].clone())
+    }
+    out
+}
