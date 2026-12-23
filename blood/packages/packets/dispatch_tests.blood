@@ -1,0 +1,153 @@
+// Tests for packet dispatch, GetPacketInfo, packet table integration and buffering.
+
+namespace classicuo.packets
+
+test "packet1_get_packet_info fixed variable and failure values" {
+    let table = classicuo.network.PacketsTable.new(classicuo.utility.CV_7000)
+
+    let fixed: [u8; 3] = [0x1B, 0x00, 0x00]
+    let fi = get_packet_info(table, fixed, 37)
+    assert fi.ok && fi.packet_id == 0x1B && fi.offset == 1 && fi.length == 37
+
+    let variable: [u8; 4] = [0x03, 0x00, 0x04, 0x78]
+    let vi = get_packet_info(table, variable, 4)
+    assert vi.ok && vi.packet_id == 0x03 && vi.offset == 3 && vi.length == 4
+
+    // Variable header needs three bytes; failure keeps id, offset 1 and length -1.
+    let short: [u8; 2] = [0x03, 0x00]
+    let si = get_packet_info(table, short, 2)
+    assert !si.ok && si.packet_id == 0x03 && si.offset == 1 && si.length == -1
+
+    let empty: [u8; 1] = [0]
+    let ei = get_packet_info(table, empty, 0)
+    assert !ei.ok && ei.packet_id == 0xFF && ei.offset == 0 && ei.length == 0
+
+    assert packet_length_for_id(classicuo.utility.CV_7000, 0x03) == -1
+    assert packet_length_for_id(classicuo.utility.CV_7000, 0x1B) == 37
+    assert packet_length_for_id(classicuo.utility.CV_7000, 0x16) == -1
+    assert packet_length_for_id(classicuo.utility.CV_400B, 0x16) == 1
+    assert packet_length_for_id(classicuo.utility.CV_7000, 0x25) == 21
+    assert packet_length_for_id(classicuo.utility.CV_6013, 0x25) == 20
+}
+
+test "packet1_packet_handler_table_ported_entries" {
+    assert is_ported_packet(0x6C) && is_ported_packet(0x6F) && is_ported_packet(0x03)
+    assert is_ported_packet(0x0B) && is_ported_packet(0x11) && is_ported_packet(0x15)
+    assert is_ported_packet(0x16) && is_ported_packet(0x17) && is_ported_packet(0x1A)
+    assert is_ported_packet(0x1B) && is_ported_packet(0x1C) && is_ported_packet(0x1D)
+    assert is_ported_packet(0x20) && is_ported_packet(0x21) && is_ported_packet(0x22)
+    assert is_ported_packet(0x23) && is_ported_packet(0x24) && is_ported_packet(0x25)
+    assert is_ported_packet(0x27) && is_ported_packet(0x28) && is_ported_packet(0x29)
+    assert !is_ported_packet(0x2C)
+    assert packet_handler_name(0x16) == .Some("NewHealthbarUpdate")
+    assert packet_handler_name(0x17) == .Some("NewHealthbarUpdate")
+    assert packet_handler_name(0x6C) == .Some("TargetCursor")
+    assert packet_handler_name(0x2C) == .None
+}
+
+test "packet1_parse_packets fixed multiple unknown and empty" {
+    let s = p1_t_game(classicuo.utility.CV_7000)
+    let stream = PacketStream.new()
+    let batch = parse_packets(mut stream, mut s, [0x29, 0x29])
+    assert batch.count == 2 && batch.records.len() == 2 && batch.warnings.len() == 0
+    assert batch.records[0].packet_id == 0x29 && batch.records[0].offset == 1
+    assert batch.records[0].length == 1 && batch.records[0].handled
+    assert batch.records[0].reader_position == 1 && batch.records[0].actions.len() == 1
+    assert batch.records[0].actions[0] is .DropItemAccepted
+    assert batch.records[1].actions[0] is .DropItemAccepted
+    assert stream.main_remaining() == 0
+    assert !s.cursor.item_hold.is_enabled()
+
+    // Unknown/unported handler packets are still counted and dequeued.
+    let s2 = p1_t_game(classicuo.utility.CV_7000)
+    let stream2 = PacketStream.new()
+    let b2 = parse_packets(mut stream2, mut s2, [0x73, 0x00])
+    assert b2.count == 1 && b2.records.len() == 1 && !b2.records[0].handled
+    assert b2.records[0].packet_id == 0x73 && b2.records[0].reader_position == 1
+    assert b2.records[0].actions.len() == 0 && stream2.main_remaining() == 0
+
+    let empty: [u8; 0] = []
+    let b3 = parse_packets(mut stream2, mut s2, empty)
+    assert b3.count == 0 && b3.records.len() == 0
+}
+
+test "packet1_parse_packets invalid variable header and later completion" {
+    let s = p1_t_game(classicuo.utility.CV_7000)
+    let stream = PacketStream.new()
+
+    let b1 = parse_packets(mut stream, mut s, [0x03, 0x00])
+    assert b1.count == 0 && b1.records.len() == 0 && b1.warnings.len() == 1
+    assert b1.warnings[0].kind is .InvalidId
+    assert b1.warnings[0].packet_id == 0x03
+    assert b1.warnings[0].offset == 1 && b1.warnings[0].length == -1
+    assert b1.warnings[0].stream_pos == 2
+    assert stream.main_remaining() == 2
+
+    let b2 = parse_packets(mut stream, mut s, [0x04, 0x78])
+    assert b2.count == 1 && b2.records.len() == 1 && b2.warnings.len() == 0
+    assert b2.records[0].packet_id == 0x03 && b2.records[0].offset == 3
+    assert b2.records[0].length == 4 && b2.records[0].handled
+    assert b2.records[0].reader_position == 4
+    match b2.records[0].actions[0] {
+        .ClientTalk { kind } => assert kind == 0x78
+        _ => assert false
+    }
+    assert stream.main_remaining() == 0
+}
+
+test "packet1_parse_packets need more data for fixed packet" {
+    let s = p1_t_game(classicuo.utility.CV_7000)
+    let stream = PacketStream.new()
+
+    let b1 = parse_packets(mut stream, mut s, [0x21, 0x01, 0x00])
+    assert b1.count == 0 && b1.records.len() == 0 && b1.warnings.len() == 1
+    assert b1.warnings[0].kind is .NeedMoreData
+    assert b1.warnings[0].packet_id == 0x21
+    assert b1.warnings[0].offset == 1 && b1.warnings[0].length == 8
+    assert b1.warnings[0].stream_pos == 3
+    assert stream.main_remaining() == 3
+
+    let b2 = parse_packets(mut stream, mut s, [0x64, 0x00, 0xC8, 0x02, 0x00])
+    assert b2.count == 1 && b2.records.len() == 1 && b2.warnings.len() == 0
+    assert b2.records[0].packet_id == 0x21 && b2.records[0].handled
+    assert b2.records[0].reader_position == 8
+    match b2.records[0].actions[0] {
+        .DenyWalk { sequence, x, y, direction, z } => {
+            assert sequence == 1 && x == 100 && y == 200 && direction == 2 && z == 0
+        }
+        _ => assert false
+    }
+    assert stream.main_remaining() == 0
+}
+
+test "packet1_parse_buffered_orders_main_then_plugins" {
+    let s = p1_t_game(classicuo.utility.CV_7000)
+    let stream = PacketStream.new()
+    stream.append([0x29], false)
+    stream.append([0x28, 0x00, 0x00, 0x00, 0x00], true)
+    assert stream.main_remaining() == 1 && stream.plugins_remaining() == 5
+    let b = stream.parse_buffered(mut s)
+    assert b.count == 2 && b.records.len() == 2 && b.warnings.len() == 0
+    assert b.records[0].packet_id == 0x29 && b.records[0].actions[0] is .DropItemAccepted
+    assert b.records[1].packet_id == 0x28 && b.records[1].actions[0] is .EndDraggingItem
+    assert stream.main_remaining() == 0 && stream.plugins_remaining() == 0
+
+    // Appending to the plugin buffer from the public parse entry parses it too.
+    let s2 = p1_t_game(classicuo.utility.CV_7000)
+    let stream2 = PacketStream.new()
+    let b2 = parse_packets(mut stream2, mut s2, [0x29], true)
+    assert b2.count == 1 && b2.records[0].packet_id == 0x29
+    assert stream2.plugins_remaining() == 0
+}
+
+test "packet1_analyze_packet empty and unported" {
+    let s = p1_t_game(classicuo.utility.CV_7000)
+    let empty: [u8; 0] = []
+    let re = analyze_packet(mut s, empty, 1)
+    assert !re.handled && re.packet_id == 0 && re.actions.len() == 0
+
+    let unported: [u8; 2] = [0x73, 0x55]
+    let ru = analyze_packet(mut s, unported, 1)
+    assert !ru.handled && ru.packet_id == 0x73 && ru.offset == 1
+    assert ru.actions.len() == 0 && ru.reader_position == 1
+}

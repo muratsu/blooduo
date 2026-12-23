@@ -1,0 +1,1465 @@
+// Port of ClassicUO.Client/Network/PacketHandlers.cs lines 1..end of DropItemAccepted
+// (TargetCursor through DropItemAccepted, before DeathScreen).
+//
+// Socket sends, UIManager/gump operations, Client.Game globals and the later helper
+// methods (UpdateGameObject, AddItemToContainer, UpdatePlayer, ClearContainerAndRemoveItems)
+// are emitted as `PacketAction1`s. All packet reads keep the original offsets, byte sizes,
+// endianness and conditional branches.
+
+namespace classicuo.packets
+
+priv fn p1_stat_message(label: str, delta: i32, value: u16) -> str {
+    "Your $label has changed by $delta.  It is now $value"
+}
+
+// ---------------------------------------------------------------------------
+// 0x6C TargetCursor
+
+priv fn p1_target_cursor(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    let targeting_code = p.read_u8()
+    let cursor_id = p.read_u32_be()
+    let target_code = p.read_u8()
+
+    let targeting = classicuo.game.CursorTarget.from_code(targeting_code.to_i32()) ?? .Invalid
+    let target_type = classicuo.game.TargetType.from_code(target_code) ?? .Cancel
+    let cancel = state.world.target.set_targeting(targeting, cursor_id, target_type)
+    if cancel is .Some(c) {
+        actions.push(.TargetCancel {
+            state: c.state,
+            cursor_id: c.cursor_id,
+            target_type: c.target_type,
+        })
+    }
+
+    if state.context.party_heal_timer < state.context.ticks
+        && state.context.party_heal_target != 0
+    {
+        actions.push(.PartyHealTarget { serial: state.context.party_heal_target })
+        state.context.party_heal_timer = 0
+        state.context.party_heal_target = 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x6F SecureTrading
+
+priv fn p1_secure_trading(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if !state.in_game() {
+        return
+    }
+
+    let trading_type = p.read_u8()
+    let serial = p.read_u32_be()
+
+    if trading_type == 0 {
+        let id1 = p.read_u32_be()
+        let id2 = p.read_u32_be()
+        if p1_entity_kind(state, id1) is .None || p1_entity_kind(state, id2) is .None {
+            return
+        }
+
+        let has_name = p.read_bool()
+        let name = ""
+        if has_name && p.position() < p.length() {
+            name = p.read_ascii()
+        }
+
+        state.trading_gumps.insert(
+            serial,
+            PacketTradingGump.new(serial, name, id1, id2),
+        )
+        actions.push(.OpenTradingGump { serial, name, id1, id2 })
+    } else if trading_type == 1 {
+        let found = p1_find_trading_gump(state, serial)
+        if found is .Some(key) {
+            let _ = state.trading_gumps.remove(key)
+            actions.push(.DisposeTradingGump { serial })
+        }
+    } else if trading_type == 2 {
+        let id1 = p.read_u32_be()
+        let id2 = p.read_u32_be()
+        let found = p1_find_trading_gump(state, serial)
+        if found is .Some(key) {
+            if state.trading_gumps.get_cloned(key) is .Some(g) {
+                let g2 = g
+                g2.im_accepting = id1 != 0
+                g2.he_is_accepting = id2 != 0
+                state.trading_gumps.insert(key, g2)
+                actions.push(.UpdateTradingGump {
+                    serial,
+                    im_accepting: id1 != 0,
+                    he_is_accepting: id2 != 0,
+                })
+            }
+        }
+    } else if trading_type == 3 || trading_type == 4 {
+        let found = p1_find_trading_gump(state, serial)
+        if found is .Some(key) {
+            if state.trading_gumps.get_cloned(key) is .Some(g) {
+                let g2 = g
+                if trading_type == 4 {
+                    let gold = p.read_u32_be()
+                    let platinum = p.read_u32_be()
+                    g2.gold = gold
+                    g2.platinum = platinum
+                    state.trading_gumps.insert(key, g2)
+                    actions.push(.TradingGold {
+                        serial,
+                        own: true,
+                        gold,
+                        platinum,
+                    })
+                } else {
+                    let gold = p.read_u32_be()
+                    let platinum = p.read_u32_be()
+                    g2.his_gold = gold
+                    g2.his_platinum = platinum
+                    state.trading_gumps.insert(key, g2)
+                    actions.push(.TradingGold {
+                        serial,
+                        own: false,
+                        gold,
+                        platinum,
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x03 ClientTalk
+
+priv fn p1_client_talk(
+    _state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    let kind = p.read_u8()
+    actions.push(.ClientTalk { kind })
+}
+
+// ---------------------------------------------------------------------------
+// 0x0B Damage
+
+priv fn p1_damage(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    let serial = p.read_u32_be()
+    if p1_entity_kind(state, serial) is .Some(_) {
+        let damage = p.read_u16_be()
+        if damage > 0 {
+            let player32: Option<u32> = .None
+            if state.world.player_serial is .Some(ps) {
+                player32 = .Some(ps.to_u32())
+            }
+            state.world_text.add_damage(
+                serial,
+                damage.to_i32(),
+                state.context.now,
+                .Some(serial),
+                player32,
+            )
+            actions.push(.AddDamage { serial, damage })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x11 CharacterStatus
+
+priv fn p1_update_entity_status_fields(
+    mut state: PacketState,
+    serial: u32,
+    kind: classicuo.world.EntityKind,
+    name: str,
+    hits: u16,
+    hits_max: u16,
+) {
+    match kind {
+        .Mobile => {
+            if p1_raw_mobile(state, serial.to_u64()) is .Some(m) {
+                let m2 = m
+                m2.name = name.clone()
+                m2.hits = hits
+                m2.hits_max = hits_max
+                if m2.hits_request is .Pending {
+                    m2.hits_request = .Received
+                }
+                p1_set_mobile(mut state, serial.to_u64(), move m2)
+            }
+        },
+        .Item => {
+            if p1_raw_item(state, serial.to_u64()) is .Some(it) {
+                let it2 = it
+                if it2.hits_request is .Pending {
+                    it2.hits_request = .Received
+                }
+                p1_set_item(mut state, serial.to_u64(), move it2)
+            }
+            let extra = p1_item_extra(state, serial)
+            extra.name = name.clone()
+            extra.hits = hits
+            extra.hits_max = hits_max
+            p1_set_item_extra(mut state, serial, move extra)
+        },
+    }
+}
+
+priv fn p1_optional_u16_stat(mut p: classicuo.io.StackDataReader) -> i16 {
+    if p.position() + 2 > p.length() {
+        0
+    } else {
+        p.read_u16_be().to_i16()
+    }
+}
+
+priv fn p1_character_status(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    let serial = p.read_u32_be()
+    let kind_opt = p1_entity_kind(state, serial)
+    if kind_opt is .None {
+        return
+    }
+    let kind = kind_opt ?? .Item
+
+    let old_name = p1_get_entity_name(state, serial)
+    let new_name = p.read_ascii(30)
+    let hits = p.read_u16_be()
+    let hits_max = p.read_u16_be()
+
+    p1_update_entity_status_fields(mut state, serial, kind, new_name, hits, hits_max)
+
+    if !classicuo.game.is_mobile(serial) {
+        return
+    }
+    if kind is .Item {
+        return
+    }
+
+    if p1_raw_mobile(state, serial.to_u64()) is .None {
+        return
+    }
+    let loaded = p1_raw_mobile(state, serial.to_u64()) ?? classicuo.world.WorldMobile.new(serial.to_u64())
+    let mob = loaded
+    mob.is_renamable = p.read_bool()
+    let status_type = p.read_u8()
+
+    if status_type > 0 && p.position() + 1 <= p.length() {
+        let female = p.read_bool()
+        let extra = p1_mobile_extra(state, serial)
+        extra.is_female = female
+        p1_set_mobile_extra(mut state, serial, move extra)
+
+        let ps = state.world.player_serial ?? 0
+        if serial.to_u64() == ps {
+            if !mob.name.is_empty() && old_name != mob.name {
+                actions.push(.SetWindowTitle { name: mob.name.clone() })
+            }
+
+            let strv = p.read_u16_be()
+            let dex = p.read_u16_be()
+            let intell = p.read_u16_be()
+            let stamina = p.read_u16_be()
+            let stamina_max = p.read_u16_be()
+            let mana = p.read_u16_be()
+            let mana_max = p.read_u16_be()
+            let gold = p.read_u32_be()
+            let physical_res = p.read_u16_be().to_i16()
+            let weight = p.read_u16_be()
+
+            mob.weight = weight
+            state.player_stats.stamina = stamina
+            state.player_stats.stamina_max = stamina_max
+            state.player_stats.mana = mana
+            state.player_stats.mana_max = mana_max
+            state.player_stats.gold = gold
+            state.player_stats.physical_resistance = physical_res
+
+            if mob.strength != 0
+                && state.context.has_profile
+                && state.context.profile.show_stats_changed_message
+            {
+                let current_str = mob.strength
+                let current_dex = mob.dexterity
+                let current_int = mob.intelligence
+                let delta_str = strv.to_i32() - current_str.to_i32()
+                let delta_dex = dex.to_i32() - current_dex.to_i32()
+                let delta_int = intell.to_i32() - current_int.to_i32()
+
+                if delta_str != 0 {
+                    actions.push(.Print {
+                        message: p1_stat_message("strength", delta_str, strv),
+                        hue: 0x0170,
+                        message_type: .System,
+                        font: 3,
+                        unicode: false,
+                    })
+                }
+                if delta_dex != 0 {
+                    actions.push(.Print {
+                        message: p1_stat_message("dexterity", delta_dex, dex),
+                        hue: 0x0170,
+                        message_type: .System,
+                        font: 3,
+                        unicode: false,
+                    })
+                }
+                if delta_int != 0 {
+                    actions.push(.Print {
+                        message: p1_stat_message("intelligence", delta_int, intell),
+                        hue: 0x0170,
+                        message_type: .System,
+                        font: 3,
+                        unicode: false,
+                    })
+                }
+            }
+
+            mob.strength = strv
+            mob.dexterity = dex
+            mob.intelligence = intell
+
+            if status_type >= 5 {
+                state.player_stats.weight_max = p.read_u16_be()
+                let race_code = p.read_u8()
+                if race_code == 0 {
+                    race_code = 1
+                }
+                state.player_stats.race = classicuo.game.RaceType.from_code(race_code) ?? .Human
+            } else if state.context.version >= classicuo.utility.CV_500A {
+                state.player_stats.weight_max = (
+                    7 * (mob.strength.to_i32() >> 1) + 40
+                ).to_u16()
+            } else {
+                state.player_stats.weight_max = (mob.strength.to_i32() * 4 + 25).to_u16()
+            }
+
+            if status_type >= 3 {
+                state.player_stats.stats_cap = p.read_u16_be().to_i16()
+                state.player_stats.followers = p.read_u8()
+                state.player_stats.followers_max = p.read_u8()
+            }
+
+            if status_type >= 4 {
+                state.player_stats.fire_resistance = p.read_u16_be().to_i16()
+                state.player_stats.cold_resistance = p.read_u16_be().to_i16()
+                state.player_stats.poison_resistance = p.read_u16_be().to_i16()
+                state.player_stats.energy_resistance = p.read_u16_be().to_i16()
+                state.player_stats.luck = p.read_u16_be()
+                state.player_stats.damage_min = p.read_u16_be().to_i16()
+                state.player_stats.damage_max = p.read_u16_be().to_i16()
+                let tithing = p.read_u32_be()
+                state.player_stats.tithing_points = tithing
+                mob.tithing_points = tithing
+            }
+
+            if status_type >= 6 {
+                state.player_stats.max_physic_resistance = p1_optional_u16_stat(mut p)
+                state.player_stats.max_fire_resistance = p1_optional_u16_stat(mut p)
+                state.player_stats.max_cold_resistance = p1_optional_u16_stat(mut p)
+                state.player_stats.max_poison_resistance = p1_optional_u16_stat(mut p)
+                state.player_stats.max_energy_resistance = p1_optional_u16_stat(mut p)
+                state.player_stats.defense_chance_increase = p1_optional_u16_stat(mut p)
+                state.player_stats.max_defense_chance_increase = p1_optional_u16_stat(mut p)
+                state.player_stats.hit_chance_increase = p1_optional_u16_stat(mut p)
+                state.player_stats.swing_speed_increase = p1_optional_u16_stat(mut p)
+                state.player_stats.damage_increase = p1_optional_u16_stat(mut p)
+                state.player_stats.lower_reagent_cost = p1_optional_u16_stat(mut p)
+                state.player_stats.spell_damage_increase = p1_optional_u16_stat(mut p)
+                state.player_stats.faster_cast_recovery = p1_optional_u16_stat(mut p)
+                state.player_stats.faster_casting = p1_optional_u16_stat(mut p)
+                state.player_stats.lower_mana_cost = p1_optional_u16_stat(mut p)
+            }
+        }
+    }
+
+    let ps2 = state.world.player_serial ?? 0
+    if serial.to_u64() == ps2 {
+        actions.push(.SignalHits)
+        actions.push(.SignalStamina)
+        actions.push(.SignalMana)
+    }
+
+    p1_set_mobile(mut state, serial.to_u64(), move mob)
+}
+
+// ---------------------------------------------------------------------------
+// 0x15 FollowR
+
+priv fn p1_follow_r(
+    _state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    let to_follow = p.read_u32_be()
+    let is_following = p.read_u32_be()
+    actions.push(.FollowTargetInfo { to_follow, is_following })
+}
+
+// ---------------------------------------------------------------------------
+// 0x16 / 0x17 NewHealthbarUpdate
+
+priv fn p1_new_healthbar_update(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    if p.buffer().len() > 0
+        && p.buffer()[0] == 0x16
+        && state.context.version < classicuo.utility.CV_500A
+    {
+        return
+    }
+
+    let serial = p.read_u32_be()
+    if p1_raw_mobile(state, serial.to_u64()) is .None {
+        return
+    }
+    let loaded = p1_raw_mobile(state, serial.to_u64()) ?? classicuo.world.WorldMobile.new(serial.to_u64())
+    let mob = loaded
+    let count = p.read_u16_be()
+
+    for _ in 0..count {
+        let status_type = p.read_u16_be()
+        let enabled = p.read_bool()
+
+        if status_type == 1 {
+            if state.context.version >= classicuo.utility.CV_7000 {
+                let extra = p1_mobile_extra(state, serial)
+                extra.is_sa_poisoned = enabled
+                p1_set_mobile_extra(mut state, serial, move extra)
+            } else if enabled {
+                mob.flags |= classicuo.game.FLAG_POISONED
+            } else {
+                mob.flags &= 0xFB
+            }
+        } else if status_type == 2 {
+            if enabled {
+                mob.flags |= classicuo.game.FLAG_YELLOW_BAR
+            } else {
+                mob.flags &= 0xF7
+            }
+        }
+
+        actions.push(.HealthbarStatus {
+            serial,
+            status_type,
+            enabled,
+        })
+    }
+
+    p1_set_mobile(mut state, serial.to_u64(), move mob)
+}
+
+// ---------------------------------------------------------------------------
+// 0x1A UpdateItem
+
+priv fn p1_update_item(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    let serial = p.read_u32_be()
+    let count: u16 = 0
+    let graphic_inc: u8 = 0
+    let direction: u8 = 0
+    let hue: u16 = 0
+    let flags: u8 = 0
+    let kind: u8 = 0
+
+    if (serial & 0x8000_0000) != 0 {
+        serial &= 0x7FFF_FFFF
+        count = 1
+    }
+
+    let graphic = p.read_u16_be()
+    if (graphic & 0x8000) != 0 {
+        graphic &= 0x7FFF
+        graphic_inc = p.read_u8()
+    }
+
+    if count > 0 {
+        count = p.read_u16_be()
+    } else {
+        count += 1
+    }
+
+    let x = p.read_u16_be()
+    if (x & 0x8000) != 0 {
+        x &= 0x7FFF
+        direction = 1
+    }
+
+    let y = p.read_u16_be()
+    if (y & 0x8000) != 0 {
+        y &= 0x7FFF
+        hue = 1
+    }
+    if (y & 0x4000) != 0 {
+        y &= 0x3FFF
+        flags = 1
+    }
+
+    if direction != 0 {
+        direction = p.read_u8()
+    }
+
+    let z = p.read_i8()
+
+    if hue != 0 {
+        hue = p.read_u16_be()
+    }
+    if flags != 0 {
+        flags = p.read_u8()
+    }
+
+    if graphic >= 0x4000 {
+        kind = 2
+    }
+
+    actions.push(.UpdateGameObject {
+        serial,
+        graphic,
+        graphic_inc,
+        count,
+        x,
+        y,
+        z,
+        direction,
+        hue,
+        flags,
+        unk: count,
+        kind,
+        unk_2: 1,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 0x1B EnterWorld
+
+priv fn p1_enter_world(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    let serial = p.read_u32_be()
+    let _world_events = state.world.create_player(serial.to_u64())
+    state.player_stats = PacketPlayerStats.new()
+    state.walker = classicuo.game.WalkerManager.new()
+    state.walker_player = classicuo.game.WalkerPlayerState.new()
+    actions.push(.CreatePlayer { serial })
+
+    p.skip(4)
+    let graphic = p.read_u16_be()
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let z = p.read_u16_be().to_i8()
+
+    if state.world.map_index is .None {
+        state.world.map_index = .Some(0)
+    }
+
+    let dir_code = p.read_u8() & 0x7
+    state.world.range_x = x.to_i32()
+    state.world.range_y = y.to_i32()
+
+    if p1_raw_mobile(state, serial.to_u64()) is .None {
+        let _ = state.world.ensure_mobile(serial.to_u64())
+    }
+    if p1_raw_mobile(state, serial.to_u64()) is .Some(m) {
+        let mob = m
+        mob.graphic = graphic
+        mob.x = x
+        mob.y = y
+        mob.z = z
+        mob.direction = classicuo.game.Direction.from_code(dir_code) ?? .North
+        mob.is_clicked = true
+        p1_set_mobile(mut state, serial.to_u64(), move mob)
+    }
+    actions.push(.PlayerGraphicChange { serial, graphic })
+    actions.push(.SetInWorldTile { serial: serial.to_u64(), x, y, z })
+
+    if state.context.has_profile && state.context.profile.use_custom_light_level {
+        if state.context.profile.light_level_type == 1 {
+            let level = state.context.profile.light_level.to_i32()
+            if level < state.context.light_overall {
+                state.context.light_overall = level
+            }
+        } else {
+            state.context.light_overall = state.context.profile.light_level.to_i32()
+        }
+        actions.push(.UpdateLight { overall: state.context.light_overall })
+    }
+
+    actions.push(.UpdateCurrentMusicVolume)
+
+    if state.context.version >= classicuo.utility.CV_200 {
+        if state.context.has_profile {
+            actions.push(.SendGameWindowSize {
+                width: state.context.camera_width,
+                height: state.context.camera_height,
+            })
+        }
+        actions.push(.SendLanguage { language: state.context.language.clone() })
+    }
+
+    actions.push(.SendClientVersion { version: state.context.client_version.clone() })
+
+    actions.push(.SendClickRequest { serial: serial.to_u64() })
+    actions.push(.SendSkillsRequest { serial: serial.to_u64() })
+
+    if p1_raw_mobile(state, serial.to_u64()) is .Some(m2) {
+        let mob2 = m2
+        if p1_mobile_is_dead(mob2) {
+            state.world.season = .Desolation
+            actions.push(.ChangeSeason { season: .Desolation, music: 42 })
+        }
+    }
+
+    if state.context.version >= classicuo.utility.CV_70796 && state.context.has_profile {
+        actions.push(.SendShowPublicHouseContent {
+            show: state.context.profile.show_house_content,
+        })
+    }
+
+    actions.push(.SendPluginsAllSkills)
+    actions.push(.SendPluginsAllSpells)
+}
+
+// ---------------------------------------------------------------------------
+// 0x1C Talk
+
+priv fn p1_talk(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    let serial = p.read_u32_be()
+    let entity_kind = p1_entity_kind(state, serial)
+    let graphic = p.read_u16_be()
+    let type_code = p.read_u8()
+    let message_type = classicuo.game.MessageType.from_code(type_code) ?? .Regular
+    let hue = p.read_u16_be()
+    let font = p.read_u16_be()
+    let name = p.read_ascii(30)
+
+    let text = ""
+    if p.length() > 44 {
+        p.seek(44)
+        text = p.read_ascii()
+    }
+
+    if serial == 0
+        && graphic == 0
+        && message_type is .Regular
+        && font == 0xFFFF
+        && hue == 0xFFFF
+        && name.starts_with("SYSTEM")
+    {
+        actions.push(.SendAckTalk)
+        return
+    }
+
+    let text_type = classicuo.game.TextType.System
+    if message_type is .System
+        || serial == 0xFFFF_FFFF
+        || serial == 0
+        || (std.text.lower(name) == "system" && entity_kind is .None)
+    {
+        // SYSTEM text
+    } else if entity_kind is .Some(_) {
+        text_type = .Object
+        let entity_name = p1_get_entity_name(state, serial)
+        if entity_name.is_empty() {
+            let chosen = if name.is_empty() { text.clone() } else { name.clone() }
+            p1_set_entity_name(mut state, serial, chosen)
+        }
+    }
+
+    let parent: Option<u32> = if entity_kind is .Some(_) { .Some(serial) } else { .None }
+    actions.push(.HandleMessage {
+        parent,
+        text,
+        name,
+        hue,
+        message_type,
+        font: font.to_u8(),
+        text_type,
+        cliloc: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 0x1D DeleteObject
+
+priv fn p1_delete_object(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    let serial = p.read_u32_be()
+    let ps = state.world.player_serial ?? 0
+    if serial.to_u64() == ps {
+        return
+    }
+
+    let kind_opt = p1_entity_kind(state, serial)
+    if kind_opt is .None {
+        return
+    }
+    let kind = kind_opt ?? .Item
+    let update_abilities = false
+
+    if kind is .Item {
+        if p1_raw_item(state, serial.to_u64()) is .Some(it_loaded) {
+            let it = it_loaded
+            let cont = it.container & 0x7FFF_FFFF
+
+            if classicuo.game.is_valid(it.container) {
+                let root = p1_root_container(state, it)
+                let top_kind = p1_entity_kind(state, root)
+                let top_present = false
+                let top_graphic: u16 = 0
+                if top_kind is .Some(tk) {
+                    top_present = true
+                    if tk is .Item {
+                        if p1_raw_item(state, root.to_u64()) is .Some(top_it) {
+                            let ti = top_it
+                            top_graphic = ti.graphic
+                        }
+                    } else if p1_raw_mobile(state, root.to_u64()) is .Some(top_mob) {
+                        let tm = top_mob
+                        top_graphic = tm.graphic
+                    }
+                    if root.to_u64() == ps {
+                        update_abilities = it.layer is .OneHanded || it.layer is .TwoHanded
+                        let trade_box = p1_secure_trade_box(state, ps)
+                        if trade_box is .Some(tb) {
+                            if p1_find_trading_gump(state, tb) is .Some(_) {
+                                actions.push(.RequestGumpUpdate {
+                                    kind: .Trading,
+                                    serial: .Some(tb),
+                                })
+                            }
+                        }
+                    }
+                }
+
+                if cont.to_u64() == ps && it.layer is .Invalid {
+                    let hold = state.cursor.item_hold
+                    hold.set_enabled(false)
+                    state.cursor.item_hold = hold
+                    actions.push(.DisableItemHold)
+                }
+
+                if !(it.layer is .Invalid) && state.ui.paperdoll_gumps.contains(cont) {
+                    actions.push(.RequestGumpUpdate {
+                        kind: .PaperDoll,
+                        serial: .Some(cont),
+                    })
+                }
+                if state.ui.container_gumps.contains(cont) {
+                    actions.push(.RequestGumpUpdate {
+                        kind: .Container,
+                        serial: .Some(cont),
+                    })
+                }
+
+                if top_present
+                    && top_graphic == 0x2006
+                    && (state.context.profile.grid_loot_type == 1
+                        || state.context.profile.grid_loot_type == 2)
+                    && state.ui.grid_loot_gumps.contains(cont)
+                {
+                    actions.push(.RequestGumpUpdate {
+                        kind: .GridLoot,
+                        serial: .Some(cont),
+                    })
+                }
+
+                if it.graphic == 0x0EB0 {
+                    if state.ui.bulletin_board_items.contains(serial) {
+                        let _ = state.ui.bulletin_board_items.remove(serial)
+                        actions.push(.DisposeGump {
+                            kind: .BulletinBoardItem,
+                            serial: .Some(serial),
+                        })
+                    }
+                    if state.ui.bulletin_board_gump_open {
+                        actions.push(.RemoveBulletinObject { serial })
+                    }
+                }
+            }
+        }
+    }
+
+    if state.corpses.exists(0, serial) {
+        return
+    }
+
+    if kind is .Mobile {
+        let _ = state.world.remove_mobile(serial.to_u64(), true)
+        actions.push(.RemoveMobile { serial })
+        return
+    }
+
+    if p1_raw_item(state, serial.to_u64()) is .Some(it_loaded) {
+        let item = it_loaded
+        if item.is_multi {
+            let _ = state.world.house_manager.remove(serial)
+            actions.push(.HouseRemove { serial })
+        }
+
+        let cont_serial = item.container
+        if p1_entity_kind(state, cont_serial) is .Some(_) {
+            p1_remove_child_from_container(mut state, cont_serial.to_u64(), serial.to_u64())
+            actions.push(.DetachChild {
+                container_serial: cont_serial,
+                item_serial: serial,
+            })
+            if !(item.layer is .Invalid) && state.ui.paperdoll_gumps.contains(cont_serial) {
+                actions.push(.RequestGumpUpdate {
+                    kind: .PaperDoll,
+                    serial: .Some(cont_serial),
+                })
+            }
+        } else if item.is_multi && state.ui.minimap_gump_open {
+            actions.push(.RequestGumpUpdate { kind: .MiniMap, serial: .None })
+        }
+
+        let _ = state.world.remove_item(serial.to_u64(), true)
+        actions.push(.RemoveItem { serial, force: true })
+
+        if update_abilities {
+            actions.push(.UpdatePlayerAbilities)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x20 UpdatePlayer
+
+priv fn p1_update_player(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    let serial = p.read_u32_be()
+    let graphic = p.read_u16_be()
+    let graphic_inc = p.read_u8()
+    let hue = p.read_u16_be()
+    let flags = p.read_u8()
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let server_id = p.read_u16_be()
+    let direction = p.read_u8()
+    let z = p.read_i8()
+
+    actions.push(.UpdatePlayer {
+        serial,
+        graphic,
+        graphic_inc,
+        hue,
+        flags,
+        x,
+        y,
+        server_id,
+        direction,
+        z,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 0x21 DenyWalk
+
+priv fn p1_deny_walk(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    let sequence = p.read_u8()
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let raw_direction = p.read_u8() & 0x7
+    let z = p.read_i8()
+    let direction = classicuo.game.Direction.from_code(raw_direction) ?? .North
+
+    let ps = state.world.player_serial ?? 0
+    let loaded = p1_raw_mobile(state, ps) ?? classicuo.world.WorldMobile.new(ps)
+    let mob = loaded
+    let old_dir = mob.direction.code()
+
+    let wp = state.walker_player
+    wp.direction = old_dir
+    state.walker.deny_walk(mut wp, sequence, x.to_i32(), y.to_i32(), z)
+    wp.direction = raw_direction
+    state.walker_player = wp
+
+    state.world.range_x = wp.range_x
+    state.world.range_y = wp.range_y
+    mob.x = wp.x
+    mob.y = wp.y
+    mob.z = wp.z
+    mob.direction = direction
+    p1_set_mobile(mut state, ps, move mob)
+
+    state.weather.reset()
+    actions.push(.DenyWalk { sequence, x, y, direction: raw_direction, z })
+    actions.push(.WeatherReset)
+}
+
+// ---------------------------------------------------------------------------
+// 0x22 ConfirmWalk
+
+priv fn p1_confirm_walk(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    let sequence = p.read_u8()
+    let noto = p.read_u8() & 0xBF
+    if noto == 0 || noto >= 8 {
+        noto = 1
+    }
+    let noto_flag = classicuo.game.NotorietyFlag.from_code(noto) ?? .Innocent
+
+    let ps = state.world.player_serial ?? 0
+    if p1_raw_mobile(state, ps) is .Some(m) {
+        let mob = m
+        mob.notoriety = noto_flag
+        p1_set_mobile(mut state, ps, move mob)
+    }
+
+    let wp = state.walker_player
+    wp.range_x = state.world.range_x
+    wp.range_y = state.world.range_y
+    let send_resync = state.walker.confirm_walk(mut wp, sequence)
+    state.walker_player = wp
+    state.world.range_x = wp.range_x
+    state.world.range_y = wp.range_y
+
+    if send_resync {
+        actions.push(.SendResync)
+    }
+    actions.push(.ConfirmWalk { sequence, notoriety: noto })
+    actions.push(.PlayerAddToTile { serial: ps })
+}
+
+// ---------------------------------------------------------------------------
+// 0x23 DragAnimation
+
+priv fn p1_drag_animation(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    let base_graphic = p.read_u16_be()
+    let graphic = base_graphic.wrapping_add(p.read_u8().to_u16())
+    let hue = p.read_u16_be()
+    let _count = p.read_u16_be()
+    let serial_source = p.read_u32_be()
+    let source_x = p.read_u16_be()
+    let source_y = p.read_u16_be()
+    let source_z = p.read_i8()
+    let serial_dest = p.read_u32_be()
+    let dest_x = p.read_u16_be()
+    let dest_y = p.read_u16_be()
+    let dest_z = p.read_i8()
+
+    if graphic == 0x0EED {
+        graphic = 0x0EEF
+    } else if graphic == 0x0EEA {
+        graphic = 0x0EEC
+    } else if graphic == 0x0EF0 {
+        graphic = 0x0EF2
+    }
+
+    let source = serial_source
+    if p1_raw_mobile(state, serial_source.to_u64()) is .Some(m) {
+        let mob = m
+        source_x = mob.x
+        source_y = mob.y
+        source_z = mob.z
+    } else {
+        source = 0
+    }
+
+    let dest = serial_dest
+    if p1_raw_mobile(state, serial_dest.to_u64()) is .Some(m) {
+        let mob = m
+        dest_x = mob.x
+        dest_y = mob.y
+        dest_z = mob.z
+    } else {
+        dest = 0
+    }
+
+    let effect_type = if !classicuo.game.is_valid(source) || !classicuo.game.is_valid(dest) {
+        classicuo.game.GraphicEffectType.Moving
+    } else {
+        classicuo.game.GraphicEffectType.DragEffect
+    }
+    actions.push(.SpawnEffect {
+        effect_type,
+        source,
+        target: dest,
+        graphic,
+        hue,
+        source_x,
+        source_y,
+        source_z,
+        dest_x,
+        dest_y,
+        dest_z,
+        speed: 5,
+        duration: 5000,
+        fixed_dir: true,
+        does_explode: false,
+        has_particles: false,
+        blend: .Normal,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 0x24 OpenContainer
+
+priv fn p1_large_container_graphic(graphic: u16, available: Set<u16>) -> u16 {
+    if graphic == 0x0048 && available.contains(0x06E8) {
+        0x06E8
+    } else if graphic == 0x0049 && available.contains(0x9CDF) {
+        0x9CDF
+    } else if graphic == 0x0051 && available.contains(0x06E7) {
+        0x06E7
+    } else if graphic == 0x003E && available.contains(0x06E9) {
+        0x06E9
+    } else if graphic == 0x004D && available.contains(0x06EA) {
+        0x06EA
+    } else if graphic == 0x004E && available.contains(0x06E6) {
+        0x06E6
+    } else if graphic == 0x004F && available.contains(0x06E5) {
+        0x06E5
+    } else if graphic == 0x004A && available.contains(0x9CDD) {
+        0x9CDD
+    } else if graphic == 0x0044 && available.contains(0x9CE3) {
+        0x9CE3
+    } else {
+        graphic
+    }
+}
+
+priv fn p1_shop_add_item(
+    state: PacketState,
+    vendor_serial: u32,
+    item_serial: u64,
+    mut actions: Vec<PacketAction1>,
+) {
+    if p1_raw_item(state, item_serial) is .Some(it_loaded) {
+        let it = it_loaded
+        let extra = p1_item_extra(state, item_serial.to_u32())
+        actions.push(.ShopAddItem {
+            vendor_serial,
+            serial: item_serial.to_u32(),
+            graphic: it.graphic,
+            hue: it.hue,
+            amount: it.amount,
+            price: extra.price,
+            name: extra.name,
+            from_cliloc: false,
+        })
+    }
+}
+
+priv fn p1_open_container(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if state.world.player_serial.is_none() {
+        return
+    }
+
+    let serial = p.read_u32_be()
+    let graphic = p.read_u16_be()
+
+    if graphic == 0xFFFF {
+        if p1_raw_item(state, serial.to_u64()) is .None {
+            return
+        }
+
+        if state.ui.spellbook_gumps.contains(serial) {
+            let _ = state.ui.spellbook_gumps.remove(serial)
+            actions.push(.DisposeGump { kind: .Spellbook, serial: .Some(serial) })
+        }
+        let x: i32 = 64
+        let y: i32 = 64
+        if state.ui.gump_positions.get_cloned(serial) is .Some(pos) {
+            x = pos.x
+            y = pos.y
+        }
+        state.ui.spellbook_gumps.insert(serial)
+        actions.push(.OpenSpellbookGump { serial, x, y })
+        actions.push(.PlaySound { sound: 0x0055 })
+    } else if graphic == 0x0030 {
+        if p1_raw_mobile(state, serial.to_u64()) is .None {
+            return
+        }
+
+        if state.ui.shop_gumps.contains(serial) {
+            let _ = state.ui.shop_gumps.remove(serial)
+            actions.push(.DisposeGump { kind: .Shop, serial: .Some(serial) })
+        }
+        state.ui.shop_gumps.insert(serial)
+        actions.push(.OpenShopGump { serial, buy: true, width: 150, height: 5 })
+
+        for layer_code in 0x1A..=0x1B {
+            let layer = classicuo.game.Layer.from_code(layer_code.to_u8()) ?? .ShopBuyRestock
+            if p1_find_item_by_layer(state, serial.to_u64(), layer) is .Some(shopping_item_serial) {
+                if p1_raw_item(state, shopping_item_serial) is .Some(shopping_loaded) {
+                    let shopping_item = shopping_loaded
+                    let children = shopping_item.children.clone()
+                    if children.len() != 0 {
+                        let reverse = shopping_item.graphic != 0x2AF8
+                        if reverse {
+                            let idx = children.len()
+                            while idx > 0 {
+                                idx -= 1
+                                p1_shop_add_item(state, serial, children[idx], mut actions)
+                            }
+                        } else {
+                            for child in children {
+                                p1_shop_add_item(state, serial, child, mut actions)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if p1_raw_item(state, serial.to_u64()) is .Some(item_loaded) {
+            let item = item_loaded
+            let is_corpse = item.graphic == 0x2006
+            let grid_loot_type = state.context.profile.grid_loot_type
+            if is_corpse && (grid_loot_type == 1 || grid_loot_type == 2) {
+                state.requested_grid_loot = serial
+                if grid_loot_type == 1 {
+                    return
+                }
+            }
+
+            if state.context.version >= classicuo.utility.CV_706000
+                && state.context.has_profile
+                && state.context.profile.use_large_container_gumps
+            {
+                graphic = p1_large_container_graphic(graphic, state.context.large_gump_textures)
+            }
+
+            let x: i32 = 0
+            let y: i32 = 0
+            let playsound = false
+            if state.ui.container_gumps.get_cloned(serial) is .Some(existing) {
+                x = existing.screen_x
+                y = existing.screen_y
+                let _ = state.ui.container_gumps.remove(serial)
+                actions.push(.DisposeGump { kind: .Container, serial: .Some(serial) })
+            } else {
+                actions.push(.CalculateContainerPosition { serial, graphic })
+                x = state.container_x
+                y = state.container_y
+                playsound = true
+            }
+
+            state.ui.container_gumps.insert(
+                serial,
+                PacketContainerGump { screen_x: x, screen_y: y },
+            )
+            actions.push(.OpenContainerGump {
+                serial,
+                graphic,
+                playsound,
+                x,
+                y,
+            })
+            let _ = state.ui.gump_positions.remove(serial)
+            actions.push(.RemoveGumpPosition { serial })
+        }
+    }
+
+    if graphic != 0x0030 {
+        if p1_raw_item(state, serial.to_u64()) is .Some(it_loaded) {
+            let it = it_loaded
+            let extra = p1_item_extra(state, serial)
+            extra.opened = true
+            p1_set_item_extra(mut state, serial, move extra)
+            if it.graphic != 0x2006 && graphic != 0xFFFF {
+                actions.push(.ClearContainer { serial, remove_unequipped: false })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x25 UpdateContainedItem
+
+priv fn p1_update_contained_item(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if !state.in_game() {
+        return
+    }
+
+    let serial = p.read_u32_be()
+    let base_graphic = p.read_u16_be()
+    let graphic = base_graphic.wrapping_add(p.read_u8().to_u16())
+    let amount = p.read_u16_be()
+    if amount < 1 {
+        amount = 1
+    }
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+
+    if state.context.version >= classicuo.utility.CV_6017 {
+        p.skip(1)
+    }
+
+    let container_serial = p.read_u32_be()
+    let hue = p.read_u16_be()
+
+    actions.push(.AddItemToContainer {
+        serial,
+        graphic,
+        amount,
+        x,
+        y,
+        hue,
+        container_serial,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 0x27 DenyMoveItem
+
+priv fn p1_deny_move_item(
+    mut state: PacketState,
+    mut p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if !state.in_game() {
+        return
+    }
+
+    let hold = state.cursor.item_hold
+    let first_item = p1_raw_item(state, hold.serial.to_u64())
+    let first_allowed = false
+    let first_present = false
+    if first_item is .Some(_) {
+        first_present = true
+        first_allowed = p1_item_extra(state, hold.serial).allowed_to_draw
+    }
+
+    let condition = hold.is_enabled()
+        || (hold.dropped && (!first_present || !first_allowed))
+
+    if condition {
+        if state.world.object_to_remove == hold.serial.to_u64() {
+            state.world.object_to_remove = 0
+        }
+
+        if classicuo.game.is_valid(hold.serial) && hold.graphic != 0xFFFF {
+            if !hold.updated_in_world {
+                if hold.layer is .Invalid && classicuo.game.is_valid(hold.container) {
+                    actions.push(.DenyMoveItemBranch { branch: .AddToContainer, serial: hold.serial })
+                    actions.push(.AddItemToContainer {
+                        serial: hold.serial,
+                        graphic: hold.graphic,
+                        amount: hold.total_amount,
+                        x: hold.x,
+                        y: hold.y,
+                        hue: hold.hue,
+                        container_serial: hold.container,
+                    })
+                    if state.ui.container_gumps.contains(hold.container) {
+                        actions.push(.RequestGumpUpdate {
+                            kind: .Container,
+                            serial: .Some(hold.container),
+                        })
+                    }
+                } else {
+                    let _ = state.world.ensure_item(hold.serial.to_u64())
+                    if p1_raw_item(state, hold.serial.to_u64()) is .Some(item_loaded) {
+                        let item = item_loaded
+                        item.graphic = hold.graphic
+                        item.hue = hold.hue
+                        item.amount = hold.total_amount
+                        item.flags = hold.flags
+                        item.layer = hold.layer
+                        item.x = hold.x
+                        item.y = hold.y
+                        item.z = hold.z
+                        p1_set_item(mut state, hold.serial.to_u64(), move item)
+                    }
+                    actions.push(.CheckItemGraphicChange { serial: hold.serial })
+
+                    if p1_entity_kind(state, hold.container) is .Some(_) {
+                        if classicuo.game.is_mobile(hold.container) {
+                            actions.push(.DenyMoveItemBranch { branch: .AddToPaperDoll, serial: hold.serial })
+                            let _ = state.world.remove_item_from_container(hold.serial.to_u64())
+                            p1_push_to_back(mut state, hold.container.to_u64(), hold.serial.to_u64())
+                            if p1_raw_item(state, hold.serial.to_u64()) is .Some(cur_loaded) {
+                                let cur = cur_loaded
+                                cur.container = hold.container
+                                p1_set_item(mut state, hold.serial.to_u64(), move cur)
+                            }
+                            actions.push(.PushToBack {
+                                container_serial: hold.container,
+                                item_serial: hold.serial,
+                            })
+                            if state.ui.paperdoll_gumps.contains(hold.container) {
+                                actions.push(.RequestGumpUpdate {
+                                    kind: .PaperDoll,
+                                    serial: .Some(hold.container),
+                                })
+                            }
+                        } else {
+                            actions.push(.DenyMoveItemBranch { branch: .SomethingWrong, serial: hold.serial })
+                            let _ = state.world.remove_item(hold.serial.to_u64(), true)
+                            actions.push(.RemoveItem { serial: hold.serial, force: true })
+                        }
+                    } else {
+                        actions.push(.DenyMoveItemBranch { branch: .AddToTerrain, serial: hold.serial })
+                        let _ = state.world.remove_item_from_container(hold.serial.to_u64())
+                        if p1_raw_item(state, hold.serial.to_u64()) is .Some(cur_loaded) {
+                            let cur = cur_loaded
+                            actions.push(.SetInWorldTile {
+                                serial: hold.serial.to_u64(),
+                                x: cur.x,
+                                y: cur.y,
+                                z: cur.z,
+                            })
+                        }
+                    }
+                }
+            } else {
+                actions.push(.DenyMoveItemBranch { branch: .UpdatedInWorld, serial: hold.serial })
+            }
+        } else {
+            actions.push(.DenyMoveItemBranch { branch: .WrongData, serial: hold.serial })
+        }
+
+        if state.ui.split_menu_gumps.contains(hold.serial) {
+            let _ = state.ui.split_menu_gumps.remove(hold.serial)
+            actions.push(.DisposeGump { kind: .SplitMenu, serial: .Some(hold.serial) })
+        }
+
+        let cleared = hold
+        cleared.clear()
+        state.cursor.item_hold = cleared
+        actions.push(.ClearItemHold)
+    } else {
+        actions.push(.DenyMoveItemBranch { branch: .ClearedBefore, serial: hold.serial })
+    }
+
+    let code = p.read_u8()
+    if code < 5 {
+        let err = classicuo.game.get_error(0x27, code)
+        let text = ""
+        let cliloc: i32 = 0
+        if err is .Some(e) {
+            text = e.fallback.clone()
+            cliloc = e.cliloc
+        }
+        actions.push(.HandleMessage {
+            parent: .None,
+            text,
+            name: "",
+            hue: 0x03b2,
+            message_type: .System,
+            font: 3,
+            text_type: .System,
+            cliloc,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x28 EndDraggingItem
+
+priv fn p1_end_dragging_item(
+    mut state: PacketState,
+    _p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if !state.in_game() {
+        return
+    }
+    let hold = state.cursor.item_hold
+    hold.set_enabled(false)
+    hold.dropped = false
+    state.cursor.item_hold = hold
+    actions.push(.EndDraggingItem)
+}
+
+// ---------------------------------------------------------------------------
+// 0x29 DropItemAccepted
+
+priv fn p1_drop_item_accepted(
+    mut state: PacketState,
+    _p: classicuo.io.StackDataReader,
+    mut actions: Vec<PacketAction1>,
+) {
+    if !state.in_game() {
+        return
+    }
+    let hold = state.cursor.item_hold
+    hold.set_enabled(false)
+    hold.dropped = false
+    state.cursor.item_hold = hold
+    actions.push(.DropItemAccepted)
+}
