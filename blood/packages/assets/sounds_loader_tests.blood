@@ -1,0 +1,263 @@
+// Tests for classicuo.assets sound archive, WAV, music and Sound.def helpers.
+
+namespace classicuo.assets
+
+priv fn snd_test_entry(name: str, samples: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(name)
+    for _ in name.len()..SOUND_NAME_LENGTH {
+        out.push_byte(0)
+    }
+    out.push_bytes(samples)
+    out
+}
+
+priv fn snd_test_idx_record(offset: u32, length: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(offset)
+    out.push_u32_le(length.to_u32())
+    out.push_u32_le(0)
+    out
+}
+
+priv fn snd_test_uop_for_id(id: u64, entry: [u8]) -> Vec<u8> {
+    let w = classicuo.io.StackDataWriter.new(512)
+    w.write_u32_le(0x0050_594D)
+    w.write_u32_le(1)
+    w.write_u32_le(2)
+    w.write_i64_le(28)
+    w.write_u32_le(64)
+    w.write_i32_le(1)
+    w.seek(28, .Begin)
+    w.write_i32_le(1)
+    w.write_i64_le(0)
+    let hash = classicuo.io.create_hash(classicuo.io.format_pattern(SOUND_UOP_PATTERN, id))
+    w.write_i64_le(200)
+    w.write_i32_le(0)
+    w.write_i32_le(entry.len().to_i32())
+    w.write_i32_le(entry.len().to_i32())
+    w.write_u64_le(hash)
+    w.write_u32_le(0)
+    w.write_i16_le(0)
+    w.seek(200, .Begin)
+    w.write(entry)
+    w.buffer_written().to_vec()
+}
+
+priv fn snd_test_wav(channels: i16, rate: i32, bits: i16, samples: [u8], with_list: bool) -> Vec<u8> {
+    let w = classicuo.io.StackDataWriter.new(256)
+    w.write(b"RIFF")
+    w.write_u32_le(0)
+    w.write(b"WAVE")
+    if with_list {
+        w.write(b"LIST")
+        w.write_u32_le(3)
+        w.write(b"abc")
+        w.write_u8(0)
+    }
+    w.write(b"fmt ")
+    w.write_u32_le(16)
+    w.write_u16_le(1)
+    w.write_i16_le(channels)
+    w.write_i32_le(rate)
+    w.write_i32_le(rate * channels.to_i32() * (bits.to_i32() / 8))
+    w.write_i16_le(channels * (bits / 8))
+    w.write_i16_le(bits)
+    w.write(b"data")
+    w.write_u32_le(samples.len().to_u32())
+    w.write(samples)
+    if samples.len() % 2 == 1 {
+        w.write_u8(0)
+    }
+    w.buffer_written().to_vec()
+}
+
+test "sound archive from mul decodes entries and Sound.def aliases" {
+    let e0 = snd_test_entry("sword", b"\x01\x02\x03")
+    let e2 = snd_test_entry("shield", b"\x09\x08")
+    let mul: Vec<u8> = []
+    mul.push_bytes(e0)
+    let off2 = mul.len().to_u32()
+    mul.push_bytes(e2)
+
+    let idx: Vec<u8> = []
+    idx.push_bytes(snd_test_idx_record(0, e0.len().to_i32()))
+    idx.push_bytes(snd_test_idx_record(0, 0))
+    idx.push_bytes(snd_test_idx_record(off2, e2.len().to_i32()))
+    idx.push_bytes(snd_test_idx_record(0, 0))
+
+    let def = "1 {0}\n3 {2}\n1 {2}\n"
+    let archive = SoundArchive.from_mul(mul, idx, def)
+    assert archive.entries_count() == 4
+    assert archive.entry(0).is_some()
+    assert archive.entry(4).is_none()
+
+    if archive.try_get_sound(0) is .Some(s0) {
+        assert s0.name() == "sword"
+        assert s0.data_len() == 3
+        assert std.bytes.eq(s0.data(), b"\x01\x02\x03")
+    } else {
+        assert false
+    }
+    if archive.try_get_sound(1) is .Some(s1) {
+        assert s1.name() == "sword"
+        assert s1.data_len() == 3
+    } else {
+        assert false
+    }
+    if archive.try_get_sound(3) is .Some(s3) {
+        assert s3.name() == "shield"
+        assert std.bytes.eq(s3.data(), b"\x09\x08")
+    } else {
+        assert false
+    }
+    assert archive.try_get_sound(2).is_some()
+    assert archive.try_get_sound(4).is_none()
+    assert archive.try_get_sound(-1).is_none()
+    assert archive.entry_bytes(0) == .Some(e0)
+}
+
+test "sound def never replaces existing entries and clears with -1" {
+    let e0 = snd_test_entry("clang", b"\x0A\x0B")
+    let e1 = snd_test_entry("boom", b"\x0C")
+    let idx: Vec<u8> = []
+    idx.push_bytes(snd_test_idx_record(0, e0.len().to_i32()))
+    idx.push_bytes(snd_test_idx_record(0, 0))
+    idx.push_bytes(snd_test_idx_record(e0.len().to_u32(), e1.len().to_i32()))
+    idx.push_bytes(snd_test_idx_record(0, 0))
+    let entries = parse_mul_index(idx)
+    apply_sound_def(mut entries, "0 { -1 }\n1 {0}\n2 { -1 }\n3 {2}\n99 {0}\n")
+    // Entry 0 was non-empty, so the delete line is ignored.
+    assert entries[0].length == e0.len().to_i32()
+    // Empty entry 1 aliases entry 0.
+    assert entries[1].length == e0.len().to_i32()
+    // Entry 2 was non-empty, so delete is ignored; entry 3 aliases it.
+    assert entries[2].length == e1.len().to_i32()
+    assert entries[3].length == e1.len().to_i32()
+    assert entries[3].offset == e0.len().to_i64()
+}
+
+test "sound entry decode handles short and null-terminated names" {
+    assert SoundEntry.from_bytes(b"short").is_none()
+    let full = snd_test_entry("all forty bytes", [])
+    if SoundEntry.from_bytes(full) is .Some(entry) {
+        assert entry.name() == "all forty bytes"
+        assert entry.data_len() == 0
+    } else {
+        assert false
+    }
+    let no_nul: Vec<u8> = Vec.filled(SOUND_NAME_LENGTH, 'A')
+    if SoundEntry.from_bytes(no_nul) is .Some(entry) {
+        assert entry.name().len() == SOUND_NAME_LENGTH
+    } else {
+        assert false
+    }
+}
+
+test "sound archive from uop hashes sound legacy pattern" {
+    let entry = snd_test_entry("gong", b"\x04\x05")
+    let uop = snd_test_uop_for_id(3, entry)
+    if SoundArchive.from_uop(uop) is .Some(archive) {
+        assert archive.entries_count() == 0xFFFF + 0x4000
+        if archive.try_get_sound(3) is .Some(sound) {
+            assert sound.name() == "gong"
+            assert std.bytes.eq(sound.data(), b"\x04\x05")
+        } else {
+            assert false
+        }
+        assert archive.try_get_sound(4).is_none()
+    } else {
+        assert false
+    }
+    assert SoundArchive.from_uop(b"NOPE").is_none()
+}
+
+test "wav parser accepts 22050 mono 16-bit and walks chunks" {
+    let samples: Vec<u8> = b"\x01\x00\x02\x00"
+    let direct = snd_test_wav(1, 22050, 16, samples, false)
+    assert read_wave_samples(direct) == .Some(samples.clone())
+    let with_list = snd_test_wav(1, 22050, 16, samples, true)
+    assert read_wave_samples(with_list) == .Some(samples.clone())
+
+    assert read_wave_samples(snd_test_wav(2, 22050, 16, samples, false)).is_none()
+    assert read_wave_samples(snd_test_wav(1, 44100, 16, samples, false)).is_none()
+    assert read_wave_samples(snd_test_wav(1, 22050, 8, samples, false)).is_none()
+    assert read_wave_samples(b"not a wav").is_none()
+    let no_data = classicuo.io.StackDataWriter.new(64)
+    no_data.write(b"RIFF")
+    no_data.write_u32_le(0)
+    no_data.write(b"WAVE")
+    no_data.write(b"fmt ")
+    no_data.write_u32_le(16)
+    no_data.write_u16_le(1)
+    no_data.write_i16_le(1)
+    no_data.write_i32_le(22050)
+    no_data.write_i32_le(44100)
+    no_data.write_i16_le(2)
+    no_data.write_i16_le(16)
+    assert read_wave_samples(no_data.buffer_written()).is_none()
+}
+
+test "music config lines and default library tracks" {
+    if parse_music_config_line("0 oldult01 loop") is .Some(track) {
+        assert track.index() == 0
+        assert track.name() == "oldult01"
+        assert track.does_loop()
+    } else {
+        assert false
+    }
+    if parse_music_config_line("5,Music/Digital/britain1.mp3") is .Some(track) {
+        assert track.index() == 5
+        assert track.name() == "britain1"
+        assert !track.does_loop()
+    } else {
+        assert false
+    }
+    if parse_music_config_line("7\tcreate1") is .Some(track) {
+        assert track.name() == "create1"
+        assert !track.does_loop()
+    } else {
+        assert false
+    }
+    assert parse_music_config_line("bad oldult01 loop").is_none()
+    assert parse_music_config_line("1 oldult01 loop extra").is_none()
+    assert parse_music_config_line("").is_none()
+
+    let lib = MusicLibrary.default_tracks()
+    assert lib.len() == 67
+    assert lib.lookup(67).is_none()
+    if lib.lookup(0) is .Some(t0) {
+        assert t0.name() == "oldult01"
+        assert t0.does_loop()
+    } else {
+        assert false
+    }
+    if lib.lookup(12) is .Some(t12) {
+        assert t12.name() == "jhelom"
+        assert !t12.does_loop()
+    } else {
+        assert false
+    }
+    if lib.lookup(51) is .Some(t51) {
+        assert t51.name() == "Taiko"
+        assert t51.does_loop()
+    } else {
+        assert false
+    }
+
+    let cfg = MusicLibrary.from_config_text("1 newtrack\n2 song.mp3 loop\n# comment\n3 bad loop extra\n")
+    assert cfg.len() == 2
+    if cfg.lookup(1) is .Some(c1) {
+        assert c1.name() == "newtrack"
+        assert !c1.does_loop()
+    } else {
+        assert false
+    }
+    if cfg.lookup(2) is .Some(c2) {
+        assert c2.name() == "song"
+        assert c2.does_loop()
+    } else {
+        assert false
+    }
+    assert cfg.lookup(3).is_none()
+}

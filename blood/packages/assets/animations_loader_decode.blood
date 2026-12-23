@@ -1,0 +1,407 @@
+// Port of ClassicUO.Assets.AnimationsLoader frame decoding.
+//
+// Headless decoders over bytes: palette extraction, RLE sprite pixels, `anim*.mul`
+// frame blocks and UOP frame payloads (including zlib/BWT decompression). Graphics
+// texture upload and the thread-static frame cache stay outside this package.
+
+namespace classicuo.assets
+
+pub const ANIM_PALETTE_ENTRIES: u64 = 256
+pub const ANIM_PALETTE_BYTES: u64 = 512
+pub const ANIM_SPRITE_TERMINATOR: u32 = 0x7FFF_7FFF
+
+/// One decoded animation frame (`AnimationsLoader.FrameInfo`).
+pub struct FrameInfo {
+    num: i32
+    center_x: i16
+    center_y: i16
+    width: i16
+    height: i16
+    pixels: Vec<u32>
+}
+
+pub fn FrameInfo.empty() -> FrameInfo {
+    FrameInfo {
+        num: 0,
+        center_x: 0,
+        center_y: 0,
+        width: 0,
+        height: 0,
+        pixels: [],
+    }
+}
+
+pub fn FrameInfo.num(self_: FrameInfo) -> i32 {
+    self_.num
+}
+
+pub fn FrameInfo.center_x(self_: FrameInfo) -> i16 {
+    self_.center_x
+}
+
+pub fn FrameInfo.center_y(self_: FrameInfo) -> i16 {
+    self_.center_y
+}
+
+pub fn FrameInfo.width(self_: FrameInfo) -> i16 {
+    self_.width
+}
+
+pub fn FrameInfo.height(self_: FrameInfo) -> i16 {
+    self_.height
+}
+
+pub fn FrameInfo.pixels(self_: FrameInfo) -> [u32] {
+    self_.pixels.view_of()
+}
+
+pub fn FrameInfo.is_empty(self_: FrameInfo) -> bool {
+    self_.pixels.is_empty()
+}
+
+pub fn FrameInfo.pixel_at(self_: FrameInfo, x: u64, y: u64) -> Option<u32> {
+    let w = self_.width.to_i64()
+    let h = self_.height.to_i64()
+    if w <= 0 || h <= 0 || x >= w.to_u64() || y >= h.to_u64() {
+        return .None
+    }
+    .Some(self_.pixels[y * w.to_u64() + x])
+}
+
+priv fn anim_empty_frame(num: i32) -> FrameInfo {
+    FrameInfo {
+        num,
+        center_x: 0,
+        center_y: 0,
+        width: 0,
+        height: 0,
+        pixels: [],
+    }
+}
+
+/// Parses a 256-entry palette starting at byte offset `offset`; missing entries read 0.
+pub fn parse_anim_palette_at(data: [u8], offset: u64) -> [u16; 256] {
+    let palette: [u16; 256] = [0; 256]
+    if offset >= data.len() {
+        return palette
+    }
+    let available = (data.len() - offset) / 2
+    let count = if available < ANIM_PALETTE_ENTRIES { available } else { ANIM_PALETTE_ENTRIES }
+    let i: u64 = 0
+    while i < count {
+        palette[i] = std.bytes.load_u16_le(data, offset + i * 2)
+        i += 1
+    }
+    palette
+}
+
+/// Parses a 512-byte animation palette from the start of `data`.
+pub fn parse_anim_palette(data: [u8]) -> [u16; 256] {
+    parse_anim_palette_at(data, 0)
+}
+
+/// Decodes one sprite record at `offset` with an explicit palette.
+///
+/// Mirrors `ReadSpriteData`: 8-byte center/width/height header, then little-endian
+/// RLE headers until `0x7FFF7FFF`. Each header packs a 12-bit run length, 10-bit
+/// signed X and 10-bit signed Y relative to `(centerX, centerY + height)`. With
+/// `alpha_check`, palette entry 0 becomes transparent; otherwise it is opaque black
+/// like the reference MUL path.
+pub fn decode_sprite_data(
+    data: [u8],
+    offset: u64,
+    palette: [u16; 256],
+    alpha_check: bool,
+) -> FrameInfo {
+    if offset > data.len() {
+        return anim_empty_frame(0)
+    }
+    let reader = classicuo.io.StackDataReader.new(data)
+    reader.seek(offset.to_i64())
+    anim_read_sprite_data(mut reader, palette, alpha_check, 0)
+}
+
+priv fn anim_read_sprite_data(
+    mut reader: classicuo.io.StackDataReader,
+    palette: [u16; 256],
+    alpha_check: bool,
+    num: i32,
+) -> FrameInfo {
+    let center_x = reader.read_i16_le()
+    let center_y = reader.read_i16_le()
+    let width = reader.read_i16_le()
+    let height = reader.read_i16_le()
+    if width <= 0 || height <= 0 {
+        return anim_empty_frame(num)
+    }
+    let buffer_size = width.to_i64() * height.to_i64()
+    let pixels: Vec<u32> = Vec.filled(buffer_size.to_u64(), 0)
+    let mut_header = reader.read_u32_le()
+    while mut_header != ANIM_SPRITE_TERMINATOR && reader.position() < reader.length() {
+        let loop_pos = reader.position()
+        let run_length = (mut_header & 0x0FFF).to_u64()
+        let raw_x = ((mut_header >> 22) & 0x03FF).to_i64()
+        let raw_y = ((mut_header >> 12) & 0x03FF).to_i64()
+        let x_off = if raw_x >= 512 { raw_x - 1024 } else { raw_x }
+        let y_off = if raw_y >= 512 { raw_y - 1024 } else { raw_y }
+        let x = x_off + center_x.to_i64()
+        let y = y_off + center_y.to_i64() + height.to_i64()
+        let block = y * width.to_i64() + x
+        let k: u64 = 0
+        while k < run_length {
+            let val = palette[reader.read_u8().to_u64()]
+            let at = block + k.to_i64()
+            if at >= 0 && at < buffer_size {
+                if !alpha_check || val != 0 {
+                    pixels[at.to_u64()] = classicuo.utility.color16_to_32(val) | 0xFF000000
+                } else {
+                    pixels[at.to_u64()] = 0
+                }
+            }
+            k += 1
+        }
+        mut_header = reader.read_u32_le()
+        if reader.position() == loop_pos {
+            break
+        }
+    }
+    FrameInfo {
+        num,
+        center_x,
+        center_y,
+        width,
+        height,
+        pixels,
+    }
+}
+
+/// Decodes a classic `anim*.mul` frame block (palette + frame table + sprite records).
+pub fn decode_mul_frames(block: [u8]) -> Vec<FrameInfo> {
+    if block.len() < ANIM_PALETTE_BYTES + 4 {
+        return []
+    }
+    let reader = classicuo.io.StackDataReader.new(block)
+    let palette: [u16; 256] = [0; 256]
+    for i in 0..ANIM_PALETTE_ENTRIES {
+        palette[i] = reader.read_u16_le()
+    }
+    let data_start = reader.position()
+    let frame_count = reader.read_u32_le()
+    if frame_count == 0 {
+        return []
+    }
+    if frame_count > reader.remaining().to_u64() / 4 {
+        return []
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(frame_count.to_u64())
+    for _ in 0..frame_count.to_u64() {
+        offsets.push(reader.read_u32_le())
+    }
+    let frames: Vec<FrameInfo> = Vec.with_capacity(frame_count.to_u64())
+    for i in 0..frame_count.to_u64() {
+        let pos = data_start.to_u64() + offsets[i].to_u64()
+        reader.seek(pos.to_i64())
+        frames.push(anim_read_sprite_data(
+            mut reader,
+            palette,
+            false,
+            i.to_i32(),
+        ))
+    }
+    frames
+}
+
+/// Decodes the MUL frame block addressed by `index` inside `file_data`.
+pub fn decode_mul_frames_at(file_data: [u8], index: AnimationDirection) -> Vec<FrameInfo> {
+    if index.position == 0 && index.size == 0 {
+        return []
+    }
+    if index.position == 0xFFFF_FFFF || index.size == 0xFFFF_FFFF || index.size == 0 {
+        return []
+    }
+    let start = index.position.to_u64()
+    let length = index.size.to_u64()
+    if start > file_data.len() || length > file_data.len() - start {
+        return []
+    }
+    decode_mul_frames(file_data[start..start + length])
+}
+
+/// Decodes an already-decompressed UOP animation frame payload.
+pub fn decode_uop_frames_payload(
+    payload: [u8],
+    anim_group: u16,
+    direction: u64,
+    anim_type: AnimationGroupsType,
+) -> Vec<FrameInfo> {
+    let reader = classicuo.io.StackDataReader.new(payload)
+    reader.skip(32)
+    let fc = reader.read_i32_le()
+    let data_start = reader.read_u32_le().to_i64()
+    if fc <= 0 || fc > 100_000 {
+        return []
+    }
+    reader.seek(data_start)
+
+    let frame_data: Vec<AnimUopFrameData> = Vec.with_capacity(fc.to_u64())
+    for _ in 0..fc.to_u64() {
+        let start = reader.position()
+        let group = reader.read_u16_le()
+        let frame_id = reader.read_u16_le().to_i32()
+        let _unknown = reader.read_u64_le()
+        let pixel_offset = reader.read_u32_le()
+        frame_data.push(AnimUopFrameData {
+            position: start,
+            pixel_offset,
+            frame_id,
+            group,
+        })
+    }
+
+    let list: Vec<AnimUopFrameData> = []
+    let last_frame_id: i32 = 1
+    for i in 0..fc.to_u64() {
+        let frame = frame_data[i]
+        while frame.frame_id - last_frame_id > 1 {
+            last_frame_id += 1
+            list.push(AnimUopFrameData {
+                position: 0,
+                pixel_offset: 0,
+                frame_id: last_frame_id,
+                group: 0,
+            })
+        }
+        list.push(frame)
+        last_frame_id = frame.frame_id
+    }
+
+    let max_frame_count = list.len().to_i64()
+    let rounded = (max_frame_count + 2) / 5
+    let real_frame_count: i64 = if anim_type is .Equipment {
+        if rounded < 10 { 10 } else { rounded }
+    } else {
+        rounded
+    }
+    if real_frame_count <= 0 {
+        return []
+    }
+
+    let frames: Vec<FrameInfo> = Vec.with_capacity(real_frame_count.to_u64())
+    for _ in 0..real_frame_count.to_u64() {
+        frames.push(FrameInfo.empty())
+    }
+
+    for i in 0..list.len() {
+        let frame = list[i]
+        let frame_direction = (frame.frame_id - 1).to_i64() / real_frame_count
+        if frame_direction < direction.to_i64() {
+            continue
+        }
+        if frame_direction > direction.to_i64() {
+            break
+        }
+        let idx = (frame.frame_id - 1).to_i64() % real_frame_count
+        if idx < 0 || idx >= real_frame_count {
+            continue
+        }
+        let slot = idx.to_u64()
+        let frame_num = idx.to_i32()
+        if frame.position == 0 {
+            frames[slot] = anim_empty_frame(frame_num)
+            continue
+        }
+        let _ = anim_group
+        let _ = frame.group
+        reader.seek(frame.position + frame.pixel_offset.to_i64())
+        let palette: [u16; 256] = [0; 256]
+        for p in 0..ANIM_PALETTE_ENTRIES {
+            palette[p] = reader.read_u16_le()
+        }
+        frames[slot] = anim_read_sprite_data(mut reader, palette, true, frame_num)
+    }
+    frames
+}
+
+/// Decompresses and decodes a UOP frame entry according to its compression flag.
+pub fn decode_uop_frames(
+    raw: [u8],
+    compression_type: classicuo.io.CompressionType,
+    uncompressed_size: u64,
+    anim_group: u16,
+    direction: u64,
+    anim_type: AnimationGroupsType,
+) -> Vec<FrameInfo> {
+    if decompress_animation_payload(raw, compression_type, uncompressed_size) is .Some(payload) {
+        return decode_uop_frames_payload(payload, anim_group, direction, anim_type)
+    }
+    []
+}
+
+/// Decodes the UOP frame block addressed by `index` inside `file_data`.
+pub fn decode_uop_frames_at(
+    file_data: [u8],
+    index: AnimationDirection,
+    anim_group: u16,
+    direction: u64,
+    anim_type: AnimationGroupsType,
+) -> Vec<FrameInfo> {
+    if index.position == 0 && index.size == 0 {
+        return []
+    }
+    if index.position == 0xFFFF_FFFF || index.size == 0xFFFF_FFFF || index.size == 0 {
+        return []
+    }
+    let start = index.position.to_u64()
+    let length = index.size.to_u64()
+    if start > file_data.len() || length > file_data.len() - start {
+        return []
+    }
+    decode_uop_frames(
+        file_data[start..start + length],
+        index.compression_type,
+        index.uncompressed_size.to_u64(),
+        anim_group,
+        direction,
+        anim_type,
+    )
+}
+
+/// Inflates a UOP animation entry, applying the ClassicUO BWT post-pass for `.ZlibBwt`.
+pub fn decompress_animation_payload(
+    raw: [u8],
+    compression_type: classicuo.io.CompressionType,
+    decompressed_size: u64,
+) -> Option<Vec<u8>> {
+    match compression_type {
+        .None => .Some(raw.to_vec()),
+        .Zlib | .ZlibBwt => {
+            let options = std.compress.deflate.Options {
+                max_out: decompressed_size,
+                size_hint: decompressed_size,
+            }
+            let inflated = try {
+                std.compress.deflate.inflate_zlib(raw, options)?
+            } catch {
+                std.compress.deflate.Error.Malformed => return .None,
+                std.compress.deflate.Error.Truncated => return .None,
+                std.compress.deflate.Error.OutputTooLarge => return .None,
+                std.compress.deflate.Error.ChecksumMismatch => return .None,
+                std.compress.deflate.Error.BlockLimit => return .None,
+                std.compress.deflate.Error.UnsupportedDictionary => return .None,
+            }
+            if compression_type is .ZlibBwt {
+                .Some(classicuo.utility.bwt_decompress(inflated))
+            } else {
+                .Some(inflated)
+            }
+        },
+    }
+}
+
+@derive(Copy)
+priv struct AnimUopFrameData {
+    position: i64
+    pixel_offset: u32
+    frame_id: i32
+    group: u16
+}

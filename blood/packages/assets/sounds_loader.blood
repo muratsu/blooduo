@@ -1,0 +1,409 @@
+// Port of ClassicUO.Assets.SoundsLoader headless decoding.
+//
+// File discovery (`sound.mul`/`soundidx.mul`, `soundLegacyMUL.uop`, `Sound.def`,
+// `Music/Config.txt`, loose `Sounds/<id>.wav`) and UOFileManager state stay outside
+// this package. Callers pass raw archive/def/config bytes; entries are parsed over
+// borrowed slices with no file or graphics state.
+//
+// The `soundidx.mul` reader reuses `parse_mul_index` from `multi_loader.blood` (the
+// same 12-byte `UOFileMul` index records).
+
+namespace classicuo.assets
+
+pub const MAX_SOUND_DATA_INDEX_COUNT: u64 = 0xFFFF
+pub const SOUND_NAME_LENGTH: u64 = 40
+pub const SOUND_UOP_PATTERN: str = "build/soundlegacymul/{0:D8}.dat"
+
+/// One decoded sound entry: a 40-byte fixed name plus raw sample bytes.
+pub struct SoundEntry {
+    name: str
+    data: Vec<u8>
+}
+
+pub fn SoundEntry.name(self_: SoundEntry) -> str {
+    self_.name.clone()
+}
+
+pub fn SoundEntry.data(self_: SoundEntry) -> [u8] {
+    self_.data.view_of()
+}
+
+pub fn SoundEntry.data_len(self_: SoundEntry) -> u64 {
+    self_.data.len()
+}
+
+/// Decodes `name` (40 UTF-8 bytes, truncated at the first NUL) and the remaining payload.
+///
+/// Returns `.None` when fewer than 40 bytes are present. The reference keeps trailing NUL
+/// bytes in its name string; this trimmed form is what callers actually use.
+pub fn SoundEntry.from_bytes(data: [u8]) -> Option<SoundEntry> {
+    if data.len() < SOUND_NAME_LENGTH {
+        return .None
+    }
+    let raw_name = data[0..SOUND_NAME_LENGTH]
+    let end: u64 = SOUND_NAME_LENGTH
+    let i: u64 = 0
+    while i < SOUND_NAME_LENGTH {
+        if raw_name[i] == 0 {
+            break
+        }
+        i += 1
+    }
+    let trimmed = if i < end { raw_name[0..i] } else { raw_name }
+    let name = std.text.from_utf8_lossy(trimmed)
+    .Some(SoundEntry {
+        name,
+        data: data[SOUND_NAME_LENGTH..].to_vec(),
+    })
+}
+
+/// Headless sound archive over raw `sound.mul` / `soundLegacyMUL.uop` bytes and index entries.
+pub struct SoundArchive {
+    data: Vec<u8>
+    entries: Vec<classicuo.io.UOFileIndex>
+}
+
+/// Parses `soundidx.mul` (via `parse_mul_index`), optionally applies `Sound.def`, and
+/// keeps the paired `sound.mul` bytes.
+pub fn SoundArchive.from_mul(
+    mul_data: [u8],
+    idx_data: [u8],
+    sound_def: str = "",
+) -> SoundArchive {
+    let entries = parse_mul_index(idx_data)
+    apply_sound_def(mut entries, sound_def)
+    SoundArchive {
+        data: mul_data.to_vec(),
+        entries,
+    }
+}
+
+/// Parses `soundLegacyMUL.uop` entries with `build/soundlegacymul/{id:D8}.dat`,
+/// optionally applies `Sound.def`, and keeps the UOP file bytes.
+pub fn SoundArchive.from_uop(
+    uop_data: [u8],
+    sound_def: str = "",
+) -> Option<SoundArchive> {
+    let entries = try {
+        classicuo.io.fill_entries(uop_data, SOUND_UOP_PATTERN)?
+    } catch {
+        classicuo.io.UopError.BadMagic => return .None,
+        classicuo.io.UopError.Truncated => return .None,
+        classicuo.io.UopError.BadBlock => return .None,
+        classicuo.io.UopError.BadOffset => return .None,
+        classicuo.io.UopError.DuplicateHash => return .None,
+    }
+    apply_sound_def(mut entries, sound_def)
+    .Some(SoundArchive {
+        data: uop_data.to_vec(),
+        entries,
+    })
+}
+
+pub fn SoundArchive.entries_count(self_: SoundArchive) -> u64 {
+    self_.entries.len()
+}
+
+pub fn SoundArchive.entry(self_: SoundArchive, index: u64) -> Option<classicuo.io.UOFileIndex> {
+    self_.entries.get_cloned(index)
+}
+
+/// Raw entry bytes for `sound` (the 40-byte name followed by samples), or `.None`.
+pub fn SoundArchive.entry_bytes(self_: SoundArchive, sound: i64) -> Option<Vec<u8>> {
+    if sound < 0 {
+        return .None
+    }
+    let idx = sound.to_u64()
+    if idx >= self_.entries.len() {
+        return .None
+    }
+    let entry = self_.entries[idx]
+    if entry.length <= 0 {
+        return .None
+    }
+    let offset = entry.offset
+    if offset < 0 {
+        return .None
+    }
+    let start = offset.to_u64()
+    let length = entry.length.to_u64()
+    if start > self_.data.len() || length > self_.data.len() - start {
+        return .None
+    }
+    .Some(self_.data[start..start + length].to_vec())
+}
+
+/// Matches `TryGetSound`: decodes the 40-byte name and sample bytes for `sound`.
+pub fn SoundArchive.try_get_sound(self_: SoundArchive, sound: i64) -> Option<SoundEntry> {
+    let raw = self_.entry_bytes(sound)?
+    SoundEntry.from_bytes(raw)
+}
+
+/// Applies a `Sound.def` text to an index table in place.
+///
+/// Only entries that are currently empty (`length <= 0`) can be aliased, matching the
+/// reference rule that `Sound.def` can add aliases but never replace existing sounds.
+/// `{ -1 }` clears the target entry. Out-of-range groups and entries are skipped.
+pub fn apply_sound_def(mut entries: Vec<classicuo.io.UOFileIndex>, def_text: str) {
+    if def_text.is_empty() {
+        return
+    }
+    let reader = classicuo.io.DefReader.from_text(def_text)
+    while reader.next() {
+        let index = reader.read_int()
+        if index < 0 {
+            continue
+        }
+        let idx = index.to_u64()
+        if idx >= MAX_SOUND_DATA_INDEX_COUNT || idx >= entries.len() {
+            continue
+        }
+        if entries[idx].length > 0 {
+            continue
+        }
+        let group = reader.read_group()
+        if group is .Some(values) {
+            for check_index in values {
+                if check_index < -1 || check_index.to_i64() >= MAX_SOUND_DATA_INDEX_COUNT.to_i64() {
+                    continue
+                }
+                if check_index == -1 {
+                    entries[idx] = classicuo.io.UOFileIndex.invalid()
+                } else {
+                    let source = check_index.to_u64()
+                    if source >= entries.len() || entries[source].length == 0 {
+                        continue
+                    }
+                    entries[idx] = entries[source]
+                }
+            }
+        }
+    }
+}
+
+/// Extracts the PCM body of a 22,050 Hz mono 16-bit WAV, walking RIFF chunks.
+///
+/// Mirrors `ReadWave`: non-WAV input, unsupported channel/rate/bit depth, or a missing
+/// data chunk all return `.None`. Chunk sizes past EOF are clamped to the remaining bytes.
+pub fn read_wave_samples(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < 44 {
+        return .None
+    }
+    if !std.bytes.eq(raw[0..4], b"RIFF") || !std.bytes.eq(raw[8..12], b"WAVE") {
+        return .None
+    }
+    let at: u64 = 12
+    let channels: i32 = 0
+    let rate: i32 = 0
+    let bits: i32 = 0
+    while at + 8 <= raw.len() {
+        let kind = raw[at..at + 4]
+        let declared = std.bytes.load_i32_le(raw, at + 4).to_i64()
+        let available = raw.len().to_i64() - at.to_i64() - 8
+        let size = if declared < 0 || declared > available { available } else { declared }
+        if std.bytes.eq(kind, b"fmt ") && size >= 16 {
+            channels = std.bytes.load_i16_le(raw, at + 10).to_i32()
+            rate = std.bytes.load_i32_le(raw, at + 12)
+            bits = std.bytes.load_i16_le(raw, at + 22).to_i32()
+        } else if std.bytes.eq(kind, b"data") {
+            if channels != 1 || rate != 22050 || bits != 16 {
+                return .None
+            }
+            let start = at + 8
+            let len = size.to_u64()
+            return .Some(raw[start..start + len].to_vec())
+        }
+        let step = size.to_u64()
+        at += 8 + step + (step & 1)
+    }
+    .None
+}
+
+/// One parsed `Music/Config.txt` line.
+pub struct MusicTrack {
+    index: i32
+    name: str
+    loop_: bool
+}
+
+pub fn MusicTrack.index(self_: MusicTrack) -> i32 {
+    self_.index
+}
+
+pub fn MusicTrack.name(self_: MusicTrack) -> str {
+    self_.name.clone()
+}
+
+pub fn MusicTrack.does_loop(self_: MusicTrack) -> bool {
+    self_.loop_
+}
+
+/// Parses one music config line (`<index> <name> [loop]`) split on space, comma or tab.
+pub fn parse_music_config_line(line: str) -> Option<MusicTrack> {
+    let parts = snd_split_config_line(line)
+    if parts.len() < 2 || parts.len() > 3 {
+        return .None
+    }
+    let index = try {
+        std.num.parse_i32(parts[0])?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let name = snd_strip_extension(parts[1])
+    let loop_ = parts.len() == 3 && parts[2] == "loop"
+    .Some(MusicTrack { index, name, loop_ })
+}
+
+/// Parsed music config table with the reference fallback default track list.
+pub struct MusicLibrary {
+    tracks: Map<i32, MusicTrack>
+}
+
+/// Parses every valid line of a music config text; later lines win.
+pub fn MusicLibrary.from_config_text(text: str) -> MusicLibrary {
+    let tracks: Map<i32, MusicTrack> = Map.new()
+    for line in text.lines() {
+        if parse_music_config_line(line) is .Some(track) {
+            let index = track.index
+            tracks.insert(index, track)
+        }
+    }
+    MusicLibrary { tracks }
+}
+
+/// Returns the 67 hard-coded music tracks used when `Music/Config.txt` is absent.
+pub fn MusicLibrary.default_tracks() -> MusicLibrary {
+    let tracks: Map<i32, MusicTrack> = Map.new()
+    snd_insert_track(mut tracks, 0, "oldult01", true)
+    snd_insert_track(mut tracks, 1, "create1", false)
+    snd_insert_track(mut tracks, 2, "dragflit", false)
+    snd_insert_track(mut tracks, 3, "oldult02", true)
+    snd_insert_track(mut tracks, 4, "oldult03", true)
+    snd_insert_track(mut tracks, 5, "oldult04", true)
+    snd_insert_track(mut tracks, 6, "oldult05", true)
+    snd_insert_track(mut tracks, 7, "oldult06", true)
+    snd_insert_track(mut tracks, 8, "stones2", true)
+    snd_insert_track(mut tracks, 9, "britain1", true)
+    snd_insert_track(mut tracks, 10, "britain2", true)
+    snd_insert_track(mut tracks, 11, "bucsden", true)
+    snd_insert_track(mut tracks, 12, "jhelom", false)
+    snd_insert_track(mut tracks, 13, "lbcastle", false)
+    snd_insert_track(mut tracks, 14, "linelle", false)
+    snd_insert_track(mut tracks, 15, "magincia", true)
+    snd_insert_track(mut tracks, 16, "minoc", true)
+    snd_insert_track(mut tracks, 17, "ocllo", true)
+    snd_insert_track(mut tracks, 18, "samlethe", false)
+    snd_insert_track(mut tracks, 19, "serpents", true)
+    snd_insert_track(mut tracks, 20, "skarabra", true)
+    snd_insert_track(mut tracks, 21, "trinsic", true)
+    snd_insert_track(mut tracks, 22, "vesper", true)
+    snd_insert_track(mut tracks, 23, "wind", true)
+    snd_insert_track(mut tracks, 24, "yew", true)
+    snd_insert_track(mut tracks, 25, "cave01", false)
+    snd_insert_track(mut tracks, 26, "dungeon9", false)
+    snd_insert_track(mut tracks, 27, "forest_a", false)
+    snd_insert_track(mut tracks, 28, "intown01", false)
+    snd_insert_track(mut tracks, 29, "jungle_a", false)
+    snd_insert_track(mut tracks, 30, "mountn_a", false)
+    snd_insert_track(mut tracks, 31, "plains_a", false)
+    snd_insert_track(mut tracks, 32, "sailing", false)
+    snd_insert_track(mut tracks, 33, "swamp_a", false)
+    snd_insert_track(mut tracks, 34, "tavern01", false)
+    snd_insert_track(mut tracks, 35, "tavern02", false)
+    snd_insert_track(mut tracks, 36, "tavern03", false)
+    snd_insert_track(mut tracks, 37, "tavern04", false)
+    snd_insert_track(mut tracks, 38, "combat1", false)
+    snd_insert_track(mut tracks, 39, "combat2", false)
+    snd_insert_track(mut tracks, 40, "combat3", false)
+    snd_insert_track(mut tracks, 41, "approach", false)
+    snd_insert_track(mut tracks, 42, "death", false)
+    snd_insert_track(mut tracks, 43, "victory", false)
+    snd_insert_track(mut tracks, 44, "btcastle", false)
+    snd_insert_track(mut tracks, 45, "nujelm", true)
+    snd_insert_track(mut tracks, 46, "dungeon2", false)
+    snd_insert_track(mut tracks, 47, "cove", true)
+    snd_insert_track(mut tracks, 48, "moonglow", true)
+    snd_insert_track(mut tracks, 49, "zento", true)
+    snd_insert_track(mut tracks, 50, "tokunodungeon", true)
+    snd_insert_track(mut tracks, 51, "Taiko", true)
+    snd_insert_track(mut tracks, 52, "dreadhornarea", true)
+    snd_insert_track(mut tracks, 53, "elfcity", true)
+    snd_insert_track(mut tracks, 54, "grizzledungeon", true)
+    snd_insert_track(mut tracks, 55, "melisandeslair", true)
+    snd_insert_track(mut tracks, 56, "paroxysmuslair", true)
+    snd_insert_track(mut tracks, 57, "gwennoconversation", true)
+    snd_insert_track(mut tracks, 58, "goodendgame", true)
+    snd_insert_track(mut tracks, 59, "goodvsevil", true)
+    snd_insert_track(mut tracks, 60, "greatearthserpents", true)
+    snd_insert_track(mut tracks, 61, "humanoids_u9", true)
+    snd_insert_track(mut tracks, 62, "minocnegative", true)
+    snd_insert_track(mut tracks, 63, "paws", true)
+    snd_insert_track(mut tracks, 64, "selimsbar", true)
+    snd_insert_track(mut tracks, 65, "serpentislecombat_u7", true)
+    snd_insert_track(mut tracks, 66, "valoriaships", true)
+    MusicLibrary { tracks }
+}
+
+/// Matches `TryGetMusicData`.
+pub fn MusicLibrary.lookup(self_: MusicLibrary, index: i32) -> Option<MusicTrack> {
+    self_.tracks.lookup(index)
+}
+
+pub fn MusicLibrary.len(self_: MusicLibrary) -> u64 {
+    self_.tracks.len()
+}
+
+priv fn snd_insert_track(
+    mut tracks: Map<i32, MusicTrack>,
+    index: i32,
+    name: str,
+    loop_: bool,
+) {
+    tracks.insert(index, MusicTrack { index, name: name.clone(), loop_ })
+}
+
+priv fn snd_split_config_line(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' || b == ',' || b == '\t' {
+            parts.push(line[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push(line[start..n].clone())
+    parts
+}
+
+priv fn snd_strip_extension(path: str) -> str {
+    let n = path.len()
+    let base_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            base_start = i + 1
+        }
+        i += 1
+    }
+    let base = path[base_start..n]
+    let m = base.len()
+    let dot: i64 = -1
+    let j: u64 = 0
+    while j < m {
+        if base.byte(j) == '.' {
+            dot = j.to_i64()
+        }
+        j += 1
+    }
+    if dot >= 0 {
+        base[0..dot.to_u64()].clone()
+    } else {
+        base.clone()
+    }
+}

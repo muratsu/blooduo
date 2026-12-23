@@ -1,0 +1,689 @@
+// Tests for classicuo.assets animation index, frame, sequence, def and UOP helpers.
+
+namespace classicuo.assets
+
+priv fn anim_test_palette_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(0)
+    out.push_u16_le(0x7FFF)
+    out.push_u16_le(0x7C00)
+    for _ in 3..256 {
+        out.push_u16_le(0)
+    }
+    out
+}
+
+priv fn anim_test_sprite(
+    center_x: i16,
+    center_y: i16,
+    width: i16,
+    height: i16,
+    pixels: [u8],
+) -> Vec<u8> {
+    let w = classicuo.io.StackDataWriter.new(64)
+    w.write_i16_le(center_x)
+    w.write_i16_le(center_y)
+    w.write_i16_le(width)
+    w.write_i16_le(height)
+    if width > 0 && height > 0 && pixels.len() > 0 {
+        let x_raw = (0 - center_x.to_i64()) & 0x3FF
+        let y_raw = (0 - center_y.to_i64() - height.to_i64()) & 0x3FF
+        let header = ((x_raw << 22) | (y_raw << 12) | pixels.len().to_i64()).to_u32()
+        w.write_u32_le(header)
+        w.write(pixels)
+    }
+    w.write_u32_le(ANIM_SPRITE_TERMINATOR)
+    w.buffer_written().to_vec()
+}
+
+priv fn anim_test_mul_block() -> Vec<u8> {
+    let palette = anim_test_palette_bytes()
+    let frame0 = anim_test_sprite(0, 0, 2, 1, b"\x01\x02")
+    let frame1 = anim_test_sprite(0, 0, 1, 1, b"\x00")
+    let out: Vec<u8> = []
+    out.push_bytes(palette)
+    out.push_u32_le(2)
+    let frame0_offset = 4 + 2 * 4
+    let frame1_offset = frame0_offset + frame0.len().to_u32()
+    out.push_u32_le(frame0_offset)
+    out.push_u32_le(frame1_offset)
+    out.push_bytes(frame0)
+    out.push_bytes(frame1)
+    out
+}
+
+priv fn anim_test_uop_payload(fc: i32, palette: [u8], sprite: [u8]) -> Vec<u8> {
+    let header_base: u64 = 40
+    let sprite_pos = header_base + fc.to_u64() * 16
+    let w = classicuo.io.StackDataWriter.new(sprite_pos + palette.len() + sprite.len())
+    w.write_zero(32)
+    w.write_i32_le(fc)
+    w.write_u32_le(header_base.to_u32())
+    for i in 0..fc.to_u64() {
+        let header_start = header_base + i * 16
+        w.write_u16_le(0)
+        w.write_u16_le((i + 1).to_u16())
+        w.write_u64_le(0)
+        w.write_u32_le((sprite_pos - header_start).to_u32())
+    }
+    w.write(palette)
+    w.write(sprite)
+    w.buffer_written().to_vec()
+}
+
+priv fn anim_test_uop_file(payload: [u8]) -> Vec<u8> {
+    let w = classicuo.io.StackDataWriter.new(512)
+    w.write_u32_le(0x0050_594D)
+    w.write_u32_le(1)
+    w.write_u32_le(2)
+    w.write_i64_le(28)
+    w.write_u32_le(64)
+    w.write_i32_le(1)
+    w.seek(28, .Begin)
+    w.write_i32_le(1)
+    w.write_i64_le(0)
+    w.write_i64_le(128)
+    w.write_i32_le(0)
+    w.write_i32_le(payload.len().to_i32())
+    w.write_i32_le(payload.len().to_i32())
+    w.write_u64_le(0x1234)
+    w.write_u32_le(0)
+    w.write_i16_le(0)
+    w.seek(128, .Begin)
+    w.write(payload)
+    w.buffer_written().to_vec()
+}
+
+priv fn anim_test_sequence_payload() -> Vec<u8> {
+    let w = classicuo.io.StackDataWriter.new(256)
+    w.write_u32_le(123)
+    w.write_zero(48)
+    w.write_i32_le(2)
+    w.write_i32_le(2)
+    w.write_u32_le(0)
+    w.write_i32_le(7)
+    w.write_zero(60)
+    w.write_i32_le(5)
+    w.write_u32_le(3)
+    w.write_i32_le(9)
+    w.write_zero(60)
+    w.buffer_written().to_vec()
+}
+
+test "animations group offsets and types follow reference formulas" {
+    assert calculate_high_group_offset(10) == 10 * 110 * 12
+    assert calculate_low_group_offset(200) == 22000 * 12
+    assert calculate_low_group_offset(201) == (65 + 22000) * 12
+    assert calculate_people_group_offset(400) == 35000 * 12
+    assert calculate_people_group_offset(500) == (100 * 175 + 35000) * 12
+
+    assert calculate_type_by_graphic(199) is .Monster
+    assert calculate_type_by_graphic(200) is .Animal
+    assert calculate_type_by_graphic(399) is .Animal
+    assert calculate_type_by_graphic(400) is .Human
+    assert calculate_type_by_graphic(199, 1) is .Monster
+    assert calculate_type_by_graphic(200, 1) is .Animal
+    assert calculate_type_by_graphic(299, 2) is .Animal
+    assert calculate_type_by_graphic(300, 2) is .Monster
+    assert calculate_type_by_graphic(399, 2) is .Monster
+    assert calculate_type_by_graphic(400, 2) is .Human
+
+    let high = calculate_offset(300, AnimationGroupsType.Monster, ANIM_FLAG_NONE)
+    assert high.offset() == calculate_high_group_offset(300).to_u64()
+    assert high.group_count() == HIGH_ANIMATION_COUNT
+    let people = calculate_offset(
+        300,
+        AnimationGroupsType.Monster,
+        ANIM_FLAG_CALCULATE_OFFSET_BY_PEOPLE_GROUP,
+    )
+    assert people.offset() == calculate_people_group_offset(300).to_u64()
+    assert people.group_count() == PEOPLE_ANIMATION_COUNT
+    let low = calculate_offset(
+        300,
+        AnimationGroupsType.Monster,
+        ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP,
+    )
+    assert low.offset() == calculate_low_group_offset(300).to_u64()
+    assert low.group_count() == LOW_ANIMATION_COUNT
+
+    let sea = calculate_offset(10, AnimationGroupsType.SeaMonster, ANIM_FLAG_NONE)
+    assert sea.offset() == calculate_high_group_offset(10).to_u64()
+    assert sea.group_count() == LOW_ANIMATION_COUNT
+
+    let animal_low = calculate_offset(201, AnimationGroupsType.Animal, ANIM_FLAG_NONE)
+    assert animal_low.offset() == calculate_low_group_offset(201).to_u64()
+    assert animal_low.group_count() == LOW_ANIMATION_COUNT
+    let animal_ext = calculate_offset(
+        201,
+        AnimationGroupsType.Animal,
+        ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED,
+    )
+    assert animal_ext.offset() == calculate_high_group_offset(201).to_u64()
+    assert animal_ext.group_count() == HIGH_ANIMATION_COUNT
+    let animal_ext_low = calculate_offset(
+        201,
+        AnimationGroupsType.Animal,
+        ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED | ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP,
+    )
+    assert animal_ext_low.offset() == calculate_low_group_offset(201).to_u64()
+    assert animal_ext_low.group_count() == LOW_ANIMATION_COUNT
+    let animal_ext_people = calculate_offset(
+        201,
+        AnimationGroupsType.Animal,
+        ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED
+            | ANIM_FLAG_CALCULATE_OFFSET_BY_PEOPLE_GROUP,
+    )
+    assert animal_ext_people.offset() == calculate_people_group_offset(201).to_u64()
+    assert animal_ext_people.group_count() == PEOPLE_ANIMATION_COUNT
+
+    let human = calculate_offset(400, AnimationGroupsType.Human, ANIM_FLAG_NONE)
+    assert human.offset() == calculate_people_group_offset(400).to_u64()
+    assert human.group_count() == PEOPLE_ANIMATION_COUNT
+    let equipment = calculate_offset(400, AnimationGroupsType.Equipment, ANIM_FLAG_NONE)
+    assert equipment.offset() == calculate_people_group_offset(400).to_u64()
+
+    assert get_group_index(0, .Animal) is .Low
+    assert get_group_index(0, .Monster) is .High
+    assert get_group_index(0, .SeaMonster) is .High
+    assert get_group_index(0, .Human) is .People
+    assert get_group_index(0, .Equipment) is .People
+    assert get_group_index(0, .Unknown) is .High
+}
+
+test "animations death action and sitting direction" {
+    assert get_death_action(0, ANIM_FLAG_NONE, .Animal, .First) == LOW_ANIM_DIE1
+    assert get_death_action(0, ANIM_FLAG_NONE, .Animal, .Second) == LOW_ANIM_DIE2
+    assert get_death_action(0, ANIM_FLAG_CAN_FLYING, .Animal, .Second) == 2
+    assert get_death_action(0, ANIM_FLAG_USE2_IF_HITTED_WHILE_RUNNING, .Animal, .First) == 2
+    assert get_death_action(0, ANIM_FLAG_USE_UOP_ANIMATION, .Animal, .First) == 2
+    assert get_death_action(0, ANIM_FLAG_USE_UOP_ANIMATION, .Animal, .Second) == 3
+
+    assert get_death_action(0, ANIM_FLAG_NONE, .Monster, .First) == HIGH_ANIM_DIE1
+    assert get_death_action(0, ANIM_FLAG_NONE, .Monster, .Second) == HIGH_ANIM_DIE2
+    assert get_death_action(0, ANIM_FLAG_USE_UOP_ANIMATION, .Monster, .Second) == 3
+    assert get_death_action(0, ANIM_FLAG_NONE, .SeaMonster, .First, false) == 8
+    assert get_death_action(0, ANIM_FLAG_NONE, .SeaMonster, .Second, true) == HIGH_ANIM_DIE2
+    assert get_death_action(0, ANIM_FLAG_NONE, .Human, .First) == PEOPLE_ANIM_DIE1
+    assert get_death_action(0, ANIM_FLAG_NONE, .Human, .Second) == PEOPLE_ANIM_DIE2
+    assert get_death_action(0, ANIM_FLAG_NONE, .Equipment, .Second) == PEOPLE_ANIM_DIE2
+    assert get_death_action(0, ANIM_FLAG_NONE, .Unknown, .Second) == 0
+    assert get_death_action(
+        0,
+        ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP,
+        .Monster,
+        .Second,
+    ) == LOW_ANIM_DIE2
+    assert get_death_action(
+        0,
+        ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED,
+        .Animal,
+        .Second,
+    ) == HIGH_ANIM_DIE2
+
+    let data = SittingInfoData.new(0, -1, 4, 5, 6, 10, 7, true)
+    let r0 = fix_sitting_direction(0, false, 0, 100, data)
+    assert r0.0 == 1 && !r0.1 && r0.2 == -9 && r0.3 == 120
+    let r7 = fix_sitting_direction(7, false, 0, 100, data)
+    assert r7.0 == 3 && !r7.1 && r7.2 == -3 && r7.3 == 130
+    let r1 = fix_sitting_direction(1, false, 5, 100, data)
+    assert r1.0 == 1 && !r1.1 && r1.2 == -4 && r1.3 == 120
+    let data_mirror = SittingInfoData.new(0, -1, -1, 2, 6, 10, 7, false)
+    let r2 = fix_sitting_direction(2, false, 5, 100, data_mirror)
+    assert r2.0 == 1 && r2.1 && r2.2 == 5 && r2.3 == 119
+    let data4 = SittingInfoData.new(0, 2, -1, -1, 6, 10, 7, false)
+    let r4 = fix_sitting_direction(4, false, 5, 100, data4)
+    assert r4.0 == 3 && !r4.1 && r4.2 == 2 && r4.3 == 130
+    let data_dir = SittingInfoData.new(0, 2, 3, 4, 5, 10, 7, false)
+    let rd = fix_sitting_direction(0, false, 5, 100, data_dir)
+    assert rd.0 == 1 && rd.1 && rd.2 == 5 && rd.3 == 119
+    assert data.graphic() == 0 && data.drawback()
+}
+
+test "animations idx blocks and verdata patches" {
+    let w = classicuo.io.StackDataWriter.new(1320)
+    w.write_u32_le(512)
+    w.write_u32_le(100)
+    w.write_u32_le(200)
+    for _ in 1..110 {
+        w.write_u32_le(0)
+        w.write_u32_le(0)
+        w.write_u32_le(0)
+    }
+    let idx = w.buffer_written().to_vec()
+    let dirs = parse_mul_indices(idx, 0, AnimationGroupsType.Monster, ANIM_FLAG_NONE)
+    assert dirs.len() == 110
+    assert dirs[0].position() == 512
+    assert dirs[0].size() == 100
+    assert dirs[0].uncompressed_size() == 200
+    assert dirs[0].compression_type() is .None
+    assert !dirs[0].is_verdata()
+    assert dirs[1].position() == 0 && dirs[1].size() == 0
+    assert parse_idx_blocks(idx, 0, 23).is_empty()
+    assert parse_idx_blocks(idx, idx.len(), 0).is_empty()
+    assert parse_mul_indices(idx, 400, AnimationGroupsType.Human, ANIM_FLAG_NONE).is_empty()
+
+    let block = AnimIdxBlock.from_bytes(idx, 0)
+    if block is .Some(b) {
+        assert b.position() == 512 && b.size() == 100 && b.unknown() == 200
+    } else {
+        assert false
+    }
+    assert AnimIdxBlock.from_bytes(idx, 1320).is_none()
+
+    let vd = classicuo.io.StackDataWriter.new(64)
+    vd.write_i32_le(3)
+    vd.write_u32_le(VERDATA_FILE_ANIM)
+    vd.write_u32_le(1)
+    vd.write_u32_le(999)
+    vd.write_u32_le(50)
+    vd.write_u32_le(0)
+    vd.write_u32_le(VERDATA_FILE_ANIM)
+    vd.write_u32_le(2)
+    vd.write_u32_le(0)
+    vd.write_u32_le(0)
+    vd.write_u32_le(0)
+    vd.write_u32_le(VERDATA_FILE_ANIM_IDX)
+    vd.write_u32_le(1)
+    vd.write_u32_le(777)
+    vd.write_u32_le(30)
+    vd.write_u32_le(0)
+    let verdata = VerdataLoader.from_bytes(vd.buffer_written())
+    let patched = parse_mul_indices_patched(
+        idx,
+        0,
+        AnimationGroupsType.Monster,
+        ANIM_FLAG_NONE,
+        verdata,
+    )
+    assert patched.len() == 110
+    assert patched[0].position() == 512 && !patched[0].is_verdata()
+    assert patched[1].position() == 999
+    assert patched[1].size() == 50
+    assert patched[1].uncompressed_size() == 0
+    assert patched[1].compression_type() is .None
+    assert patched[1].is_verdata()
+    assert patched[2].position() == 0 && patched[2].size() == 0 && patched[2].is_verdata()
+}
+
+test "animations uop frame paths and lookups" {
+    assert animation_frame_path(42, 7) == "build/animationlegacyframe/000042/07.bin"
+    let hash = animation_frame_hash(42, 7)
+    assert hash == classicuo.io.create_hash("build/animationlegacyframe/000042/07.bin")
+
+    let w = classicuo.io.StackDataWriter.new(256)
+    w.write_u32_le(0x0050_594D)
+    w.write_u32_le(1)
+    w.write_u32_le(2)
+    w.write_i64_le(28)
+    w.write_u32_le(64)
+    w.write_i32_le(1)
+    w.seek(28, .Begin)
+    w.write_i32_le(1)
+    w.write_i64_le(0)
+    w.write_i64_le(100)
+    w.write_i32_le(0)
+    w.write_i32_le(20)
+    w.write_i32_le(20)
+    w.write_u64_le(hash)
+    w.write_u32_le(0)
+    w.write_i16_le(0)
+    let uop = w.buffer_written().to_vec()
+    let parsed = try {
+        Option.Some(classicuo.io.parse_entries(uop)?)
+    } catch {
+        classicuo.io.UopError.BadMagic => Option<classicuo.io.UopIndex>.None,
+        classicuo.io.UopError.Truncated => Option<classicuo.io.UopIndex>.None,
+        classicuo.io.UopError.BadBlock => Option<classicuo.io.UopIndex>.None,
+        classicuo.io.UopError.BadOffset => Option<classicuo.io.UopIndex>.None,
+        classicuo.io.UopError.DuplicateHash => Option<classicuo.io.UopIndex>.None,
+    }
+    if parsed is .Some(index) {
+        let entry = lookup_animation_frame(index, 42, 7)
+        assert entry.is_some()
+        if entry is .Some(e) {
+            assert e.offset == 100 && e.length == 20
+        }
+        assert lookup_animation_frame(index, 42, 8).is_none()
+    } else {
+        assert false
+    }
+}
+
+test "animations mul frames decode palette and sprite RLE" {
+    let block = anim_test_mul_block()
+    let palette = parse_anim_palette(block)
+    assert palette[0] == 0 && palette[1] == 0x7FFF && palette[2] == 0x7C00
+    assert palette[255] == 0
+
+    let frames = decode_mul_frames(block)
+    assert frames.len() == 2
+    assert frames[0].num() == 0
+    assert frames[0].center_x() == 0 && frames[0].center_y() == 0
+    assert frames[0].width() == 2 && frames[0].height() == 1
+    let white = classicuo.utility.color16_to_32(0x7FFF) | 0xFF000000
+    let red = classicuo.utility.color16_to_32(0x7C00) | 0xFF000000
+    assert frames[0].pixel_at(0, 0) == .Some(white)
+    assert frames[0].pixel_at(1, 0) == .Some(red)
+    assert frames[0].pixel_at(2, 0) == .None
+    assert frames[1].num() == 1
+    assert frames[1].width() == 1 && frames[1].height() == 1
+    // MUL path has alphaCheck=false, so palette index 0 is opaque black.
+    assert frames[1].pixel_at(0, 0) == .Some(0xFF000000)
+    assert frames[1].pixels().len() == 1
+
+    let sprite = anim_test_sprite(0, 0, 1, 1, b"\x00")
+    let data: Vec<u8> = Vec.filled(8, 0xAA)
+    data.push_bytes(sprite)
+    let alpha = decode_sprite_data(data, 8, palette, true)
+    assert alpha.width() == 1 && alpha.height() == 1
+    assert alpha.pixel_at(0, 0) == .Some(0)
+    let opaque = decode_sprite_data(data, 8, palette, false)
+    assert opaque.pixel_at(0, 0) == .Some(0xFF000000)
+    let zero = decode_sprite_data(data, 0, palette, true)
+    assert zero.is_empty()
+
+    let file_data: Vec<u8> = Vec.filled(16, 0x55)
+    file_data.push_bytes(block)
+    let index = AnimationDirection.new(
+        16,
+        block.len().to_u32(),
+        0,
+        classicuo.io.CompressionType.None,
+        false,
+    )
+    let at = decode_mul_frames_at(file_data, index)
+    assert at.len() == 2 && at[0].pixel_at(0, 0) == .Some(white)
+    assert decode_mul_frames_at(file_data, AnimationDirection.empty()).is_empty()
+    let bad_index = AnimationDirection.new(
+        16,
+        block.len().to_u32() + 100,
+        0,
+        classicuo.io.CompressionType.None,
+        false,
+    )
+    assert decode_mul_frames_at(file_data, bad_index).is_empty()
+    assert decode_mul_frames(b"short").is_empty()
+}
+
+test "animations uop frames decode directions, equipment and compression" {
+    let palette = anim_test_palette_bytes()
+    let sprite = anim_test_sprite(0, 0, 2, 1, b"\x01\x00")
+    let payload = anim_test_uop_payload(10, palette, sprite)
+    let white = classicuo.utility.color16_to_32(0x7FFF) | 0xFF000000
+
+    let frames = decode_uop_frames_payload(payload, 0, 1, AnimationGroupsType.Human)
+    assert frames.len() == 2
+    assert frames[0].num() == 0
+    assert frames[1].num() == 1
+    assert frames[0].width() == 2 && frames[0].height() == 1
+    assert frames[0].pixel_at(0, 0) == .Some(white)
+    // UOP path uses alphaCheck=true, so palette 0 becomes transparent.
+    assert frames[0].pixel_at(1, 0) == .Some(0)
+    let beyond = decode_uop_frames_payload(payload, 0, 5, AnimationGroupsType.Human)
+    assert beyond.len() == 2
+    assert beyond[0].is_empty() && beyond[1].is_empty()
+
+    let equip_payload = anim_test_uop_payload(5, palette, sprite)
+    let equip = decode_uop_frames_payload(equip_payload, 0, 0, AnimationGroupsType.Equipment)
+    assert equip.len() == 10
+    assert equip[0].width() == 2 && equip[4].width() == 2
+    assert equip[5].is_empty() && equip[9].is_empty()
+
+    let compressed = std.compress.deflate.deflate_zlib(payload)
+    let inflated = decode_uop_frames(
+        compressed,
+        classicuo.io.CompressionType.Zlib,
+        payload.len(),
+        0,
+        1,
+        AnimationGroupsType.Human,
+    )
+    assert inflated.len() == 2 && inflated[1].width() == 2
+    assert decompress_animation_payload(b"bad", .Zlib, 10).is_none()
+    assert decode_uop_frames(
+        b"not zlib",
+        classicuo.io.CompressionType.Zlib,
+        10,
+        0,
+        1,
+        AnimationGroupsType.Human,
+    ).is_empty()
+
+    let file_data: Vec<u8> = Vec.filled(7, 0xAA)
+    file_data.push_bytes(payload)
+    let index = AnimationDirection.new(
+        7,
+        payload.len().to_u32(),
+        payload.len().to_u32(),
+        classicuo.io.CompressionType.None,
+        false,
+    )
+    let at = decode_uop_frames_at(file_data, index, 0, 1, AnimationGroupsType.Human)
+    assert at.len() == 2 && at[0].pixel_at(0, 0) == .Some(white)
+    assert decode_uop_frames_at(
+        file_data,
+        AnimationDirection.empty(),
+        0,
+        1,
+        AnimationGroupsType.Human,
+    ).is_empty()
+}
+
+test "animations sequence payload and uop entries" {
+    let payload = anim_test_sequence_payload()
+    if parse_animation_sequence_payload(payload) is .Some(info) {
+        assert info.anim_id() == 123
+        assert info.replaced_action(0) == .Some(0)
+        assert info.replaced_action(2) == .Some(7)
+        assert info.replaced_action(5) == .Some(5)
+        assert info.replaced_action(79) == .Some(79)
+        assert info.replaced_action(80) == .None
+    } else {
+        assert false
+    }
+    assert parse_animation_sequence_payload([]).is_none()
+
+    let w = classicuo.io.StackDataWriter.new(160)
+    w.write_u32_le(5)
+    w.write_zero(48)
+    w.write_i32_le(48)
+    w.write_i32_le(2)
+    w.write_u32_le(0)
+    w.write_i32_le(7)
+    w.write_zero(60)
+    if parse_animation_sequence_payload(w.buffer_written()) is .Some(special) {
+        assert special.anim_id() == 5
+        assert special.replaced_action(2) == .Some(2)
+    } else {
+        assert false
+    }
+
+    let compressed = std.compress.deflate.deflate_zlib(payload)
+    let zinfo = parse_animation_sequence_entry(
+        compressed,
+        classicuo.io.CompressionType.Zlib,
+        payload.len(),
+    )
+    assert zinfo.is_some()
+    if zinfo is .Some(z) {
+        assert z.anim_id() == 123 && z.replaced_action(2) == .Some(7)
+    }
+    assert parse_animation_sequence_entry(
+        b"not zlib",
+        classicuo.io.CompressionType.Zlib,
+        payload.len(),
+    ).is_none()
+
+    // Crafted BWT buffer emits four 'A' bytes, enough for an animID only.
+    let bwt_buffer = Vec.zeroed_u8(1032)
+    bwt_buffer[264] = 4
+    bwt_buffer[265] = 1
+    let bwt_zlib = std.compress.deflate.deflate_zlib(bwt_buffer)
+    let binfo = parse_animation_sequence_entry(
+        bwt_zlib,
+        classicuo.io.CompressionType.ZlibBwt,
+        bwt_buffer.len(),
+    )
+    assert binfo.is_some()
+    if binfo is .Some(b) {
+        assert b.anim_id() == 0x41414141
+        assert b.replaced_action(3) == .Some(3)
+    }
+
+    let uop = anim_test_uop_file(payload)
+    let infos = parse_animation_sequence_uop(uop)
+    assert infos.len() == 1
+    assert infos[0].anim_id() == 123
+    assert infos[0].replaced_action(2) == .Some(7)
+    assert parse_animation_sequence_uop(b"bad").is_empty()
+}
+
+test "animations def parsing for groups, equipment, body, corpse and bodyconv" {
+    let replaces = parse_group_replaces_def("1 {5}\n65535 {6}\n10 {7, 8}\n")
+    assert replaces.len() == 2
+    assert replaces[0].group() == 1 && replaces[0].replace() == 5
+    assert replaces[1].group() == 10 && replaces[1].replace() == 7
+
+    let equip = parse_equipconv_def(
+        "100 200 300 0 0\n100 201 301 65535 5\n101 202 302 -1 7\n102 203 304 70000 1\n103 204 305 400 2\n100 200 399 0 9\n",
+    )
+    assert equip.len() == 5
+    if equip.lookup(100, 200) is .Some(d) {
+        assert d.graphic() == 399 && d.gump() == 200 && d.color() == 9
+    } else {
+        assert false
+    }
+    if equip.lookup(100, 201) is .Some(d) {
+        assert d.graphic() == 301 && d.gump() == 301 && d.color() == 5
+    } else {
+        assert false
+    }
+    if equip.lookup(101, 202) is .Some(d) {
+        assert d.graphic() == 302 && d.gump() == 302 && d.color() == 7
+    } else {
+        assert false
+    }
+    assert equip.lookup(102, 203).is_none()
+    if equip.lookup(103, 204) is .Some(d) {
+        assert d.graphic() == 305 && d.gump() == 400 && d.color() == 2
+    } else {
+        assert false
+    }
+
+    let bodies = parse_body_def("1 {100} 5\n1 {200} 6\n2 {10, 20, 30} 7\n3 bad 4\n4 {55} 8\n")
+    assert bodies.len() == 3
+    if bodies.lookup(1) is .Some(b) {
+        assert b.graphic() == 100 && b.hue() == 5
+    } else {
+        assert false
+    }
+    if bodies.lookup(2) is .Some(b) {
+        assert b.graphic() == 30 && b.hue() == 7
+    } else {
+        assert false
+    }
+    assert bodies.lookup(3).is_none()
+    let replaced = bodies.replace(1, 99)
+    assert replaced.0 == 100 && replaced.1 == 5 && replaced.2
+    let unchanged = bodies.replace(99, 77)
+    assert unchanged.0 == 99 && unchanged.1 == 77 && !unchanged.2
+    let self_body = parse_body_def("100 {100} 5\n")
+    let same = self_body.replace(100, 0)
+    assert same.0 == 100 && same.1 == 5 && !same.2
+    let corpse = parse_corpse_def("7 {70} 3\n")
+    if corpse.lookup(7) is .Some(c) {
+        assert c.graphic() == 70 && c.hue() == 3
+    } else {
+        assert false
+    }
+
+    let only1 = [false, true, false, false, false]
+    let conv1 = parse_bodyconv_def(
+        "192 10 11 12 13\n",
+        BODY_CONV_FLAG_ANIM1 | BODY_CONV_FLAG_ANIM2,
+        only1,
+    )
+    if conv1.lookup(192) is .Some(info) {
+        assert info.file_index() == 1
+        assert info.graphic() == 10
+        assert info.anim_type() is .Monster
+        assert info.mount_height() == -9
+        assert info.hue() == 0xFF
+    } else {
+        assert false
+    }
+
+    let only2 = [false, false, true, false, false]
+    let conv2 = parse_bodyconv_def("1401 10 11 12 13\n", BODY_CONV_FLAG_ANIM2, only2)
+    if conv2.lookup(1401) is .Some(info) {
+        assert info.file_index() == 2
+        assert info.graphic() == 11
+        assert info.anim_type() is .Animal
+        assert info.mount_height() == 9
+    } else {
+        assert false
+    }
+
+    let only4 = [false, false, false, false, true]
+    let conv4 = parse_bodyconv_def("1069 10 11 12 13\n277 10 11 12 13\n", 0, only4)
+    if conv4.lookup(1069) is .Some(info) {
+        assert info.file_index() == 4 && info.graphic() == 13
+        assert info.mount_height() == 3
+    } else {
+        assert false
+    }
+    if conv4.lookup(277) is .Some(info) {
+        assert info.mount_height() == 0
+    } else {
+        assert false
+    }
+
+    let only3 = [false, false, false, true, false]
+    let conv_filtered = parse_bodyconv_def("1 10 11 12 13\n", 0, only3)
+    if conv_filtered.lookup(1) is .Some(info) {
+        assert info.file_index() == 3 && info.graphic() == 12
+        assert info.mount_height() == 0
+    } else {
+        assert false
+    }
+    assert parse_bodyconv_def("1 10 11 12 13\n", 0, [false, false, false, false]).lookup(1).is_none()
+}
+
+test "animations mobtypes parser maps types and hex flags" {
+    let table = parse_mob_types(
+        "# comment\n400 monster 10\n401 sea_monster 20\n402 animal 1F\n403 human 41100000\n404 equipment 2\n405 bogus 5\nbad line\n406 monster 0x10\n",
+    )
+    assert table.len() == 5
+    if table.lookup(400) is .Some(info) {
+        assert info.anim_type() is .Monster
+        assert info.flags() == 0x80000010
+    } else {
+        assert false
+    }
+    if table.lookup(401) is .Some(info) {
+        assert info.anim_type() is .SeaMonster
+        assert info.flags() == 0x80000020
+    } else {
+        assert false
+    }
+    if table.lookup(402) is .Some(info) {
+        assert info.anim_type() is .Animal
+        assert info.flags() == 0x8000001F
+    } else {
+        assert false
+    }
+    if table.lookup(403) is .Some(info) {
+        assert info.anim_type() is .Human
+        assert info.flags() == 0xC1100000
+    } else {
+        assert false
+    }
+    if table.lookup(404) is .Some(info) {
+        assert info.anim_type() is .Equipment
+        assert info.flags() == 0x80000002
+    } else {
+        assert false
+    }
+    assert table.lookup(405).is_none()
+    assert table.lookup(406).is_none()
+}

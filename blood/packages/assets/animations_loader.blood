@@ -1,0 +1,788 @@
+// Port of ClassicUO.Assets.AnimationsLoader headless index and metadata parsing.
+//
+// File discovery (`anim*.mul`/`anim*.idx`, `AnimationFrame*.uop`,
+// `AnimationSequence.uop`), UOFileManager state, client version gating and def-file
+// opening stay outside this package. Callers feed raw index, UOP and text bytes;
+// this module parses the 12-byte `AnimIdxBlock` table, applies `verdata.mul`
+// FileID 6 patches through `VerdataLoader`, resolves UOP frame hashes and decodes
+// `AnimationSequence.uop` replacement maps. Frame pixel decoding lives in
+// `animations_loader_decode.blood`.
+
+namespace classicuo.assets
+
+pub const ANIM_IDX_BLOCK_SIZE: u64 = 12
+pub const ANIMATION_FRAME_UOP_PATTERN: str = "build/animationlegacyframe/{0:D6}/{1:D2}.bin"
+pub const ANIMATION_SEQUENCE_UOP_PATTERN: str = "build/animationsequence/{0:D8}.bin"
+
+/// One 12-byte `AnimIdxBlock` record (`u32 Position`, `u32 Size`, `u32 Unknown`).
+@derive(Copy, Eq)
+pub struct AnimIdxBlock {
+    position: u32
+    size: u32
+    unknown: u32
+}
+
+pub fn AnimIdxBlock.new(position: u32, size: u32, unknown: u32) -> AnimIdxBlock {
+    AnimIdxBlock { position, size, unknown }
+}
+
+pub fn AnimIdxBlock.position(self_: AnimIdxBlock) -> u32 {
+    self_.position
+}
+
+pub fn AnimIdxBlock.size(self_: AnimIdxBlock) -> u32 {
+    self_.size
+}
+
+pub fn AnimIdxBlock.unknown(self_: AnimIdxBlock) -> u32 {
+    self_.unknown
+}
+
+/// Decodes one index block at `offset`; returns `.None` when fewer than 12 bytes remain.
+pub fn AnimIdxBlock.from_bytes(data: [u8], offset: u64 = 0) -> Option<AnimIdxBlock> {
+    if offset > data.len() || ANIM_IDX_BLOCK_SIZE > data.len() - offset {
+        return .None
+    }
+    .Some(AnimIdxBlock {
+        position: std.bytes.load_u32_le(data, offset),
+        size: std.bytes.load_u32_le(data, offset + 4),
+        unknown: std.bytes.load_u32_le(data, offset + 8),
+    })
+}
+
+/// One resolved animation direction entry (`AnimationsLoader.AnimationDirection`).
+@derive(Copy, Eq)
+pub struct AnimationDirection {
+    position: u32
+    size: u32
+    uncompressed_size: u32
+    compression_type: classicuo.io.CompressionType
+    is_verdata: bool
+}
+
+pub fn AnimationDirection.new(
+    position: u32,
+    size: u32,
+    uncompressed_size: u32,
+    compression_type: classicuo.io.CompressionType,
+    is_verdata: bool = false,
+) -> AnimationDirection {
+    AnimationDirection {
+        position,
+        size,
+        uncompressed_size,
+        compression_type,
+        is_verdata,
+    }
+}
+
+pub fn AnimationDirection.empty() -> AnimationDirection {
+    AnimationDirection.new(0, 0, 0, classicuo.io.CompressionType.None, false)
+}
+
+pub fn AnimationDirection.position(self_: AnimationDirection) -> u32 {
+    self_.position
+}
+
+pub fn AnimationDirection.size(self_: AnimationDirection) -> u32 {
+    self_.size
+}
+
+pub fn AnimationDirection.uncompressed_size(self_: AnimationDirection) -> u32 {
+    self_.uncompressed_size
+}
+
+pub fn AnimationDirection.compression_type(self_: AnimationDirection) -> classicuo.io.CompressionType {
+    self_.compression_type
+}
+
+pub fn AnimationDirection.is_verdata(self_: AnimationDirection) -> bool {
+    self_.is_verdata
+}
+
+/// Parses `action_count * MAX_DIRECTIONS` index blocks starting at `offset_address`.
+///
+/// Matches the reference bounds checks: a start at or past EOF, or a table that would
+/// run past EOF, returns an empty list.
+pub fn parse_idx_blocks(
+    idx_data: [u8],
+    offset_address: u64,
+    action_count: u64,
+) -> Vec<AnimationDirection> {
+    let dirs: Vec<AnimationDirection> = []
+    if offset_address >= idx_data.len() {
+        return dirs
+    }
+    let remaining = idx_data.len() - offset_address
+    let per_action = MAX_DIRECTIONS * ANIM_IDX_BLOCK_SIZE
+    if action_count > remaining / per_action {
+        return dirs
+    }
+    let block_count = action_count * MAX_DIRECTIONS
+    let out = Vec.with_capacity(block_count)
+    for i in 0..block_count {
+        let base = offset_address + i * ANIM_IDX_BLOCK_SIZE
+        out.push(AnimationDirection.new(
+            std.bytes.load_u32_le(idx_data, base),
+            std.bytes.load_u32_le(idx_data, base + 4),
+            std.bytes.load_u32_le(idx_data, base + 8),
+            classicuo.io.CompressionType.None,
+            false,
+        ))
+    }
+    out
+}
+
+/// Decodes the `anim*.idx` direction table for a graphic/type/flag combination.
+pub fn parse_mul_indices(
+    idx_data: [u8],
+    graphic: u16,
+    anim_type: AnimationGroupsType,
+    flags: u32,
+) -> Vec<AnimationDirection> {
+    let calc = calculate_offset(graphic, anim_type, flags)
+    parse_idx_blocks(idx_data, calc.offset(), calc.group_count())
+}
+
+/// `GetIndices` MUL path plus FileID 6 verdata patches when `verdata` has any.
+pub fn parse_mul_indices_patched(
+    idx_data: [u8],
+    graphic: u16,
+    anim_type: AnimationGroupsType,
+    flags: u32,
+    verdata: VerdataLoader,
+) -> Vec<AnimationDirection> {
+    let calc = calculate_offset(graphic, anim_type, flags)
+    let directions = parse_idx_blocks(idx_data, calc.offset(), calc.group_count())
+    apply_verdata_patches(mut directions, calc.offset() / ANIM_IDX_BLOCK_SIZE, verdata)
+    directions
+}
+
+/// Applies `verdata.mul` FileID 6 (`VERDATA_FILE_ANIM`) patches to animation directions in place.
+///
+/// A patch with `length == 0` is a delete marker: position, size and uncompressed size
+/// become zero. Every patched direction gets `compression_type = None` and `is_verdata = true`.
+pub fn apply_verdata_patches(
+    mut directions: Vec<AnimationDirection>,
+    first_block_index: u64,
+    verdata: VerdataLoader,
+) {
+    for i in 0..directions.len() {
+        let block_index = first_block_index + i
+        if block_index > 0xFFFF_FFFF {
+            continue
+        }
+        if verdata.find_patch(VERDATA_FILE_ANIM, block_index.to_u32()) is .Some(patch) {
+            if patch.length == 0 {
+                directions[i] = AnimationDirection.new(
+                    0,
+                    0,
+                    0,
+                    classicuo.io.CompressionType.None,
+                    true,
+                )
+            } else {
+                directions[i] = AnimationDirection.new(
+                    patch.position,
+                    patch.length,
+                    0,
+                    classicuo.io.CompressionType.None,
+                    true,
+                )
+            }
+        }
+    }
+}
+
+/// UOP frame filename for `(body, action)`: `build/animationlegacyframe/{body:D6}/{action:D2}.bin`.
+pub fn animation_frame_path(body: u16, action: u64) -> str {
+    let body_text = classicuo.io.format_pattern("{0:D6}", body.to_u64())
+    let action_text = classicuo.io.format_pattern("{0:D2}", action)
+    "build/animationlegacyframe/$body_text/$action_text.bin"
+}
+
+/// UOP hash of `animation_frame_path(body, action)`.
+pub fn animation_frame_hash(body: u16, action: u64) -> u64 {
+    classicuo.io.create_hash(animation_frame_path(body, action))
+}
+
+/// Looks up one `(body, action)` frame entry in an already-parsed UOP hash table.
+pub fn lookup_animation_frame(
+    index: classicuo.io.UopIndex,
+    body: u16,
+    action: u64,
+) -> Option<classicuo.io.UOFileIndex> {
+    index.lookup(animation_frame_hash(body, action))
+}
+
+/// Decoded `AnimationSequence.uop` replacement map (`UopInfo`).
+pub struct AnimationSequenceInfo {
+    anim_id: u32
+    replaced: [i32; 80]
+}
+
+pub fn AnimationSequenceInfo.anim_id(self_: AnimationSequenceInfo) -> u32 {
+    self_.anim_id
+}
+
+/// Replacement action for `action` (0..MAX_ACTIONS), or `.None` out of range.
+pub fn AnimationSequenceInfo.replaced_action(self_: AnimationSequenceInfo, action: u64) -> Option<i32> {
+    if action >= MAX_ACTIONS {
+        return .None
+    }
+    .Some(self_.replaced[action])
+}
+
+pub fn AnimationSequenceInfo.replaced_actions(self_: AnimationSequenceInfo) -> [i32; 80] {
+    self_.replaced
+}
+
+/// Parses a decompressed `AnimationSequence.uop` payload.
+///
+/// Reads `u32 animID`, skips 48 bytes, reads `i32 replaces`; when `replaces` is not
+/// 48 or 68, reads 72-byte records (`oldGroup: i32`, `frameCount: u32`, `newGroup: i32`,
+/// 60 skipped bytes) and maps `oldGroup -> newGroup` only when `frameCount == 0`.
+/// Returns `.None` for an empty payload.
+pub fn parse_animation_sequence_payload(data: [u8]) -> Option<AnimationSequenceInfo> {
+    let reader = classicuo.io.StackDataReader.new(data)
+    if reader.remaining() <= 0 {
+        return .None
+    }
+    let anim_id = reader.read_u32_le()
+    reader.skip(48)
+    let replaces = reader.read_i32_le()
+    let replaced: [i32; 80] = [0; 80]
+    for j in 0..MAX_ACTIONS {
+        replaced[j] = j.to_i32()
+    }
+    if replaces != 48 && replaces != 68 {
+        let k: i32 = 0
+        while k < replaces && reader.remaining() >= 72 {
+            let old_group = reader.read_i32_le()
+            let frame_count = reader.read_u32_le()
+            let new_group = reader.read_i32_le()
+            if frame_count == 0 && old_group >= 0 && old_group.to_u64() < MAX_ACTIONS {
+                replaced[old_group.to_u64()] = new_group
+            }
+            reader.skip(60)
+            k += 1
+        }
+    }
+    .Some(AnimationSequenceInfo { anim_id, replaced })
+}
+
+/// Decompresses (per `compression_type`) and parses one `AnimationSequence.uop` entry.
+pub fn parse_animation_sequence_entry(
+    raw: [u8],
+    compression_type: classicuo.io.CompressionType,
+    decompressed_size: u64,
+) -> Option<AnimationSequenceInfo> {
+    let payload = decompress_animation_payload(raw, compression_type, decompressed_size)?
+    parse_animation_sequence_payload(payload)
+}
+
+/// Parses every valid entry of an `AnimationSequence.uop` byte image.
+pub fn parse_animation_sequence_uop(uop_data: [u8]) -> Vec<AnimationSequenceInfo> {
+    let out: Vec<AnimationSequenceInfo> = []
+    let index = try {
+        classicuo.io.parse_entries(uop_data)?
+    } catch {
+        classicuo.io.UopError.BadMagic => return out,
+        classicuo.io.UopError.Truncated => return out,
+        classicuo.io.UopError.BadBlock => return out,
+        classicuo.io.UopError.BadOffset => return out,
+        classicuo.io.UopError.DuplicateHash => return out,
+    }
+    let pairs = index.hashes.entries()
+    for pair in pairs {
+        let entry = pair.1
+        if entry.length <= 0 || !classicuo.io.UOFileIndex.is_valid(entry) {
+            continue
+        }
+        let start = entry.offset.to_u64()
+        let length = entry.length.to_u64()
+        if start > uop_data.len() || length > uop_data.len() - start {
+            continue
+        }
+        let raw = uop_data[start..start + length]
+        if parse_animation_sequence_entry(
+            raw,
+            entry.compression_flag,
+            entry.decompressed_length.to_u64(),
+        ) is .Some(info) {
+            out.push(info)
+        }
+    }
+    out
+}
+
+/// One `Anim1.def`/`Anim2.def` group replacement record.
+@derive(Copy, Eq)
+pub struct GroupReplace {
+    group: u16
+    replace: u8
+}
+
+pub fn GroupReplace.group(self_: GroupReplace) -> u16 {
+    self_.group
+}
+
+pub fn GroupReplace.replace(self_: GroupReplace) -> u8 {
+    self_.replace
+}
+
+/// Parses `Anim1.def`/`Anim2.def`: `group {replace}` lines, skipping group `0xFFFF`.
+pub fn parse_group_replaces_def(text: str) -> Vec<GroupReplace> {
+    let out: Vec<GroupReplace> = []
+    let reader = classicuo.io.DefReader.from_text(text)
+    while reader.next() {
+        let group = reader.read_int().to_u16()
+        if group == 0xFFFF {
+            continue
+        }
+        let replace = try {
+            reader.read_group_int()?
+        } catch {
+            classicuo.io.DefError.NotAGroup => continue,
+            classicuo.io.DefError.GroupIndexOutOfRange => continue,
+            classicuo.io.DefError.InvalidNumber => continue,
+        }
+        out.push(GroupReplace { group, replace: replace.to_u8() })
+    }
+    out
+}
+
+/// Equipped graphic conversion record (`EquipConvData`).
+@derive(Copy, Eq)
+pub struct EquipConvData {
+    graphic: u16
+    gump: u16
+    color: u16
+}
+
+pub fn EquipConvData.new(graphic: u16, gump: u16, color: u16) -> EquipConvData {
+    EquipConvData { graphic, gump, color }
+}
+
+pub fn EquipConvData.graphic(self_: EquipConvData) -> u16 {
+    self_.graphic
+}
+
+pub fn EquipConvData.gump(self_: EquipConvData) -> u16 {
+    self_.gump
+}
+
+pub fn EquipConvData.color(self_: EquipConvData) -> u16 {
+    self_.color
+}
+
+/// One `Equipconv.def` record.
+@derive(Copy, Eq)
+pub struct EquipConvEntry {
+    body: u16
+    graphic: u16
+    data: EquipConvData
+}
+
+pub fn EquipConvEntry.body(self_: EquipConvEntry) -> u16 {
+    self_.body
+}
+
+pub fn EquipConvEntry.graphic(self_: EquipConvEntry) -> u16 {
+    self_.graphic
+}
+
+pub fn EquipConvEntry.data(self_: EquipConvEntry) -> EquipConvData {
+    self_.data
+}
+
+/// Parsed `Equipconv.def` table with last-write-wins per `(body, graphic)`.
+pub struct EquipConversions {
+    entries: Vec<EquipConvEntry>
+}
+
+/// Parses `Equipconv.def` (minimum 5 tokens per line).
+pub fn parse_equipconv_def(text: str) -> EquipConversions {
+    let entries: Vec<EquipConvEntry> = []
+    let reader = classicuo.io.DefReader.from_text(text, 5)
+    while reader.next() {
+        let body = reader.read_int().to_u16()
+        let graphic = reader.read_int().to_u16()
+        let new_graphic = reader.read_int().to_u16()
+        let gump_raw = reader.read_int()
+        if gump_raw > 65535 {
+            continue
+        }
+        let gump = if gump_raw == 0 {
+            graphic
+        } else if gump_raw == 0xFFFF || gump_raw == -1 {
+            new_graphic
+        } else {
+            gump_raw.to_u16()
+        }
+        let color = reader.read_int().to_u16()
+        entries.push(EquipConvEntry {
+            body,
+            graphic,
+            data: EquipConvData.new(new_graphic, gump, color),
+        })
+    }
+    EquipConversions { entries }
+}
+
+pub fn EquipConversions.len(self_: EquipConversions) -> u64 {
+    self_.entries.len()
+}
+
+pub fn EquipConversions.entries(self_: EquipConversions) -> [EquipConvEntry] {
+    self_.entries.view_of()
+}
+
+/// Looks up the effective conversion for a `(body, graphic)` pair.
+pub fn EquipConversions.lookup(
+    self_: EquipConversions,
+    body: u16,
+    graphic: u16,
+) -> Option<EquipConvData> {
+    let i = self_.entries.len()
+    while i > 0 {
+        i -= 1
+        let entry = self_.entries[i]
+        if entry.body == body && entry.graphic == graphic {
+            return .Some(entry.data)
+        }
+    }
+    .None
+}
+
+/// Body/corpse graphic replacement (`BodyInfo`).
+@derive(Copy, Eq)
+pub struct BodyInfo {
+    graphic: u16
+    hue: u16
+}
+
+pub fn BodyInfo.new(graphic: u16, hue: u16) -> BodyInfo {
+    BodyInfo { graphic, hue }
+}
+
+pub fn BodyInfo.graphic(self_: BodyInfo) -> u16 {
+    self_.graphic
+}
+
+pub fn BodyInfo.hue(self_: BodyInfo) -> u16 {
+    self_.hue
+}
+
+/// One `Body.def`/`Corpse.def` replacement entry.
+@derive(Copy, Eq)
+pub struct BodyReplacement {
+    index: i32
+    info: BodyInfo
+}
+
+pub fn BodyReplacement.index(self_: BodyReplacement) -> i32 {
+    self_.index
+}
+
+pub fn BodyReplacement.info(self_: BodyReplacement) -> BodyInfo {
+    self_.info
+}
+
+/// Parsed `Body.def` or `Corpse.def` replacements.
+pub struct BodyReplacements {
+    entries: Vec<BodyReplacement>
+}
+
+/// Parses `Body.def` (minimum 1 token per line, groups expanded, first non-zero entry wins).
+pub fn parse_body_def(text: str) -> BodyReplacements {
+    anim_parse_body_replacements(text)
+}
+
+/// Parses `Corpse.def` with the same layout as `Body.def`.
+pub fn parse_corpse_def(text: str) -> BodyReplacements {
+    anim_parse_body_replacements(text)
+}
+
+priv fn anim_parse_body_replacements(text: str) -> BodyReplacements {
+    let entries: Vec<BodyReplacement> = []
+    let reader = classicuo.io.DefReader.from_text(text, 1)
+    while reader.next() {
+        let index = reader.read_int()
+        let existing_pos: i64 = -1
+        let j: u64 = 0
+        while j < entries.len() {
+            if entries[j].index == index {
+                existing_pos = j.to_i64()
+                break
+            }
+            j += 1
+        }
+        if existing_pos >= 0 && entries[existing_pos.to_u64()].info.graphic != 0 {
+            continue
+        }
+        if reader.read_group() is .Some(values) {
+            if values.len() == 0 {
+                continue
+            }
+            let color = reader.read_int()
+            let check_index = if values.len() >= 3 { values[2] } else { values[0] }
+            let replacement = BodyReplacement {
+                index,
+                info: BodyInfo.new(check_index.to_u16(), color.to_u16()),
+            }
+            if existing_pos >= 0 {
+                entries[existing_pos.to_u64()] = replacement
+            } else {
+                entries.push(replacement)
+            }
+        }
+    }
+    BodyReplacements { entries }
+}
+
+pub fn BodyReplacements.len(self_: BodyReplacements) -> u64 {
+    self_.entries.len()
+}
+
+pub fn BodyReplacements.entries(self_: BodyReplacements) -> [BodyReplacement] {
+    self_.entries.view_of()
+}
+
+pub fn BodyReplacements.lookup(self_: BodyReplacements, index: i32) -> Option<BodyInfo> {
+    for entry in self_.entries {
+        if entry.index == index {
+            return .Some(entry.info)
+        }
+    }
+    .None
+}
+
+/// `ReplaceBody`/`ReplaceCorpse`: returns `(body, hue, changed)`.
+pub fn BodyReplacements.replace(
+    self_: BodyReplacements,
+    body: u16,
+    hue: u16,
+) -> (u16, u16, bool) {
+    if self_.lookup(body.to_i32()) is .Some(info) {
+        if body == info.graphic {
+            return (body, info.hue, false)
+        }
+        return (info.graphic, info.hue, true)
+    }
+    (body, hue, false)
+}
+
+/// `Bodyconv.def` conversion record (`BodyConvInfo`).
+@derive(Copy, Eq)
+pub struct BodyConvInfo {
+    file_index: u64
+    anim_type: AnimationGroupsType
+    graphic: u16
+    hue: u16
+    mount_height: i8
+}
+
+pub fn BodyConvInfo.file_index(self_: BodyConvInfo) -> u64 {
+    self_.file_index
+}
+
+pub fn BodyConvInfo.anim_type(self_: BodyConvInfo) -> AnimationGroupsType {
+    self_.anim_type
+}
+
+pub fn BodyConvInfo.graphic(self_: BodyConvInfo) -> u16 {
+    self_.graphic
+}
+
+pub fn BodyConvInfo.hue(self_: BodyConvInfo) -> u16 {
+    self_.hue
+}
+
+pub fn BodyConvInfo.mount_height(self_: BodyConvInfo) -> i8 {
+    self_.mount_height
+}
+
+/// Parses `Bodyconv.def` honoring `BodyConvFlags` and the set of available anim files.
+///
+/// `available_files[i]` corresponds to `_files[i] != null` in the reference; later
+/// lines overwrite earlier entries for the same body id.
+pub fn parse_bodyconv_def(
+    text: str,
+    flags: u32,
+    available_files: [bool],
+) -> Map<u16, BodyConvInfo> {
+    let body_conv: Map<u16, BodyConvInfo> = Map.new()
+    let reader = classicuo.io.DefReader.from_text(text)
+    while reader.next() {
+        let index = reader.read_int().to_u16()
+        let parts = reader.parts_count()
+        let i: i64 = 1
+        while i < parts {
+            let body = reader.read_int()
+            if body < 0 {
+                i += 1
+                continue
+            }
+            if i == 1 && (flags & BODY_CONV_FLAG_ANIM1) == 0 {
+                i += 1
+                continue
+            }
+            if i == 2 && (flags & BODY_CONV_FLAG_ANIM2) == 0 {
+                i += 1
+                continue
+            }
+            let mounted_height: i8 = 0
+            if i == 1 {
+                if index == 0x00C0 || index == 793 {
+                    mounted_height = -9
+                }
+            } else if i == 2 {
+                if index == 0x0579 {
+                    mounted_height = 9
+                }
+            } else if i == 4 {
+                mounted_height = -9
+                if index == 0x0115 || index == 0x00C0 {
+                    mounted_height = 0
+                } else if index == 0x042D {
+                    mounted_height = 3
+                }
+            }
+            let file_idx = i.to_u64()
+            let available = file_idx < available_files.len()
+                && available_files[file_idx]
+            if file_idx >= 10 || !available {
+                i += 1
+                continue
+            }
+            let graphic = body.to_u16()
+            body_conv.insert(index, BodyConvInfo {
+                file_index: file_idx,
+                anim_type: calculate_type_by_graphic(graphic, i.to_i32()),
+                graphic,
+                hue: 0xFF,
+                mount_height: mounted_height,
+            })
+            i += 1
+        }
+    }
+    body_conv
+}
+
+/// `mobtypes.txt` metadata (`MobTypeInfo`).
+@derive(Copy, Eq)
+pub struct MobTypeInfo {
+    anim_type: AnimationGroupsType
+    flags: u32
+}
+
+pub fn MobTypeInfo.anim_type(self_: MobTypeInfo) -> AnimationGroupsType {
+    self_.anim_type
+}
+
+pub fn MobTypeInfo.flags(self_: MobTypeInfo) -> u32 {
+    self_.flags
+}
+
+/// Parses `mobtypes.txt`: `<id> <type> <hex flags>[#comment]`.
+pub fn parse_mob_types(text: str) -> Map<i32, MobTypeInfo> {
+    let out: Map<i32, MobTypeInfo> = Map.new()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let first = line.byte(0)
+        if first < '0' || first > '9' {
+            continue
+        }
+        let parts = anim_split_whitespace(line)
+        if parts.len() < 3 {
+            continue
+        }
+        let id = try {
+            std.num.parse_i32(parts[0])?
+        } catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        let kind = std.text.lower(parts[1])
+        let anim_type = match kind {
+            "monster" => AnimationGroupsType.Monster,
+            "sea_monster" => AnimationGroupsType.SeaMonster,
+            "animal" => AnimationGroupsType.Animal,
+            "human" => AnimationGroupsType.Human,
+            "equipment" => AnimationGroupsType.Equipment,
+            _ => continue,
+        }
+        let token = parts[2]
+        let hash_pos: i64 = -1
+        let n = token.len()
+        let t: u64 = 0
+        while t < n {
+            if token.byte(t) == '#' {
+                hash_pos = t.to_i64()
+                break
+            }
+            t += 1
+        }
+        let number_text = if hash_pos > 0 {
+            token[0..hash_pos.to_u64() - 1].trim()
+        } else if hash_pos == 0 {
+            continue
+        } else {
+            token.trim()
+        }
+        if anim_parse_hex_u32(number_text) is .Some(number) {
+            out.insert(id, MobTypeInfo {
+                anim_type,
+                flags: 0x80000000 | number,
+            })
+        }
+    }
+    out
+}
+
+priv fn anim_split_whitespace(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' {
+            i += 1
+        }
+        if i > start {
+            parts.push(line[start..i].clone())
+        }
+    }
+    parts
+}
+
+priv fn anim_parse_hex_u32(text: str) -> Option<u32> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        value = value * 16 + digit
+        if value > 0xFFFF_FFFF {
+            return .None
+        }
+    }
+    .Some(value.to_u32())
+}
