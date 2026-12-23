@@ -1,0 +1,278 @@
+// Headless port of ClassicUO.Client.cs (UltimaOnline + Client).
+//
+// UltimaOnline:
+// - `sanitize_client_version`, `compute_protocol_flags` and
+//   `resolve_client_installation` port the client-directory / client-version validation
+//   and protocol flag selection from `LoadUOFiles`;
+// - `UltimaOnline.load` validates the installation, loads the override map and creates a
+//   headless `classicuo.assets.UOFileManager`. Renderer/texture/hue-shader setup, World,
+//   GameCursor, StaticFilters/BuffTable/ChairTable loading and UltimaLive enabling are
+//   FNA/game-specific and omitted (documented adapters: renderer/world hosts).
+//
+// Client:
+// - `ClientState` tracks Idle -> Running -> Exited; `run` validates the single-run rule,
+//   records `FNA_GRAPHICS_ENABLE_HIGHDPI == "1"` and creates a headless GameController.
+//   The C# `Game.Run()` message loop is not modeled; callers drive GameController frames.
+// - `ShowErrorMessage` (SDL message box) is an `ErrorDialog` adapter.
+
+namespace classicuo.client
+
+pub const FNA_HIGH_DPI_ENV: str = "FNA_GRAPHICS_ENABLE_HIGHDPI"
+
+pub struct ClientInstallation {
+    pub version: u32
+    pub protocol: u32
+    pub client_directory: str
+    pub client_version_text: str
+    pub resolved_from_exe: bool
+}
+
+/// Mirrors the C# cleanup: commas become dots, spaces are removed, result lowercased.
+pub fn sanitize_client_version(raw: str) -> str {
+    std.text.lower(raw.replace(",", ".").replace(" ", ""))
+}
+
+/// Protocol flags selected by client version in `UltimaOnline.LoadUOFiles`.
+pub fn compute_protocol_flags(version: u32) -> u32 {
+    let protocol: u32 = classicuo.game.CF_T2A
+    if version >= classicuo.utility.CV_200 {
+        protocol |= classicuo.game.CF_RE
+    }
+    if version >= classicuo.utility.CV_300 {
+        protocol |= classicuo.game.CF_TD
+    }
+    if version >= classicuo.utility.CV_308 {
+        protocol |= classicuo.game.CF_LBR
+    }
+    if version >= classicuo.utility.CV_308Z {
+        protocol |= classicuo.game.CF_AOS
+    }
+    if version >= classicuo.utility.CV_405A {
+        protocol |= classicuo.game.CF_SE
+    }
+    if version >= classicuo.utility.CV_60144 {
+        protocol |= classicuo.game.CF_SA
+    }
+    protocol
+}
+
+/// Validates the client directory and version (falling back to `client.exe`), returning
+/// the parsed version, protocol flags and resolved version text.
+pub fn resolve_client_installation(
+    client_directory: str,
+    client_version_text: str,
+) -> ClientInstallation needs { std.sys.Fs } fails {
+    InvalidClientDirectory,
+    InvalidClientVersion,
+    std.sys.IoError,
+} {
+    let sanitized = sanitize_client_version(client_version_text)
+
+    let exists = std.sys.Fs.exists(client_directory)?
+    if !exists {
+        fail InvalidClientDirectory.new("'${client_directory}' is not a valid directory")
+    }
+    let kind = std.sys.Fs.lstat(client_directory)?.kind
+    if !(kind is .Dir) {
+        fail InvalidClientDirectory.new("'${client_directory}' is not a valid directory")
+    }
+
+    if classicuo.utility.is_client_version_valid(sanitized) is .Some(version) {
+        return ClientInstallation {
+            version,
+            protocol: compute_protocol_flags(version),
+            client_directory: client_directory.clone(),
+            client_version_text: sanitized.clone(),
+            resolved_from_exe: false,
+        }
+    }
+
+    // Fallback: read the version resource from client.exe.
+    let exe_path = classicuo.utility.get_path_ignore_case(client_directory, "client.exe")?
+    if classicuo.utility.try_parse_from_file(exe_path) is .Some(parsed_text) {
+        if classicuo.utility.is_client_version_valid(parsed_text) is .Some(version2) {
+            return ClientInstallation {
+                version: version2,
+                protocol: compute_protocol_flags(version2),
+                client_directory: client_directory.clone(),
+                client_version_text: parsed_text.clone(),
+                resolved_from_exe: true,
+            }
+        }
+        fail InvalidClientVersion.new("Invalid client version: '${parsed_text}'")
+    }
+    fail InvalidClientVersion.new("Invalid client version: '${sanitized}'")
+}
+
+/// Loads the configured override map, or an empty map when no override file is set.
+pub fn load_file_overrides(settings: classicuo.configuration.Settings) -> Map<str, str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    if settings.override_file is .Some(path) {
+        if !path.trim().is_empty() {
+            return classicuo.io.load_override_map(path)?
+        }
+    }
+    Map.new()
+}
+
+pub struct UltimaOnline {
+    priv version_value: Option<u32>
+    pub protocol: u32
+    pub client_path: str
+    pub loaded: bool
+    priv file_manager: Option<classicuo.assets.UOFileManager>
+}
+
+pub fn UltimaOnline.new() -> UltimaOnline {
+    UltimaOnline {
+        version_value: .None,
+        protocol: 0,
+        client_path: "",
+        loaded: false,
+        file_manager: .None,
+    }
+}
+
+pub fn UltimaOnline.version(u: UltimaOnline) -> Option<u32> {
+    u.version_value
+}
+
+pub fn UltimaOnline.has_file_manager(u: UltimaOnline) -> bool {
+    u.file_manager.is_some()
+}
+
+pub fn UltimaOnline.file_manager_base_path(u: UltimaOnline) -> Option<str> {
+    match u.file_manager {
+        .Some(manager) => .Some(manager.base_path()),
+        .None => .None,
+    }
+}
+
+/// Port of the headless `LoadUOFiles` flow: validates settings, loads overrides and
+/// constructs the asset file manager. Throws equivalents are `InvalidClientDirectory`
+/// and `InvalidClientVersion`.
+pub fn UltimaOnline.load(
+    mut u: UltimaOnline,
+    settings: classicuo.configuration.Settings,
+) -> ClientInstallation
+    needs { std.sys.Fs }
+    fails {
+        InvalidClientDirectory,
+        InvalidClientVersion,
+        std.sys.IoError,
+        std.Malformed,
+    } {
+    let installation = resolve_client_installation(
+        settings.ultima_online_directory,
+        settings.client_version,
+    )?
+    let overrides = load_file_overrides(settings)?
+    let manager = classicuo.assets.UOFileManager.new(
+        installation.version,
+        installation.client_directory,
+        overrides,
+    )
+    u.version_value = .Some(installation.version)
+    u.protocol = installation.protocol
+    u.client_path = installation.client_directory.clone()
+    u.loaded = true
+    u.file_manager = .Some(manager)
+    installation
+}
+
+/// Headless `Unload`: drops the file manager; version/protocol/path remain recorded.
+pub fn UltimaOnline.unload(mut u: UltimaOnline) {
+    u.file_manager = .None
+    u.loaded = false
+}
+
+@derive(Copy, Eq)
+pub enum ClientState {
+    Idle
+    Running
+    Exited
+}
+
+pub trait ErrorDialog {
+    fn show_error(mut d: Self, message: str)
+}
+
+pub struct ClientRunOptions {
+    pub plugin_host_attached: bool
+    pub fps: i64
+    pub version: str
+    pub dev_build: bool
+    pub high_dpi_env: Option<str>
+}
+
+pub struct Client {
+    priv state: ClientState
+    priv high_dpi: bool
+    pub game: Option<GameController>
+}
+
+pub fn Client.new() -> Client {
+    Client {
+        state: .Idle,
+        high_dpi: false,
+        game: .None,
+    }
+}
+
+pub fn Client.state(c: Client) -> ClientState {
+    c.state
+}
+
+pub fn Client.is_running(c: Client) -> bool {
+    c.state is .Running
+}
+
+pub fn Client.high_dpi(c: Client) -> bool {
+    c.high_dpi
+}
+
+pub fn Client.has_game(c: Client) -> bool {
+    c.game.is_some()
+}
+
+/// Matches `CUOEnviroment.IsHighDPI = GetEnvironmentVariable(...) == "1"`.
+pub fn high_dpi_from_env(value: Option<str>) -> bool {
+    if value is .Some(text) {
+        return text == "1"
+    }
+    false
+}
+
+/// Starts a single game session: fails (returns false) when a session is already active
+/// or already exited, mirroring the C# `Debug.Assert(Game == null)` invariant.
+pub fn Client.run(mut c: Client, options: ClientRunOptions) -> bool {
+    if !(c.state is .Idle) {
+        return false
+    }
+    c.high_dpi = high_dpi_from_env(options.high_dpi_env)
+    c.state = .Running
+    let settings = GameControllerOptions {
+        plugin_host_attached: options.plugin_host_attached,
+        initial_fps: options.fps,
+        version: options.version.clone(),
+        dev_build: options.dev_build,
+    }
+    c.game = .Some(GameController.new(settings))
+    true
+}
+
+/// Ends the running session and drops the headless controller (C# `using` disposal).
+pub fn Client.finish(mut c: Client) -> bool {
+    if !(c.state is .Running) {
+        return false
+    }
+    c.state = .Exited
+    c.game = .None
+    true
+}
+
+/// Decoupled equivalent of `Client.ShowErrorMessage` (SDL message box adapter).
+pub fn Client.show_error_message<D: ErrorDialog>(mut dialog: D, message: str) {
+    dialog.show_error(message)
+}

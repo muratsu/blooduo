@@ -1,0 +1,475 @@
+// Port of ClassicUO.Network.NetClient.
+//
+// The connection state machine, send queue, Huffman compression/decompression and
+// optional encryption helper are preserved. Decoupled pieces:
+// - The singleton `NetClient.Socket` becomes a value; the C# static `Plugin.ProcessSendPacket`
+//   hook moves to `NetClient.send_with_plugins(plugins, host, ...)`.
+// - The global `Time.Ticks` and `PacketLogger.Default` are explicit parameters to
+//   `try_send_logged`/`flush`; outbound log records are stored in `log_records` so the
+//   caller can forward them to a `PacketLogSink`.
+// - Real socket I/O goes through the `SocketAdapter` trait (see socket_wrapper.blood).
+// - C# events become a `Vec<NetEvent>` queue drained with `take_events`.
+// - `Uri.TryCreate`/`IPEndPoint` are replaced by `parse_endpoint`, which accepts
+//   `host`, `tcp://host`, `ws://host` and `wss://host` forms and appends `:port`.
+// - Fatal non-socket exceptions in CollectAvailableData/ProcessSend are represented only
+//   by `SocketRead.Error` and adapter send errors; host-fatal rethrows are omitted.
+
+namespace classicuo.network
+
+@derive(Copy, Eq)
+pub enum NetClientError {
+    EmptyAddress
+    InvalidUri
+}
+
+@derive(Copy, Eq)
+pub enum NetEvent {
+    Connected
+    Disconnected(SocketErrorCode)
+    SocketSetup(SocketWrapperType)
+}
+
+pub struct ParsedEndpoint {
+    pub host: str
+    pub port: u16
+    pub scheme: str
+    pub is_websocket: bool
+    pub uri: str
+}
+
+priv fn n10_net_vec_from_slice(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+priv fn n10_is_websocket_address(ip: str) -> bool {
+    let lower = std.text.lower(ip)
+    if lower.len() < 2 {
+        return false
+    }
+    lower.byte(0) == 'w' && lower.byte(1) == 's'
+}
+
+/// Port of the `NetClient.Connect` URI construction and validation.
+pub fn parse_endpoint(ip: str, port: u16) -> ParsedEndpoint fails { NetClientError } {
+    if ip.trim().is_empty() {
+        fail .EmptyAddress
+    }
+    let ws = n10_is_websocket_address(ip)
+    let default_scheme = if ws { "ws" } else { "tcp" }
+    let trimmed = ip.trim()
+
+    // Split an explicit scheme when present; without one the C# code prepends tcp://.
+    let has_scheme = trimmed.contains("://")
+    let colon_slash = if has_scheme {
+        std.text.find(trimmed, "://") catch { NotFound { .. } => 0 }
+    } else {
+        0
+    }
+    let scheme = if has_scheme {
+        std.text.lower(trimmed[0..colon_slash])
+    } else {
+        default_scheme
+    }
+    if scheme != "tcp" && scheme != "ws" && scheme != "wss" {
+        fail .InvalidUri
+    }
+
+    let rest_start = if has_scheme { colon_slash + 3 } else { 0 }
+    if rest_start >= trimmed.len() {
+        fail .InvalidUri
+    }
+    let host = trimmed[rest_start..].trim()
+    if host.is_empty() || host.contains("/") || host.contains(":") {
+        fail .InvalidUri
+    }
+    if port == 0 {
+        fail .InvalidUri
+    }
+
+    let uri = ""
+    uri.push(scheme)
+    uri.push("://")
+    uri.push(host)
+    uri.push(":")
+    uri.push_u64(port.to_u64())
+
+    let is_websocket = ws || scheme == "ws" || scheme == "wss"
+    ParsedEndpoint {
+        host: host.clone(),
+        port,
+        scheme: scheme.clone(),
+        is_websocket,
+        uri,
+    }
+}
+
+pub struct NetClient {
+    pub statistics: NetStatistics
+    priv send_stream: CircularBuffer
+    priv huffman: Huffman
+    priv compressed_buffer: Vec<u8>
+    priv uncompressed_buffer: Vec<u8>
+    priv sending_buffer: Vec<u8>
+    priv compression_enabled: bool
+    priv local_ip_cache: Option<u32>
+    priv socket_type: Option<SocketWrapperType>
+    priv has_socket: bool
+    priv connected: bool
+    pub encryption: Option<EncryptionHelper>
+    pub packets_table: Option<PacketsTable>
+    priv events: Vec<NetEvent>
+    priv log_records: Vec<str>
+}
+
+pub fn NetClient.new() -> NetClient {
+    NetClient {
+        statistics: NetStatistics.new(),
+        send_stream: CircularBuffer.new(),
+        huffman: Huffman.new(),
+        compressed_buffer: Vec.zeroed_u8(4096),
+        uncompressed_buffer: Vec.zeroed_u8(65536),
+        sending_buffer: Vec.zeroed_u8(4096),
+        compression_enabled: false,
+        local_ip_cache: .None,
+        socket_type: .None,
+        has_socket: false,
+        connected: false,
+        encryption: .None,
+        packets_table: .None,
+        events: Vec.new(),
+        log_records: Vec.new(),
+    }
+}
+
+/// Initializes the packet table and optional encryption helper. Returns the effective
+/// encryption type (the helper's detected type when encryption is enabled).
+pub fn NetClient.load(
+    mut c: NetClient,
+    client_version: u32,
+    encryption: EncryptionType,
+) -> EncryptionType {
+    c.packets_table = .Some(PacketsTable.new(client_version))
+    if encryption is .None {
+        return .None
+    }
+    let helper = EncryptionHelper.new(client_version)
+    let actual = helper.encryption_type()
+    c.encryption = .Some(helper)
+    actual
+}
+
+/// Initializes the optional encryption helper (C# callers invoke `NetClient.Encryption.Initialize`).
+pub fn NetClient.initialize_encryption(mut c: NetClient, is_login: bool, seed: u32) {
+    match move c.encryption {
+        .Some(helper) => {
+            helper.initialize(is_login, seed)
+            c.encryption = .Some(helper)
+        }
+        .None => {
+            c.encryption = .None
+        }
+    }
+}
+
+pub fn NetClient.is_connected(c: NetClient) -> bool {
+    c.has_socket && c.connected
+}
+
+pub fn NetClient.has_socket(c: NetClient) -> bool {
+    c.has_socket
+}
+
+pub fn NetClient.socket_type(c: NetClient) -> Option<SocketWrapperType> {
+    c.socket_type
+}
+
+pub fn NetClient.compression_enabled(c: NetClient) -> bool {
+    c.compression_enabled
+}
+
+pub fn NetClient.send_queue_len(c: NetClient) -> u64 {
+    c.send_stream.len()
+}
+
+pub fn NetClient.packet_length(c: NetClient, id: u64) -> i16 {
+    if c.packets_table is .Some(table) {
+        return table.get_packet_length(id)
+    }
+    variable_length
+}
+
+pub fn NetClient.take_events(mut c: NetClient) -> Vec<NetEvent> {
+    std.mem.take(mut c.events)
+}
+
+pub fn NetClient.events(c: NetClient) -> [NetEvent] {
+    c.events.view_of()
+}
+
+pub fn NetClient.log_records(c: NetClient) -> [str] {
+    c.log_records.view_of()
+}
+
+pub fn NetClient.clear_log_records(mut c: NetClient) {
+    c.log_records.clear()
+}
+
+/// Returns the cached local IPv4 value from `adapter`, falling back to `127.0.0.1`
+/// packed as `0x0100007F`, matching `NetClient.LocalIP`.
+pub fn NetClient.local_ip<A: SocketAdapter>(mut c: NetClient, adapter: A) -> u32 {
+    if c.local_ip_cache is .Some(ip) {
+        return ip
+    }
+    let endpoint = if c.has_socket { adapter.local_ip() } else { Option<u32>.None }
+    let resolved = resolve_local_ip(endpoint)
+    c.local_ip_cache = .Some(resolved)
+    resolved
+}
+
+priv fn n10_setup_socket(mut c: NetClient, wrapper_type: SocketWrapperType) {
+    c.has_socket = true
+    c.connected = false
+    c.socket_type = .Some(wrapper_type)
+    c.events.push(.SocketSetup(wrapper_type))
+}
+
+/// Clears buffers/stats, validates the endpoint and connects through `adapter`.
+/// The first connected socket type sticks for future connections.
+pub fn NetClient.connect<A: SocketAdapter>(
+    mut c: NetClient,
+    mut adapter: A,
+    ip: str,
+    port: u16,
+) -> ParsedEndpoint fails { NetClientError } {
+    c.send_stream.clear()
+    c.huffman.reset()
+    c.statistics.reset()
+
+    let endpoint = parse_endpoint(ip, port)?
+
+    let wrapper_type = if c.socket_type is .Some(existing) {
+        existing
+    } else {
+        if endpoint.is_websocket { SocketWrapperType.WebSocket } else { SocketWrapperType.TcpSocket }
+    }
+    c.socket_type = .Some(wrapper_type)
+    n10_setup_socket(mut c, wrapper_type)
+
+    if adapter.connect(endpoint.host, endpoint.port) is .Some(code) {
+        c.connected = false
+        c.events.push(.Disconnected(code))
+    } else if !adapter.is_connected() {
+        c.connected = false
+        c.events.push(.Disconnected(.NotConnected))
+    } else {
+        c.connected = true
+        c.statistics.reset()
+        c.events.push(.Connected)
+    }
+    endpoint
+}
+
+pub fn NetClient.disconnect<A: SocketAdapter>(mut c: NetClient, mut adapter: A) {
+    c.compression_enabled = false
+    c.statistics.reset()
+    if c.has_socket {
+        adapter.disconnect()
+    }
+    c.connected = false
+}
+
+pub fn NetClient.enable_compression(mut c: NetClient) {
+    c.compression_enabled = true
+    c.huffman.reset()
+    c.send_stream.clear()
+}
+
+/// Reads one chunk from the socket, decrypts/decodes when compression is enabled and
+/// returns the plaintext bytes. Socket failures disconnect and queue a `Disconnected`
+/// event; a Huffman decode failure does the same with `SocketError`.
+pub fn NetClient.collect_available_data<A: SocketAdapter>(
+    mut c: NetClient,
+    mut adapter: A,
+) -> Vec<u8> {
+    if !c.has_socket {
+        return []
+    }
+
+    let read_result = adapter.read(mut c.compressed_buffer)
+    if read_result is .Empty {
+        return []
+    }
+    if read_result is .Disconnected {
+        c.connected = false
+        c.events.push(.Disconnected(.Success))
+        return []
+    }
+    if read_result is .Error(code) {
+        c.disconnect(mut adapter)
+        c.events.push(.Disconnected(code))
+        return []
+    }
+    let size: u64 = match read_result {
+        .Data(n) => n,
+        .Empty => 0,
+        .Disconnected => 0,
+        .Error(_) => 0,
+    }
+    if size == 0 {
+        return []
+    }
+
+    c.statistics.total_bytes_received = c
+        .statistics
+        .total_bytes_received
+        .wrapping_add(size.to_u32())
+
+    let packet: Vec<u8> = []
+    let limit = if size > c.compressed_buffer.len() { c.compressed_buffer.len() } else { size }
+    for i in 0..limit {
+        packet.push(c.compressed_buffer[i])
+    }
+
+    let decoded: Vec<u8> = []
+    if c.compression_enabled {
+        match move c.encryption {
+            .Some(helper) => {
+                helper.decrypt_in_place(mut packet, limit)
+                c.encryption = .Some(helper)
+            }
+            .None => {
+                c.encryption = .None
+            }
+        }
+        let h = c.huffman
+        let decoded_size = h.decompress(packet.view_of(), mut c.uncompressed_buffer, 65536)
+        c.huffman = h
+        if decoded_size is .None {
+            c.disconnect(mut adapter)
+            c.events.push(.Disconnected(.SocketError))
+            return []
+        }
+        let produced = decoded_size ?? 0
+        for i in 0..produced {
+            decoded.push(c.uncompressed_buffer[i])
+        }
+        return decoded
+    }
+
+    packet
+}
+
+/// Queues an already plugin-filtered packet: logs it when a logger is supplied, encrypts
+/// in place unless skipped, enqueues into the send stream and updates statistics.
+pub fn NetClient.try_send(
+    mut c: NetClient,
+    message: [u8],
+    skip_encryption: bool,
+) -> bool {
+    if !c.is_connected() || message.is_empty() {
+        return false
+    }
+    let data = n10_net_vec_from_slice(message)
+    let len = data.len()
+    if !skip_encryption {
+        let is_login = !c.compression_enabled
+        match move c.encryption {
+            .Some(helper) => {
+                helper.encrypt_in_place(is_login, mut data, len)
+                c.encryption = .Some(helper)
+            }
+            .None => {
+                c.encryption = .None
+            }
+        }
+    }
+    c.send_stream.enqueue(data)
+    c.statistics.total_bytes_sent = c.statistics.total_bytes_sent.wrapping_add(len.to_u32())
+    c.statistics.total_packets_sent = c.statistics.total_packets_sent.wrapping_add(1)
+    true
+}
+
+/// Same as `try_send`, recording the pre-encryption packet in `log_records` when the
+/// logger is enabled.
+pub fn NetClient.try_send_logged(
+    mut c: NetClient,
+    message: [u8],
+    skip_encryption: bool,
+    logger: PacketLogger,
+    tick: u32,
+) -> bool {
+    if !c.is_connected() || message.is_empty() {
+        return false
+    }
+    if logger.log(tick, message, true) is .Some(record) {
+        c.log_records.push(record)
+    }
+    c.try_send(message, skip_encryption)
+}
+
+@derive(Copy)
+pub struct SendOptions {
+    pub ignore_plugin: bool
+    pub skip_encryption: bool
+}
+
+/// Runs `PluginManager.process_send_packet` (host then plugins) unless `ignore_plugin`,
+/// then queues the resulting bytes. Rejected or emptied packets return false.
+pub fn NetClient.send_with_plugins<H: PluginHost>(
+    mut c: NetClient,
+    plugins: PluginManager,
+    host: H,
+    message: [u8],
+    options: SendOptions,
+) -> bool {
+    if !c.is_connected() || message.is_empty() {
+        return false
+    }
+    if !options.ignore_plugin {
+        let processed = plugins.process_send_packet(host, message)
+        if !processed.keep || processed.data.is_empty() {
+            return false
+        }
+        return c.try_send(processed.data.view_of(), options.skip_encryption)
+    }
+    c.try_send(message, options.skip_encryption)
+}
+
+/// Implicit C# `Send` alias for the core queue/encrypt path.
+pub fn NetClient.send(mut c: NetClient, message: [u8], skip_encryption: bool) -> bool {
+    c.try_send(message, skip_encryption)
+}
+
+priv fn n10_process_send<A: SocketAdapter>(mut c: NetClient, mut adapter: A) {
+    if !c.is_connected() {
+        return
+    }
+    let failure: Option<SocketErrorCode> = .None
+    let send_buf = Vec.zeroed_u8(c.sending_buffer.len())
+    let send_len = send_buf.len()
+    while c.send_stream.len() > 0 {
+        let read = c.send_stream.dequeue(mut send_buf, 0, send_len)
+        if read <= 0 {
+            break
+        }
+        if adapter.send(send_buf[0..read]) is .Some(code) {
+            failure = .Some(code)
+            break
+        }
+    }
+    if failure is .Some(code) {
+        c.disconnect(mut adapter)
+        c.events.push(.Disconnected(code))
+    }
+}
+
+/// Processes the send queue (dequeuing up to 4096-byte chunks) then updates stats deltas
+/// for `tick`.
+pub fn NetClient.flush<A: SocketAdapter>(mut c: NetClient, mut adapter: A, tick: u32) {
+    n10_process_send(mut c, mut adapter)
+    c.statistics.update(tick)
+}

@@ -1,0 +1,128 @@
+// Tests for classicuo.network.WebSocketWrapper.
+
+namespace classicuo.network
+
+priv struct n10_ws_fake {
+    priv connected: bool
+    priv connect_error: Option<SocketErrorCode>
+    priv local: Option<u32>
+    priv sent: Vec<u8>
+    priv disconnects: u64
+}
+
+fn n10_ws_fake.new() -> n10_ws_fake {
+    n10_ws_fake {
+        connected: false,
+        connect_error: .None,
+        local: .Some(0x0100_007F),
+        sent: Vec.new(),
+        disconnects: 0,
+    }
+}
+
+impl SocketAdapter for n10_ws_fake {
+    fn is_connected(s: n10_ws_fake) -> bool { s.connected }
+    fn local_ip(s: n10_ws_fake) -> Option<u32> { s.local }
+    fn connect(mut s: n10_ws_fake, host: str, port: u16) -> Option<SocketErrorCode> {
+        if s.connect_error is .Some(code) { return .Some(code) }
+        s.connected = true
+        .None
+    }
+    fn send(mut s: n10_ws_fake, data: [u8]) -> Option<SocketErrorCode> {
+        if !s.connected { return .Some(.NotConnected) }
+        for b in data { s.sent.push(b) }
+        .None
+    }
+    fn read(mut s: n10_ws_fake, mut buffer: [u8]) -> SocketRead {
+        .Empty
+    }
+    fn disconnect(mut s: n10_ws_fake) {
+        s.connected = false
+        s.disconnects += 1
+    }
+    fn dispose(mut s: n10_ws_fake) {}
+}
+
+test "websocket wrapper connects, sends and disconnects" {
+    let w = WebSocketWrapper.new()
+    let sock = n10_ws_fake.new()
+    assert !w.is_connected() && w.state() is .Disconnected
+    assert w.local_ip(sock).is_none()
+    w.connect(mut sock, "localhost", 2593)
+    assert w.is_connected() && w.is_open()
+    assert w.local_ip(sock) is .Some(ip) && ip == 0x0100_007F
+    let events = w.take_events()
+    assert events.len() == 1 && events[0] is .Connected
+    assert w.send(mut sock, b"AB") is .None
+    assert sock.sent.len() == 2
+    w.disconnect(mut sock)
+    assert sock.disconnects == 1
+    assert !w.is_connected() && w.is_canceled()
+    assert w.state() is .Disconnected
+    w.dispose()
+    assert w.state() is .Closed
+}
+
+test "websocket wrapper reports connect errors" {
+    let w = WebSocketWrapper.new()
+    let sock = n10_ws_fake.new()
+    sock.connect_error = .Some(.SocketError)
+    w.connect(mut sock, "localhost", 2593)
+    assert !w.is_connected()
+    let events = w.take_events()
+    assert events.len() == 1 && events[0] is .Error(.SocketError)
+    // Connecting is refused when disconnected, and disconnected connect errors reset state.
+    let w2 = WebSocketWrapper.new()
+    let sock2 = n10_ws_fake.new()
+    sock2.connected = true
+    // connect() sets connected through the adapter; a fresh wrapper reports Connected.
+    w2.connect(mut sock2, "localhost", 2593)
+    assert w2.is_connected()
+}
+
+test "websocket wrapper assembles binary frames and ignores text frames" {
+    let w = WebSocketWrapper.new()
+    let sock = n10_ws_fake.new()
+    w.connect(mut sock, "localhost", 2593)
+    let _ = w.take_events()
+    w.accept_chunk(.Text, b"hello", true)
+    w.accept_chunk(.Binary, b"ab", false)
+    w.accept_chunk(.Binary, b"cd", true)
+    w.accept_chunk(.Close, b"", true)
+    let buf = Vec.zeroed_u8(8)
+    assert w.read(mut buf) == 4
+    assert buf[0] == 'a' && buf[3] == 'd'
+    assert w.read(mut buf) == 0
+}
+
+test "websocket wrapper buffer growth cap and receive errors" {
+    let w = WebSocketWrapper.new()
+    assert w.buffer_capacity() == 4096
+    assert w.grow_buffer_if_needed(1024) is .None
+    assert w.buffer_capacity() == 4096
+    assert w.grow_buffer_if_needed(8192) is .None
+    assert w.buffer_capacity() == 8192
+    let oversized = w.grow_buffer_if_needed(WS_MAX_RECEIVE_BUFFER_SIZE + 1)
+    assert oversized is .Some(.MessageSize)
+    assert WebSocketWrapper.keep_alive_interval_seconds() == 5
+    assert WebSocketWrapper.max_receive_buffer_size() == 1048576
+
+    w.receive_error(.SocketError)
+    let events = w.take_events()
+    assert events.len() == 2
+    assert events[0] is .Error(.SocketError)
+    assert events[1] is .Error(.ConnectionReset)
+    assert !w.is_connected()
+
+    let w2 = WebSocketWrapper.new()
+    let sock = n10_ws_fake.new()
+    w2.connect(mut sock, "localhost", 2593)
+    let _ = w2.take_events()
+    w2.receive_canceled(true)
+    assert w2.is_canceled()
+    assert w2.events().len() == 0
+    let w3 = WebSocketWrapper.new()
+    w3.receive_canceled(false)
+    let e3 = w3.take_events()
+    assert e3.len() == 1 && e3[0] is .Error(.ConnectionReset)
+}

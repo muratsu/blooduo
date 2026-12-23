@@ -1,0 +1,162 @@
+// Tests for classicuo.client.GameController headless lifecycle/state models.
+
+namespace classicuo.client
+
+test "refresh rate clamps and computes frame delays" {
+    let min = compute_refresh_rate(1)
+    assert min.rate == 12
+    assert min.frame_delay[0] == 80 && min.frame_delay[1] == 40
+    assert min.interval_fixed_update[0] == 80.0f32
+    assert min.interval_fixed_update[1] == 217.0f32
+
+    let sixty = compute_refresh_rate(60)
+    assert sixty.rate == 60
+    assert sixty.frame_delay[0] == 16 && sixty.frame_delay[1] == 8
+    assert sixty.interval_fixed_update[0] > 16.6f32
+    assert sixty.interval_fixed_update[0] < 16.7f32
+
+    let high = compute_refresh_rate(999)
+    assert high.rate == 250
+    assert high.frame_delay[0] == 4 && high.frame_delay[1] == 2
+}
+
+test "window title formatting dev and title variants" {
+    assert format_window_title(.None, "1.2.3", false) == "ClassicUO - 1.2.3"
+    assert format_window_title(.Some(""), "1.2.3", false) == "ClassicUO - 1.2.3"
+    assert format_window_title(.None, "1.2.3", true) == "ClassicUO [dev] - 1.2.3"
+    assert format_window_title(.Some("Shard"), "1.2.3", false) == "Shard - ClassicUO - 1.2.3"
+    assert format_window_title(.Some("Shard"), "1.2.3", true) == "Shard - ClassicUO [dev] - 1.2.3"
+
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: true, initial_fps: 60, version: "1.2.3", dev_build: false })
+    assert g.window_title == "ClassicUO - 1.2.3"
+    assert g.plugin_host_attached
+    assert g.state is .Created
+    assert g.set_window_title(.Some("Login")) == "Login - ClassicUO - 1.2.3"
+    assert g.window_title == "Login - ClassicUO - 1.2.3"
+}
+
+test "scene lifecycle disposes old scene and loads new scene" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: false, initial_fps: 60, version: "1.0", dev_build: false })
+    assert g.scene_name().is_none()
+    assert g.scene_loaded() == false
+    let first = SceneLifecycle.new("Login")
+    let old = g.set_scene(first)
+    assert old.is_none()
+    assert g.scene_name() is .Some(name) && name == "Login"
+    assert g.scene_loaded()
+    assert !g.scene_destroyed()
+
+    let second = SceneLifecycle.new("World")
+    let old2 = g.set_scene(second)
+    assert old2.is_some()
+    if old2 is .Some(previous) {
+        assert previous.name == "Login"
+        assert previous.destroyed && !previous.loaded
+    }
+    assert g.scene_name() is .Some(name2) && name2 == "World"
+    assert g.scene_loaded()
+
+    g.shutdown()
+    assert g.state is .Unloaded
+    assert g.scene_name() is .Some(name3) && name3 == "World"
+    assert g.scene_destroyed() && !g.scene_loaded()
+    assert !g.plugins_initialized
+}
+
+test "controller state transitions and plugins flag" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: true, initial_fps: 60, version: "1.0", dev_build: false })
+    g.mark_initialized()
+    assert g.state is .Initialized
+    assert !g.plugins_initialized
+    g.mark_content_loaded()
+    assert g.state is .ContentLoaded
+    assert g.plugins_initialized
+    g.plugins_initialized = false
+    g.mark_plugins_initialized()
+    assert g.plugins_initialized
+    let plan = g.set_refresh_rate(30)
+    assert plan.rate == 30 && g.refresh_rate == 30
+    assert g.frame_delay[0] == 33 && g.frame_delay[1] == 16
+}
+
+test "advance frame suppression refresh sampling and slow frames" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: false, initial_fps: 60, version: "1.0", dev_build: false })
+    // First frame always suppresses while total_elapsed <= gate.
+    let out = g.advance_frame(FrameInput { elapsed_ms: 5.0f64, is_active: true, reduce_fps_when_inactive: false, running_slowly: false })
+    assert out.suppressed_draw && out.would_sleep
+    assert g.suppressed_draw
+
+    // Running slowly suppresses the sleep hint.
+    let out_slow = g.advance_frame(FrameInput { elapsed_ms: 1.0f64, is_active: true, reduce_fps_when_inactive: false, running_slowly: true })
+    assert out_slow.suppressed_draw && !out_slow.would_sleep
+
+    // Push past the gate (16.666). 5 + 1 + 15 = 21 > 16.66 -> not suppressed.
+    let out2 = g.advance_frame(FrameInput { elapsed_ms: 15.0f64, is_active: true, reduce_fps_when_inactive: false, running_slowly: false })
+    assert !out2.suppressed_draw && !out2.would_sleep
+    assert !g.suppressed_draw
+
+    // Draw frames and cross one second to sample refresh rate.
+    g.record_draw()
+    g.record_draw()
+    g.record_draw()
+    let out3 = g.advance_frame(FrameInput { elapsed_ms: 1000.0f64, is_active: true, reduce_fps_when_inactive: false, running_slowly: false })
+    assert g.current_refresh_rate == 3
+    assert !out3.suppressed_draw
+
+    // Inactive with ReduceFPSWhenInactive uses the 217ms interval.
+    let inactive = g.advance_frame(FrameInput { elapsed_ms: 10.0f64, is_active: false, reduce_fps_when_inactive: true, running_slowly: false })
+    assert inactive.suppressed_draw
+    let active = g.advance_frame(FrameInput { elapsed_ms: 10.0f64, is_active: false, reduce_fps_when_inactive: false, running_slowly: false })
+    // Leftover elapsed from earlier frames plus 10 > 16.67 -> active interval renders.
+    assert !active.suppressed_draw
+    let long = g.advance_frame(FrameInput { elapsed_ms: 300.0f64, is_active: false, reduce_fps_when_inactive: true, running_slowly: false })
+    // 300 > 217 -> unsuppressed.
+    assert !long.suppressed_draw
+}
+
+test "delayed action queue polls newest due action one per tick" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: false, initial_fps: 60, version: "1.0", dev_build: false })
+    let a = g.enqueue_action(100, 50)
+    let b = g.enqueue_action(100, 20)
+    assert a == 1 && b == 2
+    assert g.queued_action_count() == 2
+    // Strictly greater than due.
+    assert g.poll_due_action(120).is_none()
+    let first = g.poll_due_action(121)
+    assert first is .Some(id) && id == 2
+    assert g.queued_action_count() == 1
+    let second = g.poll_due_action(151)
+    assert second is .Some(id2) && id2 == 1
+    assert g.queued_action_count() == 0
+
+    // Only one action is drained per update even when both are due.
+    let g2 = GameController.new(GameControllerOptions { plugin_host_attached: false, initial_fps: 60, version: "1.0", dev_build: false })
+    let x = g2.enqueue_action(0, 10)
+    let y = g2.enqueue_action(0, 10)
+    assert x == 1 && y == 2
+    let newest = g2.poll_due_action(11)
+    assert newest is .Some(found) && found == 2
+    assert g2.queued_action_count() == 1
+    let older = g2.poll_due_action(11)
+    assert older is .Some(found2) && found2 == 1
+    assert g2.queued_action_count() == 0
+
+    // Wrapping tick arithmetic.
+    let c = g.enqueue_action(0xFFFF_FFF0, 0x20)
+    assert c == 3
+    assert g.poll_due_action(0x0000_000F).is_none()
+    let wrapped = g.poll_due_action(0x0000_0011)
+    assert wrapped is .Some(id3) && id3 == 3
+}
+
+test "scale with dpi uses banker rounding" {
+    assert scale_with_dpi(100, 1.0f32, 1.5f32) == 150
+    // 10 * 1.25 = 12.5 -> 12 (ties to even).
+    assert scale_with_dpi(10, 1.0f32, 1.25f32) == 12
+    // 14 * 1.25 = 17.5 -> 18.
+    assert scale_with_dpi(14, 1.0f32, 1.25f32) == 18
+    // Scaling from previous dpi.
+    assert scale_with_dpi(200, 2.0f32, 3.0f32) == 300
+    // Division by an invalid previous DPI leaves the value unchanged.
+    assert scale_with_dpi(42, 0.0f32, 2.0f32) == 42
+}

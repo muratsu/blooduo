@@ -1,0 +1,519 @@
+// Headless port of ClassicUO.Main.cs (Bootstrap startup flow planning).
+//
+// Preserved:
+// - `ReadSettingsFromArgs` as `apply_args`, including aliases, bool/int parsing,
+//   password Crypter key supplied as `machine_name`, plugin list splitting, reconnect
+//   clamp, FPS clamp, language code normalization, driver selection and the
+//   lastcharacter override / profiler / packet-log / custom-settings outcomes;
+// - `GetOSLanguage` locale mapping as `get_os_language`;
+// - the two-pass settings load (defaults+args, load file or create/save, args again),
+//   default language resolution, UltimaOnlineDirectory fallback to ExecutablePath,
+//   tiledata.mul + client.exe/client-version validation flags and error messages;
+// - force-driver environment selection (`OpenGL`/`Vulkan`) when the install is valid.
+//
+// Omitted/decoupled host adapters:
+// - log startup, thread creation names (recorded via `CuoEnvironment.bind_game_thread`),
+//   environment variable writes (returned as `force_driver_env`), browser launch,
+//   message boxes (`Client.show_error_message` + ErrorDialog), DLL mapping and
+//   `Client.Run` invocation (call `Client.run` from the returned plan).
+// - `Settings.GlobalSettings`/`CustomSettingsFilepath` globals are replaced by the
+//   returned `BootPlan` value.
+
+namespace classicuo.client
+
+pub const INVALID_UO_DIRECTORY: u32 = 0x100
+pub const INVALID_UO_VERSION: u32 = 0x200
+pub const FORCE_DRIVER_ENV: str = "FNA3D_FORCE_DRIVER"
+pub const CLASSICUO_LINK: str = "https://classicuo.eu"
+pub const UO_DIRECTORY_INVALID_MESSAGE: str =
+    "Your Ultima Online directory seems to be invalid.\nDownload the official Launcher to setup and run your game.\n\nLink: classicuo.eu"
+pub const UO_VERSION_INVALID_MESSAGE: str =
+    "Your Ultima Online client version seems to be invalid.\nDownload the official Launcher to setup and run your game.\n\nLink: classicuo.eu"
+
+pub struct LocaleEnv {
+    pub installed_language: str
+    pub lc_all: Option<str>
+    pub lc_messages: Option<str>
+    pub lang: Option<str>
+}
+
+pub fn LocaleEnv.new() -> LocaleEnv {
+    LocaleEnv {
+        installed_language: "",
+        lc_all: .None,
+        lc_messages: .None,
+        lang: .None,
+    }
+}
+
+pub struct ArgOutcome {
+    pub custom_settings_path: Option<str>
+    pub last_character_override: Option<str>
+    pub packet_log: bool
+    pub profiler_enabled: Option<bool>
+}
+
+pub fn ArgOutcome.new() -> ArgOutcome {
+    ArgOutcome {
+        custom_settings_path: .None,
+        last_character_override: .None,
+        packet_log: false,
+        profiler_enabled: .None,
+    }
+}
+
+priv fn c10_parse_bool(value: str) -> Option<bool> {
+    let lowered = std.text.lower(value.trim())
+    if lowered == "true" {
+        .Some(true)
+    } else if lowered == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn c10_parse_i64(value: str) -> Option<i64> {
+    let parsed = std.num.parse_i64(value) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+priv fn c10_parse_u64(value: str) -> Option<u64> {
+    let parsed = std.num.parse_u64(value) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+priv fn c10_parse_u16(value: str) -> Option<u16> {
+    if c10_parse_u64(value) is .Some(parsed) {
+        if parsed <= 65535 {
+            return .Some(parsed.to_u16())
+        }
+    }
+    .None
+}
+
+priv fn c10_parse_u8(value: str) -> Option<u8> {
+    if c10_parse_u64(value) is .Some(parsed) {
+        if parsed <= 255 {
+            return .Some(parsed.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn c10_is_language_code(code: str) -> bool {
+    code == "RUS" || code == "FRA" || code == "DEU" || code == "ESP"
+        || code == "JPN" || code == "KOR" || code == "PTB" || code == "ITA"
+        || code == "CHT"
+}
+
+priv fn c10_parse_plugins(value: str) -> Vec<str> {
+    let list: Vec<str> = []
+    if value.is_empty() {
+        return list
+    }
+    for part in value.split(",") {
+        if !part.is_empty() {
+            list.push(part.clone())
+        }
+    }
+    list
+}
+
+/// Applies ClassicUO command-line arguments to `settings` and `env`.
+pub fn apply_args(
+    mut settings: classicuo.configuration.Settings,
+    mut env: CuoEnvironment,
+    args: [str],
+    machine_name: str,
+) -> ArgOutcome {
+    let outcome = ArgOutcome.new()
+    env.set_args(args)
+
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        i += 1
+        let lowered = std.text.lower(raw)
+        if lowered.is_empty() || lowered.byte(0) != '-' {
+            continue
+        }
+        let cmd = lowered[1..].clone()
+
+        let value: str = ""
+        if i < args.len() {
+            let next = args[i]
+            if !next.trim().is_empty() && !next.starts_with("-") {
+                value = next.clone()
+                i += 1
+            }
+        }
+
+        if cmd == "settings" {
+            outcome.custom_settings_path = .Some(value.clone())
+        } else if cmd == "highdpi" {
+            env.is_high_dpi = true
+        } else if cmd == "username" {
+            settings.username = value.clone()
+        } else if cmd == "password" {
+            settings.password = classicuo.utility.encrypt(value, machine_name)
+        } else if cmd == "password_enc" {
+            settings.password = value.clone()
+        } else if cmd == "ip" {
+            settings.ip = value.clone()
+        } else if cmd == "port" {
+            if c10_parse_u16(value) is .Some(parsed) {
+                settings.port = parsed
+            }
+        } else if cmd == "filesoverride" || cmd == "uofilesoverride" {
+            settings.override_file = .Some(value.clone())
+        } else if cmd == "ultimaonlinedirectory" || cmd == "uopath" {
+            settings.ultima_online_directory = value.clone()
+        } else if cmd == "profilespath" {
+            settings.profiles_path = value.clone()
+        } else if cmd == "clientversion" {
+            settings.client_version = value.clone()
+        } else if cmd == "lastcharactername" || cmd == "lastcharname" {
+            outcome.last_character_override = .Some(value.clone())
+        } else if cmd == "lastservernum" {
+            if c10_parse_u16(value) is .Some(parsed) {
+                settings.last_server_num = parsed
+            }
+        } else if cmd == "last_server_name" {
+            settings.last_server_name = value.clone()
+        } else if cmd == "fps" {
+            if c10_parse_i64(value) is .Some(parsed) {
+                let clamped = if parsed < MIN_FPS {
+                    MIN_FPS
+                } else if parsed > MAX_FPS {
+                    MAX_FPS
+                } else {
+                    parsed
+                }
+                settings.fps = clamped
+            }
+        } else if cmd == "debug" {
+            env.debug = true
+        } else if cmd == "profiler" {
+            if c10_parse_bool(value) is .Some(enabled) {
+                outcome.profiler_enabled = .Some(enabled)
+            }
+        } else if cmd == "saveaccount" {
+            if c10_parse_bool(value) is .Some(flag) {
+                settings.save_account = flag
+            }
+        } else if cmd == "autologin" {
+            if c10_parse_bool(value) is .Some(flag) {
+                settings.auto_login = flag
+            }
+        } else if cmd == "reconnect" {
+            if c10_parse_bool(value) is .Some(flag) {
+                settings.reconnect = flag
+            }
+        } else if cmd == "reconnect_time" {
+            let parsed = c10_parse_i64(value) ?? 0
+            settings.reconnect_time = if parsed < 1000 { 1000 } else { parsed }
+        } else if cmd == "login_music" || cmd == "music" {
+            if c10_parse_bool(value) is .Some(flag) {
+                settings.login_music = flag
+            }
+        } else if cmd == "login_music_volume" || cmd == "music_volume" {
+            if c10_parse_i64(value) is .Some(parsed) {
+                settings.login_music_volume = parsed
+            }
+        } else if cmd == "fixed_time_step" {
+            if c10_parse_bool(value) is .Some(flag) {
+                settings.fixed_time_step = flag
+            }
+        } else if cmd == "skiploginscreen" {
+            env.skip_login_screen = true
+        } else if cmd == "plugins" {
+            settings.plugins = c10_parse_plugins(value)
+        } else if cmd == "use_verdata" {
+            if c10_parse_bool(value) is .Some(flag) {
+                settings.use_verdata = flag
+            }
+        } else if cmd == "maps_layouts" {
+            settings.maps_layouts = .Some(value.clone())
+        } else if cmd == "encryption" {
+            if c10_parse_u8(value) is .Some(parsed) {
+                settings.encryption = parsed
+            }
+        } else if cmd == "force_driver" {
+            let parsed = c10_parse_u8(value) ?? 0
+            if parsed == 1 {
+                settings.force_driver = 1
+            } else if parsed == 2 {
+                settings.force_driver = 2
+            } else {
+                settings.force_driver = 0
+            }
+        } else if cmd == "packetlog" {
+            outcome.packet_log = true
+        } else if cmd == "language" {
+            let upper = std.text.upper(value)
+            settings.language = if c10_is_language_code(upper) {
+                upper
+            } else {
+                "ENU"
+            }
+        } else if cmd == "no_server_ping" {
+            env.no_server_ping = true
+        }
+    }
+
+    outcome
+}
+
+priv fn c10_pick_locale(
+    lc_all: Option<str>,
+    lc_messages: Option<str>,
+    lang: Option<str>,
+) -> Option<str> {
+    if lc_all is .Some(value) {
+        if !value.trim().is_empty() {
+            return .Some(value.clone())
+        }
+    }
+    if lc_messages is .Some(value) {
+        if !value.trim().is_empty() {
+            return .Some(value.clone())
+        }
+    }
+    if lang is .Some(value) {
+        if !value.trim().is_empty() {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+/// Port of `Bootstrap.GetOSLanguage`: installed culture wins unless invariant ("IVL");
+/// Windows falls back to ENU; Unix normalizes `LC_ALL`/`LC_MESSAGES`/`LANG`.
+pub fn get_os_language(
+    installed_language: str,
+    is_windows: bool,
+    lc_all: Option<str>,
+    lc_messages: Option<str>,
+    lang: Option<str>,
+) -> str {
+    if !installed_language.trim().is_empty() && installed_language != "IVL" {
+        return installed_language.clone()
+    }
+    if is_windows {
+        return "ENU"
+    }
+    let locale = c10_pick_locale(lc_all, lc_messages, lang)
+    let .Some(raw_locale) = locale else { return "ENU" }
+
+    // e.g. "de_DE.UTF-8", "pt_BR", "zh_TW.UTF-8@euro": keep the segment before '.' or '@'.
+    let n = raw_locale.len()
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = raw_locale.byte(i)
+        if b == '.' || b == '@' {
+            cut = i
+            break
+        }
+        cut = n
+        i += 1
+    }
+    let head = raw_locale[0..cut].clone().replace("-", "_")
+    let normalized = std.text.lower(head)
+    let parts = normalized.split("_")
+    let language = if parts.len() > 0 { parts[0].clone() } else { "" }
+
+    if language == "de" {
+        return "DEU"
+    } else if language == "fr" {
+        return "FRA"
+    } else if language == "es" {
+        return "ESP"
+    } else if language == "ja" {
+        return "JPN"
+    } else if language == "ko" {
+        return "KOR"
+    } else if language == "ru" {
+        return "RUS"
+    } else if language == "pt" {
+        return "PTB"
+    } else if language == "it" {
+        return "ITA"
+    } else if language == "zh" {
+        if normalized == "zh_tw" || normalized == "zh_hk" {
+            return "CHT"
+        }
+        return "CHS"
+    }
+    "ENU"
+}
+
+pub struct BootPlan {
+    pub settings: classicuo.configuration.Settings
+    pub environment: CuoEnvironment
+    pub custom_settings_path: Option<str>
+    pub last_character_override: Option<str>
+    pub packet_log: bool
+    pub profiler_enabled: Option<bool>
+    pub settings_loaded: bool
+    pub settings_created: bool
+    pub language_defaulted: bool
+    pub flags: u32
+    pub error_message: Option<str>
+    pub force_driver_env: Option<str>
+    pub should_run_client: bool
+}
+
+priv fn c10_dir_has_tiledata(directory: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_dir = std.sys.Fs.exists(directory)?
+        && (std.sys.Fs.lstat(directory)?.kind is .Dir)
+    if !is_dir {
+        return false
+    }
+    let path = classicuo.utility.get_path_ignore_case(directory, "tiledata.mul")?
+    if path.is_empty() {
+        return false
+    }
+    std.sys.Fs.exists(path)?
+}
+
+priv fn c10_try_client_exe_version(directory: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = classicuo.utility.get_path_ignore_case(directory, "client.exe")?
+    classicuo.utility.try_parse_from_file(path)
+}
+
+/// Plans the headless bootstrap flow and returns the effective settings/environment.
+pub fn plan_boot(
+    initial_settings: classicuo.configuration.Settings,
+    environment: CuoEnvironment,
+    args: [str],
+    machine_name: str,
+    locale: LocaleEnv,
+) -> BootPlan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let settings = initial_settings.clone()
+    let env = environment.clone()
+    env.bind_game_thread()
+
+    // First argument pass sets the custom settings path and environment flags.
+    let first = apply_args(mut settings, mut env, args, machine_name)
+    let settings_path = classicuo.configuration.settings_filepath(
+        env.executable_path,
+        first.custom_settings_path,
+    )
+
+    let loaded_result: Option<classicuo.configuration.Settings> = if std.sys.Fs.exists(settings_path)? {
+        try {
+            classicuo.configuration.ConfigurationResolver.load<classicuo.configuration.Settings>(settings_path)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+            std.json.Bad { .. } => .None,
+        }
+    } else {
+        .None
+    }
+
+    let settings_loaded = loaded_result.is_some()
+    let settings_created = !settings_loaded
+    let loaded_settings = match move loaded_result {
+        .Some(value) => value,
+        .None => classicuo.configuration.Settings.new(),
+    }
+    let effective_settings = if settings_loaded {
+        loaded_settings
+    } else {
+        // Keep the default values plus the first argument pass when creating a new file.
+        settings
+    }
+    let outcome = apply_args(mut effective_settings, mut env, args, machine_name)
+
+    if settings_created {
+        effective_settings.save(env.executable_path, outcome.custom_settings_path)?
+    }
+
+    let language_defaulted = effective_settings.language.trim().is_empty()
+    if language_defaulted {
+        let resolved = get_os_language(
+            locale.installed_language,
+            env.is_windows,
+            locale.lc_all,
+            locale.lc_messages,
+            locale.lang,
+        )
+        effective_settings.language = if resolved.trim().is_empty() {
+            "ENU"
+        } else {
+            resolved
+        }
+    }
+
+    if effective_settings.ultima_online_directory.trim().is_empty() {
+        effective_settings.ultima_online_directory = env.executable_path.clone()
+    }
+
+    let flags: u32 = 0
+    if !c10_dir_has_tiledata(effective_settings.ultima_online_directory)? {
+        flags |= INVALID_UO_DIRECTORY
+    }
+
+    if classicuo.utility.is_client_version_valid(effective_settings.client_version) is .None {
+        let resolved_version = c10_try_client_exe_version(
+            effective_settings.ultima_online_directory,
+        )?
+        let found = false
+        if resolved_version is .Some(text) {
+            if classicuo.utility.is_client_version_valid(text) is .Some(_) {
+                effective_settings.client_version = text.clone()
+                found = true
+            }
+        }
+        if !found {
+            flags |= INVALID_UO_VERSION
+        }
+    }
+
+    let error_message: Option<str> = if (flags & INVALID_UO_DIRECTORY) != 0 {
+        Option<str>.Some(UO_DIRECTORY_INVALID_MESSAGE.clone())
+    } else if (flags & INVALID_UO_VERSION) != 0 {
+        Option<str>.Some(UO_VERSION_INVALID_MESSAGE.clone())
+    } else {
+        Option<str>.None
+    }
+
+    let force_driver_env = if flags == 0 {
+        if effective_settings.force_driver == 1 {
+            Option<str>.Some("OpenGL")
+        } else if effective_settings.force_driver == 2 {
+            Option<str>.Some("Vulkan")
+        } else {
+            Option<str>.None
+        }
+    } else {
+        Option<str>.None
+    }
+    let should_run_client = flags == 0
+
+    BootPlan {
+        settings: effective_settings,
+        environment: env,
+        custom_settings_path: outcome.custom_settings_path,
+        last_character_override: outcome.last_character_override,
+        packet_log: outcome.packet_log,
+        profiler_enabled: outcome.profiler_enabled,
+        settings_loaded,
+        settings_created,
+        language_defaulted,
+        flags,
+        error_message,
+        force_driver_env,
+        should_run_client,
+    }
+}

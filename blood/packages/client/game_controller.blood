@@ -1,0 +1,367 @@
+// Headless port of the lifecycle/state portions of ClassicUO.GameController.
+//
+// Preserved:
+// - scene lifecycle (SetScene disposes the old scene and loads the new one);
+// - refresh-rate/FPS clamping and frame-delay math (SetRefreshRate);
+// - window title formatting (SetWindowTitle);
+// - frame accounting/suppression and the fixed-interval gate from Update;
+// - the delayed action queue (EnqueueAction / Update's single-action poll);
+// - DPI scaling helper (ScaleWithDpi, banker's rounding).
+//
+// Omitted adapters (SDL/XNA/FNA/UI/World):
+// - GraphicsDevice, windowing, SDL event filtering, draw pipeline, input dispatch,
+//   audio, screenshots and settings persistence. GameController exposes state and
+//   pure transitions; host layers drive rendering, input and Scene.Load/Draw/Update via
+//   their own adapters. `GameController.new` records only the title/frame/delay state.
+
+namespace classicuo.client
+
+pub const MIN_FPS: i64 = 12
+pub const MAX_FPS: i64 = 250
+
+@derive(Copy, Eq)
+pub enum GameControllerState {
+    Created
+    Initialized
+    ContentLoaded
+    Unloaded
+}
+
+@derive(Copy)
+pub struct RefreshRatePlan {
+    pub rate: i64
+    pub frame_delay: [u32; 2]
+    pub interval_fixed_update: [f32; 2]
+}
+
+/// Packs two clamped frame delays and fixed-update intervals for a target FPS.
+pub fn compute_refresh_rate(rate_in: i64) -> RefreshRatePlan {
+    let rate = rate_in
+    if rate < MIN_FPS {
+        rate = MIN_FPS
+    } else if rate > MAX_FPS {
+        rate = MAX_FPS
+    }
+
+    let frame_delay: f32 = if rate == MIN_FPS {
+        // The "real" UO framerate is 12.5; treat 12 as 12.5 to match.
+        80.0f32
+    } else {
+        1000.0f32 / rate.to_f32()
+    }
+
+    let base_delay = frame_delay.to_u32()
+    let half_delay = base_delay >> 1
+    let interval: [f32; 2] = [frame_delay, 217.0f32]
+    RefreshRatePlan {
+        rate,
+        frame_delay: [base_delay, half_delay],
+        interval_fixed_update: interval,
+    }
+}
+
+/// Formats the window title like `GameController.SetWindowTitle`.
+pub fn format_window_title(
+    title: Option<str>,
+    version: str,
+    dev_build: bool,
+) -> str {
+    let suffix = if dev_build {
+        "ClassicUO [dev]"
+    } else {
+        "ClassicUO"
+    }
+    let base = ""
+    match title {
+        .Some(text) => {
+            if !text.trim().is_empty() {
+                base.push(text)
+                base.push(" - ")
+            }
+        }
+        .None => {}
+    }
+    base.push(suffix)
+    base.push(" - ")
+    base.push(version)
+    base
+}
+
+/// `Math.Round` midpoint-to-even on an f64.
+priv fn c10_round_even(x: f64) -> i64 {
+    if x < 0.0f64 {
+        return -c10_round_even(-x)
+    }
+    let lower = x.to_i64()
+    let frac = x - lower.to_f64()
+    if frac > 0.5f64 {
+        lower + 1
+    } else if frac < 0.5f64 {
+        lower
+    } else if lower % 2 == 0 {
+        lower
+    } else {
+        lower + 1
+    }
+}
+
+/// `GameController.ScaleWithDpi`: `(int)Math.Round((value / previousDpi) * DpiScale)`.
+pub fn scale_with_dpi(value: i64, previous_dpi: f32, dpi_scale: f32) -> i64 {
+    if previous_dpi == 0.0f32 {
+        return value
+    }
+    let scaled = (value.to_f64() / previous_dpi.to_f64()) * dpi_scale.to_f64()
+    c10_round_even(scaled)
+}
+
+pub struct SceneLifecycle {
+    pub name: str
+    pub loaded: bool
+    pub destroyed: bool
+}
+
+pub fn SceneLifecycle.new(name: str) -> SceneLifecycle {
+    SceneLifecycle { name: name.clone(), loaded: false, destroyed: false }
+}
+
+pub fn SceneLifecycle.load(mut s: SceneLifecycle) {
+    s.loaded = true
+    s.destroyed = false
+}
+
+pub fn SceneLifecycle.dispose(mut s: SceneLifecycle) {
+    s.destroyed = true
+    s.loaded = false
+}
+
+@derive(Copy, Eq)
+pub struct QueuedAction {
+    pub id: u32
+    pub due: u32
+}
+
+@derive(Copy)
+pub struct FrameOutcome {
+    pub suppressed_draw: bool
+    pub would_sleep: bool
+}
+
+@derive(Copy)
+pub struct FrameInput {
+    pub elapsed_ms: f64
+    pub is_active: bool
+    pub reduce_fps_when_inactive: bool
+    pub running_slowly: bool
+}
+
+pub struct GameControllerOptions {
+    pub plugin_host_attached: bool
+    pub initial_fps: i64
+    pub version: str
+    pub dev_build: bool
+}
+
+pub struct GameController {
+    pub state: GameControllerState
+    priv scene: Option<SceneLifecycle>
+    pub plugins_initialized: bool
+    pub plugin_host_attached: bool
+    pub version: str
+    pub dev_build: bool
+    pub window_title: str
+    pub refresh_rate: i64
+    pub frame_delay: [u32; 2]
+    priv interval_fixed_update: [f32; 2]
+    priv total_elapsed: f64
+    priv current_fps_time: f64
+    priv total_frames: u32
+    pub current_refresh_rate: u32
+    pub suppressed_draw: bool
+    pub screen_scale: f32
+    pub display_scale: f32
+    priv queued_actions: Vec<QueuedAction>
+    priv next_action_id: u32
+}
+
+pub fn GameController.new(options: GameControllerOptions) -> GameController {
+    let plan = compute_refresh_rate(options.initial_fps)
+    let title = format_window_title(.None, options.version, options.dev_build)
+    GameController {
+        state: .Created,
+        scene: .None,
+        plugins_initialized: false,
+        plugin_host_attached: options.plugin_host_attached,
+        version: options.version.clone(),
+        dev_build: options.dev_build,
+        window_title: title,
+        refresh_rate: plan.rate,
+        frame_delay: plan.frame_delay,
+        interval_fixed_update: plan.interval_fixed_update,
+        total_elapsed: 0.0f64,
+        current_fps_time: 0.0f64,
+        total_frames: 0,
+        current_refresh_rate: 0,
+        suppressed_draw: false,
+        screen_scale: 1.0f32,
+        display_scale: 1.0f32,
+        queued_actions: Vec.new(),
+        next_action_id: 1,
+    }
+}
+
+pub fn GameController.mark_initialized(mut g: GameController) {
+    g.state = .Initialized
+}
+
+pub fn GameController.mark_content_loaded(mut g: GameController) {
+    g.state = .ContentLoaded
+    g.plugins_initialized = true
+}
+
+pub fn GameController.mark_plugins_initialized(mut g: GameController) {
+    g.plugins_initialized = true
+}
+
+/// `UnloadContent` headless transition: disposes the active scene and marks unloaded.
+pub fn GameController.shutdown(mut g: GameController) {
+    let current = match move g.scene {
+        .Some(scene) => {
+            scene.dispose()
+            Option<SceneLifecycle>.Some(scene)
+        }
+        .None => Option<SceneLifecycle>.None,
+    }
+    g.scene = move current
+    g.plugins_initialized = false
+    g.state = .Unloaded
+}
+
+/// Replaces the active scene: disposes the previous one, loads the new one, and returns
+/// the disposed previous scene.
+pub fn GameController.set_scene(
+    mut g: GameController,
+    move scene: SceneLifecycle,
+) -> Option<SceneLifecycle> {
+    let old = match move g.scene {
+        .Some(previous) => {
+            previous.dispose()
+            Option<SceneLifecycle>.Some(previous)
+        }
+        .None => Option<SceneLifecycle>.None,
+    }
+    let next = scene
+    next.load()
+    g.scene = .Some(move next)
+    old
+}
+
+pub fn GameController.scene_name(g: GameController) -> Option<str> {
+    match g.scene {
+        .Some(scene) => .Some(scene.name.clone()),
+        .None => .None,
+    }
+}
+
+pub fn GameController.scene_loaded(g: GameController) -> bool {
+    match g.scene {
+        .Some(scene) => scene.loaded,
+        .None => false,
+    }
+}
+
+pub fn GameController.scene_destroyed(g: GameController) -> bool {
+    match g.scene {
+        .Some(scene) => scene.destroyed,
+        .None => true,
+    }
+}
+
+pub fn GameController.set_refresh_rate(mut g: GameController, rate: i64) -> RefreshRatePlan {
+    let plan = compute_refresh_rate(rate)
+    g.refresh_rate = plan.rate
+    g.frame_delay = plan.frame_delay
+    g.interval_fixed_update = plan.interval_fixed_update
+    plan
+}
+
+pub fn GameController.set_window_title(mut g: GameController, title: Option<str>) -> str {
+    let next = format_window_title(title, g.version, g.dev_build)
+    g.window_title = next.clone()
+    next
+}
+
+/// Advances frame time accounting and evaluates the fixed-update gate from Update.
+/// Call `record_draw` from the draw adapter when a frame actually renders.
+pub fn GameController.advance_frame(
+    mut g: GameController,
+    frame: FrameInput,
+) -> FrameOutcome {
+    g.total_elapsed += frame.elapsed_ms
+    g.current_fps_time += frame.elapsed_ms
+
+    if g.current_fps_time >= 1000.0f64 {
+        g.current_refresh_rate = g.total_frames
+        g.total_frames = 0
+        g.current_fps_time = 0.0f64
+    }
+
+    let use_slow_interval = !frame.is_active && frame.reduce_fps_when_inactive
+    let gate = if use_slow_interval {
+        g.interval_fixed_update[1].to_f64()
+    } else {
+        g.interval_fixed_update[0].to_f64()
+    }
+
+    g.suppressed_draw = false
+    let would_sleep = false
+    if g.total_elapsed > gate {
+        if gate != 0.0f64 {
+            g.total_elapsed = g.total_elapsed % gate
+        }
+    } else {
+        g.suppressed_draw = true
+        would_sleep = !frame.running_slowly
+    }
+
+    FrameOutcome {
+        suppressed_draw: g.suppressed_draw,
+        would_sleep,
+    }
+}
+
+/// Counts one Draw frame for the once-per-second refresh-rate sample.
+pub fn GameController.record_draw(mut g: GameController) {
+    g.total_frames = g.total_frames.wrapping_add(1)
+}
+
+/// Queues a delayed action due after `delay` ticks from `now`; returns its token id.
+pub fn GameController.enqueue_action(mut g: GameController, now: u32, delay: u32) -> u32 {
+    let id = g.next_action_id
+    g.next_action_id = g.next_action_id.wrapping_add(1)
+    g.queued_actions.push(QueuedAction {
+        id,
+        due: now.wrapping_add(delay),
+    })
+    id
+}
+
+pub fn GameController.queued_action_count(g: GameController) -> u64 {
+    g.queued_actions.len()
+}
+
+/// Matches Update's delayed-action loop: scans from the newest entry backwards and, on
+/// `now > due`, removes and returns the first due action's id (one per frame).
+pub fn GameController.poll_due_action(mut g: GameController, now: u32) -> Option<u32> {
+    let index = g.queued_actions.len()
+    while index > 0 {
+        index -= 1
+        let action = g.queued_actions[index]
+        if now > action.due {
+            let removed = g.queued_actions.remove(index) catch {
+                NotFound { .. } => return .None,
+            }
+            return .Some(removed.id)
+        }
+    }
+    .None
+}

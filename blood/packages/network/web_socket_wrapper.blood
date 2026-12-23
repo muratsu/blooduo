@@ -1,0 +1,221 @@
+// Port of ClassicUO.Network.Socket.WebSocketWrapper.
+//
+// Models the WebSocket wrapper's connection state, frame assembly and receive-buffer
+// growth policy. The .NET async WebSocket/HttpClient/CancellationToken plumbing is
+// replaced by explicit calls on a `SocketAdapter` transport plus `accept_chunk`,
+// `grow_buffer_if_needed`, `receive_canceled` and `receive_error` entry points that a
+// real async receive loop drives. Text/Close frames are ignored and binary frames are
+// assembled until EndOfMessage before being enqueued into the receive stream, matching
+// StartReceiveAsync.
+
+namespace classicuo.network
+
+pub const WS_KEEP_ALIVE_INTERVAL_SECONDS: u32 = 5
+pub const WS_MAX_RECEIVE_BUFFER_SIZE: u64 = 1024 * 1024
+
+@derive(Copy, Eq)
+pub enum WebSocketMessageType {
+    Text
+    Binary
+    Close
+}
+
+pub struct WebSocketWrapper {
+    priv state: SocketState
+    priv is_canceled: bool
+    priv receive_stream: CircularBuffer
+    priv frame: Vec<u8>
+    priv buffer_capacity: u64
+    priv events: SocketEvents
+}
+
+pub fn WebSocketWrapper.new() -> WebSocketWrapper {
+    WebSocketWrapper {
+        state: .Disconnected,
+        is_canceled: false,
+        receive_stream: CircularBuffer.new(),
+        frame: Vec.new(),
+        buffer_capacity: 4096,
+        events: SocketEvents.new(),
+    }
+}
+
+/// Connecting or Open, matching `WebSocketState.Connecting or WebSocketState.Open`.
+pub fn WebSocketWrapper.is_connected(w: WebSocketWrapper) -> bool {
+    w.state is .Connecting | .Connected
+}
+
+pub fn WebSocketWrapper.is_open(w: WebSocketWrapper) -> bool {
+    w.state is .Connected
+}
+
+pub fn WebSocketWrapper.state(w: WebSocketWrapper) -> SocketState {
+    w.state
+}
+
+pub fn WebSocketWrapper.is_canceled(w: WebSocketWrapper) -> bool {
+    w.is_canceled
+}
+
+pub fn WebSocketWrapper.buffer_capacity(w: WebSocketWrapper) -> u64 {
+    w.buffer_capacity
+}
+
+pub fn WebSocketWrapper.keep_alive_interval_seconds() -> u32 {
+    WS_KEEP_ALIVE_INTERVAL_SECONDS
+}
+
+pub fn WebSocketWrapper.max_receive_buffer_size() -> u64 {
+    WS_MAX_RECEIVE_BUFFER_SIZE
+}
+
+pub fn WebSocketWrapper.take_events(mut w: WebSocketWrapper) -> Vec<SocketEvent> {
+    w.events.take_all()
+}
+
+pub fn WebSocketWrapper.events(w: WebSocketWrapper) -> [SocketEvent] {
+    w.events.items_view()
+}
+
+pub fn WebSocketWrapper.local_ip<A: SocketAdapter>(w: WebSocketWrapper, adapter: A) -> Option<u32> {
+    if w.state is .Disconnected | .Closed {
+        return .None
+    }
+    adapter.local_ip()
+}
+
+/// Resets the cancellation flag and receive stream then connects through `adapter`.
+pub fn WebSocketWrapper.connect<A: SocketAdapter>(
+    mut w: WebSocketWrapper,
+    mut adapter: A,
+    host: str,
+    port: u16,
+) {
+    if w.is_connected() {
+        return
+    }
+
+    w.is_canceled = false
+    w.receive_stream = CircularBuffer.new()
+    w.frame.clear()
+    w.buffer_capacity = 4096
+    w.state = .Connecting
+
+    if adapter.connect(host, port) is .Some(code) {
+        w.state = .Disconnected
+        w.events.push(.Error(code))
+        return
+    }
+
+    if !adapter.is_connected() {
+        w.state = .Disconnected
+        w.events.push(.Error(.NotConnected))
+        return
+    }
+
+    w.state = .Connected
+    w.events.push(.Connected)
+}
+
+/// Sends a binary payload through the adapter. The C# wrapper copies into a pooled
+/// buffer and fires SendAsync without surfacing errors; the adapter result is returned
+/// here for callers that want to observe it.
+pub fn WebSocketWrapper.send<A: SocketAdapter>(
+    mut w: WebSocketWrapper,
+    mut adapter: A,
+    data: [u8],
+) -> Option<SocketErrorCode> {
+    if !w.is_open() {
+        return .Some(.NotConnected)
+    }
+    adapter.send(data)
+}
+
+/// Peeks the raw TCP `Available` count: grows the receive buffer up to the 1MB cap,
+/// or reports `MessageSize` when the frame is larger than the cap.
+pub fn WebSocketWrapper.grow_buffer_if_needed(
+    mut w: WebSocketWrapper,
+    raw_available: u64,
+) -> Option<SocketErrorCode> {
+    if raw_available <= w.buffer_capacity {
+        return .None
+    }
+    if raw_available > WS_MAX_RECEIVE_BUFFER_SIZE {
+        return .Some(.MessageSize)
+    }
+    w.buffer_capacity = raw_available
+    .None
+}
+
+/// Feeds one received WebSocket frame chunk into the assembly state.
+///
+/// Binary bytes accumulate until `end_of_message`, when the whole message is enqueued.
+/// Text and Close chunks are ignored (the C# loop only advances `position` for Binary).
+pub fn WebSocketWrapper.accept_chunk(
+    mut w: WebSocketWrapper,
+    message_type: WebSocketMessageType,
+    data: [u8],
+    end_of_message: bool,
+) {
+    if message_type is .Binary {
+        if w.frame.len() + data.len() > WS_MAX_RECEIVE_BUFFER_SIZE {
+            w.events.push(.Error(.MessageSize))
+            w.state = .Disconnected
+            return
+        }
+        for b in data {
+            w.frame.push(b)
+        }
+    }
+
+    if !end_of_message {
+        return
+    }
+
+    if !w.frame.is_empty() {
+        w.receive_stream.enqueue(w.frame)
+        w.frame.clear()
+    }
+}
+
+pub fn WebSocketWrapper.read(mut w: WebSocketWrapper, mut buffer: [u8]) -> u64 {
+    w.receive_stream.dequeue(mut buffer, 0, buffer.len())
+}
+
+/// Handles the OperationCanceledException branch after the receive loop exits.
+/// A requested cancel is silent; a remote cancel emits `ConnectionReset`.
+pub fn WebSocketWrapper.receive_canceled(mut w: WebSocketWrapper, requested: bool) {
+    if requested {
+        w.is_canceled = true
+    } else {
+        w.events.push(.Error(.ConnectionReset))
+    }
+    w.state = .Disconnected
+}
+
+/// Handles an exception from the receive loop: records the error and, unless the
+/// receive loop was cancelled, follows C#'s trailing `ConnectionReset` notification.
+pub fn WebSocketWrapper.receive_error(mut w: WebSocketWrapper, code: SocketErrorCode) {
+    w.events.push(.Error(code))
+    if !w.is_canceled {
+        w.events.push(.Error(.ConnectionReset))
+    }
+    w.state = .Disconnected
+}
+
+pub fn WebSocketWrapper.disconnect<A: SocketAdapter>(
+    mut w: WebSocketWrapper,
+    mut adapter: A,
+) {
+    if !w.is_connected() {
+        return
+    }
+    w.state = .Closing
+    adapter.disconnect()
+    w.is_canceled = true
+    w.state = .Disconnected
+}
+
+pub fn WebSocketWrapper.dispose(mut w: WebSocketWrapper) {
+    w.state = .Closed
+}

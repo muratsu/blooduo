@@ -1,0 +1,370 @@
+// Tests for classicuo.network.NetClient connection, queue, compression, encryption,
+// logging and plugin integration.
+
+namespace classicuo.network
+
+priv struct n10_net_fake_socket {
+    priv connected: bool
+    priv connect_error: Option<SocketErrorCode>
+    priv local: Option<u32>
+    priv sent: Vec<u8>
+    priv send_error: Option<SocketErrorCode>
+    priv read_result: SocketRead
+    priv read_chunks: Vec<Vec<u8>>
+    priv disconnects: u64
+    priv connect_count: u64
+}
+
+priv fn n10_net_fake_new() -> n10_net_fake_socket {
+    n10_net_fake_socket {
+        connected: false,
+        connect_error: .None,
+        local: .Some(0x0A00_0001),
+        sent: Vec.new(),
+        send_error: .None,
+        read_result: .Empty,
+        read_chunks: Vec.new(),
+        disconnects: 0,
+        connect_count: 0,
+    }
+}
+
+impl SocketAdapter for n10_net_fake_socket {
+    fn is_connected(s: n10_net_fake_socket) -> bool { s.connected }
+    fn local_ip(s: n10_net_fake_socket) -> Option<u32> { s.local }
+    fn connect(mut s: n10_net_fake_socket, host: str, port: u16) -> Option<SocketErrorCode> {
+        s.connect_count += 1
+        if s.connect_error is .Some(code) { return .Some(code) }
+        s.connected = true
+        .None
+    }
+    fn send(mut s: n10_net_fake_socket, data: [u8]) -> Option<SocketErrorCode> {
+        if s.send_error is .Some(code) { return .Some(code) }
+        if !s.connected { return .Some(.NotConnected) }
+        for b in data { s.sent.push(b) }
+        .None
+    }
+    fn read(mut s: n10_net_fake_socket, mut buffer: [u8]) -> SocketRead {
+        if !s.read_chunks.is_empty() {
+            let chunk = s.read_chunks[0].clone()
+            let rest: Vec<Vec<u8>> = []
+            for i in 1..s.read_chunks.len() {
+                rest.push(s.read_chunks[i].clone())
+            }
+            s.read_chunks = rest
+            for i in 0..chunk.len() {
+                if i < buffer.len() {
+                    buffer[i] = chunk[i]
+                }
+            }
+            return .Data(chunk.len())
+        }
+        s.read_result
+    }
+    fn disconnect(mut s: n10_net_fake_socket) {
+        s.connected = false
+        s.disconnects += 1
+    }
+    fn dispose(mut s: n10_net_fake_socket) {}
+}
+
+fn n10_net_send_tail(input: Vec<u8>) -> PluginPacketResult {
+    let out: Vec<u8> = []
+    for b in input {
+        out.push(b)
+    }
+    out.push(0xEE)
+    PluginPacketResult.new(true, move out)
+}
+
+fn n10_net_send_drop(input: Vec<u8>) -> PluginPacketResult {
+    PluginPacketResult.new(false, input.clone())
+}
+
+priv fn n10_net_bytes_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data { out.push(b) }
+    out
+}
+
+test "net client parse endpoint handles tcp websocket and invalid forms" {
+    let tcp = parse_endpoint("127.0.0.1", 2593)?
+    assert tcp.scheme == "tcp" && tcp.host == "127.0.0.1" && tcp.port == 2593
+    assert tcp.uri == "tcp://127.0.0.1:2593" && !tcp.is_websocket
+
+    let ws = parse_endpoint("ws://shard.example", 80)?
+    assert ws.scheme == "ws" && ws.host == "shard.example" && ws.is_websocket
+    assert ws.uri == "ws://shard.example:80"
+
+    let wss = parse_endpoint("wss://shard.example", 443)?
+    assert wss.scheme == "wss" && wss.is_websocket
+
+    let tcp_scheme = parse_endpoint("tcp://host", 1234)?
+    assert tcp_scheme.scheme == "tcp" && !tcp_scheme.is_websocket
+
+    let empty_result = try { parse_endpoint("   ", 2593)? }
+    assert empty_result is .Err(e) && e is .EmptyAddress
+    let bad_scheme = try { parse_endpoint("http://x", 1)? }
+    assert bad_scheme is .Err(e) && e is .InvalidUri
+    let bad_port = try { parse_endpoint("host", 0)? }
+    assert bad_port is .Err(e) && e is .InvalidUri
+    let bad_host = try { parse_endpoint("ws://host:1", 2)? }
+    assert bad_host is .Err(e) && e is .InvalidUri
+    let bad_empty_host = try { parse_endpoint("ws://", 2)? }
+    assert bad_empty_host is .Err(e) && e is .InvalidUri
+}
+
+test "net client load sets packet table and encryption type" {
+    let c = NetClient.new()
+    let result_none = c.load(cv_500a, EncryptionType.None)
+    assert result_none is .None
+    assert c.packets_table.is_some()
+    assert c.encryption.is_none()
+    assert c.packet_length(0x0B) == 7
+    assert c.packet_length(0x16) == -1
+    assert c.packet_length(0xFF) == -1
+
+    let c2 = NetClient.new()
+    let result = c2.load(cv_500a, EncryptionType.Blowfish)
+    assert result is .TwofishMd5
+    assert c2.encryption.is_some()
+}
+
+test "net client connect sets socket type once and emits events" {
+    let c = NetClient.new()
+    let sock = n10_net_fake_new()
+    assert !c.is_connected() && !c.has_socket()
+    let endpoint = c.connect(mut sock, "127.0.0.1", 2593)?
+    assert endpoint.host == "127.0.0.1"
+    assert c.is_connected()
+    assert c.socket_type() is .Some(SocketWrapperType.TcpSocket)
+    let events = c.take_events()
+    assert events.len() == 2
+    assert events[0] is .SocketSetup(SocketWrapperType.TcpSocket)
+    assert events[1] is .Connected
+    assert sock.connect_count == 1
+
+    // The first socket type sticks even for a later websocket address.
+    let endpoint2 = c.connect(mut sock, "ws://shard", 8080)?
+    assert endpoint2.is_websocket
+    assert c.socket_type() is .Some(SocketWrapperType.TcpSocket)
+    let events2 = c.take_events()
+    assert events2.len() == 2
+    assert events2[0] is .SocketSetup(SocketWrapperType.TcpSocket)
+
+    let c2 = NetClient.new()
+    let sock2 = n10_net_fake_new()
+    sock2.connect_error = .Some(.NotConnected)
+    c2.connect(mut sock2, "host", 2593)?
+    assert !c2.is_connected()
+    let e2 = c2.take_events()
+    assert e2.len() == 2 && e2[1] is .Disconnected(.NotConnected)
+}
+
+test "net client local ip caches adapter endpoint with loopback fallback" {
+    let c = NetClient.new()
+    let sock = n10_net_fake_new()
+    assert c.local_ip(sock) == 0x0100_007F
+    sock.local = .Some(0x0A00_0001)
+    assert c.local_ip(sock) == 0x0100_007F
+
+    let c2 = NetClient.new()
+    let sock2 = n10_net_fake_new()
+    assert c2.connect(mut sock2, "host", 1)?.port == 1
+    sock2.local = .Some(0x0102_0304)
+    assert c2.local_ip(sock2) == 0x0102_0304
+    sock2.local = .Some(0)
+    assert c2.local_ip(sock2) == 0x0102_0304
+}
+
+test "net client queue send flush and stats" {
+    let c = NetClient.new()
+    let sock = n10_net_fake_new()
+    assert !c.try_send(b"AB", false)
+    assert c.connect(mut sock, "host", 2593)?.port == 2593
+    let _ = c.take_events()
+    assert c.send_queue_len() == 0
+
+    assert c.try_send(b"AB", false)
+    assert c.try_send(b"CDE", false)
+    assert c.send_queue_len() == 5
+    assert c.statistics.total_bytes_sent == 5
+    assert c.statistics.total_packets_sent == 2
+    // Empty messages are rejected.
+    assert !c.try_send(b"", false)
+
+    c.flush(mut sock, 100)
+    assert sock.sent.len() == 5
+    assert sock.sent[0] == 'A' && sock.sent[4] == 'E'
+    assert c.send_queue_len() == 0
+    assert c.statistics.delta_bytes_sent == 5
+    assert c.statistics.delta_packets_sent == 2
+
+    c.flush(mut sock, 200)
+    assert sock.sent.len() == 5
+}
+
+test "net client flush deques in 4096 byte chunks and handles send errors" {
+    let c = NetClient.new()
+    let sock = n10_net_fake_new()
+    c.connect(mut sock, "host", 2593)?
+    let big = Vec.zeroed_u8(5000)
+    for i in 0..5000 { big[i] = (i % 251).to_u8() }
+    assert c.try_send(big, true)
+    c.flush(mut sock, 0)
+    assert sock.sent.len() == 5000
+    let b4095: u8 = (4095u64 % 251u64).to_u8()
+    let b4999: u8 = (4999u64 % 251u64).to_u8()
+    assert sock.sent[0] == 0 && sock.sent[4095] == b4095 && sock.sent[4999] == b4999
+
+    let c2 = NetClient.new()
+    let sock2 = n10_net_fake_new()
+    c2.connect(mut sock2, "host", 2593)?
+    let _ = c2.take_events()
+    sock2.send_error = .Some(.ConnectionReset)
+    assert c2.try_send(b"AB", true)
+    c2.flush(mut sock2, 10)
+    assert !c2.is_connected()
+    assert sock2.disconnects == 1
+    assert c2.statistics.total_bytes_sent == 0
+    let events = c2.take_events()
+    assert events.len() == 1 && events[0] is .Disconnected(.ConnectionReset)
+}
+
+test "net client collect receives data and handles disconnect and errors" {
+    let c = NetClient.new()
+    let sock = n10_net_fake_new()
+    assert c.collect_available_data(mut sock).len() == 0
+
+    c.connect(mut sock, "host", 2593)?
+    let _ = c.take_events()
+    sock.read_chunks.push(b"packet-data")
+    let data = c.collect_available_data(mut sock)
+    assert data.len() == 11 && data[0] == 'p' && data[10] == 'a'
+    assert c.statistics.total_bytes_received == 11
+    assert c.collect_available_data(mut sock).len() == 0
+
+    sock.read_chunks.push(b"xy")
+    sock.read_result = .Disconnected
+    let after_disconnect = c.collect_available_data(mut sock)
+    // The queued chunk is delivered first; the next call reports disconnect.
+    assert after_disconnect.len() == 2
+    assert c.collect_available_data(mut sock).len() == 0
+    assert !c.is_connected()
+    let events = c.take_events()
+    assert events.len() == 1 && events[0] is .Disconnected(.Success)
+
+    let c2 = NetClient.new()
+    let sock2 = n10_net_fake_new()
+    c2.connect(mut sock2, "host", 2593)?
+    let _ = c2.take_events()
+    sock2.read_result = .Error(.ConnectionReset)
+    assert c2.collect_available_data(mut sock2).len() == 0
+    assert !c2.is_connected()
+    assert sock2.disconnects == 1
+    let e2 = c2.take_events()
+    assert e2.len() == 1 && e2[0] is .Disconnected(.ConnectionReset)
+}
+
+test "net client compression decompresses huffman packets" {
+    let c = NetClient.new()
+    let sock = n10_net_fake_new()
+    c.connect(mut sock, "host", 2593)?
+    c.enable_compression()
+    assert c.compression_enabled()
+    assert c.send_queue_len() == 0
+
+    let raw = n10_net_bytes_vec(b"hello compressed world")
+    let compressed = Huffman.compress(raw.view_of())
+    sock.read_chunks.push(compressed.clone())
+    let decoded = c.collect_available_data(mut sock)
+    assert decoded.len() == raw.len()
+    for i in 0..raw.len() {
+        assert decoded[i] == raw[i]
+    }
+
+    // A short undecodable chunk still decodes what the tree yields (the 65536-byte
+    // output cap cannot be reached from a 4096-byte read chunk, matching C#).
+    sock.read_chunks.push(b"\xFF")
+    let partial = c.collect_available_data(mut sock)
+    assert partial.len() == 1
+    assert c.is_connected()
+}
+
+test "net client encryption and timeout skip flows" {
+    let c = NetClient.new()
+    let result = c.load(version_old, EncryptionType.OldBfish)
+    assert result is .OldBfish
+    c.initialize_encryption(true, 0x1234_5678)
+    let sock = n10_net_fake_new()
+    c.connect(mut sock, "host", 2593)?
+    let plain: [u8; 8] = [0x00, 0x01, 0x41, 0xFF, 0x7F, 0x80, 0x10, 0x20]
+    assert c.try_send(plain, false)
+    c.flush(mut sock, 0)
+    assert sock.sent.len() == 8
+
+    let reference = EncryptionHelper.new(version_old)
+    reference.initialize(true, 0x1234_5678)
+    let expected = Vec.zeroed_u8(8)
+    reference.encrypt(true, plain, mut expected, 8)
+    for i in 0..8 {
+        assert sock.sent[i] == expected[i]
+    }
+
+    // skip_encryption queues raw bytes.
+    let c2 = NetClient.new()
+    c2.load(version_old, EncryptionType.OldBfish)
+    c2.initialize_encryption(true, 0x1234_5678)
+    let sock2 = n10_net_fake_new()
+    c2.connect(mut sock2, "host", 2593)?
+    assert c2.try_send(b"ABC", true)
+    c2.flush(mut sock2, 0)
+    assert sock2.sent.len() == 3 && sock2.sent[0] == 'A' && sock2.sent[2] == 'C'
+}
+
+test "net client logged send records packets before encryption" {
+    let c = NetClient.new()
+    let sock = n10_net_fake_new()
+    c.connect(mut sock, "host", 2593)?
+    let _ = c.take_events()
+
+    let logger_on = PacketLogger { enabled: true }
+    assert c.try_send_logged(b"\x02AA", true, logger_on, 55)
+    assert c.log_records().len() == 1
+    assert c.log_records()[0].contains("Ticks: 55 | Client -> Server |  ID: 02   Length: 3")
+    c.clear_log_records()
+    assert c.log_records().len() == 0
+
+    let logger_off = PacketLogger.new()
+    assert c.try_send_logged(b"\x02BB", true, logger_off, 56)
+    assert c.log_records().len() == 0
+    // Rejected packets are not logged.
+    assert !c.try_send_logged(b"", true, logger_on, 57)
+    assert c.log_records().len() == 0
+}
+
+test "net client send with plugins runs hook chain and respects ignore flag" {
+    let c = NetClient.new()
+    let sock = n10_net_fake_new()
+    c.connect(mut sock, "host", 2593)?
+    let plugins = PluginManager.new()
+    plugins.register(Plugin.new("tail.dll").with_send(n10_net_send_tail))
+    let host = NullPluginHost.new()
+    assert c.send_with_plugins(plugins, host, b"AB", SendOptions { ignore_plugin: false, skip_encryption: true })
+    c.flush(mut sock, 0)
+    assert sock.sent.len() == 3 && sock.sent[0] == 'A' && sock.sent[2] == 0xEE
+
+    // Ignoring plugins skips the hook.
+    let c2 = NetClient.new()
+    let sock2 = n10_net_fake_new()
+    c2.connect(mut sock2, "host", 2593)?
+    assert c2.send_with_plugins(plugins, host, b"AB", SendOptions { ignore_plugin: true, skip_encryption: true })
+    c2.flush(mut sock2, 0)
+    assert sock2.sent.len() == 2 && sock2.sent[1] == 'B'
+
+    // A hook returning keep=false drops the packet.
+    let dropping = PluginManager.new()
+    dropping.register(Plugin.new("drop.dll").with_send(n10_net_send_drop))
+    assert !c2.send_with_plugins(dropping, host, b"AB", SendOptions { ignore_plugin: false, skip_encryption: true })
+    assert c2.send_queue_len() == 0
+}

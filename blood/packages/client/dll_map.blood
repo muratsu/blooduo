@@ -1,0 +1,222 @@
+// Port of ClassicUO.DllMap.
+//
+// The FNA.dll.config XML scanner is pure: `parse_dllmap(xml, os, cpu, wordsize)`
+// reproduces the `dllmap` condition matching (`os`/`cpu`/`wordsize`, substring contains
+// with `!` inversion), required non-whitespace `dll`/`target`, first-wins duplicate
+// skipping and `dllentry` warning flag. `load_dllmap_file` wraps the Unix-only file
+// read through `std.sys.Fs`. Applying the map through `NativeLibrary.SetDllImportResolver`
+// is FFI/runtime-specific and omitted; callers resolve names with `DllMapConfig.resolve`.
+
+namespace classicuo.client
+
+pub struct DllMapTarget {
+    pub os: str
+    pub cpu: str
+    pub wordsize: str
+}
+
+pub struct DllMapEntry {
+    pub dll: str
+    pub target: str
+}
+
+pub struct DllMapConfig {
+    priv entries: Vec<DllMapEntry>
+    pub has_dllentry: bool
+}
+
+pub fn DllMapConfig.new() -> DllMapConfig {
+    DllMapConfig { entries: Vec.new(), has_dllentry: false }
+}
+
+pub fn DllMapConfig.len(c: DllMapConfig) -> u64 {
+    c.entries.len()
+}
+
+pub fn DllMapConfig.entries_view(c: DllMapConfig) -> [DllMapEntry] {
+    c.entries.view_of()
+}
+
+/// Resolves `library_name` through the map; unmapped names return themselves.
+pub fn DllMapConfig.resolve(c: DllMapConfig, library_name: str) -> str {
+    for entry in c.entries {
+        if entry.dll == library_name {
+            return entry.target.clone()
+        }
+    }
+    library_name.clone()
+}
+
+pub fn current_platform_name() -> str {
+    match std.os.target() {
+        .Windows => "windows",
+        .MacOs => "osx",
+        .Linux => "linux",
+        .Wasm => "unknown",
+    }
+}
+
+priv fn c10_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn c10_slice_eq(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < needle.len() {
+        if s.byte(at + i) != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn c10_find_from(s: str, from: u64, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || m > n {
+        return .None
+    }
+    let last = n - m
+    let i: u64 = from
+    while i <= last {
+        if c10_slice_eq(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn c10_attr(tag: str, name: str) -> Option<str> {
+    let n = tag.len()
+    let m = name.len()
+    if m == 0 || m >= n {
+        return .None
+    }
+    let i: u64 = 1
+    while i + m < n {
+        let boundary = i == 0 || c10_is_space(tag.byte(i - 1))
+        if boundary && c10_slice_eq(tag, i, name) {
+            let j = i + m
+            while j < n && c10_is_space(tag.byte(j)) {
+                j += 1
+            }
+            if j < n && tag.byte(j) == '=' {
+                j += 1
+                while j < n && c10_is_space(tag.byte(j)) {
+                    j += 1
+                }
+                if j < n && (tag.byte(j) == '"' || tag.byte(j) == '\'') {
+                    let quote = tag.byte(j)
+                    j += 1
+                    let start = j
+                    while j < n && tag.byte(j) != quote {
+                        j += 1
+                    }
+                    if j < n {
+                        return .Some(tag[start..j].clone())
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn c10_condition_accepts(value: str, actual: str) -> bool {
+    let contains = value.contains(actual)
+    let invert = value.starts_with("!")
+    (contains && !invert) || (!contains && invert)
+}
+
+priv fn c10_has_dll(config: DllMapConfig, dll: str) -> bool {
+    for entry in config.entries {
+        if entry.dll == dll {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `<dllmap>`/`<dllentry>` tags from an XML config for the given platform values.
+pub fn parse_dllmap(xml: str, target: DllMapTarget) -> DllMapConfig {
+    let config = DllMapConfig.new()
+
+    // Any dllentry element triggers the C# warning (function remapping is unsupported).
+    if c10_find_from(xml, 0, "<dllentry") is .Some(_) {
+        config.has_dllentry = true
+    }
+
+    let pos: u64 = 0
+    while c10_find_from(xml, pos, "<dllmap") is .Some(start) {
+        let close = c10_find_from(xml, start, ">") ?? xml.len()
+        let tag = xml[start..close]
+        pos = close + 1
+
+        let skip_os = if c10_attr(tag, "os") is .Some(value) {
+            !c10_condition_accepts(value, target.os)
+        } else {
+            false
+        }
+        if skip_os {
+            continue
+        }
+
+        let skip_cpu = if c10_attr(tag, "cpu") is .Some(value) {
+            !c10_condition_accepts(value, target.cpu)
+        } else {
+            false
+        }
+        if skip_cpu {
+            continue
+        }
+
+        let skip_wordsize = if c10_attr(tag, "wordsize") is .Some(value) {
+            !c10_condition_accepts(value, target.wordsize)
+        } else {
+            false
+        }
+        if skip_wordsize {
+            continue
+        }
+
+        let .Some(dll_value) = c10_attr(tag, "dll") else { continue }
+        let .Some(target_value) = c10_attr(tag, "target") else { continue }
+        let dll = dll_value.trim()
+        let target_lib = target_value.trim()
+        if dll.is_empty() || target_lib.is_empty() {
+            continue
+        }
+        if c10_has_dll(config, dll) {
+            continue
+        }
+        config.entries.push(DllMapEntry {
+            dll: dll.clone(),
+            target: target_lib.clone(),
+        })
+    }
+
+    config
+}
+
+/// C# `DllMap.Init`: only Unix targets run the mapper; returns `.None` otherwise or when
+/// the config file is absent.
+pub fn load_dllmap_file(
+    path: str,
+    target: DllMapTarget,
+    is_unix: bool,
+) -> Option<DllMapConfig> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !is_unix {
+        return .None
+    }
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path)?
+    .Some(parse_dllmap(text, target))
+}

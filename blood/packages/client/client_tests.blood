@@ -1,0 +1,198 @@
+// Tests for classicuo.client client version/installation resolution and lifecycle.
+
+namespace classicuo.client
+
+pub struct c10_dialog_recorder {
+    pub messages: Vec<str>
+}
+
+impl ErrorDialog for c10_dialog_recorder {
+    fn show_error(mut d: c10_dialog_recorder, message: str) {
+        d.messages.push(message.clone())
+    }
+}
+
+priv fn c10_version_resource(major: u16, minor: u16, build: u16, private: u16) -> Vec<u8> {
+    let sig: [u8; 30] = [
+        0x56, 0x00, 0x53, 0x00, 0x5F, 0x00, 0x56, 0x00, 0x45, 0x00,
+        0x52, 0x00, 0x53, 0x00, 0x49, 0x00, 0x4F, 0x00, 0x4E, 0x00,
+        0x5F, 0x00, 0x49, 0x00, 0x4E, 0x00, 0x46, 0x00, 0x4F, 0x00,
+    ]
+    let out: Vec<u8> = []
+    for b in sig { out.push(b) }
+    for _ in 0..12 { out.push(0) }
+    out.push_u16_le(minor)
+    out.push_u16_le(major)
+    out.push_u16_le(private)
+    out.push_u16_le(build)
+    out
+}
+
+test "sanitize client version replaces commas removes spaces lowercases" {
+    assert sanitize_client_version(" 7.0,72.0 ") == "7.0.72.0"
+    assert sanitize_client_version("7,0,72,0") == "7.0.72.0"
+    assert sanitize_client_version("6.0.1.3A") == "6.0.1.3a"
+    assert sanitize_client_version("") == ""
+}
+
+test "compute protocol flags by version thresholds" {
+    assert compute_protocol_flags(0) == classicuo.game.CF_T2A
+    assert compute_protocol_flags(classicuo.utility.CV_200) == classicuo.game.CF_RE
+    assert compute_protocol_flags(classicuo.utility.CV_300)
+        == classicuo.game.CF_RE | classicuo.game.CF_TD
+    assert compute_protocol_flags(classicuo.utility.CV_308)
+        == classicuo.game.CF_RE | classicuo.game.CF_TD | classicuo.game.CF_LBR
+    assert compute_protocol_flags(classicuo.utility.CV_308Z)
+        == classicuo.game.CF_RE | classicuo.game.CF_TD | classicuo.game.CF_LBR
+            | classicuo.game.CF_AOS
+    assert compute_protocol_flags(classicuo.utility.CV_405A)
+        == classicuo.game.CF_RE | classicuo.game.CF_TD | classicuo.game.CF_LBR
+            | classicuo.game.CF_AOS | classicuo.game.CF_SE
+    let modern = compute_protocol_flags(classicuo.utility.CV_60144)
+    assert modern == classicuo.game.CF_T2A | classicuo.game.CF_RE | classicuo.game.CF_TD
+        | classicuo.game.CF_LBR | classicuo.game.CF_AOS | classicuo.game.CF_SE
+        | classicuo.game.CF_SA
+}
+
+test "resolve installation validates directory and version" {
+    provide { std.sys.MemFs } {
+        let missing = try {
+            let _ = resolve_client_installation("/missing", "7.0.72.0")?
+            false
+        } catch {
+            InvalidClientDirectory { .. } => true,
+            InvalidClientVersion { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert missing
+
+        std.sys.Fs.make_dir_all("/uo")?
+        std.sys.write_text("/somefile", "x")?
+        let file_dir = try {
+            let _ = resolve_client_installation("/somefile", "7.0.72.0")?
+            false
+        } catch {
+            InvalidClientDirectory { .. } => true,
+            InvalidClientVersion { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert file_dir
+
+        let valid = resolve_client_installation("/uo", " 7,0.72.0 ")?
+        assert valid.version == (classicuo.utility.is_client_version_valid("7.0.72.0") ?? 0)
+        assert valid.resolved_from_exe == false
+        assert valid.client_version_text == "7.0.72.0"
+        assert valid.client_directory == "/uo"
+
+        let bad_version = try {
+            let _ = resolve_client_installation("/uo", "not-a-version")?
+            false
+        } catch {
+            InvalidClientDirectory { .. } => false,
+            InvalidClientVersion { message } => message.contains("Invalid client version: 'not-a-version'"),
+            std.sys.IoError { .. } => false,
+        }
+        assert bad_version
+
+        // Fallback reads client.exe's version resource.
+        let resource = c10_version_resource(7, 0, 72, 0)
+        std.sys.Fs.write("/uo/client.exe", resource)?
+        let from_exe = resolve_client_installation("/uo", "bogus")?
+        assert from_exe.resolved_from_exe
+        assert from_exe.client_version_text == "7.0.72.0"
+        assert from_exe.version == (classicuo.utility.is_client_version_valid("7.0.72.0") ?? 0)
+    }
+}
+
+test "file overrides load from settings override path" {
+    provide { std.sys.MemFs } {
+        let settings = classicuo.configuration.Settings.new()
+        assert load_file_overrides(settings)?.len() == 0
+
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/overrides.txt", "Art.Mul=/alt/art.mul\n")?
+        settings.override_file = .Some("/cfg/overrides.txt")
+        let loaded = load_file_overrides(settings)?
+        assert loaded.len() == 1
+        assert loaded.get_cloned("art.mul") is .Some(value) && value == "/alt/art.mul"
+
+        settings.override_file = .Some("/cfg/missing.txt")
+        assert load_file_overrides(settings)?.len() == 0
+        settings.override_file = .Some("   ")
+        assert load_file_overrides(settings)?.len() == 0
+    }
+}
+
+test "ultima online load and unload headless file manager" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/uo")?
+        let settings = classicuo.configuration.Settings.new()
+        settings.ultima_online_directory = "/uo"
+        settings.client_version = "6.0.0.0"
+        let u = UltimaOnline.new()
+        assert !u.loaded && u.version().is_none() && !u.has_file_manager()
+        let installation = u.load(settings)?
+        assert installation.version == (classicuo.utility.is_client_version_valid("6.0.0.0") ?? 0)
+        assert u.loaded && u.has_file_manager()
+        assert u.version() is .Some(version) && version == installation.version
+        assert u.protocol == installation.protocol
+        assert u.client_path == "/uo"
+        assert u.file_manager_base_path() is .Some(path) && path == "/uo"
+        u.unload()
+        assert !u.loaded && !u.has_file_manager()
+
+        let bad_settings = classicuo.configuration.Settings.new()
+        bad_settings.ultima_online_directory = "/missing"
+        bad_settings.client_version = "6.0.0.0"
+        let u2 = UltimaOnline.new()
+        let bad = try {
+            let _ = u2.load(bad_settings)?
+            false
+        } catch {
+            InvalidClientDirectory { .. } => true,
+            InvalidClientVersion { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert bad
+    }
+}
+
+test "client lifecycle run finish and high dpi env" {
+    assert high_dpi_from_env(.Some("1"))
+    assert !high_dpi_from_env(.Some("0"))
+    assert !high_dpi_from_env(.Some("true"))
+    assert !high_dpi_from_env(.None)
+
+    let c = Client.new()
+    assert c.state() is .Idle
+    assert !c.is_running() && !c.high_dpi() && !c.has_game()
+    assert !c.finish()
+
+    assert c.run(ClientRunOptions { plugin_host_attached: true, fps: 60, version: "1.2.3", dev_build: false, high_dpi_env: .Some("1") })
+    assert c.state() is .Running
+    assert c.is_running() && c.high_dpi() && c.has_game()
+    if c.game is .Some(game) {
+        assert game.window_title == "ClassicUO - 1.2.3"
+        assert game.refresh_rate == 60
+        assert game.plugin_host_attached
+    }
+    // A second run while running is refused.
+    assert !c.run(ClientRunOptions { plugin_host_attached: false, fps: 30, version: "1.2.3", dev_build: true, high_dpi_env: .None })
+
+    assert c.finish()
+    assert c.state() is .Exited
+    assert !c.is_running() && !c.has_game()
+    assert !c.finish()
+    assert !c.run(ClientRunOptions { plugin_host_attached: false, fps: 30, version: "1.2.3", dev_build: true, high_dpi_env: .None })
+
+    let low = Client.new()
+    assert low.run(ClientRunOptions { plugin_host_attached: false, fps: 60, version: "1.0", dev_build: true, high_dpi_env: .None })
+    assert !low.high_dpi()
+}
+
+test "client error dialog adapter" {
+    let dialog = c10_dialog_recorder { messages: Vec.new() }
+    Client.show_error_message(mut dialog, "boom")
+    assert dialog.messages.len() == 1 && dialog.messages[0] == "boom"
+}

@@ -1,0 +1,158 @@
+// Tests for classicuo.network.TcpSocketWrapper.
+
+namespace classicuo.network
+
+priv struct n10_fake_socket {
+    priv connected: bool
+    priv connect_error: Option<SocketErrorCode>
+    priv report_connected: bool
+    priv sent: Vec<u8>
+    priv read_chunks: Vec<Vec<u8>>
+    priv local: Option<u32>
+    priv disconnects: u64
+    priv disposes: u64
+}
+
+fn n10_fake_socket.new() -> n10_fake_socket {
+    n10_fake_socket {
+        connected: false,
+        connect_error: .None,
+        report_connected: true,
+        sent: Vec.new(),
+        read_chunks: Vec.new(),
+        local: .Some(0x0100_007F),
+        disconnects: 0,
+        disposes: 0,
+    }
+}
+
+fn n10_fake_socket.is_connected(s: n10_fake_socket) -> bool { s.connected }
+fn n10_fake_socket.local_ip(s: n10_fake_socket) -> Option<u32> { s.local }
+fn n10_fake_socket.connect(mut s: n10_fake_socket, host: str, port: u16) -> Option<SocketErrorCode> {
+    if s.connect_error is .Some(code) {
+        return .Some(code)
+    }
+    s.connected = s.report_connected
+    .None
+}
+fn n10_fake_socket.send(mut s: n10_fake_socket, data: [u8]) -> Option<SocketErrorCode> {
+    if !s.connected {
+        return .Some(.NotConnected)
+    }
+    for b in data {
+        s.sent.push(b)
+    }
+    .None
+}
+fn n10_fake_socket.read(mut s: n10_fake_socket, mut buffer: [u8]) -> SocketRead {
+    if !s.connected {
+        return .Disconnected
+    }
+    if s.read_chunks.is_empty() {
+        return .Empty
+    }
+    let chunk = s.read_chunks[0].clone()
+    for i in 0..chunk.len() {
+        if i < buffer.len() {
+            buffer[i] = chunk[i]
+        }
+    }
+    // Drop the first chunk.
+    let rest: Vec<Vec<u8>> = []
+    for i in 1..s.read_chunks.len() {
+        rest.push(s.read_chunks[i].clone())
+    }
+    s.read_chunks = rest
+    .Data(chunk.len())
+}
+fn n10_fake_socket.disconnect(mut s: n10_fake_socket) {
+    s.connected = false
+    s.disconnects += 1
+}
+fn n10_fake_socket.dispose(mut s: n10_fake_socket) {
+    s.disposes += 1
+}
+
+impl SocketAdapter for n10_fake_socket {
+    fn is_connected(s: n10_fake_socket) -> bool { n10_fake_socket.is_connected(s) }
+    fn local_ip(s: n10_fake_socket) -> Option<u32> { n10_fake_socket.local_ip(s) }
+    fn connect(mut s: n10_fake_socket, host: str, port: u16) -> Option<SocketErrorCode> {
+        n10_fake_socket.connect(mut s, host, port)
+    }
+    fn send(mut s: n10_fake_socket, data: [u8]) -> Option<SocketErrorCode> {
+        n10_fake_socket.send(mut s, data)
+    }
+    fn read(mut s: n10_fake_socket, mut buffer: [u8]) -> SocketRead {
+        n10_fake_socket.read(mut s, mut buffer)
+    }
+    fn disconnect(mut s: n10_fake_socket) { n10_fake_socket.disconnect(mut s) }
+    fn dispose(mut s: n10_fake_socket) { n10_fake_socket.dispose(mut s) }
+}
+
+test "tcp socket wrapper connects once and emits connected" {
+    let t = TcpSocketWrapper.new()
+    let sock = n10_fake_socket.new()
+    assert !t.is_connected() && !t.has_client()
+    t.connect(mut sock, "example.com", 2593)
+    assert t.is_connected()
+    assert t.no_delay
+    assert t.has_client()
+    assert t.state() is .Connected
+    assert sock.is_connected()
+    let events = t.take_events()
+    assert events.len() == 1 && events[0] is .Connected
+    assert t.local_ip(sock) is .Some(ip) && ip == 0x0100_007F
+
+    // Second connect is a no-op when already connected.
+    t.connect(mut sock, "other.example", 2594)
+    assert t.take_events().len() == 0
+}
+
+test "tcp socket wrapper connect errors and non-connected transport" {
+    let t = TcpSocketWrapper.new()
+    let sock = n10_fake_socket.new()
+    sock.connect_error = .Some(.ConnectionReset)
+    t.connect(mut sock, "example.com", 2593)
+    assert !t.is_connected()
+    let events = t.take_events()
+    assert events.len() == 1 && events[0] is .Error(.ConnectionReset)
+
+    let t2 = TcpSocketWrapper.new()
+    let sock2 = n10_fake_socket.new()
+    sock2.report_connected = false
+    t2.connect(mut sock2, "example.com", 2593)
+    assert !t2.is_connected()
+    let e2 = t2.take_events()
+    assert e2.len() == 1 && e2[0] is .Error(.NotConnected)
+}
+
+test "tcp socket wrapper send read disconnect and dispose" {
+    let t = TcpSocketWrapper.new()
+    let sock = n10_fake_socket.new()
+    let not_connected = t.send(mut sock, b"AB")
+    assert not_connected is .Some(.NotConnected)
+
+    t.connect(mut sock, "example.com", 2593)
+    assert t.take_events().len() == 1
+    let err = t.send(mut sock, b"AB")
+    assert err is .None
+    assert sock.sent.len() == 2 && sock.sent[0] == 'A' && sock.sent[1] == 'B'
+
+    let buffer = Vec.zeroed_u8(8)
+    assert t.read(mut sock, mut buffer) == 0
+    sock.read_chunks.push(b"hello")
+    let n = t.read(mut sock, mut buffer)
+    assert n == 5 && buffer[0] == 'h' && buffer[4] == 'o'
+    assert t.read(mut sock, mut buffer) == 0
+
+    sock.connected = false
+    assert t.read(mut sock, mut buffer) == 0
+    assert !t.is_connected()
+    let events = t.take_events()
+    assert events.len() == 1 && events[0] is .Disconnected
+    assert sock.disconnects == 1
+
+    t.dispose(mut sock)
+    assert sock.disposes == 1
+    assert !t.has_client()
+}

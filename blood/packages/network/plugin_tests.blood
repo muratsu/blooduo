@@ -1,0 +1,203 @@
+// Tests for classicuo.network.Plugin, PluginManager and PluginHost dispatch.
+
+namespace classicuo.network
+
+fn n10_noop() {}
+
+fn n10_noop2(a: i32, b: i32) {}
+
+fn n10_noop3(a: i32, b: i32, c: i32) {}
+
+fn n10_deny_hotkey(key: i32, modifiers: i32, pressed: bool) -> bool {
+    false
+}
+
+fn n10_allow_hotkey(key: i32, modifiers: i32, pressed: bool) -> bool {
+    true
+}
+
+fn n10_recv_trim(input: Vec<u8>) -> PluginPacketResult {
+    let out: Vec<u8> = []
+    if input.len() > 2 {
+        out.push(input[0])
+        out.push(input[1])
+    } else {
+        for b in input {
+            out.push(b)
+        }
+    }
+    PluginPacketResult.new(true, move out)
+}
+
+fn n10_recv_drop(input: Vec<u8>) -> PluginPacketResult {
+    PluginPacketResult.new(false, input.clone())
+}
+
+fn n10_send_append(input: Vec<u8>) -> PluginPacketResult {
+    let out: Vec<u8> = []
+    for b in input {
+        out.push(b)
+    }
+    out.push(0xEE)
+    PluginPacketResult.new(true, move out)
+}
+
+priv struct n10_record_host {
+    priv calls: Vec<str>
+    priv hotkey_result: bool
+    priv packet_in_keep: bool
+    priv packet_out_keep: bool
+}
+
+fn n10_record_host.new() -> n10_record_host {
+    n10_record_host {
+        calls: Vec.new(),
+        hotkey_result: true,
+        packet_in_keep: true,
+        packet_out_keep: true,
+    }
+}
+
+impl PluginHost for n10_record_host {
+    fn initialize(mut h: n10_record_host) { h.calls.push("initialize") }
+    fn load_plugin(mut h: n10_record_host, plugin_path: str) { h.calls.push("load_plugin") }
+    fn tick(mut h: n10_record_host) { h.calls.push("tick") }
+    fn closing(mut h: n10_record_host) { h.calls.push("closing") }
+    fn focus_gained(mut h: n10_record_host) { h.calls.push("focus_gained") }
+    fn focus_lost(mut h: n10_record_host) { h.calls.push("focus_lost") }
+    fn connected(mut h: n10_record_host) { h.calls.push("connected") }
+    fn disconnected(mut h: n10_record_host) { h.calls.push("disconnected") }
+    fn hotkey(h: n10_record_host, key: i32, modifiers: i32, pressed: bool) -> bool {
+        h.hotkey_result
+    }
+    fn mouse(mut h: n10_record_host, button: i32, wheel: i32) { h.calls.push("mouse") }
+    fn update_player_position(mut h: n10_record_host, x: i32, y: i32, z: i32) {
+        h.calls.push("position")
+    }
+    fn packet_in(h: n10_record_host, data: [u8]) -> bool { h.packet_in_keep }
+    fn packet_out(h: n10_record_host, data: [u8]) -> bool { h.packet_out_keep }
+}
+
+test "plugin model builders and validity" {
+    let p = Plugin.new("a.dll")
+    assert p.path == "a.dll" && p.is_valid
+    let p2 = p.clone()
+        .with_initialize(n10_noop)
+        .with_tick(n10_noop)
+        .with_client_close(n10_noop)
+        .with_connected(n10_noop)
+        .with_disconnected(n10_noop)
+        .with_focus_gained(n10_noop)
+        .with_focus_lost(n10_noop)
+        .with_hotkey(n10_deny_hotkey)
+        .with_mouse(n10_noop2)
+        .with_update_player_position(n10_noop3)
+        .with_recv(n10_recv_trim)
+        .with_send(n10_send_append)
+    assert p2.path == "a.dll"
+    p2.initialize()
+    let invalid_plugin = Plugin.new("bad.dll")
+    invalid_plugin.is_valid = false
+    let m = PluginManager.new()
+    assert !m.register(invalid_plugin)
+    assert m.is_empty()
+    assert m.register(p2)
+    assert m.len() == 1
+}
+
+test "plugin manager resolves paths and creates from existing file" {
+    assert resolve_plugin_path("/opt/cuo", "./Assistant/Razor.dll")
+        == "/opt/cuo/Data/Plugins/Assistant/Razor.dll"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/opt/cuo/Data/Plugins/Assistant")?
+        std.sys.write_text("/opt/cuo/Data/Plugins/Assistant/Razor.dll", "x")?
+        let m = PluginManager.new()
+        let missing = m.create_from_path("Missing.dll", "/opt/cuo")?
+        assert missing.is_none()
+        let created = m.create_from_path("./Assistant/Razor.dll", "/opt/cuo")?
+        assert created is .Some(plugin) && plugin.path == "/opt/cuo/Data/Plugins/Assistant/Razor.dll"
+        assert m.len() == 1
+        m.clear()
+        assert m.is_empty()
+    }
+}
+
+test "plugin manager lifecycle dispatch reaches host and clears on closing" {
+    let m = PluginManager.new()
+    let plugin = Plugin.new("p.dll")
+        .with_tick(n10_noop)
+        .with_client_close(n10_noop)
+        .with_connected(n10_noop)
+        .with_disconnected(n10_noop)
+        .with_focus_gained(n10_noop)
+        .with_focus_lost(n10_noop)
+        .with_hotkey(n10_allow_hotkey)
+        .with_mouse(n10_noop2)
+        .with_update_player_position(n10_noop3)
+    assert m.register(plugin)
+    let host = n10_record_host.new()
+    m.tick(mut host)
+    m.on_focus_gained(mut host)
+    m.on_focus_lost(mut host)
+    m.on_connected(mut host)
+    m.on_disconnected(mut host)
+    m.process_mouse(mut host, 1, 2)
+    m.update_player_position(mut host, 10, 20, 30)
+    assert host.calls.len() == 7
+    assert host.calls[0] == "tick"
+    assert host.calls[1] == "focus_gained"
+    assert host.calls[2] == "focus_lost"
+    assert host.calls[3] == "connected"
+    assert host.calls[4] == "disconnected"
+    assert host.calls[5] == "mouse"
+    assert host.calls[6] == "position"
+    m.on_closing(mut host)
+    assert host.calls.len() == 8 && host.calls[7] == "closing"
+    assert m.is_empty()
+}
+
+test "plugin manager hotkeys combine host and plugin results" {
+    let m = PluginManager.new()
+    m.register(Plugin.new("allow.dll").with_hotkey(n10_allow_hotkey))
+    m.register(Plugin.new("deny.dll").with_hotkey(n10_deny_hotkey))
+    let host = n10_record_host.new()
+    assert !m.process_hotkeys(host, 1, 2, true)
+
+    let m2 = PluginManager.new()
+    m2.register(Plugin.new("allow.dll").with_hotkey(n10_allow_hotkey))
+    assert m2.process_hotkeys(host, 1, 2, true)
+
+    host.hotkey_result = false
+    assert !m2.process_hotkeys(host, 1, 2, false)
+}
+
+test "plugin manager packet hooks run host then plugins in order" {
+    let m = PluginManager.new()
+    m.register(Plugin.new("trim.dll").with_recv(n10_recv_trim))
+    m.register(Plugin.new("drop.dll").with_recv(n10_recv_drop))
+    m.register(Plugin.new("append.dll").with_send(n10_send_append))
+
+    let host = n10_record_host.new()
+    let recv = m.process_recv_packet(host, b"ABCD")
+    assert !recv.keep
+    assert recv.data.len() == 2 && recv.data[0] == 'A' && recv.data[1] == 'B'
+
+    let send = m.process_send_packet(host, b"AB")
+    assert send.keep
+    let last = send.data.len() - 1
+    assert send.data.len() == 3 && send.data[last] == 0xEE
+
+    host.packet_in_keep = false
+    host.packet_out_keep = false
+    let m2 = PluginManager.new()
+    m2.register(Plugin.new("ok.dll"))
+    let recv2 = m2.process_recv_packet(host, b"AB")
+    assert !recv2.keep && recv2.data.len() == 2
+    let send2 = m2.process_send_packet(host, b"AB")
+    assert !send2.keep && send2.data.len() == 2
+
+    // Null host keeps packets and permits hotkeys.
+    let null_host = NullPluginHost.new()
+    assert m2.process_hotkeys(null_host, 0, 0, true)
+    assert m2.process_recv_packet(null_host, b"AB").keep
+}

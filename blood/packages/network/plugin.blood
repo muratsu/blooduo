@@ -1,0 +1,411 @@
+// Port of ClassicUO.Network.Plugin and the IPluginHost interface used to reach the
+// embedding assistant host.
+//
+// Native library loading (`Native.LoadLibrary`, `GetProcessAddress`, delegate copies)
+// and the C# static `Plugins` list / `Client.Game.PluginHost` globals are decoupled:
+// - A `Plugin` is a pure model whose optional hooks are function pointers (or data
+//   builders); callers register models in a `PluginManager`.
+// - Host callbacks are dispatched through the `PluginHost` trait passed explicitly to
+//   each manager operation. A no-op host can be supplied by callers without one.
+// - Packet interception returns the rewritten buffer plus the `keep` flag instead of
+//   mutating a `Span<byte>`/`ref int length` in place. Legacy `_onRecv`/`_onSend` and
+//   `_onRecv_new`/`_onSend_new` share one hook slot because both copy and call the same
+//   buffer/length contract.
+// - `ProcessDrawCmdList`, `ProcessWndProc` and SDL event handling depend on renderer
+//   types and are omitted; focus/connection/tick/hotkey/mouse/position/packet hooks are
+//   preserved. The UI/World gating inside `ProcessHotkeys` is left to the caller.
+
+namespace classicuo.network
+
+/// Result of one plugin packet hook: whether the packet is kept and its final bytes.
+pub struct PluginPacketResult {
+    pub keep: bool
+    pub data: Vec<u8>
+}
+
+pub fn PluginPacketResult.new(keep: bool, move data: Vec<u8>) -> PluginPacketResult {
+    PluginPacketResult { keep, data }
+}
+
+/// Adapter for the embedding assistant host (`IPluginHost`).
+pub trait PluginHost {
+    fn initialize(mut h: Self)
+    fn load_plugin(mut h: Self, plugin_path: str)
+    fn tick(mut h: Self)
+    fn closing(mut h: Self)
+    fn focus_gained(mut h: Self)
+    fn focus_lost(mut h: Self)
+    fn connected(mut h: Self)
+    fn disconnected(mut h: Self)
+    fn hotkey(h: Self, key: i32, modifiers: i32, pressed: bool) -> bool
+    fn mouse(mut h: Self, button: i32, wheel: i32)
+    fn update_player_position(mut h: Self, x: i32, y: i32, z: i32)
+    fn packet_in(h: Self, data: [u8]) -> bool
+    fn packet_out(h: Self, data: [u8]) -> bool
+}
+
+/// Default host: every callback is absent, `hotkey` and packet hooks keep packets.
+@derive(Copy)
+pub struct NullPluginHost {}
+
+pub fn NullPluginHost.new() -> NullPluginHost {
+    NullPluginHost {}
+}
+
+impl PluginHost for NullPluginHost {
+    fn initialize(mut h: NullPluginHost) {}
+    fn load_plugin(mut h: NullPluginHost, plugin_path: str) {}
+    fn tick(mut h: NullPluginHost) {}
+    fn closing(mut h: NullPluginHost) {}
+    fn focus_gained(mut h: NullPluginHost) {}
+    fn focus_lost(mut h: NullPluginHost) {}
+    fn connected(mut h: NullPluginHost) {}
+    fn disconnected(mut h: NullPluginHost) {}
+    fn hotkey(h: NullPluginHost, key: i32, modifiers: i32, pressed: bool) -> bool { true }
+    fn mouse(mut h: NullPluginHost, button: i32, wheel: i32) {}
+    fn update_player_position(mut h: NullPluginHost, x: i32, y: i32, z: i32) {}
+    fn packet_in(h: NullPluginHost, data: [u8]) -> bool { true }
+    fn packet_out(h: NullPluginHost, data: [u8]) -> bool { true }
+}
+
+/// Pure plugin record: path, validity and optional callback hooks.
+pub struct Plugin {
+    pub path: str
+    pub is_valid: bool
+    priv on_initialize: Option<fn()>
+    priv on_tick: Option<fn()>
+    priv on_client_close: Option<fn()>
+    priv on_connected: Option<fn()>
+    priv on_disconnected: Option<fn()>
+    priv on_focus_gained: Option<fn()>
+    priv on_focus_lost: Option<fn()>
+    priv on_hotkey: Option<fn(i32, i32, bool) -> bool>
+    priv on_mouse: Option<fn(i32, i32)>
+    priv on_update_player_position: Option<fn(i32, i32, i32)>
+    priv on_recv: Option<fn(Vec<u8>) -> PluginPacketResult>
+    priv on_send: Option<fn(Vec<u8>) -> PluginPacketResult>
+}
+
+pub fn Plugin.new(path: str) -> Plugin {
+    Plugin {
+        path: path.clone(),
+        is_valid: true,
+        on_initialize: .None,
+        on_tick: .None,
+        on_client_close: .None,
+        on_connected: .None,
+        on_disconnected: .None,
+        on_focus_gained: .None,
+        on_focus_lost: .None,
+        on_hotkey: .None,
+        on_mouse: .None,
+        on_update_player_position: .None,
+        on_recv: .None,
+        on_send: .None,
+    }
+}
+
+pub fn Plugin.with_initialize(move p: Plugin, f: fn()) -> Plugin {
+    p.on_initialize = .Some(f)
+    p
+}
+
+pub fn Plugin.with_tick(move p: Plugin, f: fn()) -> Plugin {
+    p.on_tick = .Some(f)
+    p
+}
+
+pub fn Plugin.with_client_close(move p: Plugin, f: fn()) -> Plugin {
+    p.on_client_close = .Some(f)
+    p
+}
+
+pub fn Plugin.with_connected(move p: Plugin, f: fn()) -> Plugin {
+    p.on_connected = .Some(f)
+    p
+}
+
+pub fn Plugin.with_disconnected(move p: Plugin, f: fn()) -> Plugin {
+    p.on_disconnected = .Some(f)
+    p
+}
+
+pub fn Plugin.with_focus_gained(move p: Plugin, f: fn()) -> Plugin {
+    p.on_focus_gained = .Some(f)
+    p
+}
+
+pub fn Plugin.with_focus_lost(move p: Plugin, f: fn()) -> Plugin {
+    p.on_focus_lost = .Some(f)
+    p
+}
+
+pub fn Plugin.with_hotkey(move p: Plugin, f: fn(i32, i32, bool) -> bool) -> Plugin {
+    p.on_hotkey = .Some(f)
+    p
+}
+
+pub fn Plugin.with_mouse(move p: Plugin, f: fn(i32, i32)) -> Plugin {
+    p.on_mouse = .Some(f)
+    p
+}
+
+pub fn Plugin.with_update_player_position(
+    move p: Plugin,
+    f: fn(i32, i32, i32),
+) -> Plugin {
+    p.on_update_player_position = .Some(f)
+    p
+}
+
+pub fn Plugin.with_recv(
+    move p: Plugin,
+    f: fn(Vec<u8>) -> PluginPacketResult,
+) -> Plugin {
+    p.on_recv = .Some(f)
+    p
+}
+
+pub fn Plugin.with_send(
+    move p: Plugin,
+    f: fn(Vec<u8>) -> PluginPacketResult,
+) -> Plugin {
+    p.on_send = .Some(f)
+    p
+}
+
+/// Resolves a plugin file relative to `<executable_path>/Data/Plugins`.
+pub fn resolve_plugin_path(executable_path: str, path: str) -> str {
+    let data = std.path.join(executable_path, "Data")
+    let plugins = std.path.join(data, "Plugins")
+    std.path.normalize(std.path.join(plugins, path))
+}
+
+priv fn n10_vec_from_slice(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+/// Registry and dispatcher for pure plugin models.
+pub struct PluginManager {
+    priv plugins: Vec<Plugin>
+}
+
+pub fn PluginManager.new() -> PluginManager {
+    PluginManager { plugins: Vec.new() }
+}
+
+pub fn PluginManager.len(m: PluginManager) -> u64 {
+    m.plugins.len()
+}
+
+pub fn PluginManager.is_empty(m: PluginManager) -> bool {
+    m.plugins.is_empty()
+}
+
+pub fn PluginManager.items_view(m: PluginManager) -> [Plugin] {
+    m.plugins.view_of()
+}
+
+/// Adds a valid plugin. Invalid plugins are ignored, matching `Plugin.Create` returning
+/// null after an invalid load.
+pub fn PluginManager.register(mut m: PluginManager, move plugin: Plugin) -> bool {
+    if !plugin.is_valid {
+        return false
+    }
+    m.plugins.push(plugin)
+    true
+}
+
+/// Resolves `path` under `<executable_path>/Data/Plugins`, creates a valid model when
+/// the file exists and registers it. Native library loading is the caller's adapter.
+pub fn PluginManager.create_from_path(
+    mut m: PluginManager,
+    path: str,
+    executable_path: str,
+) -> Option<Plugin> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = resolve_plugin_path(executable_path, path)
+    if !std.sys.Fs.exists(full)? {
+        return .None
+    }
+    let plugin = Plugin.new(full)
+    if !m.register(plugin.clone()) {
+        return .None
+    }
+    .Some(plugin)
+}
+
+pub fn PluginManager.clear(mut m: PluginManager) {
+    m.plugins.clear()
+}
+
+/// Host tick followed by each plugin's tick hook.
+pub fn PluginManager.tick<H: PluginHost>(m: PluginManager, mut host: H) {
+    host.tick()
+    for plugin in m.plugins {
+        if plugin.on_tick is .Some(hook) {
+            hook()
+        }
+    }
+}
+
+/// Host closing callback, each plugin's close hook, then clears the registry.
+pub fn PluginManager.on_closing<H: PluginHost>(mut m: PluginManager, mut host: H) {
+    host.closing()
+    for plugin in m.plugins {
+        if plugin.on_client_close is .Some(hook) {
+            hook()
+        }
+    }
+    m.plugins.clear()
+}
+
+pub fn PluginManager.on_focus_gained<H: PluginHost>(m: PluginManager, mut host: H) {
+    host.focus_gained()
+    for plugin in m.plugins {
+        if plugin.on_focus_gained is .Some(hook) {
+            hook()
+        }
+    }
+}
+
+pub fn PluginManager.on_focus_lost<H: PluginHost>(m: PluginManager, mut host: H) {
+    host.focus_lost()
+    for plugin in m.plugins {
+        if plugin.on_focus_lost is .Some(hook) {
+            hook()
+        }
+    }
+}
+
+pub fn PluginManager.on_connected<H: PluginHost>(m: PluginManager, mut host: H) {
+    host.connected()
+    for plugin in m.plugins {
+        if plugin.on_connected is .Some(hook) {
+            hook()
+        }
+    }
+}
+
+pub fn PluginManager.on_disconnected<H: PluginHost>(m: PluginManager, mut host: H) {
+    host.disconnected()
+    for plugin in m.plugins {
+        if plugin.on_disconnected is .Some(hook) {
+            hook()
+        }
+    }
+}
+
+/// Host hotkey result AND each plugin result (false once any handler returns false).
+pub fn PluginManager.process_hotkeys<H: PluginHost>(
+    m: PluginManager,
+    host: H,
+    key: i32,
+    modifiers: i32,
+    pressed: bool,
+) -> bool {
+    let result = host.hotkey(key, modifiers, pressed)
+    for plugin in m.plugins {
+        if plugin.on_hotkey is .Some(hook) {
+            if !hook(key, modifiers, pressed) {
+                result = false
+            }
+        }
+    }
+    result
+}
+
+pub fn PluginManager.process_mouse<H: PluginHost>(
+    m: PluginManager,
+    mut host: H,
+    button: i32,
+    wheel: i32,
+) {
+    host.mouse(button, wheel)
+    for plugin in m.plugins {
+        if plugin.on_mouse is .Some(hook) {
+            hook(button, wheel)
+        }
+    }
+}
+
+pub fn PluginManager.update_player_position<H: PluginHost>(
+    m: PluginManager,
+    mut host: H,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    host.update_player_position(x, y, z)
+    for plugin in m.plugins {
+        if plugin.on_update_player_position is .Some(hook) {
+            hook(x, y, z)
+        }
+    }
+}
+
+priv fn n10_apply_recv_hooks(
+    m: PluginManager,
+    index: u64,
+    move data: Vec<u8>,
+    keep: bool,
+) -> PluginPacketResult {
+    if index >= m.plugins.len() {
+        return PluginPacketResult.new(keep, data)
+    }
+    let plugin = m.plugins[index]
+    if plugin.on_recv is .Some(hook) {
+        let result = hook(data)
+        return n10_apply_recv_hooks(m, index + 1, move result.data, keep && result.keep)
+    }
+    n10_apply_recv_hooks(m, index + 1, move data, keep)
+}
+
+priv fn n10_apply_send_hooks(
+    m: PluginManager,
+    index: u64,
+    move data: Vec<u8>,
+    keep: bool,
+) -> PluginPacketResult {
+    if index >= m.plugins.len() {
+        return PluginPacketResult.new(keep, data)
+    }
+    let plugin = m.plugins[index]
+    if plugin.on_send is .Some(hook) {
+        let result = hook(data)
+        return n10_apply_send_hooks(m, index + 1, move result.data, keep && result.keep)
+    }
+    n10_apply_send_hooks(m, index + 1, move data, keep)
+}
+
+/// Runs the host `PacketIn` hook then every plugin receive hook in registration order.
+pub fn PluginManager.process_recv_packet<H: PluginHost>(
+    m: PluginManager,
+    host: H,
+    data: [u8],
+) -> PluginPacketResult {
+    let keep = host.packet_in(data)
+    let current = n10_vec_from_slice(data)
+    n10_apply_recv_hooks(m, 0, move current, keep)
+}
+
+/// Runs the host `PacketOut` hook then every plugin send hook in registration order.
+pub fn PluginManager.process_send_packet<H: PluginHost>(
+    m: PluginManager,
+    host: H,
+    data: [u8],
+) -> PluginPacketResult {
+    let keep = host.packet_out(data)
+    let current = n10_vec_from_slice(data)
+    n10_apply_send_hooks(m, 0, move current, keep)
+}
+
+/// Invokes `OnInitialize` on one model plugin, matching the end of `Plugin.Load`.
+pub fn Plugin.initialize(p: Plugin) {
+    if p.on_initialize is .Some(hook) {
+        hook()
+    }
+}
