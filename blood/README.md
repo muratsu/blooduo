@@ -17,12 +17,12 @@ blood lint          # finish gate
 
 | Blood package | C# source | Status |
 | --- | --- | --- |
-| `packages/utility` | `src/ClassicUO.Utility` | Started: StringHelper/CP1252, HuesHelper, UInt16Converter, TextFileParser, MathHelper, ClientVersion, Easings, AverageOverTime, FileSystemHelper, BWT, Adler32, ZLib, Crypter, ColorQuantizer, Extensions, Profiler, Logging, StbRectPack, UnsafeMemoryManager, PlatformHelper |
+| `packages/utility` | `src/ClassicUO.Utility` | Started: StringHelper/CP1252, HuesHelper, UInt16Converter, TextFileParser, MathHelper, ClientVersion, Easings, AverageOverTime, FileSystemHelper, BWT, Adler32, ZLib, Crypter, ColorQuantizer, Extensions, Profiler, Logging, StbRectPack, UnsafeMemoryManager, PlatformHelper, QueuedPool, ValueStringBuilder, RandomHelper |
 | `packages/collections` | `src/ClassicUO.Utility/Collections` | Started: CollectionHelper, ReadOnlyArrayView, Bag, Deque, PooledList, OrderedDictionary |
 | `packages/io` | `src/ClassicUO.IO` | Started: StackDataReader/Writer, UOFileIndex, UOP hash/index/fill, DefReader, UOFilesOverrideMap, file-backed FileReader/FileBacked/UOFile/UOFileMul, Audio Sound/UOSound/UOMusic models |
 | `packages/assets` | `src/ClassicUO.Assets` | Started: headless decoders for URL cache, string dictionary, hues, lights, texmaps, skills, speeches, cliloc, tiledata, animdata, verdata, multi/multimap, TileArt, professions, gumps, animations, sounds, art, maps, fonts, UOFileManager |
 | `packages/network` | `src/ClassicUO.Client/Network` | Started: CircularBuffer, Huffman, NetStatistics, PacketsTable, LoginCrypt, MD5/Blowfish/Twofish behaviours, EncryptionHelper, outgoing packet builders (all 120 methods), NetClient, socket wrappers, PacketLogger, Plugin/PluginHost |
-| `packages/game` | `src/ClassicUO.Client/Game` | Started: SerialHelper, game data tables, Pathfinder, EntityCollection, ItemHold, Weather, LinkedObject, NewLegacySeason, full headless manager set (skills/hotkeys/messages/health/boats/anchors/containers/targeting/season/house customization/macros/etc.), and GameObjects (Entity/Mobile/Item/Static/Multi/Land/effects/views) |
+| `packages/game` | `src/ClassicUO.Client/Game` | Started: SerialHelper, full game data tables (all spell schools, abilities, paperdoll order, entity flags, etc.), Pathfinder, EntityCollection, ItemHold, Weather, LinkedObject, NewLegacySeason, full headless manager set, and GameObjects |
 | `packages/world` | `src/ClassicUO.Client/Game` (root) | Started: World, GameActions, GameCursor, UltimaLive, UoAssist, ChunkMesh |
 | `packages/client` | `src/ClassicUO.Client` (root) | Started: Client/GameController lifecycle models, PluginHost, CuoEnvironment, DllMap parsing, boot/argument planning |
 | `packages/scenes` | `src/ClassicUO.Client/Game/Scenes` | Started: Scene lifecycle, LoginScene, GameScene, RenderLists, drawing sort, input routing |
