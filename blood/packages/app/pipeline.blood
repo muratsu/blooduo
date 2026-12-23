@@ -1,0 +1,1187 @@
+// Non-headless end-to-end pipeline for classicuo.app.
+//
+// Wires configuration/profile-backed state, world/scene/UI ticks, synthetic
+// session packets, input event translation and a representative frame rendered
+// through classicuo.graphics (CommandEncoder + SoftwareBackend) with ported
+// classicuo.renderer sprite/land/shadow geometry and SpriteFont text layout.
+// The same software frame is either encoded to PNG or presented through
+// classicuo.graphics.UiWindowBackend on a pkg/ui native window.
+
+namespace classicuo.app
+
+priv const APP5_FRAME_WIDTH: u32 = 320
+priv const APP5_FRAME_HEIGHT: u32 = 240
+priv const APP5_DEFAULT_OUTPUT: str = "classicuo_app_frame.png"
+
+priv const APP5_GUMP_X: i32 = 12
+priv const APP5_GUMP_Y: i32 = 148
+priv const APP5_GUMP_W: i32 = 296
+priv const APP5_GUMP_H: i32 = 84
+
+priv const APP5_EXTRA_MOBILE: u64 = 0x0000_0002
+
+@derive(Copy, Eq)
+priv enum App5InputEvent {
+    None
+    Quit
+    Close
+    Resize { width: u32, height: u32 }
+    MouseMove { x: i32, y: i32 }
+    MouseDown { x: i32, y: i32, button: classicuo.input.MouseButtonType }
+    MouseUp { x: i32, y: i32, button: classicuo.input.MouseButtonType }
+    MouseWheel { dx: i32, dy: i32, up: bool }
+    KeyDown { key: u32, mods: u32 }
+    KeyUp { key: u32, mods: u32 }
+    Text { scalar: u32 }
+    Focus { focused: bool }
+}
+
+@derive(Eq)
+priv struct App5RenderReport {
+    frames: u64
+    width: u32
+    height: u32
+    draws: u64
+    quads: u64
+    triangles: u64
+    commands: u64
+    hash: u64
+    packets: u64
+    events: u64
+    scene_ticks: u64
+    world_ticks: u64
+    world_entities: u64
+    ui_controls: u64
+    png_bytes: u64
+}
+
+priv struct App5Pipeline {
+    width: u32
+    height: u32
+    version: u32
+    world: classicuo.world.WorldState
+    ui: classicuo.ui.Ui
+    gump_id: u64
+    label_id: u64
+    hint_id: u64
+    button_id: u64
+    checkbox_id: u64
+    main_scene: classicuo.scenes.MainScene
+    game_scene: classicuo.scenes.GameScene
+    controller: classicuo.client.GameController
+    keyboard: classicuo.input.KeyboardState
+    mouse: classicuo.input.MouseState
+    frame: u64
+    packets: u64
+    events: u64
+    key_events: u64
+    mouse_events: u64
+    scene_ticks: u64
+    world_ticks: u64
+    encryption: u8
+    draws: u64
+    should_close: bool
+}
+
+priv fn app5_mods_to_input(ui_mods: u32) -> u32 {
+    let mods: u32 = 0
+    if (ui_mods & 1u32) != 0u32 {
+        mods |= classicuo.input.MOD_LGUI
+    }
+    if (ui_mods & 2u32) != 0u32 {
+        mods |= classicuo.input.MOD_LSHIFT
+    }
+    if (ui_mods & 4u32) != 0u32 {
+        mods |= classicuo.input.MOD_LALT
+    }
+    if (ui_mods & 8u32) != 0u32 {
+        mods |= classicuo.input.MOD_LCTRL
+    }
+    mods
+}
+
+/// Translate a pkg/ui host key code (`HOST_KEY_*` or an unshifted scalar) into
+/// the SDL-style keycode constants used by `classicuo.input`.
+priv fn app5_map_key_code(host_key: u32) -> u32 {
+    if host_key >= 97u32 && host_key <= 122u32 {
+        return host_key - 32u32
+    }
+    if host_key >= 65u32 && host_key <= 90u32 {
+        return host_key
+    }
+    if host_key >= 48u32 && host_key <= 57u32 {
+        return host_key
+    }
+    if host_key == 8u32 || host_key == 127u32 {
+        return classicuo.input.KEY_BACKSPACE
+    }
+    if host_key == 9u32 {
+        return classicuo.input.KEY_TAB
+    }
+    if host_key == 13u32 {
+        return classicuo.input.KEY_RETURN
+    }
+    if host_key == 27u32 {
+        return classicuo.input.KEY_ESCAPE
+    }
+    if host_key == 32u32 {
+        return classicuo.input.KEY_SPACE
+    }
+    if host_key >= 63236u32 && host_key <= 63247u32 {
+        match host_key {
+            63236u32 => return classicuo.input.KEY_F1,
+            63237u32 => return classicuo.input.KEY_F2,
+            63238u32 => return classicuo.input.KEY_F3,
+            63239u32 => return classicuo.input.KEY_F4,
+            63240u32 => return classicuo.input.KEY_F5,
+            63241u32 => return classicuo.input.KEY_F6,
+            63242u32 => return classicuo.input.KEY_F7,
+            63243u32 => return classicuo.input.KEY_F8,
+            63244u32 => return classicuo.input.KEY_F9,
+            63245u32 => return classicuo.input.KEY_F10,
+            63246u32 => return classicuo.input.KEY_F11,
+            _ => return classicuo.input.KEY_F12,
+        }
+    }
+    match host_key {
+        63232u32 => classicuo.input.KEY_UP,
+        63233u32 => classicuo.input.KEY_DOWN,
+        63234u32 => classicuo.input.KEY_LEFT,
+        63235u32 => classicuo.input.KEY_RIGHT,
+        63272u32 => classicuo.input.KEY_DELETE,
+        63273u32 => classicuo.input.KEY_HOME,
+        63275u32 => classicuo.input.KEY_END,
+        63276u32 => classicuo.input.KEY_PAGEUP,
+        63277u32 => classicuo.input.KEY_PAGEDOWN,
+        _ => host_key,
+    }
+}
+
+priv fn app5_map_pointer_button(button: classicuo.graphics.PointerButton) -> classicuo.input.MouseButtonType {
+    match button {
+        .Left => .Left,
+        .Right => .Right,
+        .Middle => .Middle,
+    }
+}
+
+/// Pure WindowEvent -> classicuo.input/app event mapping (testable without a window).
+priv fn app5_map_window_event(ev: classicuo.graphics.WindowEvent) -> App5InputEvent {
+    match ev {
+        .Quit => App5InputEvent.Quit,
+        .Close => App5InputEvent.Close,
+        .Resize { width, height } => App5InputEvent.Resize { width, height },
+        .Move { x, y } => App5InputEvent.MouseMove { x: x.to_i32(), y: y.to_i32() },
+        .ButtonDown { button, x, y } => App5InputEvent.MouseDown {
+            x: x.to_i32(),
+            y: y.to_i32(),
+            button: app5_map_pointer_button(button),
+        },
+        .ButtonUp { button, x, y } => App5InputEvent.MouseUp {
+            x: x.to_i32(),
+            y: y.to_i32(),
+            button: app5_map_pointer_button(button),
+        },
+        .Wheel { dx, dy } => App5InputEvent.MouseWheel {
+            dx: dx.to_i32(),
+            dy: dy.to_i32(),
+            up: dy > 0.0f32,
+        },
+        .KeyDown { key, mods } => App5InputEvent.KeyDown {
+            key: app5_map_key_code(key),
+            mods: app5_mods_to_input(mods),
+        },
+        .KeyUp { key, mods } => App5InputEvent.KeyUp {
+            key: app5_map_key_code(key),
+            mods: app5_mods_to_input(mods),
+        },
+        .Text { scalar } => App5InputEvent.Text { scalar },
+        .Focus { focused } => App5InputEvent.Focus { focused },
+    }
+}
+
+priv fn app5_create_world(profile: classicuo.configuration.Profile) -> classicuo.world.WorldState {
+    let world = classicuo.world.WorldState.new()
+    let _ = world.create_player(PLAYER_SERIAL)
+    let _ = world.set_map_index(0, 6)
+
+    let player = world.ensure_mobile(PLAYER_SERIAL)
+    player.name = "Headless Hero"
+    player.graphic = 0x0190
+    player.x = 1000
+    player.y = 1000
+    player.z = 0
+    player.hits = 100
+    player.hits_max = 100
+    let _ = world.mobiles.insert(PLAYER_SERIAL, player)
+
+    let npc = world.ensure_mobile(APP5_EXTRA_MOBILE)
+    npc.name = "Town Crier"
+    npc.graphic = 0x0191
+    npc.x = 1002
+    npc.y = 1001
+    npc.hits = 60
+    npc.hits_max = 60
+    let _ = world.mobiles.insert(APP5_EXTRA_MOBILE, npc)
+
+    let backpack = world.ensure_item(BACKPACK_SERIAL)
+    backpack.graphic = 0x0E75
+    backpack.layer = .Backpack
+    backpack.x = 1000
+    backpack.y = 1000
+    let _ = world.items.insert(BACKPACK_SERIAL, backpack)
+
+    let gold = world.ensure_item(GOLD_SERIAL)
+    gold.graphic = 0x0EED
+    gold.amount = 100
+    gold.x = 1000
+    gold.y = 1000
+    gold.hue = profile.speech_hue
+    let _ = world.items.insert(GOLD_SERIAL, gold)
+    let _ = world.set_item_root_container(GOLD_SERIAL, BACKPACK_SERIAL)
+    let _ = world.attach_item_to_container(GOLD_SERIAL, BACKPACK_SERIAL)
+    world
+}
+
+priv fn app5_pipeline_new(
+    version: u32,
+    language: str,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+) -> App5Pipeline {
+    let ui = classicuo.ui.Ui.new(APP5_FRAME_WIDTH.to_i32(), APP5_FRAME_HEIGHT.to_i32())
+    let gump_id = ui.new_gump(
+        ui.root,
+        APP5_GUMP_X,
+        APP5_GUMP_Y,
+        APP5_GUMP_W,
+        APP5_GUMP_H,
+        .StatusGump,
+        0x4000_0100,
+        0x4000_0200,
+    )
+    let label_id = ui.new_label(gump_id, 12, 10, "CLASSICUO BLOOD", 0x0481, 180, 14)
+    let hint = "LANG $language  TAB MOVE  CLICK USE"
+    let hint_id = ui.new_label(gump_id, 12, 26, hint, 0x0256, 260, 12)
+    let button_id = ui.new_button(gump_id, 12, 48, 76, 20, 1, .Activate, 0)
+    ui.set_button_graphics(button_id, 0x048E, 0x048F, 0x048D, 76, 20)
+    let checkbox_id = ui.new_checkbox(
+        gump_id,
+        112,
+        50,
+        14,
+        14,
+        "SOUND",
+        96,
+        14,
+        0x0D2B,
+        0x0D2A,
+    )
+    ui.controls[checkbox_id].local_serial = 7
+    ui.controls[checkbox_id].checkbox.is_checked = profile.enable_sound
+    let _ = ui.new_static_pic(gump_id, 246, 42, 28, 28, 0x0C1A, 0)
+    ui.update(0)
+
+    let main_scene = classicuo.scenes.MainScene.new()
+    main_scene.load()
+    let game_scene = classicuo.scenes.GameScene.new(1000)
+    let controller = classicuo.client.GameController.new(classicuo.client.GameControllerOptions {
+        plugin_host_attached: true,
+        initial_fps: settings.fps,
+        version: APP_VERSION.clone(),
+        dev_build: false,
+    })
+    controller.mark_initialized()
+    let _ = controller.set_scene(classicuo.client.SceneLifecycle.new("GameScene"))
+    let _ = controller.set_window_title(Option<str>.Some("classicuo.app pipeline"))
+    controller.mark_content_loaded()
+
+    App5Pipeline {
+        width: APP5_FRAME_WIDTH,
+        height: APP5_FRAME_HEIGHT,
+        version,
+        world: app5_create_world(profile),
+        ui,
+        gump_id,
+        label_id,
+        hint_id,
+        button_id,
+        checkbox_id,
+        main_scene,
+        game_scene,
+        controller,
+        keyboard: classicuo.input.KeyboardState.new(),
+        mouse: classicuo.input.MouseState.new(),
+        frame: 0,
+        packets: 0,
+        events: 0,
+        key_events: 0,
+        mouse_events: 0,
+        scene_ticks: 0,
+        world_ticks: 0,
+        encryption: settings.encryption,
+        draws: 0,
+        should_close: false,
+    }
+}
+
+priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
+    match ev {
+        .None => {
+            return
+        }
+        .Quit | .Close => {
+            p.should_close = true
+            p.events += 1
+            return
+        }
+        .Resize { width, height } => {
+            let w = if width == 0u32 { 1u32 } else { width }
+            let h = if height == 0u32 { 1u32 } else { height }
+            p.width = w
+            p.height = h
+            p.ui.client_width = w.to_i32()
+            p.ui.client_height = h.to_i32()
+            p.events += 1
+            return
+        }
+        .Focus { .. } => {
+            p.events += 1
+            return
+        }
+        .MouseMove { x, y } => {
+            p.mouse.position = classicuo.input.Point.new(x, y)
+            p.mouse.mouse_in_window = true
+            classicuo.ui.Ui.mouse_move(mut p.ui, x, y)
+            p.events += 1
+            p.mouse_events += 1
+        }
+        .MouseDown { x, y, button } => {
+            p.mouse.position = classicuo.input.Point.new(x, y)
+            p.mouse.mouse_in_window = true
+            p.mouse.button_press(button)
+            let _ = classicuo.scenes.Scene.on_mouse_down(p.main_scene.scene, button)
+            classicuo.ui.Ui.mouse_move(mut p.ui, x, y)
+            classicuo.ui.Ui.mouse_down(mut p.ui, x, y, button)
+            p.events += 1
+            p.mouse_events += 1
+        }
+        .MouseUp { x, y, button } => {
+            p.mouse.position = classicuo.input.Point.new(x, y)
+            p.mouse.button_release(button)
+            let _ = classicuo.scenes.Scene.on_mouse_up(p.main_scene.scene, button)
+            classicuo.ui.Ui.mouse_move(mut p.ui, x, y)
+            classicuo.ui.Ui.mouse_up(mut p.ui, x, y, button)
+            p.events += 1
+            p.mouse_events += 1
+        }
+        .MouseWheel { dx: _, dy: _, up } => {
+            let wheel = if up {
+                classicuo.input.MouseEventType.WheelScrollUp
+            } else {
+                classicuo.input.MouseEventType.WheelScrollDown
+            }
+            classicuo.ui.Ui.mouse_wheel(mut p.ui, p.mouse.position.x, p.mouse.position.y, wheel)
+            let _ = classicuo.scenes.Scene.on_mouse_wheel(p.main_scene.scene, up)
+            p.events += 1
+            p.mouse_events += 1
+        }
+        .KeyDown { key, mods } => {
+            let normalized = classicuo.input.KeyboardState.on_key_down(
+                mut p.keyboard,
+                classicuo.input.KeyEvent.new(key, mods),
+            )
+            classicuo.ui.Ui.key_down(mut p.ui, normalized.key, normalized.key_mod)
+            classicuo.scenes.Scene.on_key_down(
+                p.main_scene.scene,
+                classicuo.input.KeyEvent.new(normalized.key, normalized.key_mod),
+            )
+            p.events += 1
+            p.key_events += 1
+        }
+        .KeyUp { key, mods } => {
+            let normalized = classicuo.input.KeyboardState.on_key_up(
+                mut p.keyboard,
+                classicuo.input.KeyEvent.new(key, mods),
+            )
+            classicuo.ui.Ui.key_up(mut p.ui, normalized.key, normalized.key_mod)
+            classicuo.scenes.Scene.on_key_up(
+                p.main_scene.scene,
+                classicuo.input.KeyEvent.new(normalized.key, normalized.key_mod),
+            )
+            p.events += 1
+            p.key_events += 1
+        }
+        .Text { scalar } => {
+            classicuo.ui.Ui.text_input(mut p.ui, scalar)
+            let text = std.text.from_scalar(scalar)
+            classicuo.scenes.Scene.on_text_input(p.main_scene.scene, text)
+            p.events += 1
+            p.key_events += 1
+        }
+    }
+}
+
+priv fn app5_synthetic_packet_tick(version: u32, frame: u64) -> u64 {
+    let table = classicuo.network.PacketsTable.new(version)
+    let ping_index = (frame & 0x7Fu64).to_u8()
+    let packet = classicuo.network.build_ping(table.get_packet_length(0x73).to_i64(), ping_index)
+    let reader = classicuo.io.StackDataReader.new(packet)
+    if reader.remaining() < 2i64 {
+        return 0u64
+    }
+    let id = reader.read_u8()
+    if id == 0x73u8 {
+        let _ = reader.read_u8()
+        return 1u64
+    }
+    0u64
+}
+
+priv fn app5_sprite_vertex_from_parts(
+    p: classicuo.renderer.Vec3,
+    n: classicuo.renderer.Vec3,
+    uv: classicuo.renderer.Vec3,
+    hue: classicuo.renderer.Vec3,
+) -> classicuo.graphics.SpriteVertex {
+    let hp = classicuo.graphics.HueParams.from_vector(hue.x, hue.y, hue.z)
+    classicuo.graphics.SpriteVertex {
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        u: uv.x,
+        v: uv.y,
+        nx: n.x,
+        ny: n.y,
+        nz: n.z,
+        hue: hp.hue,
+        shader: hp.shader,
+        alpha: hp.alpha,
+    }
+}
+
+/// Converts a ported `classicuo.renderer.PositionNormalTextureColor4` into the
+/// backend-neutral `SpriteQuad` consumed by `CommandEncoder`.
+priv fn app5_quad_from_pnv(
+    v: classicuo.renderer.PositionNormalTextureColor4,
+) -> classicuo.graphics.SpriteQuad {
+    let v0 = app5_sprite_vertex_from_parts(v.position0, v.normal0, v.texture_coordinate0, v.hue0)
+    let v1 = app5_sprite_vertex_from_parts(v.position1, v.normal1, v.texture_coordinate1, v.hue1)
+    let v2 = app5_sprite_vertex_from_parts(v.position2, v.normal2, v.texture_coordinate2, v.hue2)
+    let v3 = app5_sprite_vertex_from_parts(v.position3, v.normal3, v.texture_coordinate3, v.hue3)
+    classicuo.graphics.SpriteQuad.from_vertices(v0, v1, v2, v3)
+}
+
+priv fn app5_make_tile_pixels() -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(16u64 * 16u64 * 4u64)
+    let y: u64 = 0
+    while y < 16u64 {
+        let x: u64 = 0
+        while x < 16u64 {
+            let checker = ((x / 4u64) + (y / 4u64)) % 2u64
+            let edge = x == 0u64 || y == 0u64 || x == 15u64 || y == 15u64
+            let r: u8 = if edge { 112u8 } else if checker == 0u64 { 62u8 } else { 78u8 }
+            let g: u8 = if edge { 148u8 } else if checker == 0u64 { 102u8 } else { 122u8 }
+            let b: u8 = if edge { 92u8 } else if checker == 0u64 { 74u8 } else { 86u8 }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    pixels
+}
+
+priv fn app5_font_chars() -> Vec<u16> {
+    let chars: Vec<u16> = Vec.with_capacity(64u64)
+    for code in 65u64..91u64 {
+        chars.push(code.to_u16())
+    }
+    for code in 48u64..58u64 {
+        chars.push(code.to_u16())
+    }
+    let punct: [u16; 9] = [32u16, 33u16, 43u16, 44u16, 45u16, 46u16, 47u16, 58u16, 95u16]
+    for p in punct {
+        chars.push(p)
+    }
+    chars
+}
+
+priv fn app5_glyph_rows(code: u16) -> [u8; 5] {
+    match code {
+        65u16 => [2u8, 5u8, 7u8, 5u8, 5u8],
+        66u16 => [6u8, 5u8, 6u8, 5u8, 6u8],
+        67u16 => [3u8, 4u8, 4u8, 4u8, 3u8],
+        68u16 => [6u8, 5u8, 5u8, 5u8, 6u8],
+        69u16 => [7u8, 4u8, 6u8, 4u8, 7u8],
+        70u16 => [7u8, 4u8, 6u8, 4u8, 4u8],
+        71u16 => [3u8, 4u8, 5u8, 5u8, 3u8],
+        72u16 => [5u8, 5u8, 7u8, 5u8, 5u8],
+        73u16 => [7u8, 2u8, 2u8, 2u8, 7u8],
+        74u16 => [1u8, 1u8, 1u8, 5u8, 2u8],
+        75u16 => [5u8, 5u8, 6u8, 5u8, 5u8],
+        76u16 => [4u8, 4u8, 4u8, 4u8, 7u8],
+        77u16 => [5u8, 7u8, 7u8, 5u8, 5u8],
+        78u16 => [5u8, 7u8, 7u8, 7u8, 5u8],
+        79u16 => [2u8, 5u8, 5u8, 5u8, 2u8],
+        80u16 => [6u8, 5u8, 6u8, 4u8, 4u8],
+        81u16 => [2u8, 5u8, 5u8, 7u8, 3u8],
+        82u16 => [6u8, 5u8, 6u8, 5u8, 5u8],
+        83u16 => [3u8, 4u8, 2u8, 1u8, 6u8],
+        84u16 => [7u8, 2u8, 2u8, 2u8, 2u8],
+        85u16 => [5u8, 5u8, 5u8, 5u8, 7u8],
+        86u16 => [5u8, 5u8, 5u8, 5u8, 2u8],
+        87u16 => [5u8, 5u8, 7u8, 7u8, 5u8],
+        88u16 => [5u8, 5u8, 2u8, 5u8, 5u8],
+        89u16 => [5u8, 5u8, 2u8, 2u8, 2u8],
+        90u16 => [7u8, 1u8, 2u8, 4u8, 7u8],
+        48u16 => [7u8, 5u8, 5u8, 5u8, 7u8],
+        49u16 => [2u8, 6u8, 2u8, 2u8, 7u8],
+        50u16 => [6u8, 1u8, 2u8, 4u8, 7u8],
+        51u16 => [6u8, 1u8, 2u8, 1u8, 6u8],
+        52u16 => [5u8, 5u8, 7u8, 1u8, 1u8],
+        53u16 => [7u8, 4u8, 6u8, 1u8, 6u8],
+        54u16 => [3u8, 4u8, 7u8, 5u8, 7u8],
+        55u16 => [7u8, 1u8, 2u8, 2u8, 2u8],
+        56u16 => [7u8, 5u8, 7u8, 5u8, 7u8],
+        57u16 => [7u8, 5u8, 7u8, 1u8, 6u8],
+        32u16 => [0u8, 0u8, 0u8, 0u8, 0u8],
+        33u16 => [2u8, 2u8, 2u8, 0u8, 2u8],
+        43u16 => [0u8, 2u8, 7u8, 2u8, 0u8],
+        44u16 => [0u8, 0u8, 0u8, 2u8, 4u8],
+        45u16 => [0u8, 0u8, 7u8, 0u8, 0u8],
+        46u16 => [0u8, 0u8, 0u8, 0u8, 2u8],
+        47u16 => [1u8, 1u8, 2u8, 4u8, 4u8],
+        58u16 => [0u8, 2u8, 0u8, 2u8, 0u8],
+        95u16 => [0u8, 0u8, 0u8, 0u8, 7u8],
+        _ => [6u8, 1u8, 2u8, 0u8, 2u8],
+    }
+}
+
+/// Builds a small deterministic atlas + SpriteFont for the 3x5 built-in glyph set.
+priv fn app5_build_font() -> (classicuo.renderer.SpriteFont, Vec<u8>, u32, u32) {
+    let chars = app5_font_chars()
+    let atlas_w = chars.len().to_u32() * 4u32
+    let atlas_h = 5u32
+    let pixels: Vec<u8> = Vec.filled(atlas_w.to_u64() * atlas_h.to_u64() * 4u64, 0u8)
+    let glyph_data: Vec<classicuo.renderer.Rect> = Vec.with_capacity(chars.len())
+    let cropping_data: Vec<classicuo.renderer.Rect> = Vec.with_capacity(chars.len())
+    let i: u64 = 0
+    while i < chars.len() {
+        let rows = app5_glyph_rows(chars[i])
+        let row: u64 = 0
+        while row < 5u64 {
+            let bits = rows[row]
+            let col: u64 = 0
+            while col < 3u64 {
+                let shift = (2u64 - col).to_u8()
+                if ((bits >> shift) & 1u8) != 0u8 {
+                    let at = (row * atlas_w.to_u64() + i * 4u64 + col) * 4u64
+                    pixels[at] = 255u8
+                    pixels[at + 1u64] = 255u8
+                    pixels[at + 2u64] = 255u8
+                    pixels[at + 3u64] = 255u8
+                }
+                col += 1u64
+            }
+            row += 1u64
+        }
+        glyph_data.push(classicuo.renderer.Rect.new((i * 4u64).to_i32(), 0, 3, 5))
+        cropping_data.push(classicuo.renderer.Rect.new(0, 0, 3, 5))
+        i += 1u64
+    }
+    let kerning: Vec<classicuo.renderer.Vec3> = []
+    let question: u16 = '?'
+    let font = classicuo.renderer.SpriteFont.new(
+        move glyph_data,
+        move cropping_data,
+        move chars,
+        6,
+        4.0f32,
+        move kerning,
+        Option<u16>.Some(question),
+    )
+    (font, pixels, atlas_w, atlas_h)
+}
+
+priv fn app5_draw_text(
+    mut enc: classicuo.graphics.CommandEncoder,
+    atlas_tex: classicuo.graphics.TextureId,
+    font: classicuo.renderer.SpriteFont,
+    text: str,
+    x: f32,
+    y: f32,
+    scale: f32,
+    alpha: f32,
+    atlas_w: u32,
+    atlas_h: u32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let placements = font.layout_string(text, classicuo.renderer.Vec2 { x: 0.0f32, y: 0.0f32 })
+    let quads: Vec<classicuo.graphics.SpriteQuad> = Vec.with_capacity(placements.len())
+    let hue = classicuo.graphics.HueParams {
+        hue: 0.0f32,
+        shader: classicuo.graphics.SHADER_NONE,
+        alpha,
+    }
+    for placement in placements {
+        let g = placement.glyph
+        if g.width > 0 && g.height > 0 {
+            let uv = classicuo.renderer.calculate_uvs(g, atlas_w.to_i32(), atlas_h.to_i32())
+            quads.push(classicuo.graphics.SpriteQuad.axis_aligned(
+                x + placement.position.x * scale,
+                y + placement.position.y * scale,
+                g.width.to_f32() * scale,
+                g.height.to_f32() * scale,
+                uv.x,
+                uv.y,
+                uv.x + uv.w,
+                uv.y + uv.h,
+                hue,
+            ))
+        }
+    }
+    if quads.len() > 0u64 {
+        let _ = enc.draw_sprite_batch(atlas_tex, move quads, 0.0f32)?
+    }
+}
+
+priv fn app5_render_ui(
+    mut enc: classicuo.graphics.CommandEncoder,
+    p: App5Pipeline,
+    atlas_tex: classicuo.graphics.TextureId,
+    font: classicuo.renderer.SpriteFont,
+    atlas_w: u32,
+    atlas_h: u32,
+    panel_tex: classicuo.graphics.TextureId,
+    border_tex: classicuo.graphics.TextureId,
+    accent_tex: classicuo.graphics.TextureId,
+    white_tex: classicuo.graphics.TextureId,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let gx = p.ui.controls[p.gump_id].x
+    let gy = p.ui.controls[p.gump_id].y
+    let gw = p.ui.controls[p.gump_id].width
+    let gh = p.ui.controls[p.gump_id].height
+    let none = classicuo.graphics.HueParams.none()
+    enc.draw_sprite(panel_tex, gx.to_f32(), gy.to_f32(), gw.to_f32(), gh.to_f32(), 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+    enc.draw_sprite(border_tex, (gx - 2).to_f32(), (gy - 2).to_f32(), (gw + 4).to_f32(), 2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+    enc.draw_sprite(border_tex, (gx - 2).to_f32(), (gy + gh).to_f32(), (gw + 4).to_f32(), 2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+    enc.draw_sprite(border_tex, (gx - 2).to_f32(), (gy - 2).to_f32(), 2.0f32, (gh + 4).to_f32(), 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+    enc.draw_sprite(border_tex, (gx + gw).to_f32(), (gy - 2).to_f32(), 2.0f32, (gh + 4).to_f32(), 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+
+    let label_text = p.ui.controls[p.label_id].label.text.clone()
+    let lx = p.ui.screen_x(p.label_id)
+    let ly = p.ui.screen_y(p.label_id)
+    app5_draw_text(mut enc, atlas_tex, font, label_text, lx.to_f32(), ly.to_f32(), 2.0f32, 1.0f32, atlas_w, atlas_h)?
+
+    let hint_text = p.ui.controls[p.hint_id].label.text.clone()
+    let hx = p.ui.screen_x(p.hint_id)
+    let hy = p.ui.screen_y(p.hint_id)
+    app5_draw_text(mut enc, atlas_tex, font, hint_text, hx.to_f32(), hy.to_f32(), 1.0f32, 0.85f32, atlas_w, atlas_h)?
+
+    let bx = p.ui.screen_x(p.button_id)
+    let by = p.ui.screen_y(p.button_id)
+    let bw = p.ui.controls[p.button_id].width
+    let bh = p.ui.controls[p.button_id].height
+    enc.draw_sprite(accent_tex, bx.to_f32(), by.to_f32(), bw.to_f32(), bh.to_f32(), 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+    app5_draw_text(mut enc, atlas_tex, font, "OK", (bx + 26).to_f32(), (by + 5).to_f32(), 1.5f32, 1.0f32, atlas_w, atlas_h)?
+
+    let cx = p.ui.screen_x(p.checkbox_id)
+    let cy = p.ui.screen_y(p.checkbox_id)
+    let checked = p.ui.controls[p.checkbox_id].checkbox.is_checked
+    enc.draw_sprite(white_tex, cx.to_f32(), cy.to_f32(), 14.0f32, 14.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+    enc.draw_sprite(panel_tex, (cx + 2).to_f32(), (cy + 2).to_f32(), 10.0f32, 10.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+    if checked {
+        enc.draw_sprite(accent_tex, (cx + 4).to_f32(), (cy + 4).to_f32(), 6.0f32, 6.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 1.0f32)?
+    }
+    let sound_text = if checked { "SOUND ON" } else { "SOUND OFF" }
+    app5_draw_text(mut enc, atlas_tex, font, sound_text, (cx + 18).to_f32(), (cy + 3).to_f32(), 1.0f32, 1.0f32, atlas_w, atlas_h)?
+}
+
+priv fn app5_render_frame(
+    p: App5Pipeline,
+) -> (classicuo.graphics.SoftwareFrame, u64, u64, u64, u64, u64, u64, u64) fails { classicuo.graphics.GraphicsError } {
+    let w = p.width
+    let h = p.height
+    let enc = classicuo.graphics.CommandEncoder.new(w, h)
+    let fa = app5_build_font()
+    let font = fa.0
+    let atlas_pixels = fa.1
+    let atlas_w = fa.2
+    let atlas_h = fa.3
+    let atlas_tex = enc.create_texture(atlas_w, atlas_h, atlas_pixels)?
+    let tile_tex = enc.create_texture(16u32, 16u32, app5_make_tile_pixels())?
+    let white_tex = enc.create_texture_solid(1u32, 1u32, color.Rgba.new(1.0f32, 1.0f32, 1.0f32, 1.0f32))?
+    let panel_tex = enc.create_texture_solid(1u32, 1u32, color.Rgba.new(0.07f32, 0.09f32, 0.14f32, 1.0f32))?
+    let border_tex = enc.create_texture_solid(1u32, 1u32, color.Rgba.new(0.30f32, 0.56f32, 0.86f32, 1.0f32))?
+    let accent_tex = enc.create_texture_solid(1u32, 1u32, color.Rgba.new(0.95f32, 0.74f32, 0.25f32, 1.0f32))?
+    let entity_tex = enc.create_texture_solid(1u32, 1u32, color.Rgba.new(0.62f32, 0.24f32, 0.42f32, 1.0f32))?
+    let world_rt = enc.create_render_target(w, h)?
+
+    enc.begin_frame(color.Rgba.new(0.03f32, 0.04f32, 0.07f32, 1.0f32))?
+    enc.set_render_target(.Some(world_rt))?
+    enc.clear(color.Rgba.new(0.05f32, 0.09f32, 0.12f32, 1.0f32))?
+    enc.set_blend(.AlphaBlend)
+    enc.set_sampler(classicuo.graphics.SamplerState.point_clamp())
+    let _ = enc.push_scissor(classicuo.graphics.Rect.new(0, 0, w.to_i32(), 148))?
+
+    // Terrain: ported renderer sprite vertex builder -> graphics sprite batch.
+    let terrain_quads: Vec<classicuo.graphics.SpriteQuad> = []
+    let terrain_color = classicuo.renderer.Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let row: u64 = 0
+    while row < 5u64 {
+        let col: u64 = 0
+        while col < 10u64 {
+            let stagger = if row % 2u64 == 1u64 { 15.0f32 } else { 0.0f32 }
+            let x = 24.0f32 + stagger + col.to_f32() * 30.0f32
+            let y = 14.0f32 + row.to_f32() * 24.0f32
+            let pnv = classicuo.renderer.build_sprite_vertex(
+                0.0f32,
+                0.0f32,
+                16.0f32,
+                16.0f32,
+                x,
+                y,
+                30.0f32,
+                24.0f32,
+                terrain_color,
+                0.0f32,
+                0.0f32,
+                0.0f32,
+                1.0f32,
+                0.0f32,
+                classicuo.renderer.SPRITE_EFFECT_NONE,
+            )
+            terrain_quads.push(app5_quad_from_pnv(pnv))
+            col += 1u64
+        }
+        row += 1u64
+    }
+    let _ = enc.draw_sprite_batch(tile_tex, move terrain_quads, 0.0f32)?
+
+    // Entity sprites + renderer shadow quads derived from live world state.
+    let entity_count = p.world.mobiles.len() + p.world.items.len()
+    let shadow_quads: Vec<classicuo.graphics.SpriteQuad> = []
+    let entity_quads: Vec<classicuo.graphics.SpriteQuad> = []
+    let e: u64 = 0
+    while e < entity_count {
+        let sx = 56.0f32 + e.to_f32() * 64.0f32
+        let sy = 86.0f32 - (e % 2u64).to_f32() * 8.0f32
+        let shadow = classicuo.renderer.build_shadow_vertex(
+            classicuo.renderer.Vec2 { x: sx - 2.0f32, y: sy + 24.0f32 },
+            classicuo.renderer.Rect.new(0, 0, 16, 16),
+            16,
+            16,
+            false,
+            0.1f32,
+        )
+        shadow_quads.push(app5_quad_from_pnv(shadow))
+        let sprite = classicuo.renderer.build_sprite_vertex(
+            0.0f32,
+            0.0f32,
+            16.0f32,
+            16.0f32,
+            sx,
+            sy,
+            30.0f32,
+            36.0f32,
+            terrain_color,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            1.0f32,
+            0.2f32,
+            classicuo.renderer.SPRITE_EFFECT_NONE,
+        )
+        entity_quads.push(app5_quad_from_pnv(sprite))
+        e += 1u64
+    }
+    if shadow_quads.len() > 0u64 {
+        let _ = enc.draw_sprite_batch(white_tex, move shadow_quads, 0.1f32)?
+    }
+    if entity_quads.len() > 0u64 {
+        let _ = enc.draw_sprite_batch(entity_tex, move entity_quads, 0.2f32)?
+    }
+
+    // Shapes: gold compass triangle from raw verticals.
+    let v0 = classicuo.graphics.SpriteVertex.new(288.0f32, 24.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, classicuo.graphics.SHADER_NONE, 1.0f32)
+    let v1 = classicuo.graphics.SpriteVertex.new(308.0f32, 24.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, classicuo.graphics.SHADER_NONE, 1.0f32)
+    let v2 = classicuo.graphics.SpriteVertex.new(298.0f32, 42.0f32, 0.0f32, 0.5f32, 1.0f32, 0.0f32, classicuo.graphics.SHADER_NONE, 1.0f32)
+    enc.draw_triangle(accent_tex, v0, v1, v2)?
+    let glass = classicuo.graphics.HueParams { hue: 0.0f32, shader: classicuo.graphics.SHADER_NONE, alpha: 0.35f32 }
+    enc.draw_sprite(white_tex, 24.0f32, 108.0f32, 272.0f32, 18.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, glass, 0.4f32)?
+
+    enc.pop_scissor()?
+    enc.set_render_target(.None)?
+    let none = classicuo.graphics.HueParams.none()
+    let composite = classicuo.graphics.SpriteQuad.axis_aligned(
+        0.0f32,
+        0.0f32,
+        w.to_f32(),
+        h.to_f32(),
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        none,
+    )
+    enc.draw_quad_source(classicuo.graphics.TextureSource.RenderTarget(world_rt), composite, 1.0f32)?
+
+    // HUD bar and text.
+    enc.draw_sprite(panel_tex, 0.0f32, 0.0f32, w.to_f32(), 24.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 2.0f32)?
+    enc.draw_sprite(border_tex, 0.0f32, 23.0f32, w.to_f32(), 2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, none, 2.0f32)?
+    app5_draw_text(mut enc, atlas_tex, font, "CLASSICUO BLOOD APP", 8.0f32, 6.0f32, 2.0f32, 1.0f32, atlas_w, atlas_h)?
+    let gold = p.world.get_item(GOLD_SERIAL)
+    let amount: u16 = match gold {
+        .Some(item) => item.amount,
+        .None => 0u16,
+    }
+    let hud = "FRAME ${p.frame} GOLD $amount"
+    app5_draw_text(mut enc, atlas_tex, font, hud, 196.0f32, 8.0f32, 1.25f32, 1.0f32, atlas_w, atlas_h)?
+
+    app5_render_ui(
+        mut enc,
+        p,
+        atlas_tex,
+        font,
+        atlas_w,
+        atlas_h,
+        panel_tex,
+        border_tex,
+        accent_tex,
+        white_tex,
+    )?
+
+    enc.end_frame()?
+    enc.present()?
+    let commands = enc.take_commands()
+    let audit = classicuo.graphics.AuditBackend.new()
+    let _ = classicuo.graphics.submit(mut audit, commands.clone())?
+    let audit_summary = audit.summary()
+    let sw = classicuo.graphics.SoftwareBackend.new(w, h)
+    let _ = classicuo.graphics.submit(mut sw, commands)?
+    let stats = sw.stats()
+    let .Some(frame) = sw.presented() else {
+        fail .NoCompletedFrame
+    }
+    let hash = app5_pixel_hash(frame)
+    (
+        frame,
+        hash,
+        stats.draw_calls,
+        stats.quads,
+        stats.triangles,
+        audit_summary.commands,
+        audit_summary.clears,
+        audit_summary.presents,
+    )
+}
+
+@overflow(wrap)
+priv fn app5_pixel_hash(frame: classicuo.graphics.SoftwareFrame) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for b in frame.pixels {
+        h ^= b.to_u64()
+        h *= 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+priv struct App5StepOutput {
+    frame: classicuo.graphics.SoftwareFrame
+    hash: u64
+    draws: u64
+    quads: u64
+    triangles: u64
+    commands: u64
+    clears: u64
+    presents: u64
+}
+
+priv fn app5_pipeline_step(mut p: App5Pipeline) -> App5StepOutput fails { classicuo.graphics.GraphicsError } {
+    p.frame += 1u64
+    p.packets += app5_synthetic_packet_tick(p.version, p.frame)
+
+    let tick = 1000i64 + p.frame.to_i64() * 50i64
+    let _ = p.world.update(tick)
+    p.world_ticks += 1u64
+
+    let lid = p.label_id
+    let label_text = "FRAME ${p.frame} READY"
+    classicuo.ui.Ui.set_label_text(mut p.ui, lid, label_text, 180, 14)
+    classicuo.ui.Ui.update(mut p.ui, p.frame * 16u64)
+
+    let mouse_point = classicuo.renderer.Point.new(p.mouse.position.x, p.mouse.position.y)
+    let main_input = classicuo.scenes.MainSceneInput {
+        key_a_down: p.keyboard.code == classicuo.input.KEY_A,
+        plugin_host_present: true,
+    }
+    let _ = p.main_scene.update(
+        main_input,
+        p.encryption,
+        p.encryption,
+        [],
+        0.016f32,
+        mouse_point,
+    )
+    let _ = p.game_scene.update_ping(tick)
+    let outcome = p.controller.advance_frame(classicuo.client.FrameInput {
+        elapsed_ms: 16.0f64,
+        is_active: true,
+        reduce_fps_when_inactive: false,
+        running_slowly: false,
+    })
+    if !outcome.suppressed_draw {
+        p.controller.record_draw()
+    }
+    p.scene_ticks += 1u64
+
+    let rendered = app5_render_frame(p)?
+    p.draws += 1u64
+    App5StepOutput {
+        frame: rendered.0,
+        hash: rendered.1,
+        draws: rendered.2,
+        quads: rendered.3,
+        triangles: rendered.4,
+        commands: rendered.5,
+        clears: rendered.6,
+        presents: rendered.7,
+    }
+}
+
+priv fn app5_pipeline_shutdown(mut p: App5Pipeline) {
+    p.main_scene.unload()
+    p.controller.shutdown()
+    let _ = p.world.clear()
+    let gid = p.gump_id
+    classicuo.ui.Ui.dispose(mut p.ui, gid)
+}
+
+priv fn app5_render_demo_frames(
+    version: u32,
+    language: str,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    frames: u64,
+) -> (classicuo.graphics.SoftwareFrame, App5RenderReport) fails { classicuo.graphics.GraphicsError } {
+    let count = if frames == 0u64 { 1u64 } else { frames }
+    let pipeline = app5_pipeline_new(version, language, settings, profile)
+    let pending = 0u64
+    let total_draws = 0u64
+    let total_quads = 0u64
+    let total_triangles = 0u64
+    let total_commands = 0u64
+    let last_hash = 0u64
+    let last_frame = classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0u8, 0u8, 0u8, 0u8])
+    while pending < count {
+        let step = app5_pipeline_step(mut pipeline)?
+        total_draws += step.draws
+        total_quads += step.quads
+        total_triangles += step.triangles
+        total_commands += step.commands
+        last_hash = step.hash
+        last_frame = step.frame
+        pending += 1u64
+    }
+    let report = App5RenderReport {
+        frames: count,
+        width: last_frame.width,
+        height: last_frame.height,
+        draws: total_draws,
+        quads: total_quads,
+        triangles: total_triangles,
+        commands: total_commands,
+        hash: last_hash,
+        packets: pipeline.packets,
+        events: pipeline.events,
+        scene_ticks: pipeline.scene_ticks,
+        world_ticks: pipeline.world_ticks,
+        world_entities: pipeline.world.mobiles.len() + pipeline.world.items.len(),
+        ui_controls: pipeline.ui.controls.len(),
+        png_bytes: 0u64,
+    }
+    app5_pipeline_shutdown(mut pipeline)
+    (last_frame, report)
+}
+
+priv fn app5_output_path(options: AppOptions) -> str {
+    match options.output {
+        .Some(path) => path.clone(),
+        .None => APP5_DEFAULT_OUTPUT.clone(),
+    }
+}
+
+priv fn app5_should_open_window(options: AppOptions) -> bool {
+    options.window && !options.headless
+}
+
+priv fn app5_write_png(path: str, frame: classicuo.graphics.SoftwareFrame) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let png = classicuo.graphics.encode_png(frame)
+    let bytes = png.len()
+    std.sys.Fs.write(path, png)?
+    bytes
+}
+
+priv fn app5_report_line(report: App5RenderReport) -> str {
+    let line = "pipeline: frames=${report.frames}, size=${report.width}x${report.height}, "
+    line.push("draws=${report.draws}, quads=${report.quads}, triangles=${report.triangles}, ")
+    line.push("commands=${report.commands}, hash=${report.hash}, packets=${report.packets}, ")
+    line.push("scene_ticks=${report.scene_ticks}, world_ticks=${report.world_ticks}, ")
+    line.push("entities=${report.world_entities}, ui_controls=${report.ui_controls}")
+    line
+}
+
+priv fn app5_run_headless_png(
+    options: AppOptions,
+    version: u32,
+    language: str,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = app5_output_path(options)
+    let rendered: Result<(classicuo.graphics.SoftwareFrame, App5RenderReport), classicuo.graphics.GraphicsError> = try {
+        let (frame, report) = app5_render_demo_frames(version, language, settings, profile, options.frames)?
+        .Ok((frame, report))
+    } catch {
+        _ => .Err(classicuo.graphics.GraphicsError.InvalidCommand),
+    }
+    match rendered {
+        .Ok(pair) => {
+            let frame = pair.0
+            let report = pair.1
+            let written = try {
+                app5_write_png(path, frame)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let _ = write_line("error: failed to write '$path' ($kind)")
+                    return 1
+                }
+            }
+            let line = app5_report_line(report)
+            let _ = write_line(line)
+            let out_line = "output: '$path' (${written} bytes)"
+            let _ = write_line(out_line)
+            0u8
+        }
+        .Err(err) => {
+            let _ = write_line("error: graphics pipeline failed ($err)")
+            1u8
+        }
+    }
+}
+
+priv fn app5_run_window(
+    options: AppOptions,
+    version: u32,
+    language: str,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let pipeline = app5_pipeline_new(version, language, settings, profile)
+    let desc = classicuo.graphics.WindowDesc {
+        title: "classicuo.app",
+        width: pipeline.width,
+        height: pipeline.height,
+    }
+    let win = classicuo.graphics.UiWindowBackend.open(desc)
+    if !win.is_open() {
+        app5_pipeline_shutdown(mut pipeline)
+        let _ = write_line("window: unavailable, falling back to headless PNG")
+        return app5_run_headless_png(options, version, language, settings, profile)
+    }
+    let path = app5_output_path(options)
+    let total_draws = 0u64
+    let total_quads = 0u64
+    let total_triangles = 0u64
+    let total_commands = 0u64
+    let last_hash = 0u64
+    let last_frame = classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0u8, 0u8, 0u8, 0u8])
+    let mapped_events = 0u64
+    let presented = 0u64
+    let i = 0u64
+    let failed = false
+    while i < options.frames && !pipeline.should_close && !failed {
+        let events: Vec<classicuo.graphics.WindowEvent> = Vec.new()
+        let _ = win.poll_events(0u64, mut events)
+        for raw in events {
+            let mapped = app5_map_window_event(raw)
+            mapped_events += 1u64
+            app5_pipeline_apply_event(mut pipeline, mapped)
+        }
+        if !pipeline.should_close {
+            let step = try {
+                app5_pipeline_step(mut pipeline)?
+            } catch {
+                err => {
+                    let _ = write_line("error: window pipeline failed ($err)")
+                    failed = true
+                    App5StepOutput {
+                        frame: classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0u8, 0u8, 0u8, 0u8]),
+                        hash: 0u64,
+                        draws: 0u64,
+                        quads: 0u64,
+                        triangles: 0u64,
+                        commands: 0u64,
+                        clears: 0u64,
+                        presents: 0u64,
+                    }
+                }
+            }
+            if !failed {
+                total_draws += step.draws
+                total_quads += step.quads
+                total_triangles += step.triangles
+                total_commands += step.commands
+                last_hash = step.hash
+                last_frame = step.frame
+                if win.present_frame(last_frame) {
+                    presented += 1u64
+                } else {
+                    failed = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    let report = App5RenderReport {
+        frames: presented,
+        width: last_frame.width,
+        height: last_frame.height,
+        draws: total_draws,
+        quads: total_quads,
+        triangles: total_triangles,
+        commands: total_commands,
+        hash: last_hash,
+        packets: pipeline.packets,
+        events: pipeline.events + mapped_events,
+        scene_ticks: pipeline.scene_ticks,
+        world_ticks: pipeline.world_ticks,
+        world_entities: pipeline.world.mobiles.len() + pipeline.world.items.len(),
+        ui_controls: pipeline.ui.controls.len(),
+        png_bytes: 0u64,
+    }
+    win.close()
+    app5_pipeline_shutdown(mut pipeline)
+    let line = app5_report_line(report)
+    let _ = write_line(line)
+    let window_line = "window: presented=${presented} frames, mapped_events=${mapped_events}, closed=true"
+    let _ = write_line(window_line)
+    if failed {
+        let _ = write_line("window: presentation stopped; writing last frame to '$path'")
+    }
+    let written = try {
+        app5_write_png(path, last_frame)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = write_line("error: failed to write '$path' ($kind)")
+            return 1
+        }
+    }
+    let out_line = "output: '$path' (${written} bytes)"
+    let _ = write_line(out_line)
+    if failed { 1u8 } else { 0u8 }
+}

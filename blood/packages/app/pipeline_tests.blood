@@ -1,0 +1,255 @@
+// Tests for classicuo.app pipeline flags, window-event mapping, PNG frame output
+// and headless determinism.
+
+namespace classicuo.app
+
+priv fn app5_test_args(args: [str]) -> AppOptions {
+    let options = try {
+        parse_args(args)?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    options
+}
+
+test "pipeline flags parse render-demo window headless frames and output" {
+    let demo = app5_test_args(["--render-demo", "--frames", "3", "--output", "/tmp/demo.png", "--headless"])
+    assert demo.command == .RenderDemo
+    assert demo.frames == 3
+    assert demo.output is .Some(path) && path == "/tmp/demo.png"
+    assert demo.headless
+    assert !demo.window
+    assert !app5_should_open_window(demo)
+    assert app5_output_path(demo) == "/tmp/demo.png"
+
+    let window = app5_test_args(["--window", "--frames", "2"])
+    assert window.command == .Run
+    assert window.window
+    assert !window.headless
+    assert window.frames == 2
+    assert window.output is .None
+    assert app5_should_open_window(window)
+    assert app5_output_path(window) == APP5_DEFAULT_OUTPUT
+
+    let both = app5_test_args(["--window", "--headless"])
+    assert both.window && both.headless
+    assert !app5_should_open_window(both)
+
+    let defaults = default_options()
+    assert defaults.frames == 1
+    assert defaults.output is .None
+    assert app5_output_path(defaults) == APP5_DEFAULT_OUTPUT
+
+    let zero_frames = try {
+        let _ = parse_args(["--frames", "0"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert zero_frames
+
+    let bad_frames = try {
+        let _ = parse_args(["--frames", "abc"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert bad_frames
+
+    let missing_output = try {
+        let _ = parse_args(["--output"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert missing_output
+}
+
+test "window events map to classicuo input events and pipeline state" {
+    let moved = app5_map_window_event(classicuo.graphics.WindowEvent.Move { x: 12.7f32, y: 34.2f32 })
+    assert moved == App5InputEvent.MouseMove { x: 12, y: 34 }
+
+    let down = app5_map_window_event(classicuo.graphics.WindowEvent.ButtonDown {
+        button: .Right,
+        x: 5.0f32,
+        y: 6.0f32,
+    })
+    assert down == App5InputEvent.MouseDown { x: 5, y: 6, button: .Right }
+
+    let up = app5_map_window_event(classicuo.graphics.WindowEvent.ButtonUp {
+        button: .Middle,
+        x: 7.0f32,
+        y: 8.0f32,
+    })
+    assert up == App5InputEvent.MouseUp { x: 7, y: 8, button: .Middle }
+
+    let wheel = app5_map_window_event(classicuo.graphics.WindowEvent.Wheel { dx: 0.0f32, dy: -1.5f32 })
+    assert wheel == App5InputEvent.MouseWheel { dx: 0, dy: -1, up: false }
+    let wheel_up = app5_map_window_event(classicuo.graphics.WindowEvent.Wheel { dx: 2.0f32, dy: 1.5f32 })
+    assert wheel_up == App5InputEvent.MouseWheel { dx: 2, dy: 1, up: true }
+
+    let key = app5_map_window_event(classicuo.graphics.WindowEvent.KeyDown { key: 97u32, mods: 2u32 })
+    assert key == App5InputEvent.KeyDown { key: classicuo.input.KEY_A, mods: classicuo.input.MOD_LSHIFT }
+    let arrow = app5_map_window_event(classicuo.graphics.WindowEvent.KeyDown { key: 63232u32, mods: 0u32 })
+    assert arrow == App5InputEvent.KeyDown { key: classicuo.input.KEY_UP, mods: 0u32 }
+    let key_up = app5_map_window_event(classicuo.graphics.WindowEvent.KeyUp { key: 122u32, mods: 0u32 })
+    assert key_up == App5InputEvent.KeyUp { key: classicuo.input.KEY_Z, mods: 0u32 }
+    assert app5_mods_to_input(15u32)
+        == (classicuo.input.MOD_LGUI
+            | classicuo.input.MOD_LSHIFT
+            | classicuo.input.MOD_LALT
+            | classicuo.input.MOD_LCTRL)
+
+    assert app5_map_window_event(classicuo.graphics.WindowEvent.Text { scalar: 65u32 })
+        == App5InputEvent.Text { scalar: 65u32 }
+    assert app5_map_window_event(classicuo.graphics.WindowEvent.Focus { focused: true })
+        == App5InputEvent.Focus { focused: true }
+    assert app5_map_window_event(classicuo.graphics.WindowEvent.Resize { width: 400u32, height: 300u32 })
+        == App5InputEvent.Resize { width: 400u32, height: 300u32 }
+    assert app5_map_window_event(classicuo.graphics.WindowEvent.Quit) == App5InputEvent.Quit
+    assert app5_map_window_event(classicuo.graphics.WindowEvent.Close) == App5InputEvent.Close
+
+    let settings = classicuo.configuration.Settings.new()
+    let profile = classicuo.configuration.Profile.new()
+    let pipeline = app5_pipeline_new(classicuo.utility.CV_706000, "ENU", settings, profile)
+    app5_pipeline_apply_event(mut pipeline, key)
+    assert pipeline.keyboard.code == classicuo.input.KEY_A
+    assert pipeline.keyboard.shift
+    assert pipeline.events == 1 && pipeline.key_events == 1
+    app5_pipeline_apply_event(mut pipeline, App5InputEvent.MouseMove { x: 100, y: 200 })
+    assert pipeline.mouse.position.x == 100 && pipeline.mouse.position.y == 200
+    app5_pipeline_apply_event(mut pipeline, App5InputEvent.MouseDown { x: 100, y: 200, button: .Left })
+    assert pipeline.mouse.l_button_pressed
+    app5_pipeline_apply_event(mut pipeline, App5InputEvent.MouseUp { x: 100, y: 200, button: .Left })
+    assert !pipeline.mouse.l_button_pressed
+    assert pipeline.mouse_events == 3
+    app5_pipeline_apply_event(mut pipeline, App5InputEvent.Close)
+    assert pipeline.should_close
+    app5_pipeline_shutdown(mut pipeline)
+}
+
+test "render demo frames are deterministic png output with expected dimensions and pixels" {
+    let settings = classicuo.configuration.Settings.new()
+    let profile = classicuo.configuration.Profile.new()
+    let version = classicuo.utility.CV_706000
+
+    assert app5_synthetic_packet_tick(version, 1u64) == 1u64
+    assert app5_synthetic_packet_tick(version, 2u64) == 1u64
+
+    let first = app5_render_demo_frames(version, "ENU", settings, profile, 2u64)?
+    let frame = first.0
+    let report = first.1
+    let second = app5_render_demo_frames(version, "ENU", settings, profile, 2u64)?
+    let frame2 = second.0
+    let report2 = second.1
+
+    assert report == report2
+    assert report.frames == 2u64
+    assert report.width == APP5_FRAME_WIDTH && report.height == APP5_FRAME_HEIGHT
+    assert report.draws >= 2u64
+    assert report.quads > 0u64 && report.triangles > 0u64 && report.commands > 0u64
+    assert report.hash != 0u64
+    assert report.packets == 2u64
+    assert report.scene_ticks == 2u64 && report.world_ticks == 2u64
+    assert report.world_entities == 4u64
+    assert report.ui_controls >= 7u64
+
+    assert frame.width == APP5_FRAME_WIDTH && frame.height == APP5_FRAME_HEIGHT
+    assert frame.pixels.len() == APP5_FRAME_WIDTH.to_u64() * APP5_FRAME_HEIGHT.to_u64() * 4u64
+    assert frame2.pixels.len() == frame.pixels.len()
+    let .Some(top_left) = frame.pixel(0u32, 0u32) else {
+        assert false
+        return
+    }
+    let .Some(world_pixel) = frame.pixel(160u32, 100u32) else {
+        assert false
+        return
+    }
+    let .Some(panel_pixel) = frame.pixel(20u32, 160u32) else {
+        assert false
+        return
+    }
+    assert top_left[3] == 255u8
+    assert world_pixel[3] == 255u8
+    assert panel_pixel[3] == 255u8
+    assert top_left != world_pixel
+    assert panel_pixel != world_pixel
+
+    let png = classicuo.graphics.encode_png(frame)
+    let png2 = classicuo.graphics.encode_png(frame2)
+    assert png.len() > 1000u64
+    assert png.len() == png2.len()
+    assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
+    let width = (png[16u64].to_u32() << 24u32)
+        | (png[17u64].to_u32() << 16u32)
+        | (png[18u64].to_u32() << 8u32)
+        | png[19u64].to_u32()
+    let height = (png[20u64].to_u32() << 24u32)
+        | (png[21u64].to_u32() << 16u32)
+        | (png[22u64].to_u32() << 8u32)
+        | png[23u64].to_u32()
+    assert width == APP5_FRAME_WIDTH && height == APP5_FRAME_HEIGHT
+
+    let equal = true
+    for i in 0..png.len() {
+        if png[i] != png2[i] {
+            equal = false
+            break
+        }
+    }
+    assert equal
+}
+
+test "headless png writer writes png bytes through std.sys.Fs" {
+    provide { std.sys.MemFs } {
+        let settings = classicuo.configuration.Settings.new()
+        let profile = classicuo.configuration.Profile.new()
+        let (frame, report) = app5_render_demo_frames(
+            classicuo.utility.CV_706000,
+            "ENU",
+            settings,
+            profile,
+            1u64,
+        )?
+        let written = app5_write_png("/picture.png", frame)?
+        assert written > 1000u64
+        let stored = std.sys.Fs.read("/picture.png")?
+        assert stored.len() == written
+        assert stored[0u64] == 137u8 && stored[1u64] == 80u8
+        assert report.frames == 1u64
+        assert report.png_bytes == 0u64
+    }
+}
+
+test "headless pipeline mode writes the configured output file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let options = default_options()
+        options.command = .RenderDemo
+        options.frames = 2u64
+        options.headless = true
+        options.output = .Some("/rendered/demo.png")
+        std.sys.Fs.make_dir_all("/rendered")?
+        let settings = classicuo.configuration.Settings.new()
+        let profile = classicuo.configuration.Profile.new()
+        let code = app5_run_headless_png(
+            options,
+            classicuo.utility.CV_706000,
+            "ENU",
+            settings,
+            profile,
+        )
+        assert code == 0u8
+        let png = std.sys.Fs.read("/rendered/demo.png")?
+        assert png.len() > 1000u64
+        assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
+        let width = (png[16u64].to_u32() << 24u32)
+            | (png[17u64].to_u32() << 16u32)
+            | (png[18u64].to_u32() << 8u32)
+            | png[19u64].to_u32()
+        let height = (png[20u64].to_u32() << 24u32)
+            | (png[21u64].to_u32() << 16u32)
+            | (png[22u64].to_u32() << 8u32)
+            | png[23u64].to_u32()
+        assert width == APP5_FRAME_WIDTH && height == APP5_FRAME_HEIGHT
+    }
+}

@@ -30,7 +30,7 @@ blood lint          # finish gate
 | `packages/resources` | `src/ClassicUO.Client/Resources` | Started: all 680 resource strings, culture table lookup, formatting, embedded asset names |
 | `packages/bootstrap` | `src/ClassicUO.Bootstrap` | Started: bootstrap plugin host, library loader adapters, internal plugin/reflection model, startup/crash flow |
 | `packages/graphics` | FNA/renderer backend | GPU command encoder, software rasterizer, headless audit backend, `pkg/ui` window backend, PNG smoke output |
-| `packages/app` | runnable integration | Headless CLI app (`blood run classicuo.app.main -- --self-check`) wiring config, assets, network, world, scenes, UI/gumps |
+| `packages/app` | runnable integration | CLI app with `--self-check`, `--render-demo` (PNG frame pipeline), and `--window` (native `pkg/ui` window presentation) modes wiring config, assets, network, world, scenes, UI/gumps, graphics |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
 | `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core (geometry, camera, scissor stack, batching data, texture/font atlases, pixel picker, sprite/font layout, mesh layer) |
