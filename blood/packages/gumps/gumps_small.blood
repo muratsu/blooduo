@@ -1,0 +1,4094 @@
+// Headless ports of small/medium ClassicUO gumps.
+//
+// Rendering (FNA textures, pixel drawing, font atlases) is replaced by classicuo.ui
+// controls with explicit dimensions and measured text metrics. Network/global side
+// effects (GameActions, NetClient, World singletons, static last-position fields) are
+// returned as explicit action values or carried on the gump state.
+
+namespace classicuo.gumps
+
+// ---------------------------------------------------------------------------
+// Shared private helpers (all prefixed g2_)
+// ---------------------------------------------------------------------------
+
+/// Approximate headless text metrics used where ClassicUO measured a font atlas.
+priv fn g2_text_width(text: str) -> i32 {
+    text.len().to_i32() * 8
+}
+
+priv fn g2_text_height() -> i32 {
+    15
+}
+
+priv fn g2_line_count(text: str) -> i32 {
+    let count: i32 = 1
+    for b in std.bytes.of_str(text) {
+        if b == '\n' {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn g2_label_height(text: str) -> i32 {
+    g2_line_count(text) * g2_text_height()
+}
+
+priv fn g2_abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn g2_center_x(client_width: i32, width: i32) -> i32 {
+    (client_width - width) >> 1
+}
+
+priv fn g2_center_y(client_height: i32, height: i32) -> i32 {
+    (client_height - height) >> 1
+}
+
+priv fn g2_new_base(mut ui: classicuo.ui.Ui, parent: u64, x: i32, y: i32, width: i32, height: i32) -> u64 {
+    let id = ui.new_control()
+    ui.controls[id].x = x
+    ui.controls[id].y = y
+    ui.controls[id].width = width
+    ui.controls[id].height = height
+    ui.controls[id].can_move = false
+    ui.controls[id].accept_mouse_input = false
+    ui.add(parent, id, 0)
+    id
+}
+
+priv fn g2_clear_children(mut ui: classicuo.ui.Ui, id: u64) {
+    let n = ui.controls[id].children.len()
+    for i in 0..n {
+        let cid = ui.controls[id].children[i]
+        if !ui.controls[cid].is_disposed {
+            ui.dispose(cid)
+        }
+    }
+    ui.controls[id].children.clear()
+}
+
+priv fn g2_dispose_by_serial(mut ui: classicuo.ui.Ui, serial: u32) {
+    let n = ui.controls.len()
+    for i in 0..n {
+        if ui.controls[i].kind == .Gump
+            && ui.controls[i].local_serial == serial
+            && !ui.controls[i].is_disposed {
+            ui.dispose(i)
+            return
+        }
+    }
+}
+
+priv fn g2_parse_i32(text: str) -> Option<i32> {
+    let parsed = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if parsed < -2147483648 || parsed > 2147483647 {
+        return .None
+    }
+    .Some(parsed.to_i32())
+}
+
+priv fn g2_is_whitespace(text: str) -> bool {
+    for c in text.chars() {
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != 0x0B && c != 0x0C {
+            return false
+        }
+    }
+    true
+}
+
+priv fn g2_pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn g2_fixed(value: f64, digits: u64) -> str {
+    let scale_int: i64 = if digits == 2 { 100 } else { 10 }
+    let scale_f: f64 = if digits == 2 { 100.0 } else { 10.0 }
+    let rounded = std.f64.round_ties_even(value * scale_f).to_i64()
+    let sign = if rounded < 0 { "-" } else { "" }
+    let mag = if rounded < 0 { -rounded } else { rounded }
+    let whole = mag / scale_int
+    let frac = mag % scale_int
+    let out = sign
+    out.push_i64(whole)
+    out.push(".")
+    if digits == 2 && frac < 10 {
+        out.push("0")
+    }
+    out.push_i64(frac)
+    out
+}
+
+priv fn g2_fixed1(value: f64) -> str {
+    g2_fixed(value, 1)
+}
+
+priv fn g2_fixed2(value: f64) -> str {
+    g2_fixed(value, 2)
+}
+
+priv fn g2_bool_text(value: bool) -> str {
+    if value { "True" } else { "False" }
+}
+
+priv fn g2_tooltip(mut ui: classicuo.ui.Ui, id: u64, text: str, max_width: i32) {
+    if !text.is_empty() {
+        ui.set_tooltip_text(id, text, max_width)
+    }
+}
+
+/// Mirrors `GameCursor.GetMouseDirection`.
+priv fn g2_mouse_direction(x1: i32, y1: i32, to_x: i32, to_y: i32, current_facing: classicuo.game.Direction) -> classicuo.game.Direction {
+    let shift_x = to_x - x1
+    let shift_y = to_y - y1
+    let sx: i32 = if shift_x > 0 { 1 } else if shift_x < 0 { -1 } else { 0 }
+    let sy: i32 = if shift_y > 0 { 1 } else if shift_y < 0 { -1 } else { 0 }
+    let mut_hash = 100 * (sx + 2) + 10 * (sy + 2)
+    let hashf = mut_hash
+    if shift_x != 0 && shift_y != 0 {
+        let ax = g2_abs_i32(shift_x)
+        let ay = g2_abs_i32(shift_y)
+        if ay * 5 <= ax * 2 {
+            hashf = mut_hash + 1
+        } else if ay * 2 >= ax * 5 {
+            hashf = mut_hash + 3
+        } else {
+            hashf = mut_hash + 2
+        }
+    } else if shift_x == 0 && shift_y == 0 {
+        return current_facing
+    }
+    match hashf {
+        111 | 120 | 131 => .West,
+        112 => .Up,
+        113 | 210 | 313 => .North,
+        132 => .Left,
+        133 | 230 | 333 => .South,
+        311 | 320 | 331 => .East,
+        312 => .Right,
+        332 => .Down,
+        _ => current_facing,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared standalone data tables / controls
+// ---------------------------------------------------------------------------
+
+/// Mirrors `AbilityData.Abilities` entries (`AbilityDefinition`).
+@derive(Eq)
+pub struct AbilityInfo {
+    pub index: u8
+    pub name: str
+    pub icon: u16
+}
+
+pub fn ability_info(index: u8) -> Option<AbilityInfo> {
+    let name = match index {
+        1 => "Armor Ignore",
+        2 => "Bleed Attack",
+        3 => "Concussion Blow",
+        4 => "Crushing Blow",
+        5 => "Disarm",
+        6 => "Dismount",
+        7 => "Double Strike",
+        8 => "Infecting",
+        9 => "Mortal Strike",
+        10 => "Moving Shot",
+        11 => "Paralyzing Blow",
+        12 => "Shadow Strike",
+        13 => "Whirlwind Attack",
+        14 => "Riding Swipe",
+        15 => "Frenzied Whirlwind",
+        16 => "Block",
+        17 => "Defense Mastery",
+        18 => "Nerve Strike",
+        19 => "Talon Strike",
+        20 => "Feint",
+        21 => "Dual Wield",
+        22 => "Double Shot",
+        23 => "Armor Pierce",
+        24 => "Bladeweave",
+        25 => "Force Arrow",
+        26 => "Lightning Arrow",
+        27 => "Psychic Attack",
+        28 => "Serpent Arrow",
+        29 => "Force of Nature",
+        30 => "Infused Throw",
+        31 => "Mystic Arc",
+        32 => "Disrobe",
+        _ => return .None,
+    }
+    let icon: u16 = 0x5200 + index.to_u16() - 1
+    .Some(AbilityInfo { index, name, icon })
+}
+
+@derive(Copy, Eq)
+pub struct AbilityPair {
+    pub primary: u16
+    pub secondary: u16
+}
+
+/// Paired click-modifier flags for spell/skill/macro button gumps.
+@derive(Copy, Eq)
+pub struct ButtonModifiers {
+    pub alt_down: bool
+    pub cast_one_click: bool
+}
+
+@derive(Copy, Eq)
+pub enum AbilityAction {
+    Combat { idx: u8 }
+    Stun
+    Disarm
+}
+
+/// Mirrors `GameActions.UsePrimaryAbility` / `UseSecondaryAbility`.
+priv fn g2_use_ability(mut pair: AbilityPair, primary: bool, aos_locked: bool) -> AbilityAction {
+    let raw = if primary { pair.primary } else { pair.secondary }
+    let flagged = (raw & 0x80) != 0
+    let result: AbilityAction = if !flagged {
+        pair.primary = pair.primary & 0x7F
+        pair.secondary = pair.secondary & 0x7F
+        if aos_locked {
+            AbilityAction.Combat { idx: (raw & 0xFF).to_u8() }
+        } else if primary {
+            AbilityAction.Stun
+        } else {
+            AbilityAction.Disarm
+        }
+    } else {
+        if aos_locked {
+            AbilityAction.Combat { idx: 0 }
+        } else {
+            // C# passes `true` for primary in both tapped-off branches.
+            AbilityAction.Stun
+        }
+    }
+    if primary {
+        pair.primary = pair.primary ^ 0x80
+    } else {
+        pair.secondary = pair.secondary ^ 0x80
+    }
+    result
+}
+
+/// Headless `HSliderBar` state: clamping, percentage/slider offset and drag math.
+@derive(Copy)
+pub struct GumpSlider {
+    pub value: i32 = -1
+    pub min_value: i32 = 0
+    pub max_value: i32 = 0
+    pub bar_width: i32 = 0
+    pub widget_width: i32 = 0
+    pub slider_x: i32 = 0
+    pub percents: f32 = 0.0
+    pub clicked: bool = false
+}
+
+pub fn GumpSlider.new(min_value: i32, max_value: i32, value: i32, bar_width: i32, widget_width: i32) -> GumpSlider {
+    let s = GumpSlider {
+        value: -1
+        min_value,
+        max_value,
+        bar_width,
+        widget_width,
+        slider_x: 0
+        percents: 0.0f32
+        clicked: false
+    }
+    s.set_value(value)
+    s
+}
+
+priv fn g2_slider_calculate_offset(mut s: GumpSlider) {
+    if s.value < s.min_value {
+        s.value = s.min_value
+    } else if s.value > s.max_value {
+        s.value = s.max_value
+    }
+    let value = s.value - s.min_value
+    let max_value = s.max_value - s.min_value
+    let length = s.bar_width - s.widget_width
+    if max_value > 0 {
+        s.percents = value.to_f32() / max_value.to_f32() * 100.0f32
+    } else {
+        s.percents = 0.0f32
+    }
+    s.slider_x = (length.to_f32() * s.percents / 100.0f32).to_i32()
+    if s.slider_x < 0 {
+        s.slider_x = 0
+    }
+}
+
+/// `HSliderBar.Value` setter: clamps and returns whether the stored value changed.
+pub fn GumpSlider.set_value(mut s: GumpSlider, value: i32) -> bool {
+    let old = s.value
+    let clamped: i32 = if value < s.min_value { s.min_value } else if value > s.max_value { s.max_value } else { value }
+    s.value = clamped
+    g2_slider_calculate_offset(mut s)
+    s.value != old
+}
+
+pub fn GumpSlider.set_from_x(mut s: GumpSlider, x: i32) -> bool {
+    let len = s.bar_width - s.widget_width
+    if len <= 0 {
+        return s.set_value(s.min_value)
+    }
+    let max_value = s.max_value - s.min_value
+    let perc = x.to_f32() / len.to_f32() * 100.0f32
+    let new_value = (max_value.to_f32() * perc / 100.0f32).to_i32() + s.min_value
+    let changed = s.set_value(new_value)
+    g2_slider_calculate_offset(mut s)
+    changed
+}
+
+pub fn GumpSlider.mouse_down(mut s: GumpSlider, left: bool) {
+    if left {
+        s.clicked = true
+    }
+}
+
+pub fn GumpSlider.mouse_up(mut s: GumpSlider, x: i32, left: bool) -> bool {
+    if !left {
+        return false
+    }
+    s.clicked = false
+    s.set_from_x(x)
+}
+
+pub fn GumpSlider.mouse_wheel(mut s: GumpSlider, up: bool) -> bool {
+    let changed = if up { s.set_value(s.value + 1) } else { s.set_value(s.value - 1) }
+    g2_slider_calculate_offset(mut s)
+    changed
+}
+
+/// Headless `ColorPickerBox` palette state.
+pub struct ColorPickerBox {
+    pub rows: i32 = 10
+    pub columns: i32 = 20
+    pub cell_width: i32 = 8
+    pub cell_height: i32 = 8
+    pub graduation: i32 = 1
+    pub selected_index: i32 = 0
+    pub need_fill: bool = true
+    pub hues: Vec<u16> = Vec.new()
+    pub custom_palette: Vec<u16> = Vec.new()
+    pub show_live_preview: bool = false
+}
+
+pub fn ColorPickerBox.new(rows: i32 = 10, columns: i32 = 20, cell_w: i32 = 8, cell_h: i32 = 8) -> ColorPickerBox {
+    let b = ColorPickerBox {
+        rows,
+        columns,
+        cell_width: cell_w
+        cell_height: cell_h
+        graduation: 1
+        selected_index: 0
+        need_fill: true
+        hues: Vec.new()
+        custom_palette: Vec.new()
+        show_live_preview: false
+    }
+    b.create_texture()
+    b
+}
+
+pub fn ColorPickerBox.width(b: ColorPickerBox) -> i32 {
+    b.columns * b.cell_width
+}
+
+pub fn ColorPickerBox.height(b: ColorPickerBox) -> i32 {
+    b.rows * b.cell_height
+}
+
+pub fn ColorPickerBox.create_texture(mut b: ColorPickerBox) {
+    if !b.need_fill {
+        return
+    }
+    b.need_fill = false
+    let size = b.rows * b.columns
+    let start_color = (b.graduation + 1).to_u16()
+    let mut_color = start_color
+    b.hues.clear()
+    let use_custom = b.custom_palette.len().to_i32() == size
+    for y in 0..b.rows.to_u64() {
+        for x in 0..b.columns.to_u64() {
+            let base: u16 = if use_custom {
+                b.custom_palette[y * b.columns.to_u64() + x]
+            } else {
+                mut_color
+            }
+            b.hues.push(base.wrapping_add(1))
+            mut_color = mut_color.wrapping_add(5)
+        }
+    }
+}
+
+/// `Graduation` setter: returns whether the value changed and raises ColorSelectedIndex.
+pub fn ColorPickerBox.set_graduation(mut b: ColorPickerBox, value: i32) -> bool {
+    if b.graduation == value {
+        return false
+    }
+    b.graduation = value
+    b.need_fill = true
+    b.create_texture()
+    true
+}
+
+pub fn ColorPickerBox.set_selected_index(mut b: ColorPickerBox, value: i32) -> bool {
+    b.create_texture()
+    if value < 0 || value >= b.hues.len().to_i32() {
+        return false
+    }
+    if b.selected_index != value {
+        b.selected_index = value
+        return true
+    }
+    false
+}
+
+pub fn ColorPickerBox.selected_hue(mut b: ColorPickerBox) -> u16 {
+    b.create_texture()
+    if b.selected_index < 0 || b.selected_index >= b.hues.len().to_i32() {
+        return 0
+    }
+    b.hues[b.selected_index.to_u64()]
+}
+
+/// `SelectedHue` setter / `SelectHue`.
+pub fn ColorPickerBox.select_hue(mut b: ColorPickerBox, desired_hue: u16) -> bool {
+    let previous_graduation = b.graduation
+    let wanted = (desired_hue.to_i32() + 3) % 5
+    let changed_grad = b.set_graduation(wanted)
+    b.create_texture()
+    for i in 0..b.hues.len() {
+        if b.hues[i] == desired_hue {
+            let changed_index = b.set_selected_index(i.to_i32())
+            return changed_grad || changed_index
+        }
+    }
+    b.set_graduation(previous_graduation)
+    false
+}
+
+pub fn ColorPickerBox.mouse_up(mut b: ColorPickerBox, x: i32, y: i32, left: bool) -> bool {
+    if !left {
+        return false
+    }
+    let col_w = b.width() / b.columns
+    let row_h = b.height() / b.rows
+    if col_w <= 0 || row_h <= 0 {
+        return false
+    }
+    let row = x / col_w
+    let column = y / row_h
+    b.set_selected_index(row + column * b.columns)
+}
+
+pub fn ColorPickerBox.update_live_preview(mut b: ColorPickerBox, x: i32, y: i32) {
+    if !b.show_live_preview {
+        return
+    }
+    if x >= 0 && x < b.width() && y >= 0 && y < b.height() {
+        let col_w = b.width() / b.columns
+        let row_h = b.height() / b.rows
+        if col_w > 0 && row_h > 0 {
+            let row = x / col_w
+            let column = y / row_h
+            let _ = b.set_selected_index(row + column * b.columns)
+        }
+    }
+}
+
+/// Mirrors `SpellBookDefinition.GetSpellsGroup`.
+priv fn g2_spells_group(spell_id: i32) -> i32 {
+    let group = spell_id / 100
+    match group {
+        0 => 61,
+        1 => 125,
+        2 => 142,
+        4 => 152,
+        5 => 158,
+        6 => if spell_id > 620 { 182 } else { 166 },
+        7 => 198,
+        _ => -1,
+    }
+}
+
+/// Mirrors `UseSpellButtonGump.GetSpellsId`.
+priv fn g2_spells_id(spell_id: i32) -> i32 {
+    let raw = spell_id % 100
+    if raw > 78 { raw - 78 } else { raw }
+}
+
+/// Mirrors `UseSpellButtonGump.GetSpellTooltip`.
+priv fn g2_spell_tooltip_cliloc(id: i32) -> i32 {
+    if id >= 1 && id <= 64 {
+        return 3002011 + (id - 1)
+    }
+    if id >= 101 && id <= 117 {
+        return 1060509 + (id - 101)
+    }
+    if id >= 201 && id <= 210 {
+        return 1060585 + (id - 201)
+    }
+    if id >= 401 && id <= 406 {
+        return 1060595 + (id - 401)
+    }
+    if id >= 501 && id <= 508 {
+        return 1060610 + (id - 501)
+    }
+    if id >= 601 && id <= 616 {
+        return 1071026 + (id - 601)
+    }
+    if id >= 678 && id <= 693 {
+        return 1031678 + (id - 678)
+    }
+    if id >= 701 && id <= 745 {
+        if id <= 706 {
+            return 1115612 + (id - 701)
+        }
+        return 1155896 + (id - 707)
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// MacroGump
+// ---------------------------------------------------------------------------
+
+pub struct MacroGump {
+    pub id: u64
+    pub background: u64
+    pub label: u64
+    pub macro_control: u64
+    pub macro_name: str
+}
+
+pub fn MacroGump.new(mut ui: classicuo.ui.Ui, name: str) -> MacroGump {
+    let cam_w = ui.client_width
+    let bg_x = cam_w / 2 - 125
+    let id = ui.new_gump(ui.root, 0, 0, 260, 200, .None, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].can_close_with_right_click = true
+
+    let background = ui.new_alpha_blend(id, bg_x, 150, 260, 200, 0.8f32)
+    let text = "Edit macro: $name"
+    let label = ui.new_label(id, cam_w / 2 - 105, 152, text, 15, g2_text_width(text), g2_text_height())
+    ui.controls[label].label.font = 1
+    let macro_control = g2_new_base(mut ui, id, bg_x + 20, 170, 220, 160)
+    MacroGump { id, background, label, macro_control, macro_name: name.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// RacialAbilityButton
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct RacialAbilityButton {
+    pub id: u64
+    pub pic: u64
+    pub graphic: u16
+    pub tooltip_cliloc: i32
+}
+
+pub fn RacialAbilityButton.tooltip_cliloc(graphic: u16) -> i32 {
+    1112198 + (graphic.to_i32() - 0x5DD0)
+}
+
+pub fn RacialAbilityButton.new(
+    mut ui: classicuo.ui.Ui,
+    graphic: u16
+    tooltip: str
+    width: i32 = 44,
+    height: i32 = 44,
+) -> RacialAbilityButton {
+    let serial: u32 = 7000 + graphic.to_u32()
+    g2_dispose_by_serial(mut ui, serial)
+    let id = ui.new_gump(ui.root, 0, 0, width, height, .RacialButton, serial, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].can_close_with_right_click = true
+    let pic = ui.new_gump_pic(id, 0, 0, width, height, graphic, 0)
+    g2_tooltip(mut ui, pic, tooltip, 200)
+    RacialAbilityButton { id, pic, graphic, tooltip_cliloc: RacialAbilityButton.tooltip_cliloc(graphic) }
+}
+
+pub fn RacialAbilityButton.on_double_click(
+    mut ui: classicuo.ui.Ui,
+    g: RacialAbilityButton
+    button: classicuo.input.MouseButtonType
+    race: classicuo.game.RaceType
+) -> bool {
+    if button == .Left && g.graphic == 0x5DDA && race is .Gargoyle {
+        return true
+    }
+    false
+}
+
+pub fn RacialAbilityButton.restore(
+    mut ui: classicuo.ui.Ui,
+    mut g: RacialAbilityButton,
+    graphic: u16
+    width: i32
+    height: i32
+    tooltip: str
+) {
+    g.graphic = graphic
+    g.tooltip_cliloc = RacialAbilityButton.tooltip_cliloc(graphic)
+    let serial: u32 = 7000 + graphic.to_u32()
+    ui.controls[g.id].local_serial = serial
+    g2_clear_children(mut ui, g.id)
+    let pic = ui.new_gump_pic(g.id, 0, 0, width, height, graphic, 0)
+    g.pic = pic
+    ui.controls[g.id].width = width
+    ui.controls[g.id].height = height
+    g2_tooltip(mut ui, pic, tooltip, 200)
+}
+
+// ---------------------------------------------------------------------------
+// TextContainerGump
+// ---------------------------------------------------------------------------
+
+pub struct TextContainerGump {
+    pub id: u64
+    pub messages: Vec<classicuo.game.TextObjectState>
+    pub draw_pointer: Option<u64>
+    pub updated: bool
+    pub unlinked: bool
+}
+
+pub fn TextContainerGump.new(mut ui: classicuo.ui.Ui, local_serial: u32, server_serial: u32) -> TextContainerGump {
+    let id = ui.new_gump(ui.root, 0, 0, 0, 0, .None, local_serial, server_serial)
+    TextContainerGump {
+        id,
+        messages: Vec.new()
+        draw_pointer: .None
+        updated: false
+        unlinked: false
+    }
+}
+
+/// Mirrors `AddText` + `TextRenderer.AddMessage`: sets expiry and adds the message.
+pub fn TextContainerGump.add_text(mut g: TextContainerGump, ticks: i64, move msg: classicuo.game.TextObjectState) -> u64 {
+    let stored = msg
+    stored.time = ticks + 4000
+    g.messages.push(stored)
+    g.messages.len()
+}
+
+pub fn TextContainerGump.messages_view(g: TextContainerGump) -> [classicuo.game.TextObjectState] {
+    g.messages.view_of()
+}
+
+/// `TextRenderer.Update` calls `ProcessWorldText(false)`; refresh the draw pointer.
+pub fn TextContainerGump.update(mut g: TextContainerGump, now: i64) {
+    g.updated = true
+    if g.messages.len() > 0 {
+        g.draw_pointer = .Some(0)
+    } else {
+        g.draw_pointer = .None
+    }
+    let _ = now
+}
+
+/// `TextRenderer.Draw`/`ProcessWorldText(true)`: fade owned messages in their last second.
+pub fn TextContainerGump.process_world_text(mut g: TextContainerGump, now: i64, text_fading: bool) {
+    if g.unlinked {
+        return
+    }
+    let len = g.messages.len()
+    for i in 0..len {
+        let t = g.messages[i].clone()
+        if t.time >= now && t.rendered_present && !t.rendered_destroyed {
+            if t.owner is .Some(_) && text_fading {
+                let delta0 = t.time - now
+                if delta0 >= 0 && delta0 <= 1000 {
+                    let d0 = delta0 / 10
+                    let d1: i64 = if d0 > 100 { 100 } else if d0 < 1 { 0 } else { d0 }
+                    let alpha_v = 255 * d1 / 100
+                    if !t.is_transparent || alpha_v <= 0x7F {
+                        t.alpha = alpha_v.to_u8()
+                    }
+                    t.is_transparent = true
+                    g.messages[i] = t
+                }
+            }
+        }
+    }
+    g.draw_pointer = if len > 0 { .Some(0) } else { .None }
+}
+
+pub fn TextContainerGump.dispose(mut ui: classicuo.ui.Ui, mut g: TextContainerGump) {
+    g.unlinked = true
+    g.draw_pointer = .None
+    ui.dispose(g.id)
+}
+
+// ---------------------------------------------------------------------------
+// QuestionGump
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct QuestionGump {
+    pub id: u64
+    pub background: u64
+    pub label: u64
+    pub cancel_button: u64
+    pub ok_button: u64
+    pub resolved: Option<bool>
+}
+
+pub fn QuestionGump.new(mut ui: classicuo.ui.Ui, message: str, width: i32, height: i32) -> QuestionGump {
+    let id = ui.new_gump(
+        ui.root,
+        g2_center_x(ui.client_width, width),
+        g2_center_y(ui.client_height, height),
+        width,
+        height,
+        .None,
+        0,
+        0,
+    )
+    ui.controls[id].can_move = false
+    ui.controls[id].can_close_with_right_click = true
+    ui.controls[id].is_modal = true
+    ui.controls[id].want_update_size = false
+
+    let background = ui.new_gump_pic(id, 0, 0, width, height, 0x0816, 0)
+    let label = ui.new_label(id, 33, 30, message, 0x0386, 165, g2_label_height(message))
+    ui.controls[label].label.font = 1
+
+    let cancel_button = ui.new_button(id, 37, 75, 16, 16, 0, .Activate, 0)
+    ui.set_button_graphics(cancel_button, 0x817, 0x818, 0x0819, 16, 16)
+    let ok_button = ui.new_button(id, 100, 75, 16, 16, 1, .Activate, 0)
+    ui.set_button_graphics(ok_button, 0x81A, 0x81B, 0x081C, 16, 16)
+
+    QuestionGump {
+        id,
+        background,
+        label,
+        cancel_button,
+        ok_button,
+        resolved: .None
+    }
+}
+
+/// Returns the chosen answer and disposes the gump; `.None` for other button ids.
+pub fn QuestionGump.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: QuestionGump,
+    button_id: i32
+) -> Option<bool> {
+    if button_id == 0 {
+        g.resolved = .Some(false)
+        ui.dispose(g.id)
+        return .Some(false)
+    }
+    if button_id == 1 {
+        g.resolved = .Some(true)
+        ui.dispose(g.id)
+        return .Some(true)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// PartyInviteGump
+// ---------------------------------------------------------------------------
+
+pub struct PartyInviteGump {
+    pub id: u64
+    pub background: u64
+    pub label: u64
+    pub accept_button: u64
+    pub decline_button: u64
+    pub inviter_name: str
+    pub name_width_adjustment: i32
+}
+
+pub fn PartyInviteGump.message(inviter_name: Option<str>) -> str {
+    let display = match inviter_name {
+        .Some(n) => if n.is_empty() { "No Name" } else { n },
+        .None => "No Name",
+    }
+    let out = ""
+    out.push(display)
+    out.push(" has invited you to join a party.")
+    out
+}
+
+pub fn PartyInviteGump.new(
+    mut ui: classicuo.ui.Ui,
+    inviter_name: Option<str>
+) -> PartyInviteGump {
+    let cam_w = ui.client_width
+    let adjustment = match inviter_name {
+        .Some(n) => if n.len() < 10 { 0 } else { n.len().to_i32() * 5 },
+        .None => 0,
+    }
+    let display = match inviter_name {
+        .Some(n) => if n.is_empty() { "No Name" } else { n },
+        .None => "No Name",
+    }
+    let id = ui.new_gump(ui.root, 0, 0, 0, 0, .None, 0, 0)
+    ui.controls[id].can_close_with_right_click = true
+    let background = ui.new_alpha_blend(id, cam_w / 2 - 125, 150, 270 + adjustment, 80, 0.8f32)
+    let label = ui.new_label(id, cam_w / 2 - 115, 165, PartyInviteGump.message(inviter_name), 15, 0, g2_text_height())
+    let accept_x = cam_w / 2 + 99 + adjustment
+    let decline_x = cam_w / 2 + 39 + adjustment
+    let accept_button = ui.new_button(id, accept_x, 205, 45, 25, 1, .Activate, 0)
+    ui.controls[accept_button].button.caption = "Accept"
+    let decline_button = ui.new_button(id, decline_x, 205, 45, 25, 0, .Activate, 0)
+    ui.controls[decline_button].button.caption = "Decline"
+    PartyInviteGump {
+        id,
+        background,
+        label,
+        accept_button,
+        decline_button,
+        inviter_name: display.clone()
+        name_width_adjustment: adjustment
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PartyInviteResult {
+    None
+    Accepted { inviter: u32 }
+    Declined { inviter: u32 }
+}
+
+pub fn PartyInviteGump.accept(
+    mut ui: classicuo.ui.Ui,
+    mut g: PartyInviteGump,
+    mut party: classicuo.game.PartyManager,
+) -> PartyInviteResult {
+    let result: PartyInviteResult = .None
+    if party.inviter != 0 && party.leader == 0 {
+        result = .Accepted { inviter: party.inviter }
+        party.leader = party.inviter
+        party.inviter = 0
+    }
+    ui.dispose(g.id)
+    result
+}
+
+pub fn PartyInviteGump.decline(
+    mut ui: classicuo.ui.Ui,
+    mut g: PartyInviteGump,
+    mut party: classicuo.game.PartyManager,
+) -> PartyInviteResult {
+    let result: PartyInviteResult = .None
+    if party.inviter != 0 && party.leader == 0 {
+        result = .Declined { inviter: party.inviter }
+        party.inviter = 0
+    }
+    ui.dispose(g.id)
+    result
+}
+
+pub fn PartyInviteGump.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: PartyInviteGump,
+    mut party: classicuo.game.PartyManager,
+    button_id: i32
+) -> PartyInviteResult {
+    if button_id == 1 {
+        return PartyInviteGump.accept(mut ui, mut g, mut party)
+    }
+    if button_id == 0 {
+        return PartyInviteGump.decline(mut ui, mut g, mut party)
+    }
+    .None
+}
+
+pub fn party_invite_packet(result: PartyInviteResult, packet_length: i64) -> Option<Vec<u8>> {
+    match result {
+        .Accepted { inviter } => .Some(classicuo.network.build_party_accept(packet_length, inviter)),
+        .Declined { inviter } => .Some(classicuo.network.build_party_decline(packet_length, inviter)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CreditsGump
+// ---------------------------------------------------------------------------
+
+pub const CREDITS_TEXT: str = """
+Copyright(R) ClassicUO 2021
+
+This project does not distribute any copyrighted game assets.
+In order to run this client you'll need to legally obtain a
+copy of the Ultima Online Classic Client.
+
+Using a custom client to connect to official UO servers is
+strictly forbidden. 
+We do not assume any responsibility of the usage of this client.
+
+
+Ultima Online(R) 2021 Electronic Arts Inc. All Rights Reserved.
+
+
+
+
+                [Lead Developer]
+                Karasho' - https://github.com/andreakarasho
+"""
+
+@derive(Copy)
+pub struct CreditsGump {
+    pub id: u64
+    pub background: u64
+    pub overlay: u64
+    pub offset_x: i32
+    pub offset_y: i32
+    pub last_update: u64
+    pub music_pending: bool
+    pub width: i32
+    pub height: i32
+}
+
+pub fn CreditsGump.new(
+    mut ui: classicuo.ui.Ui,
+    width: i32
+    height: i32
+    text_width: i32
+) -> CreditsGump {
+    let id = ui.new_gump(ui.root, 0, 0, width, height, .None, 0, 0)
+    ui.controls[id].layer_order = .Over
+    ui.controls[id].can_close_with_right_click = true
+    let background = ui.new_gump_pic(id, 0, 0, width, height, 0x0500, 0)
+    let overlay = ui.new_alpha_blend(id, 0, 0, width, height, 1.0f32)
+    CreditsGump {
+        id,
+        background,
+        overlay,
+        offset_x: (width - text_width) / 2
+        offset_y: height
+        last_update: 0
+        music_pending: true
+        width,
+        height,
+    }
+}
+
+pub fn CreditsGump.take_music_request(mut g: CreditsGump) -> Option<i32> {
+    if g.music_pending {
+        g.music_pending = false
+        return .Some(8)
+    }
+    .None
+}
+
+/// `CreditsGump.Update`: scrolls up one pixel at most every 25 ticks.
+pub fn CreditsGump.update(mut ui: classicuo.ui.Ui, mut g: CreditsGump, now: u64) -> bool {
+    let _ = ui
+    if g.last_update < now {
+        g.offset_y -= 1
+        g.last_update = now + 25
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// TipNoticeGump
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TipAction {
+    Prev { serial: u16 }
+    Next { serial: u16 }
+}
+
+pub struct TipNoticeGump {
+    pub id: u64
+    pub background: u64
+    pub title_graphic: u16
+    pub scroll_area: u64
+    pub text_box_control: u64
+    pub text_box: classicuo.textedit.StbTextBox
+    pub prev_button: Option<u64>
+    pub next_button: Option<u64>
+    pub special_height: i32
+}
+
+pub fn TipNoticeGump.new(
+    mut ui: classicuo.ui.Ui,
+    serial: u32
+    tip_type: u8
+    text: str
+) -> TipNoticeGump {
+    let height = 300
+    let id = ui.new_gump(ui.root, 0, 0, 272, height, .None, serial, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].can_close_with_right_click = true
+
+    let background = ui.new_resize_pic(id, 0, 0, 272, height, 0x0820, 9)
+    let scroll_area = ui.new_scroll_area(id, 0, 32, 272, height - 96, false, -1)
+    let text_box = classicuo.textedit.StbTextBox.new(-1)
+    text_box.is_editable = false
+    text_box.x = 35
+    text_box.y = 0
+    text_box.width = 220
+    text_box.height = 20
+    text_box.set_text(text)
+    let text_box_control = g2_new_base(mut ui, scroll_area, 35, 0, 220, 20)
+    ui.controls[text_box_control].is_editable = false
+
+    let prev_button: Option<u64> = .None
+    let next_button: Option<u64> = .None
+    let title: u16 = if tip_type == 0 {
+        let b1 = ui.new_button(id, 35, 0, 20, 20, 1, .Activate, 0)
+        ui.set_button_graphics(b1, 0x9cc, 0x9cc, 0x9cc, 20, 20)
+        ui.controls[b1].button.contains_by_bounds = true
+        let b2 = ui.new_button(id, 240, 0, 20, 20, 2, .Activate, 0)
+        ui.set_button_graphics(b2, 0x9cd, 0x9cd, 0x9cd, 20, 20)
+        ui.controls[b2].button.contains_by_bounds = true
+        prev_button = .Some(b1)
+        next_button = .Some(b2)
+        0x9CA
+    } else {
+        0x9D2
+    }
+
+    TipNoticeGump {
+        id,
+        background,
+        title_graphic: title
+        scroll_area,
+        text_box_control,
+        text_box,
+        prev_button,
+        next_button,
+        special_height: height
+    }
+}
+
+priv fn g2_tip_notice_height_sync(mut ui: classicuo.ui.Ui, mut g: TipNoticeGump) {
+    let h = g.special_height
+    ui.controls[g.id].height = h
+    ui.controls[g.background].height = h
+    ui.controls[g.scroll_area].height = h - 96
+}
+
+pub fn TipNoticeGump.update(mut ui: classicuo.ui.Ui, mut g: TipNoticeGump) {
+    g2_tip_notice_height_sync(mut ui, mut g)
+}
+
+pub fn TipNoticeGump.set_special_height(mut ui: classicuo.ui.Ui, mut g: TipNoticeGump, value: i32) {
+    g.special_height = value
+    g2_tip_notice_height_sync(mut ui, mut g)
+}
+
+pub fn TipNoticeGump.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: TipNoticeGump,
+    button_id: i32
+) -> Option<TipAction> {
+    let serial = ui.controls[g.id].local_serial.to_u16()
+    if button_id == 1 {
+        ui.dispose(g.id)
+        return .Some(.Prev { serial })
+    }
+    if button_id == 2 {
+        ui.dispose(g.id)
+        return .Some(.Next { serial })
+    }
+    .None
+}
+
+pub fn tip_action_packet(action: TipAction, packet_length: i64) -> Vec<u8> {
+    match action {
+        .Prev { serial } => classicuo.network.build_tip_request(packet_length, serial, 0),
+        .Next { serial } => classicuo.network.build_tip_request(packet_length, serial, 1),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UseAbilityButtonGump
+// ---------------------------------------------------------------------------
+
+pub struct UseAbilityButtonGump {
+    pub id: u64
+    pub button: u64
+    pub index: i32
+    pub icon: u16
+    pub is_primary: bool
+    pub tooltip_cliloc: i32
+    pub icon_width: i32
+    pub icon_height: i32
+    pub group_matrix_width: i32
+    pub group_matrix_height: i32
+    pub anchor_kind: str
+}
+
+pub fn UseAbilityButtonGump.new(
+    mut ui: classicuo.ui.Ui,
+    is_primary: bool
+    abilities: AbilityPair
+    tooltip: str
+    icon_width: i32 = 44,
+    icon_height: i32 = 44,
+) -> UseAbilityButtonGump {
+    let id = ui.new_gump(ui.root, 0, 0, icon_width, icon_height, .AbilityButton, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = true
+    let g = UseAbilityButtonGump {
+        id,
+        button: 0
+        index: 0
+        icon: 0
+        is_primary,
+        tooltip_cliloc: 0
+        icon_width,
+        icon_height,
+        group_matrix_width: 44
+        group_matrix_height: 44
+        anchor_kind: "spell"
+    }
+    g2_use_ability_build(mut ui, mut g, abilities, tooltip)
+    g
+}
+
+pub fn UseAbilityButtonGump.new_empty(mut ui: classicuo.ui.Ui) -> UseAbilityButtonGump {
+    let id = ui.new_gump(ui.root, 0, 0, 44, 44, .AbilityButton, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = true
+    UseAbilityButtonGump {
+        id,
+        button: 0
+        index: 0
+        icon: 0
+        is_primary: false
+        tooltip_cliloc: 0
+        icon_width: 44
+        icon_height: 44
+        group_matrix_width: 44
+        group_matrix_height: 44
+        anchor_kind: "spell"
+    }
+}
+
+priv fn g2_use_ability_build(
+    mut ui: classicuo.ui.Ui,
+    mut g: UseAbilityButtonGump,
+    abilities: AbilityPair
+    tooltip: str
+) {
+    g2_clear_children(mut ui, g.id)
+    let raw = if g.is_primary { abilities.primary } else { abilities.secondary }
+    let idx = (raw & 0x7F).to_i32()
+    g.index = idx
+    let icon: u16 = match ability_info(idx.to_u8()) {
+        .Some(info) => info.icon,
+        .None => 0,
+    }
+    g.icon = icon
+    let button = ui.new_gump_pic(g.id, 0, 0, g.icon_width, g.icon_height, icon, 0)
+    ui.controls[button].accept_mouse_input = false
+    g.button = button
+    g.tooltip_cliloc = if idx >= 1 { 1028838 + (idx - 1) } else { 0 }
+    g2_tooltip(mut ui, g.id, tooltip, 80)
+    ui.controls[g.id].want_update_size = true
+    ui.controls[g.id].accept_mouse_input = true
+}
+
+pub fn UseAbilityButtonGump.update_contents(
+    mut ui: classicuo.ui.Ui,
+    mut g: UseAbilityButtonGump,
+    abilities: AbilityPair
+    tooltip: str
+) {
+    g2_use_ability_build(mut ui, mut g, abilities, tooltip)
+}
+
+/// Render hue update from `AddToRenderLists`: 38 while the ability is active (0x80 bit).
+pub fn UseAbilityButtonGump.update_hue(mut ui: classicuo.ui.Ui, g: UseAbilityButtonGump, abilities: AbilityPair) {
+    let raw = if g.is_primary { abilities.primary } else { abilities.secondary }
+    let hue: u16 = if (raw & 0x80) != 0 { 38 } else { 0 }
+    if ui.controls[g.button].gump_pic.hue != hue {
+        ui.controls[g.button].gump_pic.hue = hue
+    }
+}
+
+@derive(Copy, Eq)
+pub struct AbilityUseResult {
+    pub action: Option<AbilityAction>
+    pub abilities: AbilityPair
+}
+
+pub fn UseAbilityButtonGump.on_double_click(
+    mut ui: classicuo.ui.Ui,
+    g: UseAbilityButtonGump
+    button: classicuo.input.MouseButtonType
+    mut abilities: AbilityPair,
+    aos_locked: bool
+) -> AbilityUseResult {
+    let _ = ui
+    if button != .Left {
+        return AbilityUseResult { action: .None, abilities }
+    }
+    let action = g2_use_ability(mut abilities, g.is_primary, aos_locked)
+    AbilityUseResult { action: .Some(action), abilities }
+}
+
+pub fn ability_use_primary(mut pair: AbilityPair, aos_locked: bool) -> AbilityUseResult {
+    let action = g2_use_ability(mut pair, true, aos_locked)
+    AbilityUseResult { action: .Some(action), abilities: pair }
+}
+
+pub fn ability_use_secondary(mut pair: AbilityPair, aos_locked: bool) -> AbilityUseResult {
+    let action = g2_use_ability(mut pair, false, aos_locked)
+    AbilityUseResult { action: .Some(action), abilities: pair }
+}
+
+pub fn UseAbilityButtonGump.save_is_primary(g: UseAbilityButtonGump) -> bool {
+    g.is_primary
+}
+
+// ---------------------------------------------------------------------------
+// PopupMenuGump
+// ---------------------------------------------------------------------------
+
+pub struct PopupLabelMetrics {
+    pub text: str
+    pub width: i32
+    pub height: i32
+}
+
+pub fn PopupLabelMetrics.new(text: str, width: i32, height: i32) -> PopupLabelMetrics {
+    PopupLabelMetrics { text: text.clone(), width, height }
+}
+
+@derive(Copy, Eq)
+pub struct PopupSelection {
+    pub serial: u32
+    pub selected_item: u16
+}
+
+pub struct PopupMenuGump {
+    pub id: u64
+    pub background: u64
+    pub labels: Vec<u64>
+    pub hitboxes: Vec<u64>
+    pub selected_item: u16
+    pub serial: u32
+    pub arrow_button: Option<u64>
+    pub width: i32
+    pub height: i32
+    pub empty: bool
+}
+
+pub fn PopupMenuGump.new(
+    mut ui: classicuo.ui.Ui,
+    data: classicuo.game.PopupMenuData
+    entries: Vec<PopupLabelMetrics>
+) -> PopupMenuGump {
+    let id = ui.new_gump(ui.root, 0, 0, 0, 0, .None, 0, 0)
+    ui.controls[id].can_move = false
+    ui.controls[id].can_close_with_right_click = true
+    let background = ui.new_resize_pic(id, 0, 0, 0, 0, 0x0A3C, 9)
+    ui.controls[background].alpha = 0.75f32
+
+    let labels = Vec.new<u64>()
+    let hitboxes = Vec.new<u64>()
+    let mut_offset_y: i32 = 10
+    let mut_arrow_added = false
+    let mut_width: i32 = 0
+    let mut_height: i32 = 20
+    let mut_arrow_button: Option<u64> = .None
+
+    for i in 0..data.items.len() {
+        let item = data.items[i]
+        let entry = if i < entries.len() {
+            entries[i].clone()
+        } else {
+            PopupLabelMetrics.new("", 0, g2_text_height())
+        }
+        let label = ui.new_label(id, 10, mut_offset_y, entry.text, item.hue, entry.width, entry.height)
+        ui.controls[label].label.font = 1
+        if item.replaced_hue != 0 {
+            ui.controls[label].label.is_html = true
+        }
+        let box = ui.new_hit_box(id, 10, mut_offset_y, entry.width, entry.height, "")
+        ui.controls[box].tag = item.index.to_i64()
+
+        labels.push(label)
+        hitboxes.push(box)
+
+        if (item.flags & 0x02) != 0 && !mut_arrow_added {
+            mut_arrow_added = true
+            let arrow = ui.new_button(id, 20, mut_offset_y, 16, 16, 0, .SwitchPage, 0)
+            ui.set_button_graphics(arrow, 0x15E6, 0x15E2, 0x15E2, 16, 16)
+            mut_arrow_button = .Some(arrow)
+            mut_height += 20
+        }
+
+        mut_offset_y += entry.height
+        if !mut_arrow_added {
+            mut_height += entry.height
+            if mut_width < entry.width {
+                mut_width = entry.width
+            }
+        }
+    }
+
+    mut_width += 20
+    let mut_empty = false
+    if mut_height <= 10 || mut_width <= 20 {
+        ui.dispose(id)
+        mut_empty = true
+    } else {
+        ui.controls[background].width = mut_width
+        ui.controls[background].height = mut_height
+        for i in 0..hitboxes.len() {
+            let box_id = hitboxes[i]
+            ui.controls[box_id].width = mut_width - 20
+        }
+        ui.controls[id].width = mut_width
+        ui.controls[id].height = mut_height
+    }
+
+    PopupMenuGump {
+        id,
+        background,
+        labels,
+        hitboxes,
+        selected_item: 0
+        serial: data.serial
+        arrow_button: mut_arrow_button
+        width: mut_width
+        height: mut_height
+        empty: mut_empty
+    }
+}
+
+pub fn PopupMenuGump.on_hover(mut ui: classicuo.ui.Ui, mut g: PopupMenuGump, box_id: u64) -> bool {
+    for i in 0..g.hitboxes.len() {
+        if g.hitboxes[i] == box_id {
+            let tag = ui.controls[box_id].tag
+            if tag >= 0 {
+                g.selected_item = tag.to_u16()
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn PopupMenuGump.on_mouse_up(
+    mut ui: classicuo.ui.Ui,
+    mut g: PopupMenuGump,
+    button: classicuo.input.MouseButtonType
+) -> Option<PopupSelection> {
+    if button != .Left {
+        return .None
+    }
+    let selection = PopupSelection { serial: g.serial, selected_item: g.selected_item }
+    ui.dispose(g.id)
+    .Some(selection)
+}
+
+// ---------------------------------------------------------------------------
+// TextEntryDialogGump
+// ---------------------------------------------------------------------------
+
+pub struct TextEntryDialogGump {
+    pub id: u64
+    pub background: u64
+    pub text_label: u64
+    pub description_label: u64
+    pub tube_pic: u64
+    pub text_box_control: u64
+    pub text_box: classicuo.textedit.StbTextBox
+    pub ok_button: u64
+    pub cancel_button: u64
+    pub parent_id: u8
+    pub button_id: u8
+    pub variant: u8
+    pub max_len: i32
+    pub serial: u32
+}
+
+pub struct TextEntryResponse {
+    pub serial: u32
+    pub parent_id: u8
+    pub button_id: u8
+    pub text: str
+    pub ok: bool
+}
+
+pub fn TextEntryDialogGump.new(
+    mut ui: classicuo.ui.Ui,
+    serial: u32
+    x: i32
+    y: i32
+    variant: u8
+    max_len: i32
+    text: str
+    description: str
+    buttonid: u8
+    parentid: u8
+    bg_width: i32 = 300,
+    bg_height: i32 = 220,
+) -> TextEntryDialogGump {
+    let id = ui.new_gump(ui.root, x, y, bg_width, bg_height, .None, serial, 0)
+    ui.controls[id].can_move = false
+    ui.controls[id].is_from_server = true
+    ui.controls[id].is_modal = true
+    ui.controls[id].want_update_size = false
+
+    let background = ui.new_gump_pic(id, 0, 0, bg_width, bg_height, 0x0474, 0)
+    let max_width = bg_width - 110
+    let text_label = ui.new_label(id, 60, 50, text, 0x0386, max_width, g2_label_height(text))
+    ui.controls[text_label].label.font = 2
+    ui.controls[text_label].label.max_width = max_width
+    let description_label = ui.new_label(id, 60, 108, description, 0x0386, max_width, g2_label_height(description))
+    ui.controls[description_label].label.font = 2
+    ui.controls[description_label].label.max_width = max_width
+    let tube_pic = ui.new_gump_pic(id, 60, 130, 250, 20, 0x0477, 0)
+
+    let text_box = classicuo.textedit.StbTextBox.new(max_len.to_i64())
+    text_box.x = 71
+    text_box.y = 137
+    text_box.width = 250
+    text_box.height = 20
+    text_box.numbers_only = variant == 2
+    let text_box_control = g2_new_base(mut ui, id, 71, 137, 250, 20)
+    ui.controls[text_box_control].is_editable = true
+    ui.controls[text_box_control].accept_keyboard_input = true
+    ui.controls[text_box_control].handles_keyboard_focus = true
+    ui.set_keyboard_focus(text_box_control)
+
+    let ok_button = ui.new_button(id, 117, 190, 16, 16, 0, .Activate, 0)
+    ui.set_button_graphics(ok_button, 0x047B, 0x047C, 0x047D, 16, 16)
+    let cancel_button = ui.new_button(id, 204, 190, 16, 16, 1, .Activate, 0)
+    ui.set_button_graphics(cancel_button, 0x0478, 0x0478, 0x047A, 16, 16)
+
+    TextEntryDialogGump {
+        id,
+        background,
+        text_label,
+        description_label,
+        tube_pic,
+        text_box_control,
+        text_box,
+        ok_button,
+        cancel_button,
+        parent_id: parentid
+        button_id: buttonid
+        variant,
+        max_len,
+        serial,
+    }
+}
+
+pub fn TextEntryDialogGump.set_text(mut g: TextEntryDialogGump, text: str) {
+    g.text_box.set_text(text)
+}
+
+pub fn TextEntryDialogGump.on_text_input(
+    mut g: TextEntryDialogGump,
+    input: str
+) -> classicuo.textedit.TextInputStatus {
+    g.text_box.on_text_input(input)
+}
+
+pub fn TextEntryDialogGump.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: TextEntryDialogGump,
+    button_id: i32
+) -> Option<TextEntryResponse> {
+    let ok: bool = if button_id == 0 {
+        true
+    } else if button_id == 1 {
+        false
+    } else {
+        return .None
+    }
+    let response = TextEntryResponse {
+        serial: ui.controls[g.id].local_serial
+        parent_id: g.parent_id
+        button_id: g.button_id
+        text: g.text_box.text()
+        ok,
+    }
+    ui.dispose(g.id)
+    .Some(response)
+}
+
+pub fn text_entry_response_packet(response: TextEntryResponse, packet_length: i64) -> Vec<u8> {
+    classicuo.network.build_text_entry_dialog_response(
+        packet_length,
+        response.serial,
+        response.parent_id,
+        response.button_id,
+        response.text,
+        response.ok,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// SkillButtonGump
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct SkillInfo {
+    pub index: i32
+    pub name: str
+}
+
+pub fn SkillInfo.new(index: i32, name: str) -> SkillInfo {
+    SkillInfo { index, name: name.clone() }
+}
+
+pub struct SkillButtonGump {
+    pub id: u64
+    pub background: u64
+    pub label: u64
+    pub skill_index: i32
+    pub skill_name: str
+    pub label_height: i32
+    pub group_matrix_width: i32
+    pub group_matrix_height: i32
+    pub anchor_kind: str
+}
+
+priv fn g2_skill_button_build(mut ui: classicuo.ui.Ui, mut g: SkillButtonGump) {
+    g2_clear_children(mut ui, g.id)
+    ui.controls[g.id].width = 88
+    ui.controls[g.id].height = 44
+    let background = ui.new_resize_pic(g.id, 0, 0, 88, 44, 0x24B8, 9)
+    ui.controls[background].accept_mouse_input = true
+    ui.controls[background].can_move = true
+    let label = ui.new_label(g.id, 4, 0, g.skill_name, 0, 80, g.label_height)
+    ui.controls[label].label.font = 1
+    ui.controls[label].label.max_width = 80
+    ui.controls[label].label.align = .Center
+    ui.controls[label].accept_mouse_input = true
+    ui.controls[label].can_move = true
+    let y = (44 >> 1) - (g.label_height >> 1)
+    ui.controls[label].y = y
+    g.background = background
+    g.label = label
+}
+
+pub fn SkillButtonGump.new(
+    mut ui: classicuo.ui.Ui,
+    skill: SkillInfo
+    x: i32
+    y: i32
+    label_height: i32 = 20,
+) -> SkillButtonGump {
+    let id = ui.new_gump(ui.root, x, y, 88, 44, .SkillButton, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = true
+    ui.controls[id].want_update_size = false
+    let g = SkillButtonGump {
+        id,
+        background: 0
+        label: 0
+        skill_index: skill.index
+        skill_name: skill.name.clone()
+        label_height,
+        group_matrix_width: 44
+        group_matrix_height: 44
+        anchor_kind: "spell"
+    }
+    g2_skill_button_build(mut ui, mut g)
+    g
+}
+
+pub fn SkillButtonGump.skill_id(g: SkillButtonGump) -> i32 {
+    g.skill_index
+}
+
+pub fn SkillButtonGump.on_mouse_up(
+    mut ui: classicuo.ui.Ui,
+    g: SkillButtonGump
+    button: classicuo.input.MouseButtonType
+    modifiers: ButtonModifiers
+) -> Option<i32> {
+    let _ = ui
+    if modifiers.cast_one_click && button == .Left && !modifiers.alt_down {
+        return .Some(g.skill_index)
+    }
+    .None
+}
+
+pub fn SkillButtonGump.on_double_click(
+    mut ui: classicuo.ui.Ui,
+    g: SkillButtonGump
+    button: classicuo.input.MouseButtonType
+    modifiers: ButtonModifiers
+) -> bool {
+    let _ = ui
+    !modifiers.cast_one_click && button == .Left && !modifiers.alt_down
+}
+
+pub fn SkillButtonGump.save_id(g: SkillButtonGump) -> i32 {
+    g.skill_index
+}
+
+pub fn SkillButtonGump.restore(
+    mut ui: classicuo.ui.Ui,
+    mut g: SkillButtonGump,
+    index: i32
+    name: str
+    skill_count: i32
+) -> bool {
+    if index < 0 || index >= skill_count {
+        ui.dispose(g.id)
+        return false
+    }
+    g.skill_index = index
+    g.skill_name = name.clone()
+    g2_skill_button_build(mut ui, mut g)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// ColorPickerGump
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ColorPickerAction {
+    None
+    Ok { serial: u32, graphic: u16, hue: u16, send_dye: bool }
+    BeginTargeting
+}
+
+pub struct ColorPickerGump {
+    pub id: u64
+    pub background: u64
+    pub pick_button: u64
+    pub ok_button: u64
+    pub slider_control: u64
+    pub box_control: u64
+    pub dye_image: u64
+    pub box: ColorPickerBox
+    pub slider: GumpSlider
+    pub graphic: u16
+}
+
+priv fn g2_color_picker_sync_dye(mut ui: classicuo.ui.Ui, mut g: ColorPickerGump) {
+    let hue = ColorPickerBox.selected_hue(mut g.box)
+    ui.controls[g.dye_image].static_pic.hue = hue
+}
+
+pub fn ColorPickerGump.new(
+    mut ui: classicuo.ui.Ui,
+    serial: u32
+    graphic: u16
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+) -> ColorPickerGump {
+    let id = ui.new_gump(ui.root, x, y, width, height, .None, serial, 0)
+    ui.controls[id].can_close_with_right_click = serial == 0
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = false
+    let background = ui.new_gump_pic(id, 0, 0, width, height, 0x0906, 0)
+    let pick_button = ui.new_button(id, 212, 33, 16, 16, 1, .Activate, 0)
+    ui.set_button_graphics(pick_button, 0x5669, 0x566B, 0x566A, 16, 16)
+    let ok_button = ui.new_button(id, 208, 138, 16, 16, 0, .Activate, 0)
+    ui.set_button_graphics(ok_button, 0x0907, 0x0908, 0x0909, 16, 16)
+    let slider_control = g2_new_base(mut ui, id, 39, 142, 145, 10)
+    ui.controls[slider_control].accept_mouse_input = true
+    let box = ColorPickerBox.new()
+    let box_control = g2_new_base(mut ui, id, 34, 34, 160, 80)
+    ui.controls[box_control].accept_mouse_input = true
+    let dye_image = ui.new_static_pic(id, 200, 78, 16, 16, 0x0FAB, 0)
+    let slider = GumpSlider.new(0, 4, 1, 145, 10)
+    let g = ColorPickerGump {
+        id,
+        background,
+        pick_button,
+        ok_button,
+        slider_control,
+        box_control,
+        dye_image,
+        box,
+        slider,
+        graphic,
+    }
+    g2_color_picker_sync_dye(mut ui, mut g)
+    g
+}
+
+pub fn ColorPickerGump.graphic(g: ColorPickerGump) -> u16 {
+    g.graphic
+}
+
+pub fn ColorPickerGump.set_slider(mut ui: classicuo.ui.Ui, mut g: ColorPickerGump, value: i32) -> bool {
+    let _ = g.slider.set_value(value)
+    let changed = ColorPickerBox.set_graduation(mut g.box, g.slider.value)
+    if changed {
+        g2_color_picker_sync_dye(mut ui, mut g)
+    }
+    changed
+}
+
+pub fn ColorPickerGump.box_mouse_up(
+    mut ui: classicuo.ui.Ui,
+    mut g: ColorPickerGump,
+    x: i32
+    y: i32
+    button: classicuo.input.MouseButtonType
+) -> bool {
+    let old = g.box.selected_index
+    let _ = ColorPickerBox.mouse_up(mut g.box, x, y, button == .Left)
+    let changed = old != g.box.selected_index
+    if changed {
+        g2_color_picker_sync_dye(mut ui, mut g)
+    }
+    changed
+}
+
+pub fn ColorPickerGump.set_box_selected_index(mut ui: classicuo.ui.Ui, mut g: ColorPickerGump, index: i32) -> bool {
+    let changed = ColorPickerBox.set_selected_index(mut g.box, index)
+    if changed {
+        g2_color_picker_sync_dye(mut ui, mut g)
+    }
+    changed
+}
+
+pub fn ColorPickerGump.on_entity_targeted(mut ui: classicuo.ui.Ui, mut g: ColorPickerGump, target_hue: u16) -> bool {
+    let _ = ColorPickerBox.select_hue(mut g.box, target_hue)
+    let accepted = ColorPickerBox.selected_hue(mut g.box) == target_hue
+    if accepted {
+        let _ = g.slider.set_value(g.box.graduation)
+    }
+    g2_color_picker_sync_dye(mut ui, mut g)
+    accepted
+}
+
+pub fn ColorPickerGump.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: ColorPickerGump,
+    button_id: i32
+) -> ColorPickerAction {
+    if button_id == 0 {
+        let hue = ColorPickerBox.selected_hue(mut g.box)
+        let serial = ui.controls[g.id].local_serial
+        let action = ColorPickerAction.Ok {
+            serial,
+            graphic: g.graphic
+            hue,
+            send_dye: serial != 0,
+        }
+        ui.dispose(g.id)
+        return action
+    }
+    if button_id == 1 {
+        return .BeginTargeting
+    }
+    .None
+}
+
+/// Caller-side `TargetManager` transition for the color-picker eyedropper button.
+pub fn color_picker_begin_targeting(mut target: classicuo.game.TargetState) -> Option<classicuo.game.TargetCancelPacket> {
+    let cancel: Option<classicuo.game.TargetCancelPacket> = .None
+    if target.is_targeting {
+        cancel = target.cancel_target()
+    }
+    let _ = target.set_targeting(
+        .CallbackTarget,
+        classicuo.game.TARGET_CURSOR_TYPE_TARGET,
+        .Neutral,
+    )
+    cancel
+}
+
+// ---------------------------------------------------------------------------
+// ChatGumpChooseName
+// ---------------------------------------------------------------------------
+
+pub const CHAT_CHOOSE_NAME_TEXT: str = "You are about to choose your name for the Ultima Online chat system. This name will be PERMANENT and unique on this shard. It will apply to all characters using this account. Do not use your Ultima Online account name for this name as the name you choose will be public. Enter your chat name here:"
+
+pub struct ChatGumpChooseName {
+    pub id: u64
+    pub background: u64
+    pub outer_border: u64
+    pub choose_label: u64
+    pub name_border: u64
+    pub name_label: u64
+    pub text_box_control: u64
+    pub text_box: classicuo.textedit.StbTextBox
+    pub bottom_border: u64
+    pub close_button: u64
+    pub ok_button: u64
+    pub border_size: i32
+    pub text_box_width: i32
+}
+
+pub fn ChatGumpChooseName.new(
+    mut ui: classicuo.ui.Ui,
+    choose_name_height: i32 = 132,
+    name_height: i32 = 15,
+) -> ChatGumpChooseName {
+    let width = 210
+    let height = 330
+    let id = ui.new_gump(ui.root, 250, 100, width, height, .None, 0, 0)
+    ui.controls[id].can_move = false
+    ui.controls[id].accept_keyboard_input = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].want_update_size = true
+
+    let background = ui.new_alpha_blend(id, 0, 0, width, height, 1.0f32)
+    let outer_border = g2_new_base(mut ui, id, 0, 0, width, height)
+    let choose_label = ui.new_label(id, 6, 6, CHAT_CHOOSE_NAME_TEXT, 23, width - 17, choose_name_height)
+    ui.controls[choose_label].label.font = 3
+
+    let border_y = 6 + choose_name_height
+    let name_border = g2_new_base(mut ui, id, 0, border_y, width, 27)
+    let name_width = g2_text_width("Name:")
+    let name_label = ui.new_label(id, 6, border_y + 2, "Name:", 0x033, name_width, name_height)
+    ui.controls[name_label].label.font = 3
+
+    let text_x = 6 + name_width + 2
+    let text_box_width = width - (-text_x) - 17
+    let text_box_height: i32 = 27 - 4 * 2
+    let text_box = classicuo.textedit.StbTextBox.new(-1)
+    text_box.x = text_x.to_i64()
+    text_box.y = (border_y + 2).to_i64()
+    text_box.width = text_box_width.to_i64()
+    text_box.height = text_box_height.to_i64()
+    let text_box_control = g2_new_base(mut ui, id, text_x, border_y + 2, text_box_width, text_box_height)
+    ui.controls[text_box_control].is_editable = true
+    ui.controls[text_box_control].accept_keyboard_input = true
+    ui.controls[text_box_control].handles_keyboard_focus = true
+
+    let bottom_border = g2_new_base(mut ui, id, 0, border_y + 2 + name_height, width, 27)
+    let close_button = ui.new_button(id, width - 19 - 4, height - 19 - 4, 19, 19, 0, .Activate, 0)
+    ui.set_button_graphics(close_button, 0x0A94, 0x0A95, 0x0A94, 19, 19)
+    let ok_button = ui.new_button(id, width - 19 * 2 - 4, height - 19 - 4, 19, 19, 1, .Activate, 0)
+    ui.set_button_graphics(ok_button, 0x0A9A, 0x0A9B, 0x0A9A, 19, 19)
+
+    ChatGumpChooseName {
+        id,
+        background,
+        outer_border,
+        choose_label,
+        name_border,
+        name_label,
+        text_box_control,
+        text_box,
+        bottom_border,
+        close_button,
+        ok_button,
+        border_size: 4
+        text_box_width,
+    }
+}
+
+pub fn ChatGumpChooseName.set_name(mut g: ChatGumpChooseName, text: str) {
+    g.text_box.set_text(text)
+}
+
+pub fn ChatGumpChooseName.on_text_input(
+    mut g: ChatGumpChooseName,
+    input: str
+) -> classicuo.textedit.TextInputStatus {
+    g.text_box.on_text_input(input)
+}
+
+@derive(Eq)
+pub enum ChatChooseNameResult {
+    Closed
+    NoName
+    Opened { name: str }
+}
+
+pub fn ChatGumpChooseName.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: ChatGumpChooseName,
+    button_id: i32
+) -> ChatChooseNameResult {
+    let result: ChatChooseNameResult = .Closed
+    if button_id == 1 {
+        let name = g.text_box.text()
+        if !g2_is_whitespace(name) {
+            result = .Opened { name }
+        } else {
+            result = .NoName
+        }
+    }
+    ui.dispose(g.id)
+    result
+}
+
+// ---------------------------------------------------------------------------
+// NameOverHeadHandlerGump
+// ---------------------------------------------------------------------------
+
+pub struct NameOverHeadHandlerGump {
+    pub id: u64
+    pub alpha: u64
+    pub stay_active: u64
+    pub cb_all: u64
+    pub individual: Vec<u64>
+    pub width: i32
+    pub height: i32
+    pub last_position: Option<classicuo.renderer.Point>
+}
+
+priv fn g2_noh_make_checkbox(
+    mut ui: classicuo.ui.Ui,
+    parent: u64
+    y: i32
+    label: str
+    checked: bool
+) -> u64 {
+    let id = ui.new_checkbox(
+        parent,
+        0,
+        y,
+        13,
+        13,
+        label,
+        g2_text_width(label),
+        g2_text_height(),
+        0x00D2,
+        0x00D3,
+    )
+    ui.controls[id].checkbox.color = 0xFFFF
+    ui.controls[id].checkbox.is_checked = checked
+    id
+}
+
+priv fn g2_noh_individual_flag(index: u64) -> classicuo.game.NameOverheadTypeAllowed {
+    match index {
+        0 => classicuo.game.NameOverheadTypeAllowed.items(),
+        1 => classicuo.game.NameOverheadTypeAllowed.corpses(),
+        2 => classicuo.game.NameOverheadTypeAllowed.innocent(),
+        3 => classicuo.game.NameOverheadTypeAllowed.ally(),
+        4 => classicuo.game.NameOverheadTypeAllowed.gray(),
+        5 => classicuo.game.NameOverheadTypeAllowed.criminal(),
+        6 => classicuo.game.NameOverheadTypeAllowed.enemy(),
+        7 => classicuo.game.NameOverheadTypeAllowed.murderer(),
+        _ => classicuo.game.NameOverheadTypeAllowed.invulnerable(),
+    }
+}
+
+pub fn NameOverHeadHandlerGump.new(
+    mut ui: classicuo.ui.Ui,
+    manager: classicuo.game.NameOverHeadManager
+    last_position: Option<classicuo.renderer.Point> = .None,
+) -> NameOverHeadHandlerGump {
+    let gx: i32 = match last_position {
+        .Some(p) => p.x,
+        .None => 100,
+    }
+    let gy: i32 = match last_position {
+        .Some(p) => p.y,
+        .None => 100,
+    }
+    let id = ui.new_gump(ui.root, gx, gy, 0, 0, .NameOverHeadHandler, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = false
+    ui.controls[id].want_update_size = false
+    ui.controls[id].layer_order = .Over
+    let alpha = ui.new_alpha_blend(id, 0, 0, 0, 0, 0.7f32)
+    ui.controls[alpha].color_box.hue = 34
+
+    let stay_active = g2_noh_make_checkbox(mut ui, id, 0, "Stay active", manager.is_toggled)
+    let mut_current_y = ui.controls[stay_active].y + ui.controls[stay_active].height
+    let mut_max_width = ui.controls[stay_active].width
+
+    let all_checked = manager.type_allowed.bits == classicuo.game.NameOverheadTypeAllowed.all().bits
+    let cb_all = g2_noh_make_checkbox(mut ui, id, mut_current_y, "All", all_checked)
+    mut_current_y += ui.controls[cb_all].height
+    if mut_max_width < ui.controls[cb_all].width {
+        mut_max_width = ui.controls[cb_all].width
+    }
+
+    let individual = Vec.new<u64>()
+    let labels = ["Items", "Corpses", "Innocent", "Ally", "Gray", "Criminal", "Enemy", "Murderer", "Invulnerable"]
+    for i in 0..9u64 {
+        let flag = g2_noh_individual_flag(i)
+        let cb = g2_noh_make_checkbox(
+            mut ui,
+            id,
+            mut_current_y,
+            labels[i],
+            manager.type_allowed.has(flag),
+        )
+        mut_current_y += ui.controls[cb].height
+        if mut_max_width < ui.controls[cb].width {
+            mut_max_width = ui.controls[cb].width
+        }
+        individual.push(cb)
+    }
+
+    ui.controls[alpha].width = mut_max_width
+    ui.controls[alpha].height = mut_current_y
+    ui.controls[id].width = mut_max_width
+    ui.controls[id].height = mut_current_y
+
+    NameOverHeadHandlerGump {
+        id,
+        alpha,
+        stay_active,
+        cb_all,
+        individual,
+        width: mut_max_width
+        height: mut_current_y
+        last_position,
+    }
+}
+
+pub fn NameOverHeadHandlerGump.sync_from_checkbox(
+    mut ui: classicuo.ui.Ui,
+    mut g: NameOverHeadHandlerGump,
+    mut manager: classicuo.game.NameOverHeadManager,
+    changed_id: u64
+) -> bool {
+    if changed_id == g.stay_active {
+        manager.set_toggled(ui.controls[changed_id].checkbox.is_checked)
+        return true
+    }
+    if changed_id == g.cb_all {
+        let checked = ui.controls[g.cb_all].checkbox.is_checked
+        for i in 0..g.individual.len() {
+            let cid = g.individual[i]
+            ui.controls[cid].checkbox.is_checked = checked
+        }
+        let allowed = if checked {
+            classicuo.game.NameOverheadTypeAllowed.all()
+        } else {
+            classicuo.game.NameOverheadTypeAllowed.none()
+        }
+        manager.set_type_allowed(allowed)
+        return true
+    }
+    for i in 0..g.individual.len() {
+        if g.individual[i] == changed_id {
+            let flag = g2_noh_individual_flag(i)
+            let checked = ui.controls[changed_id].checkbox.is_checked
+            let bits = if checked {
+                manager.type_allowed.bits | flag.bits
+            } else {
+                manager.type_allowed.bits & ~flag.bits
+            }
+            manager.set_type_allowed(classicuo.game.NameOverheadTypeAllowed.from_bits(bits))
+            let all_bits = classicuo.game.NameOverheadTypeAllowed.all().bits
+            ui.controls[g.cb_all].checkbox.is_checked = manager.type_allowed.bits == all_bits
+            return true
+        }
+    }
+    false
+}
+
+pub fn NameOverHeadHandlerGump.toggle_checkbox(
+    mut ui: classicuo.ui.Ui,
+    mut g: NameOverHeadHandlerGump,
+    mut manager: classicuo.game.NameOverHeadManager,
+    checkbox_id: u64
+) -> bool {
+    let next = !ui.controls[checkbox_id].checkbox.is_checked
+    ui.set_checked(checkbox_id, next)
+    NameOverHeadHandlerGump.sync_from_checkbox(mut ui, mut g, mut manager, checkbox_id)
+}
+
+pub fn NameOverHeadHandlerGump.on_drag_end(mut ui: classicuo.ui.Ui, mut g: NameOverHeadHandlerGump) {
+    g.last_position = .Some(classicuo.renderer.Point.new(ui.screen_x(g.id), ui.screen_y(g.id)))
+    ui.gump_set_in_screen(g.id, 0, 0, ui.client_width, ui.client_height)
+    ui.gump_clamp_on_drag_end(g.id)
+}
+
+// ---------------------------------------------------------------------------
+// ResizableGump
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct ResizeCompletedEvent {
+    pub before_resize: classicuo.renderer.Point
+}
+
+pub struct ResizableGump {
+    pub id: u64
+    pub border: u64
+    pub button: u64
+    pub clicked: bool
+    pub last_size: classicuo.renderer.Point
+    pub saved_size: classicuo.renderer.Point
+    pub before_resize_size: classicuo.renderer.Point
+    pub min_w: i32
+    pub min_h: i32
+    pub width: i32
+    pub height: i32
+    pub show_border: bool
+    pub border_size: i32
+    pub border_hue: u16
+}
+
+priv fn g2_resizable_on_resize(mut ui: classicuo.ui.Ui, mut g: ResizableGump) {
+    ui.controls[g.id].width = g.width
+    ui.controls[g.id].height = g.height
+    ui.controls[g.border].width = g.width
+    ui.controls[g.border].height = g.height
+    let bw = ui.controls[g.button].width
+    let bh = ui.controls[g.button].height
+    ui.controls[g.button].x = g.width - bw + 2
+    ui.controls[g.button].y = g.height - bh + 2
+}
+
+pub fn ResizableGump.new(
+    mut ui: classicuo.ui.Ui,
+    width: i32
+    height: i32
+    min_w: i32
+    min_h: i32
+    local_serial: u32
+    server_serial: u32
+    border_hue: u16 = 0,
+    button_width: i32 = 15,
+    button_height: i32 = 15,
+) -> ResizableGump {
+    let id = ui.new_gump(ui.root, 0, 0, width, height, .None, local_serial, server_serial)
+    ui.controls[id].want_update_size = false
+    let border = g2_new_base(mut ui, id, 0, 0, width, height)
+    let button = ui.new_button(id, 0, 0, button_width, button_height, 0, .SwitchPage, 0)
+    ui.set_button_graphics(button, 0x837, 0x838, 0x838, button_width, button_height)
+    let g = ResizableGump {
+        id,
+        border,
+        button,
+        clicked: false
+        last_size: classicuo.renderer.Point.new(width, height)
+        saved_size: classicuo.renderer.Point.new(width, height)
+        before_resize_size: classicuo.renderer.Point.new(width, height)
+        min_w,
+        min_h,
+        width,
+        height,
+        show_border: true
+        border_size: 4
+        border_hue,
+    }
+    g2_resizable_on_resize(mut ui, mut g)
+    g
+}
+
+pub fn ResizableGump.set_show_border(mut ui: classicuo.ui.Ui, mut g: ResizableGump, value: bool) {
+    g.show_border = value
+    ui.controls[g.border].is_visible = value
+    ui.controls[g.button].is_visible = value
+}
+
+pub fn ResizableGump.set_min_w(mut g: ResizableGump, value: i32) {
+    g.min_w = value
+}
+
+pub fn ResizableGump.set_min_h(mut g: ResizableGump, value: i32) {
+    g.min_h = value
+}
+
+pub fn ResizableGump.on_resize(mut ui: classicuo.ui.Ui, mut g: ResizableGump) {
+    g2_resizable_on_resize(mut ui, mut g)
+}
+
+pub fn ResizableGump.resize_window(mut g: ResizableGump, new_w: i32, new_h: i32) -> classicuo.renderer.Point {
+    let w = if new_w < g.min_w { g.min_w } else { new_w }
+    let h = if new_h < g.min_h { g.min_h } else { new_h }
+    g.saved_size = classicuo.renderer.Point.new(w, h)
+    classicuo.renderer.Point.new(w, h)
+}
+
+pub fn ResizableGump.on_button_mouse_down(mut g: ResizableGump) {
+    g.clicked = true
+    g.before_resize_size = g.saved_size
+}
+
+pub fn ResizableGump.on_button_mouse_up(mut ui: classicuo.ui.Ui, mut g: ResizableGump) -> ResizeCompletedEvent {
+    let _ = ui
+    let _ = ResizableGump.resize_window(mut g, g.last_size.x, g.last_size.y)
+    g.clicked = false
+    ResizeCompletedEvent { before_resize: g.before_resize_size }
+}
+
+pub fn ResizableGump.update(
+    mut ui: classicuo.ui.Ui,
+    mut g: ResizableGump,
+    drag_offset: classicuo.renderer.Point
+) -> bool {
+    if ui.controls[g.id].is_disposed {
+        return false
+    }
+    g.last_size = g.saved_size
+    if g.clicked && (drag_offset.x != 0 || drag_offset.y != 0) {
+        let mut_w = g.last_size.x + drag_offset.x
+        let mut_h = g.last_size.y + drag_offset.y
+        if mut_w < g.min_w {
+            mut_w = g.min_w
+        }
+        if mut_h < g.min_h {
+            mut_h = g.min_h
+        }
+        g.last_size = classicuo.renderer.Point.new(mut_w, mut_h)
+    }
+    if g.width != g.last_size.x || g.height != g.last_size.y {
+        g.width = g.last_size.x
+        g.height = g.last_size.y
+        g2_resizable_on_resize(mut ui, mut g)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// MacroButtonGump
+// ---------------------------------------------------------------------------
+
+pub struct MacroButtonGump {
+    pub id: u64
+    pub label: u64
+    pub macro: Option<classicuo.game.Macro>
+    pub hovered: bool
+    pub background_rgb: u32
+    pub label_height: i32
+    pub group_matrix_width: i32
+    pub group_matrix_height: i32
+    pub anchor_kind: str
+}
+
+pub fn MacroButtonGump.new(
+    mut ui: classicuo.ui.Ui,
+    macro: classicuo.game.Macro
+    x: i32
+    y: i32
+    label_height: i32 = 20,
+) -> MacroButtonGump {
+    let id = ui.new_gump(ui.root, x, y, 88, 44, .MacroButton, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = true
+    ui.controls[id].want_update_size = false
+    let name = macro.name.clone()
+    let label = ui.new_label(id, 0, 0, name, 0x03b2, 78, label_height)
+    ui.controls[label].label.font = 255
+    ui.controls[label].label.max_width = 88
+    ui.controls[label].label.style.black_border = true
+    ui.controls[label].label.align = .Center
+    ui.controls[label].y = (44 >> 1) - (label_height >> 1)
+    MacroButtonGump {
+        id,
+        label,
+        macro: .Some(macro.clone()),
+        hovered: false,
+        background_rgb: 0x1E1E1E,
+        label_height,
+        group_matrix_width: 44,
+        group_matrix_height: 44,
+        anchor_kind: "spell",
+    }
+}
+
+pub fn MacroButtonGump.on_mouse_enter(mut ui: classicuo.ui.Ui, mut g: MacroButtonGump) {
+    g.hovered = true
+    g.background_rgb = 0x696969
+    ui.set_label_hue(g.label, 53)
+}
+
+pub fn MacroButtonGump.on_mouse_exit(mut ui: classicuo.ui.Ui, mut g: MacroButtonGump) {
+    g.hovered = false
+    g.background_rgb = 0x1E1E1E
+    ui.set_label_hue(g.label, 0x03b2)
+}
+
+pub fn MacroButtonGump.run_macro(g: MacroButtonGump) -> Option<classicuo.game.Macro> {
+    match g.macro {
+        .Some(m) => .Some(m.clone()),
+        .None => .None,
+    }
+}
+
+pub fn MacroButtonGump.on_mouse_up(
+    mut ui: classicuo.ui.Ui,
+    mut g: MacroButtonGump,
+    button: classicuo.input.MouseButtonType
+    modifiers: ButtonModifiers
+    drag_offset: classicuo.renderer.Point
+) -> Option<classicuo.game.Macro> {
+    let _ = ui
+    if modifiers.cast_one_click && button == .Left && !modifiers.alt_down
+        && g2_abs_i32(drag_offset.x) < 5 && g2_abs_i32(drag_offset.y) < 5 {
+        return g.run_macro()
+    }
+    .None
+}
+
+pub fn MacroButtonGump.on_double_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: MacroButtonGump,
+    button: classicuo.input.MouseButtonType
+    cast_one_click: bool
+) -> Option<classicuo.game.Macro> {
+    let _ = ui
+    if cast_one_click || button != .Left {
+        return .None
+    }
+    g.run_macro()
+}
+
+pub fn MacroButtonGump.on_save(
+    mut ui: classicuo.ui.Ui,
+    g: MacroButtonGump
+    macros: classicuo.game.MacroManager
+) -> Option<str> {
+    match g.macro {
+        .Some(m) => {
+            let index = macros.find_by_name(m.name) ?? 0xFFFF_FFFF_FFFF_FFFF
+            let serial: u32 = if index == 0xFFFF_FFFF_FFFF_FFFF {
+                999
+            } else {
+                (index.to_u32()) + 1000
+            }
+            ui.controls[g.id].local_serial = serial
+            .Some(m.name.clone())
+        },
+        .None => .None,
+    }
+}
+
+pub fn MacroButtonGump.restore(
+    mut ui: classicuo.ui.Ui,
+    mut g: MacroButtonGump,
+    macros: classicuo.game.MacroManager
+    name: str
+) -> bool {
+    if macros.find_by_name(name) is .Some(index) {
+        let m = macros.macros[index].clone()
+        let text = m.name.clone()
+        g.macro = .Some(m)
+        ui.set_label_text(g.label, text, 78, g.label_height)
+        ui.controls[g.label].label.max_width = 88
+        ui.controls[g.label].label.align = .Center
+        ui.controls[g.label].y = (44 >> 1) - (g.label_height >> 1)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// NetworkStatsGump
+// ---------------------------------------------------------------------------
+
+pub struct NetworkStatsGump {
+    pub id: u64
+    pub trans: u64
+    pub ping: u32
+    pub delta_bytes_received: u32
+    pub delta_bytes_sent: u32
+    pub time_to_update: u64
+    pub cache_text: str
+    pub is_minimized: bool
+    pub last_position: classicuo.renderer.Point
+}
+
+pub fn NetworkStatsGump.new(
+    mut ui: classicuo.ui.Ui,
+    x: i32,
+    y: i32,
+    last_position: Option<classicuo.renderer.Point> = .None,
+) -> NetworkStatsGump {
+    let lp = match last_position {
+        .Some(p) => p,
+        .None => classicuo.renderer.Point.new(-1, -1),
+    }
+    let px = if lp.x <= 0 { x } else { lp.x }
+    let py = if lp.y <= 0 { y } else { lp.y }
+    let id = ui.new_gump(ui.root, px, py, 100, 30, .NetStats, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].can_close_with_esc = false
+    ui.controls[id].can_close_with_right_click = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].accept_keyboard_input = false
+    ui.controls[id].layer_order = .Over
+    ui.controls[id].want_update_size = false
+    let trans = ui.new_alpha_blend(id, 0, 0, 100, 30, 0.7f32)
+    NetworkStatsGump {
+        id,
+        trans,
+        ping: 0,
+        delta_bytes_received: 0,
+        delta_bytes_sent: 0,
+        time_to_update: 0,
+        cache_text: "",
+        is_minimized: false,
+        last_position: lp,
+    }
+}
+
+pub fn NetworkStatsGump.format_text(ping: u32, recv: u32, sent: u32, minimized: bool) -> str {
+    let out = "Ping: "
+    out.push_u64(ping.to_u64())
+    out.push(" ms")
+    if !minimized {
+        out.push("\nIn: ")
+        out.push(g2_pad_right(classicuo.network.NetStatistics.size_adaptive(recv.to_i64()), 6))
+        out.push(" Out: ")
+        out.push(g2_pad_right(classicuo.network.NetStatistics.size_adaptive(sent.to_i64()), 6))
+    }
+    out
+}
+
+pub fn NetworkStatsGump.ping_hue(ping: u32) -> u16 {
+    if ping < 150 {
+        0x44
+    } else if ping < 200 {
+        0x34
+    } else if ping < 300 {
+        0x31
+    } else {
+        0x20
+    }
+}
+
+pub fn NetworkStatsGump.update(
+    mut ui: classicuo.ui.Ui,
+    mut g: NetworkStatsGump,
+    now: u64,
+    connected: bool,
+    ping: u32,
+    delta_recv: u32,
+    delta_sent: u32,
+    text_width: i32,
+    text_height: i32,
+) -> bool {
+    if now <= g.time_to_update {
+        return false
+    }
+    g.time_to_update = now + 100
+    if connected {
+        g.ping = ping
+        g.delta_bytes_received = delta_recv
+        g.delta_bytes_sent = delta_sent
+    }
+    g.cache_text = NetworkStatsGump.format_text(
+        g.ping,
+        g.delta_bytes_received,
+        g.delta_bytes_sent,
+        g.is_minimized,
+    )
+    let w = text_width + 20
+    let h = text_height + 20
+    ui.controls[g.trans].width = w
+    ui.controls[g.trans].height = h
+    ui.controls[g.id].width = w
+    ui.controls[g.id].height = h
+    ui.controls[g.id].want_update_size = true
+    true
+}
+
+pub fn NetworkStatsGump.on_double_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: NetworkStatsGump,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    let _ = ui
+    if button == .Left {
+        g.is_minimized = !g.is_minimized
+        return true
+    }
+    false
+}
+
+pub fn NetworkStatsGump.save_minimized(g: NetworkStatsGump) -> bool {
+    g.is_minimized
+}
+
+pub fn NetworkStatsGump.restore_minimized(mut g: NetworkStatsGump, value: bool) {
+    g.is_minimized = value
+}
+
+pub fn NetworkStatsGump.on_move(mut ui: classicuo.ui.Ui, mut g: NetworkStatsGump) {
+    g.last_position = classicuo.renderer.Point.new(ui.screen_x(g.id), ui.screen_y(g.id))
+}
+
+pub fn NetworkStatsGump.on_drag_end(mut ui: classicuo.ui.Ui, mut g: NetworkStatsGump) {
+    ui.gump_clamp_on_drag_end(g.id)
+    g.last_position = classicuo.renderer.Point.new(ui.screen_x(g.id), ui.screen_y(g.id))
+}
+
+// ---------------------------------------------------------------------------
+// LocationGoGump
+// ---------------------------------------------------------------------------
+
+pub struct LocationGoGump {
+    pub id: u64
+    pub background: u64
+    pub message_label: u64
+    pub resize_pic: u64
+    pub text_box_control: u64
+    pub text_box: classicuo.textedit.StbTextBox
+    pub ok_button: u64
+    pub example_label: u64
+    pub message_label_height: i32
+    pub text_hue: u16
+    pub location: classicuo.game.Point
+    pub map_index: u32
+    pub map_width: i32
+    pub map_height: i32
+}
+
+priv fn g2_is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0B || b == 0x0C
+}
+
+/// Port of `LocationGoGump.PointCoordsRegex` (`^(\d+)\s*[,:\s]\s*(\d+)$`).
+pub fn parse_location_point(text: str) -> Option<classicuo.game.Point> {
+    let bytes = std.bytes.of_str(text)
+    let len = bytes.len()
+    if len == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let x: i64 = 0
+    let x_digits: u64 = 0
+    while i < len && bytes[i] >= '0' && bytes[i] <= '9' {
+        x = x * 10 + (bytes[i] - '0').to_i64()
+        if x > 2147483647 {
+            return .None
+        }
+        x_digits += 1
+        i += 1
+    }
+    if x_digits == 0 {
+        return .None
+    }
+    let mut_i = i
+    let ws: u64 = 0
+    while mut_i < len && g2_is_space_byte(bytes[mut_i]) {
+        ws += 1
+        mut_i += 1
+    }
+    if mut_i < len && (bytes[mut_i] == ',' || bytes[mut_i] == ':') {
+        mut_i += 1
+        while mut_i < len && g2_is_space_byte(bytes[mut_i]) {
+            mut_i += 1
+        }
+    } else if ws == 0 {
+        return .None
+    }
+    let y: i64 = 0
+    let y_digits: u64 = 0
+    while mut_i < len && bytes[mut_i] >= '0' && bytes[mut_i] <= '9' {
+        y = y * 10 + (bytes[mut_i] - '0').to_i64()
+        if y > 2147483647 {
+            return .None
+        }
+        y_digits += 1
+        mut_i += 1
+    }
+    if y_digits == 0 || mut_i != len {
+        return .None
+    }
+    .Some(classicuo.game.Point.new(x.to_i32(), y.to_i32()))
+}
+
+pub fn LocationGoGump.new(
+    mut ui: classicuo.ui.Ui,
+    map_index: u32,
+    map_width: i32,
+    map_height: i32,
+) -> LocationGoGump {
+    let width = 250
+    let height = 150
+    let id = ui.new_gump(
+        ui.root,
+        g2_center_x(ui.client_width, width),
+        g2_center_y(ui.client_height, height),
+        width,
+        height,
+        .None,
+        0,
+        0,
+    )
+    ui.controls[id].can_move = true
+    ui.controls[id].can_close_with_right_click = true
+    ui.controls[id].can_close_with_esc = true
+    ui.controls[id].accept_mouse_input = false
+    ui.controls[id].is_modal = true
+    ui.controls[id].layer_order = .Over
+    ui.controls[id].want_update_size = false
+
+    let background = ui.new_alpha_blend(id, 0, 0, width, height, 0.7f32)
+    ui.controls[background].accept_mouse_input = true
+    ui.controls[background].can_move = true
+    ui.controls[background].color_box.hue = 999
+
+    let message = "Enter Location"
+    let message_label_height = g2_label_height(message)
+    let message_label = ui.new_label(id, 12, 12, message, 0xFFFF, width - 90, message_label_height)
+    ui.controls[message_label].label.font = 255
+
+    let ww = width - 94
+    let resize_pic = ui.new_resize_pic(id, 20, 20 + message_label_height + 5, ww + 10, 25, 0x0BB8, 9)
+
+    let text_box = classicuo.textedit.StbTextBox.new(-1)
+    let tb_x = 26
+    let tb_y = 20 + message_label_height + 7
+    text_box.x = tb_x.to_i64()
+    text_box.y = tb_y.to_i64()
+    text_box.width = ww.to_i64()
+    text_box.height = 25
+    let text_box_control = g2_new_base(mut ui, id, tb_x, tb_y, ww, 25)
+    ui.controls[text_box_control].is_editable = true
+    ui.controls[text_box_control].accept_keyboard_input = true
+    ui.controls[text_box_control].handles_keyboard_focus = true
+
+    let ok_button = ui.new_button(id, tb_x + ww + 12, tb_y, 16, 16, 0, .Activate, 0)
+    ui.set_button_graphics(ok_button, 0x0481, 0x0482, 0x0483, 16, 16)
+
+    let example_text = "Examples:\n 1639, 1532\n 100o25'S,40o04'E\n 9 14'N 91 37'W"
+    let example_label = ui.new_label(id, tb_x - 6, tb_y + 28, example_text, 0xFFFF, width - 90, g2_label_height(example_text))
+    ui.controls[example_label].label.font = 255
+
+    LocationGoGump {
+        id,
+        background,
+        message_label,
+        resize_pic,
+        text_box_control,
+        text_box,
+        ok_button,
+        example_label,
+        message_label_height,
+        text_hue: 0,
+        location: classicuo.game.invalid_point(),
+        map_index,
+        map_width,
+        map_height,
+    }
+}
+
+pub fn LocationGoGump.sync_hue(mut ui: classicuo.ui.Ui, g: LocationGoGump) {
+    ui.controls[g.text_box_control].label.hue = g.text_hue
+}
+
+pub fn LocationGoGump.on_text_changed(mut ui: classicuo.ui.Ui, mut g: LocationGoGump) -> bool {
+    let text = g.text_box.text()
+    if g2_is_whitespace(text) {
+        return false
+    }
+    if classicuo.game.parse(g.map_index, g.map_width, g.map_height, text) is .Some(p) {
+        g.location = p
+        g.text_hue = 0x40
+        LocationGoGump.sync_hue(mut ui, g)
+        return true
+    }
+    if parse_location_point(text) is .Some(p) {
+        g.location = p
+        g.text_hue = 0x40
+        LocationGoGump.sync_hue(mut ui, g)
+        return true
+    }
+    g.location = classicuo.game.invalid_point()
+    g.text_hue = 0x33
+    LocationGoGump.sync_hue(mut ui, g)
+    false
+}
+
+pub fn LocationGoGump.set_text(mut ui: classicuo.ui.Ui, mut g: LocationGoGump, text: str) -> bool {
+    g.text_box.set_text(text)
+    LocationGoGump.on_text_changed(mut ui, mut g)
+}
+
+pub fn LocationGoGump.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: LocationGoGump,
+    button_id: i32,
+) -> Option<classicuo.game.Point> {
+    if button_id != 0 {
+        return .None
+    }
+    if classicuo.game.is_invalid_point(g.location) {
+        return .None
+    }
+    let p = g.location
+    ui.dispose(g.id)
+    .Some(p)
+}
+
+pub fn LocationGoGump.on_keyboard_return(
+    mut ui: classicuo.ui.Ui,
+    mut g: LocationGoGump,
+    text_id: i32,
+) -> Option<classicuo.game.Point> {
+    if text_id != 0 {
+        return .None
+    }
+    if classicuo.game.is_invalid_point(g.location) {
+        return .None
+    }
+    let p = g.location
+    ui.dispose(g.id)
+    .Some(p)
+}
+
+// ---------------------------------------------------------------------------
+// SplitMenuGump
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct SplitMenuPickup {
+    pub serial: u32
+    pub x: i32
+    pub y: i32
+    pub amount: i32
+}
+
+pub struct SplitMenuGump {
+    pub id: u64
+    pub background: u64
+    pub slider_control: u64
+    pub ok_button: u64
+    pub text_box_control: u64
+    pub text_box: classicuo.textedit.StbTextBox
+    pub slider: GumpSlider
+    pub first_change: bool
+    pub last_value: i32
+    pub updating: bool
+    pub offset: classicuo.renderer.Point
+}
+
+priv fn g2_last_digit(text: str) -> i32 {
+    let last: i32 = 0
+    for c in text.chars() {
+        if c >= '0' && c <= '9' {
+            last = (c - '0').to_i32()
+        }
+    }
+    last
+}
+
+priv fn g2_split_set_slider_text(mut g: SplitMenuGump, value: i32) {
+    let text = ""
+    text.push_i64(value.to_i64())
+    g.text_box.set_text(text)
+}
+
+pub fn SplitMenuGump.new(
+    mut ui: classicuo.ui.Ui,
+    serial: u32,
+    offset: classicuo.renderer.Point,
+    item_amount: Option<u32>,
+    bg_width: i32 = 170,
+    bg_height: i32 = 70,
+) -> Option<SplitMenuGump> {
+    let id = ui.new_gump(ui.root, 0, 0, bg_width, bg_height, .None, serial, 0)
+    if item_amount is .None {
+        ui.dispose(id)
+        return .None
+    }
+    let amount = item_amount ?? 0
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = false
+    ui.controls[id].can_close_with_right_click = true
+    let background = ui.new_gump_pic(id, 0, 0, bg_width, bg_height, 0x085C, 0)
+    ui.controls[background].gump_pic.contains_by_bounds = true
+    let slider_control = g2_new_base(mut ui, id, 29, 16, 105, 10)
+    ui.controls[slider_control].accept_mouse_input = true
+    let max_amount: i32 = amount.to_i32()
+    let slider = GumpSlider.new(1, max_amount, max_amount, 105, 10)
+    let ok_button = ui.new_button(id, 102, 37, 16, 16, 0, .SwitchPage, 0)
+    ui.set_button_graphics(ok_button, 0x085d, 0x085e, 0x085f, 16, 16)
+    let text_box = classicuo.textedit.StbTextBox.new(-1)
+    text_box.x = 29
+    text_box.y = 42
+    text_box.width = 60
+    text_box.height = 20
+    text_box.numbers_only = true
+    let amount_text = ""
+    amount_text.push_i64(max_amount.to_i64())
+    text_box.set_text(amount_text)
+    let text_box_control = g2_new_base(mut ui, id, 29, 42, 60, 20)
+    ui.controls[text_box_control].is_editable = true
+    ui.controls[text_box_control].accept_keyboard_input = true
+    ui.controls[text_box_control].handles_keyboard_focus = true
+    ui.set_keyboard_focus(text_box_control)
+    .Some(SplitMenuGump {
+        id,
+        background,
+        slider_control,
+        ok_button,
+        text_box_control,
+        text_box,
+        slider,
+        first_change: false,
+        last_value: max_amount,
+        updating: false,
+        offset,
+    })
+}
+
+pub fn SplitMenuGump.update_text(mut g: SplitMenuGump) {
+    if g.updating {
+        return
+    }
+    g.updating = true
+    if g.slider.value != g.last_value {
+        g2_split_set_slider_text(mut g, g.slider.value)
+    } else {
+        let text = g.text_box.text()
+        if text.len() == 0 {
+            let _ = g.slider.set_value(g.slider.min_value)
+        } else if g2_parse_i32(text) is .None {
+            g2_split_set_slider_text(mut g, g.slider.value)
+        } else {
+            let text_value = g2_parse_i32(text) ?? g.slider.value
+            if text_value != g.slider.value {
+                if text_value <= g.slider.max_value {
+                    let _ = g.slider.set_value(text_value)
+                } else {
+                    if !g.first_change {
+                        let last = g2_last_digit(text)
+                        let _ = g.slider.set_value(last)
+                        g.first_change = true
+                    } else {
+                        let _ = g.slider.set_value(g.slider.max_value)
+                    }
+                    g2_split_set_slider_text(mut g, g.slider.value)
+                }
+            }
+        }
+    }
+    g.last_value = g.slider.value
+    g.updating = false
+}
+
+pub fn SplitMenuGump.set_slider(mut ui: classicuo.ui.Ui, mut g: SplitMenuGump, value: i32) -> bool {
+    let _ = ui
+    let changed = g.slider.set_value(value)
+    g.update_text()
+    changed
+}
+
+pub fn SplitMenuGump.set_text(mut ui: classicuo.ui.Ui, mut g: SplitMenuGump, text: str) -> bool {
+    let _ = ui
+    g.text_box.set_text(text)
+    g.update_text()
+    true
+}
+
+pub fn SplitMenuGump.on_text_changed(mut ui: classicuo.ui.Ui, mut g: SplitMenuGump) {
+    let _ = ui
+    g.update_text()
+}
+
+priv fn g2_split_pickup(mut ui: classicuo.ui.Ui, mut g: SplitMenuGump) -> Option<SplitMenuPickup> {
+    let result: Option<SplitMenuPickup> = if g.slider.value > 0 {
+        .Some(SplitMenuPickup {
+            serial: ui.controls[g.id].local_serial,
+            x: g.offset.x,
+            y: g.offset.y,
+            amount: g.slider.value,
+        })
+    } else {
+        .None
+    }
+    ui.dispose(g.id)
+    result
+}
+
+pub fn SplitMenuGump.on_ok_mouse_up(
+    mut ui: classicuo.ui.Ui,
+    mut g: SplitMenuGump,
+    button: classicuo.input.MouseButtonType,
+) -> Option<SplitMenuPickup> {
+    if button != .Left {
+        return .None
+    }
+    g2_split_pickup(mut ui, mut g)
+}
+
+pub fn SplitMenuGump.on_keyboard_return(
+    mut ui: classicuo.ui.Ui,
+    mut g: SplitMenuGump,
+    text_id: i32,
+    text: str,
+) -> Option<SplitMenuPickup> {
+    let _ = text_id
+    let _ = text
+    g2_split_pickup(mut ui, mut g)
+}
+
+pub fn SplitMenuGump.update(mut ui: classicuo.ui.Ui, mut g: SplitMenuGump, item_alive: bool) -> bool {
+    if !item_alive {
+        ui.dispose(g.id)
+        return false
+    }
+    !ui.controls[g.id].is_disposed
+}
+
+pub fn split_menu_pickup_packet(pickup: SplitMenuPickup, packet_length: i64) -> Vec<u8> {
+    classicuo.network.build_pick_up_request(
+        packet_length,
+        pickup.serial,
+        pickup.amount.to_u16(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// QuestArrowGump
+// ---------------------------------------------------------------------------
+
+pub struct QuestArrowUpdate {
+    pub in_game: bool
+    pub profile_available: bool
+    pub has_scene: bool
+    pub player_x: i32
+    pub player_y: i32
+    pub player_z: i32
+    pub offset_x: f32
+    pub offset_y: f32
+    pub offset_z: f32
+    pub camera: classicuo.renderer.Camera
+}
+
+pub fn QuestArrowUpdate.new() -> QuestArrowUpdate {
+    QuestArrowUpdate {
+        in_game: true,
+        profile_available: true,
+        has_scene: true,
+        player_x: 0,
+        player_y: 0,
+        player_z: 0,
+        offset_x: 0.0f32,
+        offset_y: 0.0f32,
+        offset_z: 0.0f32,
+        camera: classicuo.renderer.Camera.new(),
+    }
+}
+
+@derive(Copy)
+pub struct QuestArrowGump {
+    pub id: u64
+    pub arrow: Option<u64>
+    pub direction: classicuo.game.Direction
+    pub mx: i32
+    pub my: i32
+    pub need_hue: bool
+    pub timer: f32
+    pub arrow_width: i32
+    pub arrow_height: i32
+}
+
+pub fn QuestArrowGump.new(
+    mut ui: classicuo.ui.Ui,
+    serial: u32,
+    mx: i32,
+    my: i32,
+    arrow_width: i32 = 44,
+    arrow_height: i32 = 44,
+) -> QuestArrowGump {
+    let id = ui.new_gump(ui.root, 0, 0, 0, 0, .None, serial, serial)
+    ui.controls[id].can_move = false
+    ui.controls[id].can_close_with_right_click = false
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].want_update_size = false
+    QuestArrowGump {
+        id,
+        arrow: .None,
+        direction: .North,
+        mx,
+        my,
+        need_hue: false,
+        timer: 0.0f32,
+        arrow_width,
+        arrow_height,
+    }
+}
+
+pub fn QuestArrowGump.set_relative_position(mut g: QuestArrowGump, x: i32, y: i32) {
+    g.mx = x
+    g.my = y
+}
+
+pub fn QuestArrowGump.update(
+    mut ui: classicuo.ui.Ui,
+    mut g: QuestArrowGump,
+    now: u64,
+    ctx: QuestArrowUpdate,
+) {
+    if !ctx.in_game {
+        ui.dispose(g.id)
+        return
+    }
+    if ui.controls[g.id].is_disposed || !ctx.profile_available || !ctx.has_scene {
+        return
+    }
+    let w = g.arrow_width
+    let h = g.arrow_height
+    let dir = g2_mouse_direction(ctx.player_x, ctx.player_y, g.mx, g.my, .North)
+    let gump_id: u16 = 0x1194 + ((dir.code().to_i32() + 1) % 8).to_u16()
+    if g.direction != dir || g.arrow is .None {
+        g.direction = dir
+        if g.arrow is .None {
+            let aid = ui.new_gump_pic(g.id, 0, 0, w, h, gump_id, 0)
+            g.arrow = .Some(aid)
+        } else if g.arrow is .Some(aid) {
+            ui.set_gump_pic_graphic(aid, gump_id, w, h)
+        }
+        ui.controls[g.id].width = w
+        ui.controls[g.id].height = h
+    }
+
+    let gox = ctx.player_x - g.mx
+    let goy = ctx.player_y - g.my
+    let mut_x = (ctx.camera.bounds.width >> 1) - (gox - goy) * 22
+    let mut_y = (ctx.camera.bounds.height >> 1) - (gox + goy) * 22
+    mut_x -= ctx.offset_x.to_i32()
+    mut_y -= (ctx.offset_y - ctx.offset_z).to_i32()
+    mut_y += ctx.player_z << 2
+
+    match dir {
+        .North => mut_x -= w,
+        .South => mut_y -= h,
+        .East => {
+            mut_x -= w
+            mut_y -= h
+        },
+        .West => {},
+        .Right => {
+            mut_x -= w
+            mut_y -= h / 2
+        },
+        .Left => {
+            mut_x += w / 2
+            mut_y -= h / 2
+        },
+        .Up => {
+            mut_x -= w / 2
+            mut_y += h / 2
+        },
+        .Down => {
+            mut_x -= w / 2
+            mut_y -= h
+        },
+        _ => {},
+    }
+
+    let cam = ctx.camera.clone()
+    let p0 = classicuo.renderer.Point.new(mut_x, mut_y)
+    let p1 = cam.world_to_screen(p0, false)
+    mut_x = p1.x + ctx.camera.bounds.x
+    mut_y = p1.y + ctx.camera.bounds.y
+
+    let bounds = ctx.camera.bounds
+    if mut_x < bounds.x {
+        mut_x = bounds.x
+    } else if mut_x > bounds.x + bounds.width - w {
+        mut_x = bounds.x + bounds.width - w
+    }
+    if mut_y < bounds.y {
+        mut_y = bounds.y
+    } else if mut_y > bounds.y + bounds.height - h {
+        mut_y = bounds.y + bounds.height - h
+    }
+    ui.controls[g.id].x = mut_x
+    ui.controls[g.id].y = mut_y
+
+    if g.timer < now.to_f32() {
+        g.timer = (now + 1000).to_f32()
+        g.need_hue = !g.need_hue
+    }
+    let hue: u16 = if g.need_hue { 0 } else { 0x21 }
+    if g.arrow is .Some(aid) {
+        ui.controls[aid].gump_pic.hue = hue
+    }
+}
+
+pub fn QuestArrowGump.on_mouse_up(
+    mut ui: classicuo.ui.Ui,
+    g: QuestArrowGump,
+    button: classicuo.input.MouseButtonType,
+) -> Option<bool> {
+    let _ = ui
+    let _ = g
+    if button == .Left {
+        return .Some(false)
+    }
+    if button == .Right {
+        return .Some(true)
+    }
+    .None
+}
+
+pub fn QuestArrowGump.contains(ui: classicuo.ui.Ui, g: QuestArrowGump, x: i32, y: i32) -> bool {
+    match g.arrow {
+        .Some(aid) => ui.contains(aid, x, y),
+        .None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProfileGump
+// ---------------------------------------------------------------------------
+
+pub struct ProfileUpdate {
+    pub serial: u32
+    pub text: str
+}
+
+pub struct ProfileGump {
+    pub id: u64
+    pub gump_pic: u64
+    pub expandable_scroll: u64
+    pub scroll_area: u64
+    pub top_text: u64
+    pub text_box_control: u64
+    pub text_box: classicuo.textedit.StbTextBox
+    pub databox: u64
+    pub footer_label: u64
+    pub hitbox: u64
+    pub original_text: str
+    pub is_minimized: bool
+    pub height: i32
+    pub pic_width: i32
+    pub pic_height: i32
+    pub text_box_height: i32
+}
+
+pub const PROFILE_DIFF_Y: i32 = 22
+
+pub fn ProfileGump.new(
+    mut ui: classicuo.ui.Ui,
+    serial: u32,
+    header: str,
+    footer: str,
+    body: str,
+    can_edit: bool,
+    header_height: i32 = 16,
+    initial_text_height: i32 = 20,
+    pic_width: i32 = 23,
+    pic_height: i32 = 24,
+) -> ProfileGump {
+    let height = 300 + PROFILE_DIFF_Y
+    let gump_width = 272
+    let id = ui.new_gump(ui.root, 0, 0, gump_width, height, .None, serial, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_keyboard_input = true
+    ui.controls[id].can_close_with_right_click = true
+
+    let gump_pic = ui.new_gump_pic(id, 143, 0, pic_width, pic_height, 0x82D, 0)
+    let expandable_scroll = g2_new_base(mut ui, id, 0, PROFILE_DIFF_Y, gump_width, height - PROFILE_DIFF_Y)
+    ui.controls[expandable_scroll].can_move = true
+    ui.controls[expandable_scroll].accept_mouse_input = true
+    let scroll_area = ui.new_scroll_area(id, 22, 32 + PROFILE_DIFF_Y, 272 - 22, height - (96 + PROFILE_DIFF_Y), false, -1)
+
+    let top_text = ui.new_label(scroll_area, 53, 6, header, 0, 140, header_height)
+    ui.controls[top_text].label.font = 1
+    ui.controls[top_text].label.max_width = 140
+    let mut_offset_y = header_height - 15
+    let _p1 = ui.new_gump_pic(scroll_area, 4, mut_offset_y, 52, 15, 0x005C, 0)
+    let _pt = ui.new_gump_pic_tiled(scroll_area, 56, mut_offset_y, 138, 15, 0x005D, 0, 8, 15)
+    let _p2 = ui.new_gump_pic(scroll_area, 194, mut_offset_y, 20, 15, 0x005E, 0)
+    mut_offset_y += 44
+
+    let text_box = classicuo.textedit.StbTextBox.new(-1)
+    text_box.x = 4
+    text_box.y = mut_offset_y.to_i64()
+    text_box.width = 220
+    text_box.height = initial_text_height.to_i64()
+    text_box.is_editable = can_edit
+    text_box.set_multiline(true)
+    text_box.set_text(body)
+    let text_box_control = g2_new_base(mut ui, scroll_area, 4, mut_offset_y, 220, initial_text_height)
+    ui.controls[text_box_control].is_editable = can_edit
+    ui.controls[text_box_control].accept_keyboard_input = can_edit
+    ui.controls[text_box_control].handles_keyboard_focus = can_edit
+
+    let databox = ui.new_data_box(scroll_area, 4, initial_text_height + 3, 1, 1)
+    ui.controls[databox].want_update_size = true
+    let _d1 = ui.new_gump_pic(databox, 4, 0, 9, 15, 0x005F, 0)
+    let _dt = ui.new_gump_pic_tiled(databox, 13, 9, 197, 15, 0x0060, 0, 8, 15)
+    let _d2 = ui.new_gump_pic(databox, 210, 0, 9, 15, 0x0061, 0)
+    let footer_label = ui.new_label(databox, 2, 26, footer, 0, 220, g2_label_height(footer))
+    ui.controls[footer_label].label.font = 1
+    ui.controls[footer_label].label.max_width = 220
+    let hitbox = ui.new_hit_box(id, 143, 0, 23, 24, "")
+
+    ProfileGump {
+        id,
+        gump_pic,
+        expandable_scroll,
+        scroll_area,
+        top_text,
+        text_box_control,
+        text_box,
+        databox,
+        footer_label,
+        hitbox,
+        original_text: body.clone(),
+        is_minimized: false,
+        height,
+        pic_width,
+        pic_height,
+        text_box_height: initial_text_height,
+    }
+}
+
+pub fn ProfileGump.set_minimized(mut ui: classicuo.ui.Ui, mut g: ProfileGump, value: bool) {
+    if g.is_minimized == value {
+        return
+    }
+    g.is_minimized = value
+    let graphic: u16 = if value { 0x9D4 } else { 0x82D }
+    ui.set_gump_pic_graphic(g.gump_pic, graphic, g.pic_width, g.pic_height)
+    ui.controls[g.gump_pic].x = if value { 0 } else { 143 }
+    let child_count = ui.controls[g.id].children.len()
+    for i in 0..child_count {
+        let cid = ui.controls[g.id].children[i]
+        ui.controls[cid].is_visible = !value
+    }
+    ui.controls[g.gump_pic].is_visible = true
+    ui.controls[g.id].want_update_size = true
+}
+
+pub fn ProfileGump.on_hitbox_mouse_up(
+    mut ui: classicuo.ui.Ui,
+    mut g: ProfileGump,
+    button: classicuo.input.MouseButtonType,
+) {
+    if button == .Left && !g.is_minimized {
+        ProfileGump.set_minimized(mut ui, mut g, true)
+    }
+}
+
+pub fn ProfileGump.on_pic_double_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: ProfileGump,
+    button: classicuo.input.MouseButtonType,
+) {
+    if button == .Left && g.is_minimized {
+        ProfileGump.set_minimized(mut ui, mut g, false)
+    }
+}
+
+pub fn ProfileGump.update(mut ui: classicuo.ui.Ui, mut g: ProfileGump) {
+    ui.controls[g.scroll_area].height = g.height - (96 + PROFILE_DIFF_Y)
+    let tb_y = ui.controls[g.text_box_control].y
+    let tb_h = ui.controls[g.text_box_control].height
+    ui.controls[g.databox].y = tb_y + tb_h + 3
+    ui.controls[g.databox].want_update_size = true
+    ui.controls[g.id].want_update_size = true
+}
+
+pub fn ProfileGump.on_text_changed(mut ui: classicuo.ui.Ui, mut g: ProfileGump, measured_height: i32) {
+    let h = if measured_height + 5 > 20 { measured_height + 5 } else { 20 }
+    g.text_box.height = h.to_i64()
+    g.text_box_height = h
+    ui.controls[g.text_box_control].height = h
+}
+
+pub fn ProfileGump.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    g: ProfileGump,
+    button_id: i32,
+) -> bool {
+    let _ = ui
+    let _ = g
+    let _ = button_id
+    true
+}
+
+pub fn ProfileGump.dispose(mut ui: classicuo.ui.Ui, mut g: ProfileGump, can_send: bool) -> Option<ProfileUpdate> {
+    let text = g.text_box.text()
+    let changed = g.original_text != text
+    let serial = ui.controls[g.id].local_serial
+    ui.dispose(g.id)
+    if changed && can_send {
+        return .Some(ProfileUpdate { serial, text })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// IgnoreManagerGump
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct IgnoreRow {
+    pub name: str
+    pub row: u64
+    pub label: u64
+    pub button: u64
+}
+
+pub struct IgnoreManagerGump {
+    pub id: u64
+    pub background: u64
+    pub add_button: u64
+    pub scroll_area: u64
+    pub rows: Vec<IgnoreRow>
+    pub modified: bool
+    pub gump_pos_x: i32
+    pub gump_pos_y: i32
+    pub width: i32
+    pub height: i32
+}
+
+@derive(Copy, Eq)
+pub enum IgnoreManagerAction {
+    None
+    BeginTargeting
+    Removed
+}
+
+priv fn g2_ignore_draw_area(
+    mut ui: classicuo.ui.Ui,
+    mut g: IgnoreManagerGump,
+    manager: classicuo.game.IgnoreManager,
+) {
+    let scroll = ui.new_scroll_area(
+        g.id,
+        g.gump_pos_x + 10,
+        g.gump_pos_y + 40,
+        g.width - 20,
+        g.height - 80,
+        true,
+        -1,
+    )
+    g.scroll_area = scroll
+    g.rows.clear()
+    let y: i32 = 0
+    let names = manager.names_view()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let row = g2_new_base(mut ui, scroll, 0, y, 280, 25)
+        ui.controls[row].can_move = true
+        ui.controls[row].accept_mouse_input = false
+        ui.controls[row].can_close_with_right_click = true
+        let label = ui.new_label(row, 10, 0, name, 0xFFFF, 290, g2_text_height())
+        let button = ui.new_button(row, 220, 0, 16, 16, 1, .Activate, 0)
+        ui.set_button_graphics(button, 0xFAB, 0xFAC, 0xFAC, 16, 16)
+        g.rows.push(IgnoreRow { name, row, label, button })
+        y += 25
+    }
+}
+
+pub fn IgnoreManagerGump.new(mut ui: classicuo.ui.Ui, manager: classicuo.game.IgnoreManager) -> IgnoreManagerGump {
+    let gx = ui.client_width / 2 - 125
+    let gy = 100
+    let width = 300
+    let height = 400
+    let id = ui.new_gump(ui.root, 0, 0, width, height, .None, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].can_close_with_right_click = true
+    let background = ui.new_alpha_blend(id, gx, gy, width, height, 0.95f32)
+    ui.controls[background].color_box.hue = 999
+    ui.controls[background].accept_mouse_input = true
+    ui.controls[background].can_move = true
+    ui.controls[background].can_close_with_right_click = true
+
+    let gray = classicuo.renderer.Color.packed_value(classicuo.renderer.Color.new(128, 128, 128, 255))
+    let _l1 = ui.new_line(id, gx, gy, width, 1, gray)
+    let _l2 = ui.new_line(id, gx, gy, 1, height, gray)
+    let _l3 = ui.new_line(id, gx, gy + height, width, 1, gray)
+    let _l4 = ui.new_line(id, gx + width, gy, 1, height, gray)
+
+    let init_y = gy + 10
+    let legend_name = ui.new_label(id, gx + 10, init_y, "Character name", 0xFFFF, 185, g2_text_height())
+    ui.controls[legend_name].label.font = 255
+    ui.controls[legend_name].label.style.black_border = true
+    let legend_remove = ui.new_label(id, gx + 210, init_y, "Remove", 0xFFFF, 185, g2_text_height())
+    ui.controls[legend_remove].label.font = 255
+    ui.controls[legend_remove].label.style.black_border = true
+    let _l5 = ui.new_line(id, gx, init_y + 20, width, 1, gray)
+
+    let add_button = ui.new_button(id, gx + 20, gy + height - 30, width - 40, 25, 0, .Activate, 0)
+    ui.controls[add_button].button.caption = "Add person to ignore list"
+
+    let g = IgnoreManagerGump {
+        id,
+        background,
+        add_button,
+        scroll_area: 0,
+        rows: Vec.new(),
+        modified: false,
+        gump_pos_x: gx,
+        gump_pos_y: gy,
+        width,
+        height,
+    }
+    g2_ignore_draw_area(mut ui, mut g, manager)
+    ui.gump_set_in_screen(g.id, 0, 0, ui.client_width, ui.client_height)
+    g
+}
+
+pub fn IgnoreManagerGump.redraw(mut ui: classicuo.ui.Ui, mut g: IgnoreManagerGump, manager: classicuo.game.IgnoreManager) {
+    g.modified = true
+    if g.scroll_area != 0 {
+        ui.remove(g.id, g.scroll_area)
+        if !ui.controls[g.scroll_area].is_disposed {
+            ui.dispose(g.scroll_area)
+        }
+    }
+    g.rows.clear()
+    g2_ignore_draw_area(mut ui, mut g, manager)
+}
+
+pub fn IgnoreManagerGump.find_row_button(g: IgnoreManagerGump, name: str) -> Option<u64> {
+    for i in 0..g.rows.len() {
+        if g.rows[i].name == name {
+            return .Some(g.rows[i].button)
+        }
+    }
+    .None
+}
+
+pub fn IgnoreManagerGump.on_control_button(
+    mut ui: classicuo.ui.Ui,
+    mut g: IgnoreManagerGump,
+    mut manager: classicuo.game.IgnoreManager,
+    control_id: u64,
+) -> IgnoreManagerAction {
+    if control_id == g.add_button {
+        return .BeginTargeting
+    }
+    for i in 0..g.rows.len() {
+        if g.rows[i].button == control_id {
+            let name = g.rows[i].name.clone()
+            let _ = manager.remove_target(name)
+            IgnoreManagerGump.redraw(mut ui, mut g, manager)
+            return .Removed
+        }
+    }
+    .None
+}
+
+pub fn IgnoreManagerGump.on_button_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: IgnoreManagerGump,
+    mut manager: classicuo.game.IgnoreManager,
+    button_id: i32,
+) -> IgnoreManagerAction {
+    if button_id == 0 {
+        return .BeginTargeting
+    }
+    .None
+}
+
+pub fn IgnoreManagerGump.dispose(mut ui: classicuo.ui.Ui, mut g: IgnoreManagerGump) -> bool {
+    let modified = g.modified
+    ui.dispose(g.id)
+    modified
+}
+
+// ---------------------------------------------------------------------------
+// UseSpellButtonGump
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct SpellInfo {
+    pub id: i32
+    pub name: str
+    pub gump_icon_small_id: u16
+}
+
+/// Keyboard/profile modifiers used by `UseSpellButtonGump`.
+@derive(Copy, Eq)
+pub struct SpellButtonFlags {
+    pub ctrl: bool
+    pub alt: bool
+    pub cast_one_click: bool
+    pub fast_spells_assign: bool
+}
+
+pub fn SpellInfo.new(id: i32, name: str, gump_icon_small_id: u16) -> SpellInfo {
+    SpellInfo { id, name: name.clone(), gump_icon_small_id }
+}
+
+pub struct SpellButtonOutcome {
+    pub open_macro: Option<str>
+    pub cast_spell: bool
+}
+
+pub struct UseSpellButtonGump {
+    pub id: u64
+    pub background: u64
+    pub spell: Option<SpellInfo>
+    pub tooltip_cliloc: i32
+    pub icon_width: i32
+    pub icon_height: i32
+    pub group_matrix_width: i32
+    pub group_matrix_height: i32
+    pub anchor_kind: str
+}
+
+pub fn UseSpellButtonGump.tooltip_cliloc(spell_id: i32) -> i32 {
+    g2_spell_tooltip_cliloc(spell_id)
+}
+
+pub fn UseSpellButtonGump.spells_id(spell_id: i32) -> i32 {
+    g2_spells_id(spell_id)
+}
+
+pub fn UseSpellButtonGump.spells_group(spell_id: i32) -> i32 {
+    g2_spells_group(spell_id)
+}
+
+priv fn g2_use_spell_build(mut ui: classicuo.ui.Ui, mut g: UseSpellButtonGump, tooltip: str) {
+    g2_clear_children(mut ui, g.id)
+    let icon: u16 = match g.spell {
+        .Some(s) => s.gump_icon_small_id,
+        .None => 0,
+    }
+    let background = ui.new_gump_pic(g.id, 0, 0, g.icon_width, g.icon_height, icon, 0)
+    ui.controls[background].accept_mouse_input = false
+    g.background = background
+    let id = match g.spell {
+        .Some(s) => s.id,
+        .None => 0,
+    }
+    let cliloc = g2_spell_tooltip_cliloc(id)
+    g.tooltip_cliloc = cliloc
+    if cliloc != 0 {
+        g2_tooltip(mut ui, g.id, tooltip, 80)
+    }
+    ui.controls[g.id].want_update_size = true
+    ui.controls[g.id].accept_mouse_input = true
+}
+
+pub fn UseSpellButtonGump.new(
+    mut ui: classicuo.ui.Ui,
+    spell: SpellInfo,
+    tooltip: str,
+    icon_width: i32 = 44,
+    icon_height: i32 = 44,
+) -> UseSpellButtonGump {
+    let id = ui.new_gump(ui.root, 0, 0, icon_width, icon_height, .SpellButton, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = true
+    let g = UseSpellButtonGump {
+        id,
+        background: 0,
+        spell: .Some(spell.clone()),
+        tooltip_cliloc: 0,
+        icon_width,
+        icon_height,
+        group_matrix_width: 44,
+        group_matrix_height: 44,
+        anchor_kind: "spell",
+    }
+    g2_use_spell_build(mut ui, mut g, tooltip)
+    g
+}
+
+pub fn UseSpellButtonGump.new_empty(mut ui: classicuo.ui.Ui) -> UseSpellButtonGump {
+    let id = ui.new_gump(ui.root, 0, 0, 44, 44, .SpellButton, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].can_close_with_right_click = true
+    UseSpellButtonGump {
+        id,
+        background: 0,
+        spell: .None,
+        tooltip_cliloc: 0,
+        icon_width: 44,
+        icon_height: 44,
+        group_matrix_width: 44,
+        group_matrix_height: 44,
+        anchor_kind: "spell",
+    }
+}
+
+pub fn UseSpellButtonGump.spell_id(g: UseSpellButtonGump) -> i32 {
+    match g.spell {
+        .Some(s) => s.id,
+        .None => 0,
+    }
+}
+
+pub fn UseSpellButtonGump.set_hue(mut ui: classicuo.ui.Ui, g: UseSpellButtonGump, hue: u16) {
+    ui.controls[g.background].gump_pic.hue = hue
+}
+
+pub fn UseSpellButtonGump.show_edit(flags: SpellButtonFlags) -> bool {
+    flags.ctrl && flags.alt && flags.fast_spells_assign
+}
+
+pub fn UseSpellButtonGump.on_mouse_up(
+    mut ui: classicuo.ui.Ui,
+    g: UseSpellButtonGump,
+    mut macros: classicuo.game.MacroManager,
+    button: classicuo.input.MouseButtonType,
+    flags: SpellButtonFlags,
+    drag_offset: classicuo.renderer.Point,
+) -> SpellButtonOutcome {
+    let _ = ui
+    let open_macro: Option<str> = .None
+    let cast_spell = false
+    let show_edit = flags.ctrl && flags.alt && flags.fast_spells_assign
+    if g.spell is .Some(spell) {
+        if button == .Left && show_edit {
+            let code = g2_spells_id(spell.id) + g2_spells_group(spell.id)
+            if code >= 0 {
+                if classicuo.game.MacroSubType.from_code(code) is .Some(sub) {
+                    let m = classicuo.game.create_fast_macro(spell.name, .CastSpell, sub)
+                    if macros.find_by_name(spell.name) is .None {
+                        macros.add(m)
+                    }
+                }
+            }
+            open_macro = .Some(spell.name.clone())
+        }
+        if flags.cast_one_click && button == .Left
+            && g2_abs_i32(drag_offset.x) < 5 && g2_abs_i32(drag_offset.y) < 5 {
+            cast_spell = true
+        }
+    }
+    SpellButtonOutcome { open_macro, cast_spell }
+}
+
+pub fn UseSpellButtonGump.on_double_click(
+    mut ui: classicuo.ui.Ui,
+    g: UseSpellButtonGump,
+    button: classicuo.input.MouseButtonType,
+    cast_one_click: bool,
+) -> Option<i32> {
+    let _ = ui
+    if !cast_one_click && button == .Left {
+        if g.spell is .Some(spell) {
+            return .Some(spell.id)
+        }
+    }
+    .None
+}
+
+pub fn UseSpellButtonGump.save_id(g: UseSpellButtonGump) -> i32 {
+    match g.spell {
+        .Some(s) => s.id,
+        .None => 0,
+    }
+}
+
+pub fn UseSpellButtonGump.restore(
+    mut ui: classicuo.ui.Ui,
+    mut g: UseSpellButtonGump,
+    spell: Option<SpellInfo>,
+    tooltip: str,
+) -> bool {
+    match spell {
+        .Some(s) => {
+            g.spell = .Some(s.clone())
+            g2_use_spell_build(mut ui, mut g, tooltip)
+            true
+        },
+        .None => {
+            ui.dispose(g.id)
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DebugGump
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum DebugObjectKind {
+    Mobile
+    Item
+    Static
+    Multi
+    Effect
+    Text
+    Land
+}
+
+pub struct DebugObject {
+    pub kind: DebugObjectKind
+    pub serial: u32
+    pub graphic: u16
+    pub flags: i64
+    pub notoriety: str
+    pub amount: u32
+    pub item_flags: i64
+    pub height: i32
+    pub alpha_hue: u8
+    pub text_type: i32
+    pub hue: u16
+    pub stretched: bool
+    pub avg_z: i32
+    pub min_z: i32
+}
+
+pub fn DebugObject.new(kind: DebugObjectKind) -> DebugObject {
+    DebugObject {
+        kind,
+        serial: 0,
+        graphic: 0,
+        flags: 0,
+        notoriety: "",
+        amount: 0,
+        item_flags: 0,
+        height: 0,
+        alpha_hue: 0,
+        text_type: 0,
+        hue: 0,
+        stretched: false,
+        avg_z: 0,
+        min_z: 0,
+    }
+}
+
+pub struct DebugSelected {
+    pub has_pos: bool
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub object: Option<DebugObject>
+}
+
+pub fn DebugSelected.new() -> DebugSelected {
+    DebugSelected { has_pos: false, x: 0, y: 0, z: 0, object: .None }
+}
+
+pub struct DebugProfilerSnapshot {
+    pub enabled: bool
+    pub time_draw: f64
+    pub time_draw_world: f64
+    pub time_draw_world_prepare: f64
+    pub time_draw_ui: f64
+    pub time_update: f64
+    pub time_out_of_context: f64
+    pub time_total: f64
+    pub avg_draw_ms: f64
+}
+
+pub fn DebugProfilerSnapshot.new() -> DebugProfilerSnapshot {
+    DebugProfilerSnapshot {
+        enabled: false,
+        time_draw: 0.0,
+        time_draw_world: 0.0,
+        time_draw_world_prepare: 0.0,
+        time_draw_ui: 0.0,
+        time_update: 0.0,
+        time_out_of_context: 0.0,
+        time_total: 0.0,
+        avg_draw_ms: 0.0,
+    }
+}
+
+pub struct DebugUpdate {
+    pub now: u64
+    pub refresh_rate: u32
+    pub cuo_version: str
+    pub client_version: str
+    pub in_game: bool
+    pub player_x: i32
+    pub player_y: i32
+    pub player_z: i32
+    pub mouse_x: i32
+    pub mouse_y: i32
+    pub has_scene: bool
+    pub zoom: f32
+    pub zoom_min: f32
+    pub zoom_max: f32
+    pub zoom_step: f32
+    pub rendered_objects_count: i32
+    pub selected: DebugSelected
+    pub profiler: DebugProfilerSnapshot
+    pub text_width: i32
+    pub text_height: i32
+}
+
+pub fn DebugUpdate.new(now: u64) -> DebugUpdate {
+    DebugUpdate {
+        now,
+        refresh_rate: 60,
+        cuo_version: "",
+        client_version: "",
+        in_game: false,
+        player_x: 0,
+        player_y: 0,
+        player_z: 0,
+        mouse_x: 0,
+        mouse_y: 0,
+        has_scene: false,
+        zoom: 1.0f32,
+        zoom_min: 1.0f32,
+        zoom_max: 1.0f32,
+        zoom_step: 0.1f32,
+        rendered_objects_count: 0,
+        selected: DebugSelected.new(),
+        profiler: DebugProfilerSnapshot.new(),
+        text_width: 100,
+        text_height: 20,
+    }
+}
+
+pub struct DebugGump {
+    pub id: u64
+    pub alpha_blend: u64
+    pub time_to_update: u64
+    pub cache_text: str
+    pub is_minimized: bool
+    pub last_position: classicuo.renderer.Point
+}
+
+pub fn DebugGump.new(
+    mut ui: classicuo.ui.Ui,
+    x: i32,
+    y: i32,
+    last_position: Option<classicuo.renderer.Point> = .None,
+) -> DebugGump {
+    let lp = match last_position {
+        .Some(p) => p,
+        .None => classicuo.renderer.Point.new(-1, -1),
+    }
+    let px = if lp.x <= 0 { x } else { lp.x }
+    let py = if lp.y <= 0 { y } else { lp.y }
+    let id = ui.new_gump(ui.root, px, py, 100, 50, .Debug, 0, 0)
+    ui.controls[id].can_move = true
+    ui.controls[id].can_close_with_esc = false
+    ui.controls[id].can_close_with_right_click = true
+    ui.controls[id].accept_mouse_input = true
+    ui.controls[id].accept_keyboard_input = false
+    ui.controls[id].layer_order = .Over
+    ui.controls[id].want_update_size = true
+    let alpha_blend = ui.new_alpha_blend(id, 0, 0, 100, 50, 0.7f32)
+    DebugGump {
+        id,
+        alpha_blend,
+        time_to_update: 0,
+        cache_text: "",
+        is_minimized: false,
+        last_position: lp,
+    }
+}
+
+pub fn DebugGump.read_object(g: DebugGump, obj: Option<DebugObject>) -> str {
+    if !g.is_minimized {
+        return ""
+    }
+    let o = match obj {
+        .Some(v) => v,
+        .None => return "",
+    }
+    match o.kind {
+        .Mobile => {
+            let out = "Mobile ("
+            out.push(classicuo.utility.to_hex_u32(o.serial))
+            out.push(")  graphic: ")
+            out.push(classicuo.utility.to_hex_u16(o.graphic))
+            out.push("  flags: ")
+            out.push_i64(o.flags)
+            out.push("  noto: ")
+            out.push(o.notoriety)
+            out
+        },
+        .Item => {
+            let out = "Item ("
+            out.push(classicuo.utility.to_hex_u32(o.serial))
+            out.push(")  graphic: ")
+            out.push(classicuo.utility.to_hex_u16(o.graphic))
+            out.push("  flags: ")
+            out.push_i64(o.flags)
+            out.push("  amount: ")
+            out.push_u64(o.amount.to_u64())
+            out.push(" itemdata: ")
+            out.push_i64(o.item_flags)
+            out
+        },
+        .Static => {
+            let out = "Static ("
+            out.push(classicuo.utility.to_hex_u16(o.graphic))
+            out.push(")  height: ")
+            out.push_i64(o.height.to_i64())
+            out.push("  flags: ")
+            out.push_i64(o.flags)
+            out.push("  Alpha: ")
+            out.push_u64(o.alpha_hue.to_u64())
+            out
+        },
+        .Multi => {
+            let out = "Multi ("
+            out.push(classicuo.utility.to_hex_u16(o.graphic))
+            out.push(")  height: ")
+            out.push_i64(o.height.to_i64())
+            out.push("  flags: ")
+            out.push_i64(o.flags)
+            out
+        },
+        .Effect => "GameEffect",
+        .Text => {
+            let out = "TextOverhead type: "
+            out.push_i64(o.text_type.to_i64())
+            out.push("  hue: ")
+            out.push(classicuo.utility.to_hex_u16(o.hue))
+            out
+        },
+        .Land => {
+            let out = "Land ("
+            out.push(classicuo.utility.to_hex_u16(o.graphic))
+            out.push(")  flags: ")
+            out.push_i64(o.flags)
+            out.push(" stretched: ")
+            out.push(g2_bool_text(o.stretched))
+            out.push("  avgZ: ")
+            out.push_i64(o.avg_z.to_i64())
+            out.push(" minZ: ")
+            out.push_i64(o.min_z.to_i64())
+            out
+        },
+    }
+}
+
+priv fn g2_debug_pct(value: f64, total: f64) -> f64 {
+    if total == 0.0 {
+        0.0
+    } else {
+        100.0 * (value / total)
+    }
+}
+
+priv fn g2_debug_build_text(g: DebugGump, ctx: DebugUpdate) -> str {
+    let out = ""
+    if g.is_minimized && ctx.has_scene {
+        let zoom_used: f32 = if ctx.in_game { ctx.zoom } else { 1.0f32 }
+        out.push("- FPS: ")
+        out.push_u64(ctx.refresh_rate.to_u64())
+        out.push(" (Min=0, Max=0), Zoom: ")
+        out.push(g2_fixed2(zoom_used.to_f64()))
+        out.push(", Total Objs: ")
+        out.push_i64(ctx.rendered_objects_count.to_i64())
+        out.push("\n- CUO version: ")
+        out.push(ctx.cuo_version)
+        out.push(", Client version: ")
+        out.push(ctx.client_version)
+        out.push("\n- CharPos: ")
+        if ctx.in_game {
+            out.push_i64(ctx.player_x.to_i64())
+            out.push(", ")
+            out.push_i64(ctx.player_y.to_i64())
+            out.push(", ")
+            out.push_i64(ctx.player_z.to_i64())
+        } else {
+            out.push("0xFFFF, 0xFFFF, 0")
+        }
+        out.push("\n- Mouse: {X:")
+        out.push_i64(ctx.mouse_x.to_i64())
+        out.push(" Y:")
+        out.push_i64(ctx.mouse_y.to_i64())
+        out.push("}\n- InGamePos: ")
+        if ctx.selected.has_pos {
+            out.push_i64(ctx.selected.x.to_i64())
+            out.push(", ")
+            out.push_i64(ctx.selected.y.to_i64())
+            out.push(", ")
+            out.push_i64(ctx.selected.z.to_i64())
+        } else {
+            out.push("0xFFFF, 0xFFFF, 0")
+        }
+        out.push("\n- Selected: ")
+        out.push(DebugGump.read_object(g, ctx.selected.object))
+        out.push("\n")
+        if ctx.profiler.enabled {
+            let total = ctx.profiler.time_total
+            out.push("- Profiling\n    - Draw:")
+            out.push(g2_fixed1(g2_debug_pct(ctx.profiler.time_draw, total)))
+            out.push("% (Prepare:")
+            out.push(g2_fixed1(g2_debug_pct(ctx.profiler.time_draw_world_prepare, total)))
+            out.push("% World:")
+            out.push(g2_fixed1(g2_debug_pct(ctx.profiler.time_draw_world, total)))
+            out.push("%, UI:")
+            out.push(g2_fixed1(g2_debug_pct(ctx.profiler.time_draw_ui, total)))
+            out.push("%)\n    - Update:")
+            out.push(g2_fixed1(g2_debug_pct(ctx.profiler.time_update, total)))
+            out.push("%\n    - AvgDraw:")
+            out.push(g2_fixed1(ctx.profiler.avg_draw_ms))
+            out.push("ms ")
+            out.push_u64(ctx.refresh_rate.to_u64())
+            out.push(" FPS\n")
+        }
+    } else {
+        let zoom_used: f32 = if ctx.in_game { ctx.zoom } else { 1.0f32 }
+        let mut_zoom_index: i32 = 0
+        if ctx.has_scene {
+            let count = ((ctx.zoom_max - ctx.zoom_min) / ctx.zoom_step).to_i32()
+            let idx = ((ctx.zoom_max - ctx.zoom) / ctx.zoom_step).to_i32()
+            mut_zoom_index = count - idx
+        }
+        if ctx.has_scene && mut_zoom_index != 5 {
+            out.push("FPS: ")
+            out.push_u64(ctx.refresh_rate.to_u64())
+            out.push("\nZoom: ")
+            out.push(g2_fixed2(zoom_used.to_f64()))
+        } else {
+            out.push("FPS: ")
+            out.push_u64(ctx.refresh_rate.to_u64())
+        }
+    }
+    out
+}
+
+pub fn DebugGump.update(
+    mut ui: classicuo.ui.Ui,
+    mut g: DebugGump,
+    ctx: DebugUpdate,
+) -> bool {
+    if ctx.now <= g.time_to_update {
+        return false
+    }
+    g.time_to_update = ctx.now + 100
+    g.cache_text = g2_debug_build_text(g, ctx)
+    let w = ctx.text_width + 20
+    let h = ctx.text_height + 20
+    ui.controls[g.alpha_blend].width = w
+    ui.controls[g.alpha_blend].height = h
+    ui.controls[g.id].width = w
+    ui.controls[g.id].height = h
+    ui.controls[g.id].want_update_size = true
+    true
+}
+
+pub fn DebugGump.on_double_click(
+    mut ui: classicuo.ui.Ui,
+    mut g: DebugGump,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    let _ = ui
+    if button == .Left {
+        g.is_minimized = !g.is_minimized
+        return true
+    }
+    false
+}
+
+pub fn DebugGump.save_minimized(g: DebugGump) -> bool {
+    g.is_minimized
+}
+
+pub fn DebugGump.restore_minimized(mut g: DebugGump, value: bool) {
+    g.is_minimized = value
+}
+
+pub fn DebugGump.on_move(mut ui: classicuo.ui.Ui, mut g: DebugGump) {
+    g.last_position = classicuo.renderer.Point.new(ui.screen_x(g.id), ui.screen_y(g.id))
+}
+
+pub fn DebugGump.on_drag_end(mut ui: classicuo.ui.Ui, mut g: DebugGump) {
+    ui.gump_clamp_on_drag_end(g.id)
+    g.last_position = classicuo.renderer.Point.new(ui.screen_x(g.id), ui.screen_y(g.id))
+}
