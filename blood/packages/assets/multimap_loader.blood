@@ -1,0 +1,282 @@
+// Port of ClassicUO.Assets.MultiMapLoader format decoding.
+//
+// File discovery (`Multimap.rle`, `facet0*.mul`) stays outside this package. Callers feed
+// the raw bytes of one RLE map or one facet file plus the viewport window.
+
+namespace classicuo.assets
+
+/// Default number of facets in `MapLoader.MAPS_COUNT`.
+pub const MULTIMAP_MAPS_COUNT: u64 = 6
+
+/// Flat byte offset into `hues.mul` that `MultiMapLoader.LoadMap` reads with
+/// `huesData = (ushort*)(ptr + 30800)`.
+const RLE_HUES_BYTE_OFFSET: u64 = 30800
+
+/// Decoded multi-map image: packed RGBA pixels in row order.
+pub struct MultiMapInfo {
+    pixels: Vec<u32>
+    width: u64
+    height: u64
+}
+
+pub fn MultiMapInfo.pixels(self_: MultiMapInfo) -> [u32] {
+    self_.pixels.view_of()
+}
+
+pub fn MultiMapInfo.width(self_: MultiMapInfo) -> u64 {
+    self_.width
+}
+
+pub fn MultiMapInfo.height(self_: MultiMapInfo) -> u64 {
+    self_.height
+}
+
+pub fn MultiMapInfo.is_empty(self_: MultiMapInfo) -> bool {
+    self_.pixels.is_empty()
+}
+
+priv fn empty_multimap_info() -> MultiMapInfo {
+    MultiMapInfo {
+        pixels: Vec.with_capacity(0),
+        width: 0,
+        height: 0,
+    }
+}
+
+/// True when the facet index exists in a set of `facet_count` loaded facets.
+pub fn has_facet(facet: i64, facet_count: u64) -> bool {
+    facet >= 0 && facet.to_u64() < facet_count
+}
+
+/// Decodes one `facet0*.mul` file within a viewport window.
+///
+/// The file starts with `u16 width`, `u16 height`, then per row an `i32 byte_count / 3`
+/// run count and runs of `u8 length`, `u16 color16`. A non-positive `endx`/`endy` defaults
+/// to `width`/`height`.
+pub fn parse_facet(
+    data: [u8],
+    width: i64,
+    height: i64,
+    startx: i64,
+    starty: i64,
+    endx: i64,
+    endy: i64,
+) -> MultiMapInfo {
+    let reader = classicuo.io.StackDataReader.new(data)
+    let w = reader.read_u16_le().to_i64()
+    let h = reader.read_u16_le().to_i64()
+    if w < 1 || h < 1 {
+        return empty_multimap_info()
+    }
+    let start_x = startx
+    let end_x = if endx <= 0 { width } else { endx }
+    let start_y = starty
+    let end_y = if endy <= 0 { height } else { endy }
+    let pwidth = end_x - start_x
+    let pheight = end_y - start_y
+    if pwidth <= 0 || pheight <= 0 {
+        return empty_multimap_info()
+    }
+    let total = (pwidth * pheight).to_u64()
+    let pixels: Vec<u32> = []
+    for _ in 0..total {
+        pixels.push(0)
+    }
+    for y in 0..h {
+        let x = 0
+        let raw_count = reader.read_i32_le().to_i64() / 3
+        let max_runs = reader.remaining() / 3
+        let color_count = std.num.min(raw_count, max_runs)
+        if color_count <= 0 {
+            continue
+        }
+        for _ in 0..color_count.to_u64() {
+            let size = reader.read_u8().to_u64()
+            let color = classicuo.utility.color16_to_32(reader.read_u16_le()) | 0xFF000000
+            for _ in 0..size {
+                if x >= start_x && x < end_x && y >= start_y && y < end_y {
+                    let position = ((y - start_y) * pwidth + (x - start_x)).to_u64()
+                    pixels[position] = color
+                }
+                x += 1
+            }
+        }
+    }
+    MultiMapInfo {
+        pixels,
+        width: pwidth.to_u64(),
+        height: pheight.to_u64(),
+    }
+}
+
+/// Scaled intensity grid decoded from `Multimap.rle`.
+pub struct RleMap {
+    counts: Vec<u8>
+    max_pixel_value: u64
+    width: u64
+    height: u64
+}
+
+/// Raw intensity counts (`0` or `1..max_pixel_value`).
+pub fn RleMap.counts(self_: RleMap) -> [u8] {
+    self_.counts.view_of()
+}
+
+pub fn RleMap.max_pixel_value(self_: RleMap) -> u64 {
+    self_.max_pixel_value
+}
+
+pub fn RleMap.width(self_: RleMap) -> u64 {
+    self_.width
+}
+
+pub fn RleMap.height(self_: RleMap) -> u64 {
+    self_.height
+}
+
+/// Converts intensity counts into colors using the reference hue offset.
+pub fn RleMap.to_pixels(self_: RleMap, hues: HuesLoader) -> MultiMapInfo {
+    let max_value = self_.max_pixel_value
+    if max_value == 0 {
+        return empty_multimap_info()
+    }
+    let color_table: Vec<u32> = Vec.with_capacity(max_value)
+    let color_offset = 31 * max_value.to_i64()
+    for i in 0..max_value {
+        let offset = color_offset - 31 * (i.to_i64() + 1)
+        let hue_index = offset / max_value.to_i64()
+        let flat_index = RLE_HUES_BYTE_OFFSET / 2 + hue_index.to_u64()
+        let color = flat_hues_color(hues, flat_index)
+        color_table.push(classicuo.utility.color16_to_32(color) | 0xFF000000)
+    }
+    let pixels: Vec<u32> = Vec.with_capacity(self_.counts.len())
+    for count in self_.counts {
+        if count != 0 {
+            pixels.push(color_table[(count - 1).to_u64()])
+        } else {
+            pixels.push(0)
+        }
+    }
+    MultiMapInfo {
+        pixels,
+        width: self_.width,
+        height: self_.height,
+    }
+}
+
+priv fn flat_hues_color(hues: HuesLoader, flat_index: u64) -> u16 {
+    // HuesGroup layout (packed): 2 header ushorts + 8 blocks of 44 ushorts (32 colors,
+    // table start/end, 10 name ushorts).
+    let group_index = flat_index / 354
+    let rem = flat_index % 354
+    if rem < 2 {
+        return 0
+    }
+    let block_index = (rem - 2) / 44
+    let table_index = (rem - 2) % 44
+    if table_index >= 32 {
+        return 0
+    }
+    let groups = hues.groups()
+    if group_index >= groups.len() {
+        return 0
+    }
+    let entries = groups[group_index].entries()
+    if block_index >= entries.len() {
+        return 0
+    }
+    entries[block_index].color_at(table_index) ?? 0
+}
+
+/// Decodes `Multimap.rle` into a scaled intensity grid.
+///
+/// The file starts with `i32 width`, `i32 height` followed by run bytes where the low 7
+/// bits are the run length and bit 0x80 marks colored tiles. Returns `.None` when the
+/// header bounds are invalid.
+pub fn parse_rle_map(
+    data: [u8],
+    width: u64,
+    height: u64,
+    startx: i64,
+    starty: i64,
+    endx: i64,
+    endy: i64,
+) -> Option<RleMap> {
+    let reader = classicuo.io.StackDataReader.new(data)
+    let w = reader.read_i32_le().to_i64()
+    let h = reader.read_i32_le().to_i64()
+    if w < 1 || h < 1 {
+        return .None
+    }
+    let map_size = width * height
+    let counts: Vec<u8> = []
+    for _ in 0..map_size {
+        counts.push(0)
+    }
+
+    let start_x = startx >> 1
+    let end_x = endx >> 1
+    let mut_width_divisor = end_x - start_x
+    let width_divisor = if mut_width_divisor == 0 {
+        mut_width_divisor += 1
+        mut_width_divisor
+    } else {
+        mut_width_divisor
+    }
+    let start_y = starty >> 1
+    let end_y = endy >> 1
+    let mut_height_divisor = end_y - start_y
+    let height_divisor = if mut_height_divisor == 0 {
+        mut_height_divisor += 1
+        mut_height_divisor
+    } else {
+        mut_height_divisor
+    }
+    let pwidth = (width.to_i64() << 8) / width_divisor
+    let pheight = (height.to_i64() << 8) / height_divisor
+
+    let x = 0
+    let y = 0
+    let max_pixel_value: i64 = 1
+    let start_height = start_y * pheight
+    let current_height = y * pheight
+    let pos_y = width.to_i64() * ((current_height - start_height) >> 8)
+
+    while reader.position() < reader.length() {
+        let pic = reader.read_u8()
+        let size = (pic & 0x7F).to_u64()
+        let colored = (pic & 0x80) != 0
+        for _ in 0..size {
+            if colored && x >= start_x && x < end_x && y >= start_y && y < end_y {
+                let position = pos_y + ((pwidth * (x - start_x)) >> 8)
+                if position >= 0 && position.to_u64() < map_size {
+                    let index = position.to_u64()
+                    let pixel = counts[index]
+                    if pixel < 0xFF {
+                        if pixel.to_u64() == max_pixel_value.to_u64() {
+                            max_pixel_value += 1
+                        }
+                        counts[index] = pixel + 1
+                    }
+                }
+            }
+            x += 1
+            if x >= w {
+                x = 0
+                y += 1
+                current_height += pheight
+                pos_y = width.to_i64() * ((current_height - start_height) >> 8)
+            }
+        }
+    }
+
+    if max_pixel_value <= 0 {
+        return .None
+    }
+    .Some(RleMap {
+        counts,
+        max_pixel_value: max_pixel_value.to_u64(),
+        width,
+        height,
+    })
+}

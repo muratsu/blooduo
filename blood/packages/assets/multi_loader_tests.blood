@@ -1,0 +1,160 @@
+namespace classicuo.assets
+
+priv fn write_multi_block(mut w: classicuo.io.StackDataWriter, id: u16, x: i16, y: i16, z: i16, flags: u32) {
+    w.write_u16_le(id)
+    w.write_i16_le(x)
+    w.write_i16_le(y)
+    w.write_i16_le(z)
+    w.write_u32_le(flags)
+}
+
+priv fn multi_uop_payload() -> Vec<u8> {
+    let w = classicuo.io.StackDataWriter.new(128)
+    w.write_u32_le(0xAAAA_BBBB)
+    w.write_i32_le(3)
+
+    // Flags 0 -> visible, no unknown skip.
+    w.write_u16_le(0x1001)
+    w.write_i16_le(-3)
+    w.write_i16_le(7)
+    w.write_i16_le(-9)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+
+    // Flags 0x100 -> visible, unknown 2 skips two u32 values.
+    w.write_u16_le(0x1002)
+    w.write_i16_le(4)
+    w.write_i16_le(5)
+    w.write_i16_le(6)
+    w.write_u16_le(0x100)
+    w.write_u32_le(2)
+    w.write_u32_le(0xDEAD)
+    w.write_u32_le(0xBEEF)
+
+    // Flags 1 -> not visible.
+    w.write_u16_le(0x1003)
+    w.write_i16_le(1)
+    w.write_i16_le(2)
+    w.write_i16_le(3)
+    w.write_u16_le(1)
+    w.write_u32_le(0)
+    w.buffer_written().to_vec()
+}
+
+test "multi mul entry decodes both strides" {
+    let old = classicuo.io.StackDataWriter.new(64)
+    write_multi_block(mut old, 0x1234, -2, 3, -4, 1)
+    write_multi_block(mut old, 0x0002, 0, 0, 0, 0)
+    let old_list = parse_multi_mul_entry(old.buffer_written(), false)
+    assert old_list.len() == 2
+    assert old_list[0].id() == 0x1234
+    assert old_list[0].x() == -2
+    assert old_list[0].y() == 3
+    assert old_list[0].z() == -4
+    assert old_list[0].is_visible()
+    assert old_list[1].id() == 0x0002
+    assert !old_list[1].is_visible()
+
+    // New stride is 16 bytes: the 12-byte block plus a 4-byte skip.
+    let new_fmt = classicuo.io.StackDataWriter.new(64)
+    write_multi_block(mut new_fmt, 0x2001, 1, 2, 3, 0x100)
+    new_fmt.write_u32_le(0)
+    write_multi_block(mut new_fmt, 0x2002, -1, -2, -3, 0)
+    new_fmt.write_u32_le(0)
+    let new_list = parse_multi_mul_entry(new_fmt.buffer_written(), true)
+    assert new_list.len() == 2
+    assert new_list[0].id() == 0x2001
+    assert new_list[0].is_visible()
+    assert new_list[1].id() == 0x2002
+    assert new_list[1].x() == -1
+    assert new_list[1].z() == -3
+    assert !new_list[1].is_visible()
+}
+
+test "multi uop payload decodes flags and unknown skips" {
+    let list = parse_multi_uop_payload(multi_uop_payload())
+    assert list.len() == 3
+    assert list[0].id() == 0x1001
+    assert list[0].x() == -3 && list[0].y() == 7 && list[0].z() == -9
+    assert list[0].is_visible()
+    assert list[1].id() == 0x1002
+    assert list[1].is_visible()
+    assert list[2].id() == 0x1003
+    assert !list[2].is_visible()
+
+    let truncated = parse_multi_uop_payload(b"12345678")
+    assert truncated.is_empty()
+}
+
+test "multi uop compressed entry inflates and decodes" {
+    let payload = multi_uop_payload()
+    let compressed = std.compress.deflate.deflate_zlib(payload)
+    let list = parse_multi_uop_compressed_entry(compressed, payload.len()) ?? []
+    assert list.len() == 3
+    assert list[0].id() == 0x1001
+    assert parse_multi_uop_compressed_entry(b"not zlib", 64) == .None
+    assert parse_multi_uop_compressed_entry(compressed, 0) == .None
+}
+
+test "multi mul lookup uses mul and idx bytes" {
+    let mul = classicuo.io.StackDataWriter.new(128)
+    write_multi_block(mut mul, 0x0101, 10, 20, 30, 1)
+    write_multi_block(mut mul, 0x0102, 11, 21, 31, 0)
+    write_multi_block(mut mul, 0x0103, 12, 22, 32, 1)
+    let idx = classicuo.io.StackDataWriter.new(128)
+    idx.write_u32_le(0)
+    idx.write_i32_le(12)
+    idx.write_i32_le(0)
+    idx.write_u32_le(12)
+    idx.write_i32_le(12)
+    idx.write_i32_le(0)
+    idx.write_u32_le(24)
+    idx.write_i32_le(12)
+    idx.write_i32_le(0)
+
+    let entries = parse_mul_index(idx.buffer_written())
+    assert entries.len() == 3
+    assert entries[1].offset == 12
+    assert entries[1].length == 12
+
+    let result = get_multi_mul(mul.buffer_written(), idx.buffer_written(), 1)
+    assert result.len() == 1
+    assert result[0].id() == 0x0102
+    assert result[0].y() == 21
+    assert !result[0].is_visible()
+    assert get_multi_mul(mul.buffer_written(), idx.buffer_written(), 3).is_empty()
+    assert MAX_MULTI_DATA_INDEX_COUNT == 0x2200
+}
+
+test "multi uop lookup hashes pattern and inflates entry" {
+    let payload = multi_uop_payload()
+    let compressed = std.compress.deflate.deflate_zlib(payload)
+    let name = classicuo.io.format_pattern("build/multicollection/{0:D6}.bin", 7)
+    let hash = classicuo.io.create_hash(name)
+
+    let w = classicuo.io.StackDataWriter.new(512)
+    w.write_u32_le(0x0050_594D)
+    w.write_u32_le(1)
+    w.write_u32_le(2)
+    w.write_i64_le(28)
+    w.write_u32_le(64)
+    w.write_i32_le(1)
+    w.write_i32_le(1)
+    w.write_i64_le(0)
+    w.write_i64_le(128)
+    w.write_i32_le(0)
+    w.write_i32_le(compressed.len().to_i32())
+    w.write_i32_le(payload.len().to_i32())
+    w.write_u64_le(hash)
+    w.write_u32_le(0)
+    w.write_i16_le(1)
+    w.seek(128, .Begin)
+    for b in compressed {
+        w.write_u8(b)
+    }
+    let uop = w.buffer_written().to_vec()
+    let list = get_multi_uop(uop, 7) ?? []
+    assert list.len() == 3
+    assert list[1].id() == 0x1002
+    assert get_multi_uop(uop, 8) == .None
+}

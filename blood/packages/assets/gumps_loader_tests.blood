@@ -1,0 +1,159 @@
+namespace classicuo.assets
+
+priv fn build_gump_body() -> Vec<u8> {
+    let w = classicuo.io.StackDataWriter.new(64)
+    // Row lookup table: row offsets in 4-byte units from the table start.
+    w.write_i32_le(2)
+    w.write_i32_le(4)
+    // Row 0: white run of 1, transparent run of 1.
+    w.write_u16_le(0x7FFF)
+    w.write_u16_le(1)
+    w.write_u16_le(0)
+    w.write_u16_le(1)
+    // Row 1: blue run of 2.
+    w.write_u16_le(0x001F)
+    w.write_u16_le(2)
+    w.buffer_written().to_vec()
+}
+
+priv fn build_gump_hues() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x1234)
+    for e in 0..8 {
+        let base = e * 32
+        for h in 0..32 {
+            out.push_u16_le(((base + h) & 0x7FFF).to_u16())
+        }
+        out.push_u16_le(0)
+        out.push_u16_le(31)
+        for _ in 0..20 {
+            out.push_byte(0)
+        }
+    }
+    out.view_of().to_vec()
+}
+
+test "gump rle body decodes pixels and clips runs" {
+    let body = build_gump_body()
+    let info = decode_gump_rle(body, 2, 2)
+    assert info.width() == 2 && info.height() == 2
+    let px = info.pixels()
+    assert px.len() == 4
+    let white = classicuo.utility.color16_to_32(0x7FFF) | 0xFF000000
+    let blue = classicuo.utility.color16_to_32(0x001F) | 0xFF000000
+    assert px[0] == white
+    assert px[1] == 0
+    assert px[2] == blue && px[3] == blue
+    assert info.pixel_at(1, 0) == .Some(0)
+    assert info.pixel_at(2, 0) == .None
+
+    // A run that overshoots the image is clipped to the remaining pixels.
+    let w = classicuo.io.StackDataWriter.new(32)
+    w.write_i32_le(1)
+    w.write_u16_le(0x7FFF)
+    w.write_u16_le(5)
+    let clipped = decode_gump_rle(w.buffer_written(), 1, 1)
+    assert clipped.pixels().len() == 1
+    assert clipped.pixels()[0] == white
+    let zero = decode_gump_rle([], 0, 2)
+    assert zero.is_empty() && zero.width() == 0 && zero.height() == 2
+}
+
+test "gump hue remapping follows hues loader" {
+    let body = build_gump_body()
+    let radar: Vec<u8> = []
+    let hues = HuesLoader.from_bytes(build_gump_hues(), radar)
+    let info = decode_gump(body, 2, 2, 1, hues)
+    let expected = classicuo.utility.color16_to_32(hues.get_color16(0x7FFF, 1)) | 0xFF000000
+    let px = info.pixels()
+    assert px[0] == expected
+    assert px[1] == 0
+    // 0x001F maps through table index 0 to color 0, so it becomes transparent.
+    assert px[2] == 0 && px[3] == 0
+}
+
+test "ours gump file validates header and decodes" {
+    let body = build_gump_body()
+    let w = classicuo.io.StackDataWriter.new(64)
+    w.write_u32_le(2)
+    w.write_u32_le(2)
+    for b in body {
+        w.write_u8(b)
+    }
+    let ours = read_ours_gump(w.buffer_written())
+    assert ours.is_some()
+    if ours is .Some(info) {
+        assert info.width() == 2 && info.height() == 2
+        assert info.pixels()[0] == (classicuo.utility.color16_to_32(0x7FFF) | 0xFF000000)
+        assert info.pixels()[3] == (classicuo.utility.color16_to_32(0x001F) | 0xFF000000)
+    }
+
+    assert read_ours_gump([]).is_none()
+    let bad_zero = classicuo.io.StackDataWriter.new(16)
+    bad_zero.write_u32_le(0)
+    bad_zero.write_u32_le(2)
+    assert read_ours_gump(bad_zero.buffer_written()).is_none()
+    let bad_size = classicuo.io.StackDataWriter.new(16)
+    bad_size.write_u32_le(2)
+    bad_size.write_u32_le(4097)
+    assert read_ours_gump(bad_size.buffer_written()).is_none()
+    let no_rows = classicuo.io.StackDataWriter.new(16)
+    no_rows.write_u32_le(2)
+    no_rows.write_u32_le(2)
+    assert read_ours_gump(no_rows.buffer_written()).is_none()
+}
+
+test "gump entry supports uncompressed and zlib payloads" {
+    let body = build_gump_body()
+    let radar: Vec<u8> = []
+    let hues = HuesLoader.from_bytes(build_gump_hues(), radar)
+
+    let entry = classicuo.io.UOFileIndex.new(0, 0, body.len().to_i32(), 0, .None, 2, 2, 0)
+    let plain = decode_gump_entry(body, entry, hues)
+    assert plain.is_some()
+    if plain is .Some(info) {
+        assert info.pixels()[0] == (classicuo.utility.color16_to_32(0x7FFF) | 0xFF000000)
+    }
+
+    let payload_writer = classicuo.io.StackDataWriter.new(64)
+    payload_writer.write_u32_le(2)
+    payload_writer.write_u32_le(2)
+    for b in body {
+        payload_writer.write_u8(b)
+    }
+    let payload = payload_writer.buffer_written().to_vec()
+    let compressed = std.compress.deflate.deflate_zlib(payload)
+    let zentry = classicuo.io.UOFileIndex.new(
+        0,
+        0,
+        compressed.len().to_i32(),
+        payload.len().to_i32(),
+        .Zlib,
+        2,
+        2,
+        0,
+    )
+    let inflated = decode_gump_entry(compressed, zentry, hues)
+    assert inflated.is_some()
+    if inflated is .Some(info) {
+        assert info.width() == 2 && info.height() == 2
+        assert info.pixel_at(0, 1) == .Some(classicuo.utility.color16_to_32(0x001F) | 0xFF000000)
+    }
+
+    let bwt_entry = classicuo.io.UOFileIndex.new(
+        0,
+        0,
+        compressed.len().to_i32(),
+        payload.len().to_i32(),
+        .ZlibBwt,
+        0,
+        0,
+        0,
+    )
+    assert decode_gump_entry(compressed, bwt_entry, hues).is_none()
+    let bad_entry = classicuo.io.UOFileIndex.new(0, 0, 4, 10, .Zlib, 0, 0, 0)
+    assert decode_gump_entry(b"bad!", bad_entry, hues).is_none()
+    let empty_entry = classicuo.io.UOFileIndex.new(0, 0, 0, 0, .None, 0, 0, 0)
+    assert decode_gump_entry([], empty_entry, hues).is_none()
+    assert MAX_GUMP_DATA_INDEX_COUNT == 0x10000
+}
