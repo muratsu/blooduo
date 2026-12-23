@@ -1,0 +1,279 @@
+// Tests for AddItemToContainer and ClearContainerAndRemoveItems.
+
+namespace classicuo.packets
+
+priv fn p5_test_add_world_item(
+    mut w: classicuo.world.WorldState,
+    serial: u64,
+    graphic: u16,
+    layer: classicuo.game.Layer,
+) {
+    let it = classicuo.world.WorldItem.new(serial)
+    it.graphic = graphic
+    it.layer = layer
+    let _ = w.add_item(it)
+}
+
+priv fn p5_test_has_action(actions: [PacketAction5], want: PacketGumpKind, serial: u64) -> bool {
+    for a in actions {
+        if a is .RequestGumpUpdate { gump_kind, serial: s } {
+            if gump_kind == want && s == serial {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "packet5_add_item_creates_links_and_fixes_hue" {
+    let ctx = Packet5State.new()
+    p5_test_add_world_item(mut ctx.world, 0x4000_0001, 0x0E75, .Backpack)
+    let actions = add_item_to_container(
+        mut ctx,
+        0x4000_0002,
+        0x0EED,
+        250,
+        10,
+        20,
+        0x0BB8,
+        0x4000_0001,
+    )
+    let item = ctx.world.get_item(0x4000_0002) ?? classicuo.world.WorldItem.new(0)
+    assert item.graphic == 0x0EED
+    assert item.amount == 250
+    assert item.hue == 1
+    assert item.x == 10 && item.y == 20 && item.z == 0
+    assert item.container == 0x4000_0001
+    let container = ctx.world.get_item(0x4000_0001) ?? classicuo.world.WorldItem.new(0)
+    assert container.children.len() == 1 && container.children[0] == 0x4000_0002
+    assert p5_test_has_action(actions, .TradingGump, 0x4000_0001)
+}
+
+test "packet5_add_item_logs_missing_container_and_clears_dropped_hold" {
+    let ctx = Packet5State.new()
+    let missing = add_item_to_container(mut ctx, 0x4000_0002, 0x0EED, 1, 0, 0, 0, 0x4000_00FF)
+    assert missing.len() == 1
+    match missing[0] {
+        .Log { level, message } => {
+            assert level is .Warn
+            assert message.starts_with("No container (")
+        }
+        _ => assert false,
+    }
+    assert ctx.world.get_item(0x4000_0002) is .None
+
+    p5_test_add_world_item(mut ctx.world, 0x4000_0001, 0x0E75, .Backpack)
+    ctx.cursor.item_hold.serial = 0x4000_0002
+    ctx.cursor.item_hold.dropped = true
+    ctx.cursor.item_hold.set_enabled(true)
+    let actions = add_item_to_container(mut ctx, 0x4000_0002, 0x0EED, 1, 0, 0, 0, 0x4000_0001)
+    assert !ctx.cursor.item_hold.is_enabled()
+    assert !ctx.cursor.item_hold.dropped
+    let mut_saw = false
+    for a in actions {
+        if a is .Log { level, message } {
+            if level is .Info && message == "ADD ITEM TO CONTAINER -- CLEAR HOLD" {
+                mut_saw = true
+            }
+        }
+    }
+    assert mut_saw
+}
+
+test "packet5_add_item_replaces_mobile_and_reparents_and_reorders" {
+    let ctx = Packet5State.new()
+    p5_test_add_world_item(mut ctx.world, 0x4000_0001, 0x0E75, .Backpack)
+    p5_test_add_world_item(mut ctx.world, 0x4000_0010, 0x0E75, .Backpack)
+    p5_test_add_world_item(mut ctx.world, 0x4000_0011, 0x0E75, .Backpack)
+    let mob = classicuo.world.WorldMobile.new(0x22)
+    mob.graphic = 0x0190
+    let _ = ctx.world.add_mobile(mob)
+
+    let actions = add_item_to_container(mut ctx, 0x22, 0x0EED, 1, 1, 2, 0, 0x4000_0001)
+    assert !ctx.world.mobiles.contains(0x22)
+    assert ctx.world.get_item(0x22) is .Some(_)
+    let mut_warned = false
+    for a in actions {
+        if a is .Log { level, message } {
+            if level is .Warn && message == "AddItemToContainer function adds mobile as Item" {
+                mut_warned = true
+            }
+        }
+    }
+    assert mut_warned
+    // Remove the mobile-turned-item so later checks only see normal items.
+    let _ = ctx.world.remove_item(0x22, true)
+
+    // Reparent existing item from container 0x40000010 to 0x40000011.
+    let _ = add_item_to_container(mut ctx, 0x4000_0012, 0x0EED, 1, 0, 0, 0, 0x4000_0010)
+    let _ = add_item_to_container(mut ctx, 0x4000_0012, 0x0EED, 2, 0, 0, 0, 0x4000_0011)
+    let old_c = ctx.world.get_item(0x4000_0010) ?? classicuo.world.WorldItem.new(0)
+    let new_c = ctx.world.get_item(0x4000_0011) ?? classicuo.world.WorldItem.new(0)
+    assert old_c.children.len() == 0
+    assert new_c.children.len() == 1 && new_c.children[0] == 0x4000_0012
+
+    // PushToBack order: existing child moves to the end.
+    let _ = add_item_to_container(mut ctx, 0x4000_0013, 0x0EED, 1, 0, 0, 0, 0x4000_0011)
+    let _ = add_item_to_container(mut ctx, 0x4000_0014, 0x0EED, 1, 0, 0, 0, 0x4000_0011)
+    let _ = add_item_to_container(mut ctx, 0x4000_0013, 0x0EED, 1, 0, 0, 0, 0x4000_0011)
+    let c2 = ctx.world.get_item(0x4000_0011) ?? classicuo.world.WorldItem.new(0)
+    assert c2.children.len() == 3
+    assert c2.children[0] == 0x4000_0012
+    assert c2.children[1] == 0x4000_0014
+    assert c2.children[2] == 0x4000_0013
+}
+
+test "packet5_add_item_container_gump_branches_and_secure_trade_box" {
+    // Mobile container without/with a secure trade box.
+    let ctx = Packet5State.new()
+    let mob = classicuo.world.WorldMobile.new(0x33)
+    let _ = ctx.world.add_mobile(mob)
+    let _ = add_item_to_container(mut ctx, 0x4000_0020, 0x0EED, 1, 0, 0, 0, 0x33)
+    // First call did not have PaperDoll action? It did emit PaperDoll.
+    let mut_saw_paperdoll = false
+    // Check the current tail action by repeating with no hold state change is enough.
+    let actions0 = add_item_to_container(mut ctx, 0x4000_0021, 0x0EED, 1, 0, 0, 0, 0x33)
+    if p5_test_has_action(actions0.view_of(), .PaperDollGump, 0x33) {
+        mut_saw_paperdoll = true
+    }
+    assert mut_saw_paperdoll
+
+    p5_test_add_world_item(mut ctx.world, 0x4000_0030, 0x1E5E, .Invalid)
+    if ctx.world.get_mobile(0x33) is .Some(m) {
+        m.children.push(0x4000_0030)
+        let _ = ctx.world.mobiles.insert(0x33, m)
+    }
+    let actions = add_item_to_container(mut ctx, 0x4000_0022, 0x0EED, 1, 0, 0, 0, 0x33)
+    assert p5_test_has_action(actions.view_of(), .TradingGump, 0x4000_0030)
+    assert !p5_test_has_action(actions.view_of(), .PaperDollGump, 0x33)
+
+    // Item container with a ContainerGump control.
+    let ctx2 = Packet5State.new()
+    p5_test_add_world_item(mut ctx2.world, 0x4000_0040, 0x0E75, .Backpack)
+    let _ = ctx2.ui.new_gump(ctx2.ui.root, 0, 0, 0, 0, .Container, 0x4000_0040, 0)
+    let actions2 = add_item_to_container(mut ctx2, 0x4000_0041, 0x0EED, 1, 0, 0, 0, 0x4000_0040)
+    assert p5_test_has_action(actions2.view_of(), .ContainerGump, 0x4000_0040)
+    assert ctx2.opened_items.contains(0x4000_0040)
+    let mut_check_pos = false
+    for a in actions2 {
+        if a is .CheckItemControlPosition { container, item_serial } {
+            assert container == 0x4000_0040 && item_serial == 0x4000_0041
+            mut_check_pos = true
+        }
+    }
+    assert mut_check_pos
+
+    // Item container with a Spellbook gump.
+    let ctx3 = Packet5State.new()
+    p5_test_add_world_item(mut ctx3.world, 0x4000_0050, 0x0E75, .Backpack)
+    let _ = ctx3.ui.new_gump(ctx3.ui.root, 0, 0, 0, 0, .SpellBook, 0x4000_0050, 0)
+    let actions3 = add_item_to_container(mut ctx3, 0x4000_0051, 0x0EED, 1, 0, 0, 0, 0x4000_0050)
+    assert p5_test_has_action(actions3.view_of(), .SpellbookGump, 0x4000_0050)
+    assert ctx3.opened_items.contains(0x4000_0050)
+
+    // Bulletin board gump (generic GumpType.None identified by its 0x087A picture).
+    let ctx4 = Packet5State.new()
+    p5_test_add_world_item(mut ctx4.world, 0x4000_0060, 0x0E75, .Backpack)
+    let board = classicuo.gumps.bulletin_board_build(
+        mut ctx4.ui,
+        ctx4.ui.root,
+        0x4000_0060,
+        10,
+        20,
+        "Town Board",
+    )
+    let _ = board
+    let actions4 = add_item_to_container(mut ctx4, 0x4000_0061, 0x0EED, 1, 0, 0, 0, 0x4000_0060)
+    let mut_summary = false
+    for a in actions4 {
+        if a is .BulletinBoardSummaryRequest { container, serial } {
+            assert container == 0x4000_0060 && serial == 0x4000_0061
+            mut_summary = true
+        }
+    }
+    assert mut_summary
+    assert !ctx4.opened_items.contains(0x4000_0060)
+
+    // Grid loot creation consumes _requestedGridLoot when GridLootType > 0.
+    let ctx5 = Packet5State.new()
+    p5_test_add_world_item(mut ctx5.world, 0x4000_0070, 0x0E75, .Backpack)
+    ctx5.profile.grid_loot_type = 1
+    ctx5.requested_grid_loot = 0x4000_0070
+    let actions5 = add_item_to_container(mut ctx5, 0x4000_0071, 0x0EED, 1, 0, 0, 0, 0x4000_0070)
+    assert ctx5.requested_grid_loot == 0
+    let mut_created = false
+    for a in actions5.view_of() {
+        if a is .CreateGridLootGump { serial } {
+            assert serial == 0x4000_0070
+            mut_created = true
+        }
+    }
+    assert mut_created
+    assert p5_test_has_action(actions5.view_of(), .GridLootGump, 0x4000_0070)
+
+    // Existing GridLootGump control is identified by its button marker.
+    let ctx6 = Packet5State.new()
+    p5_test_add_world_item(mut ctx6.world, 0x4000_0080, 0x0E75, .Backpack)
+    ctx6.profile.grid_loot_type = 1
+    let corpse = classicuo.gumps.GridLootCorpse.new(0x4000_0080, "a corpse")
+    corpse.items.push(classicuo.gumps.GridLootItemInput {
+        serial: 0x4000_0081,
+        is_lootable: true,
+        is_stackable: false,
+        amount: 1,
+    })
+    let settings = classicuo.gumps.GridLootSettings.new()
+    let gl = classicuo.gumps.GridLootGump.new(
+        mut ctx6.ui,
+        ctx6.ui.root,
+        0x4000_0080,
+        .Some(corpse),
+        mut settings,
+    )
+    assert gl.valid
+    let actions6 = add_item_to_container(mut ctx6, 0x4000_0081, 0x0EED, 1, 0, 0, 0, 0x4000_0080)
+    assert p5_test_has_action(actions6.view_of(), .GridLootGump, 0x4000_0080)
+}
+
+test "packet5_clear_container_removes_or_keeps_equipped" {
+    let ctx = Packet5State.new()
+    p5_test_add_world_item(mut ctx.world, 0x4000_0100, 0x0E75, .Backpack)
+    p5_test_add_world_item(mut ctx.world, 0x4000_0101, 0x0EED, .Backpack)
+    p5_test_add_world_item(mut ctx.world, 0x4000_0102, 0x0EED, .Invalid)
+    p5_test_add_world_item(mut ctx.world, 0x4000_0103, 0x0EED, .Hair)
+    let c = ctx.world.get_item(0x4000_0100) ?? classicuo.world.WorldItem.new(0)
+    c.children.push(0x4000_0101)
+    c.children.push(0x4000_0102)
+    c.children.push(0x4000_0103)
+    let _ = ctx.world.items.insert(0x4000_0100, c)
+    let serials: Vec<u64> = [0x4000_0101, 0x4000_0102, 0x4000_0103]
+    for s in serials {
+        if ctx.world.get_item(s) is .Some(it) {
+            it.container = 0x4000_0100
+            let _ = ctx.world.items.insert(s, it)
+        }
+    }
+
+    let actions = clear_container_and_remove_items(mut ctx.world, 0x4000_0100, true)
+    let after = ctx.world.get_item(0x4000_0100) ?? classicuo.world.WorldItem.new(0)
+    assert after.children.len() == 2
+    assert after.children[0] == 0x4000_0101 && after.children[1] == 0x4000_0103
+    assert ctx.world.get_item(0x4000_0102) is .None
+    assert ctx.world.get_item(0x4000_0101) is .Some(_)
+    assert ctx.world.get_item(0x4000_0103) is .Some(_)
+    assert actions.len() == 1
+
+    // Missing / empty containers are no-ops.
+    let none_actions = clear_container_and_remove_items(mut ctx.world, 0x4000_0999, false)
+    assert none_actions.len() == 0
+    let empty_actions = clear_container_and_remove_items(mut ctx.world, 0x4000_0199, false)
+    assert empty_actions.len() == 0
+
+    // remove_unequipped false removes all remaining children.
+    let actions2 = clear_container_and_remove_items(mut ctx.world, 0x4000_0100, false)
+    let after2 = ctx.world.get_item(0x4000_0100) ?? classicuo.world.WorldItem.new(0)
+    assert after2.children.len() == 0
+    assert ctx.world.get_item(0x4000_0101) is .None
+    assert ctx.world.get_item(0x4000_0103) is .None
+    assert actions2.len() == 2
+}

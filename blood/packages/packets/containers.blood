@@ -1,0 +1,345 @@
+// Port of PacketHandlers.cs lines 6045-6182 and 6496-6531:
+// AddItemToContainer and ClearContainerAndRemoveItems.
+//
+// World item/container mutations are applied to `classicuo.world.WorldState`.
+// Gump lookup/refresh, socket sends and diagnostic logs are returned as actions.
+
+namespace classicuo.packets
+
+priv fn p5_u64_text(value: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, value)
+    out
+}
+
+priv fn p5_push_world_event_actions(mut actions: Vec<PacketAction5>, event: classicuo.world.WorldEvent) {
+    match event {
+        .ContainerRefresh { serial, kind } => {
+            let gump_kind: PacketGumpKind = if kind is .Mobile { .PaperDollGump } else { .ContainerGump }
+            actions.push(PacketAction5.RequestGumpUpdate { gump_kind, serial })
+        }
+        .GridLootRefresh { serial } => {
+            actions.push(PacketAction5.RequestGumpUpdate { gump_kind: .GridLootGump, serial })
+        }
+        _ => {}
+    }
+}
+
+priv fn p5_push_world_events(mut actions: Vec<PacketAction5>, events: Vec<classicuo.world.WorldEvent>) {
+    for event in events {
+        p5_push_world_event_actions(mut actions, event)
+    }
+}
+
+priv fn p5_find_gump_by_type(
+    ui: classicuo.ui.Ui,
+    serial: u64,
+    gump_type: classicuo.ui.GumpType,
+) -> Option<u64> {
+    let s = serial.to_u32()
+    let children = ui.controls[ui.root].children
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        let id = children[i]
+        let c = ui.controls[id]
+        if c.kind == .Gump && !c.is_disposed && c.local_serial == s && c.gump_type == gump_type {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Classifies a headless gump control. `classicuo.gumps` stores server gumps with
+/// `GumpType.None`; an explicit registration wins, then stable child markers used
+/// by the headless gump builders, then the classic C# check order (bulletin board).
+priv fn p5_generic_gump_kind(
+    ctx: Packet5State,
+    ui_gump: u64,
+) -> PacketGumpKind {
+    if ctx.gump_kinds.get_cloned(ui_gump) is .Some(kind) {
+        return kind
+    }
+    let children = ctx.ui.controls[ui_gump].children
+    for i in 0..children.len() {
+        let cid = children[i]
+        let c = ctx.ui.controls[cid]
+        if !c.is_disposed && c.kind == .GumpPic && c.gump_pic.graphic == 0x087A {
+            return .BulletinBoardGump
+        }
+        if !c.is_disposed && c.kind == .Button && c.button.caption == "Set Loot Bag" {
+            return .GridLootGump
+        }
+        if !c.is_disposed && c.kind == .GumpPic
+            && (c.gump_pic.graphic == 0x088A || c.gump_pic.graphic == 0x0866)
+        {
+            return .TradingGump
+        }
+    }
+    .BulletinBoardGump
+}
+
+/// Headless stand-in for `GetGump<T>` for server-created gumps that use
+/// `GumpType.None` (bulletin board, grid loot, trading).
+priv fn p5_find_generic_gump(
+    ctx: Packet5State,
+    serial: u64,
+    kind: PacketGumpKind,
+) -> Option<u64> {
+    let s = serial.to_u32()
+    let children = ctx.ui.controls[ctx.ui.root].children
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        let id = children[i]
+        let c = ctx.ui.controls[id]
+        if c.kind == .Gump && !c.is_disposed && c.local_serial == s && c.gump_type == .None {
+            if p5_generic_gump_kind(ctx, id) == kind {
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn p5_container_push_to_back(mut w: classicuo.world.WorldState, container_serial: u64, serial: u64) {
+    let c32 = container_serial.to_u32()
+    if classicuo.game.is_mobile(c32) {
+        if w.mobiles.get_cloned(container_serial) is .Some(m) {
+            m.remove_child(serial)
+            m.children.push(serial)
+            let _ = w.mobiles.insert(container_serial, m)
+        }
+    } else if classicuo.game.is_item(c32) {
+        if w.items.get_cloned(container_serial) is .Some(c) {
+            c.remove_child(serial)
+            c.children.push(serial)
+            let _ = w.items.insert(container_serial, c)
+        }
+    }
+}
+
+priv fn p5_mobile_secure_trade_box(w: classicuo.world.WorldState, mobile_serial: u64) -> Option<u64> {
+    if w.mobiles.get_view(mobile_serial) is .Some(m) {
+        for child_serial in m.children {
+            if w.items.get_view(child_serial) is .Some(it) {
+                if it.graphic == 0x1E5E && it.layer == .Invalid {
+                    return .Some(child_serial)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Port of `AddItemToContainer`. Item creation, removal, container linking and
+/// fields match the C# handler; container push-to-back ordering is preserved.
+pub fn add_item_to_container(
+    mut ctx: Packet5State,
+    serial: u64,
+    graphic: u16,
+    amount: u16,
+    x: u16,
+    y: u16,
+    hue: u16,
+    container_serial: u64,
+) -> Vec<PacketAction5> {
+    let actions: Vec<PacketAction5> = Vec.new()
+
+    if ctx.cursor.item_hold.serial.to_u64() == serial {
+        if ctx.cursor.item_hold.dropped {
+            let message = "ADD ITEM TO CONTAINER -- CLEAR HOLD"
+            actions.push(PacketAction5.Log { level: .Info, message })
+            ctx.cursor.item_hold.clear()
+        }
+    }
+
+    let container_kind = ctx.world.get_entity_kind(container_serial)
+    if container_kind is .None {
+        let message = "No container ("
+        message.push(p5_u64_text(container_serial))
+        message.push(") found")
+        actions.push(PacketAction5.Log { level: .Warn, message })
+        return actions
+    }
+    let container_graphic: u16 = 0
+    if container_kind is .Some(.Item) {
+        if ctx.world.get_item(container_serial) is .Some(c) {
+            container_graphic = c.graphic
+        }
+    } else {
+        if ctx.world.get_mobile(container_serial) is .Some(c) {
+            container_graphic = c.graphic
+        }
+    }
+
+    let raw_item = ctx.world.get_item(serial)
+    if classicuo.game.is_mobile(serial.to_u32()) {
+        let _ = ctx.world.remove_mobile(serial, true)
+        let message = "AddItemToContainer function adds mobile as Item"
+        actions.push(PacketAction5.Log { level: .Warn, message })
+        let _ = ctx.mobile_extras.remove(serial)
+    }
+
+    if raw_item is .Some(it) {
+        let old_container = it.container
+        let old_layer = it.layer
+        if old_container != container_serial.to_u32()
+            && (container_graphic != 0x2006 || old_layer == .Invalid)
+        {
+            if ctx.world.remove_item(serial, true) {
+                actions.push(PacketAction5.ItemRemoved { serial })
+            }
+        }
+    }
+
+    // GetOrCreateItem replaces a destroyed entry; a fresh item starts with default extras.
+    let item = ctx.world.ensure_item(serial)
+    if item.container == classicuo.world.WORLD_CONTAINER_NONE {
+        let _ = ctx.item_extras.remove(serial)
+    }
+    item.graphic = graphic
+    item.amount = amount
+    item.hue = classicuo.game.fix_entity_hue(hue)
+    item.x = x
+    item.y = y
+    item.z = 0
+    let old_item_container = item.container
+    let _ = ctx.world.items.insert(serial, item.clone())
+
+    if old_item_container != container_serial.to_u32() {
+        let events = ctx.world.remove_item_from_container(serial)
+        p5_push_world_events(mut actions, events)
+        if ctx.world.get_item(serial) is .Some(cur) {
+            cur.container = container_serial.to_u32()
+            let _ = ctx.world.items.insert(serial, cur)
+        }
+    }
+    p5_container_push_to_back(mut ctx.world, container_serial, serial)
+
+    let container32 = container_serial.to_u32()
+    if classicuo.game.is_mobile(container32) {
+        if p5_mobile_secure_trade_box(ctx.world, container_serial) is .Some(secure_box) {
+            actions.push(PacketAction5.RequestGumpUpdate { gump_kind: .TradingGump, serial: secure_box })
+        } else {
+            actions.push(PacketAction5.RequestGumpUpdate { gump_kind: .PaperDollGump, serial: container_serial })
+        }
+    } else if classicuo.game.is_item(container32) {
+        let bulletin = p5_find_generic_gump(ctx, container_serial, .BulletinBoardGump)
+        if bulletin is .Some(_) {
+            actions.push(PacketAction5.BulletinBoardSummaryRequest {
+                container: container_serial,
+                serial,
+            })
+        } else {
+            let spellbook = p5_find_gump_by_type(ctx.ui, container_serial, .SpellBook)
+            let update_kind: Option<PacketGumpKind> = .None
+            if spellbook is .Some(_) {
+                update_kind = .Some(.SpellbookGump)
+            } else {
+                let container_gump = p5_find_gump_by_type(ctx.ui, container_serial, .Container)
+                if container_gump is .Some(_) {
+                    update_kind = .Some(.ContainerGump)
+                    actions.push(PacketAction5.CheckItemControlPosition {
+                        container: container_serial,
+                        item_serial: serial,
+                    })
+                }
+                if ctx.profile.grid_loot_type > 0 {
+                    let grid = p5_find_generic_gump(ctx, container_serial, .GridLootGump)
+                    if grid is .None
+                        && classicuo.game.is_valid(ctx.requested_grid_loot)
+                        && ctx.requested_grid_loot == container_serial.to_u32()
+                    {
+                        let requested = ctx.requested_grid_loot
+                        ctx.requested_grid_loot = 0
+                        actions.push(PacketAction5.CreateGridLootGump { serial: requested.to_u64() })
+                        actions.push(PacketAction5.RequestGumpUpdate {
+                            gump_kind: .GridLootGump,
+                            serial: requested.to_u64(),
+                        })
+                    } else if grid is .Some(_) {
+                        actions.push(PacketAction5.RequestGumpUpdate {
+                            gump_kind: .GridLootGump,
+                            serial: container_serial,
+                        })
+                    }
+                }
+            }
+            if update_kind is .Some(kind) {
+                if classicuo.game.is_item(container32) {
+                    let _ = ctx.opened_items.insert(container_serial)
+                    actions.push(PacketAction5.MarkContainerOpened { serial: container_serial })
+                }
+                actions.push(PacketAction5.RequestGumpUpdate { gump_kind: kind, serial: container_serial })
+            }
+        }
+    }
+
+    actions.push(PacketAction5.RequestGumpUpdate { gump_kind: .TradingGump, serial: container_serial })
+    actions
+}
+
+/// Port of `ClearContainerAndRemoveItems`. The container chain is drained in
+/// order; when `remove_unequipped` is true only children with a non-zero layer
+/// (not `Layer.Invalid`) remain attached.
+pub fn clear_container_and_remove_items(
+    mut world: classicuo.world.WorldState,
+    container_serial: u64,
+    remove_unequipped: bool,
+) -> Vec<PacketAction5> {
+    let actions: Vec<PacketAction5> = Vec.new()
+    let kind = world.get_entity_kind(container_serial)
+    if kind is .None {
+        return actions
+    }
+    let children: Vec<u64> = match kind {
+        .Some(.Item) => {
+            if world.get_item(container_serial) is .Some(c) {
+                c.children.clone()
+            } else {
+                Vec.new()
+            }
+        }
+        .Some(.Mobile) => {
+            if world.get_mobile(container_serial) is .Some(c) {
+                c.children.clone()
+            } else {
+                Vec.new()
+            }
+        }
+        .None => Vec.new(),
+    }
+    if children.is_empty() {
+        return actions
+    }
+
+    let kept: Vec<u64> = Vec.new()
+    for child_serial in children {
+        if world.get_item(child_serial) is .Some(it) {
+            if remove_unequipped && it.layer != .Invalid {
+                kept.push(child_serial)
+            } else if world.remove_item(child_serial, true) {
+                actions.push(PacketAction5.ItemRemoved { serial: child_serial })
+            }
+        }
+    }
+
+    let new_children: Vec<u64> = if remove_unequipped { kept } else { Vec.new() }
+    match kind {
+        .Some(.Item) => {
+            if world.get_item(container_serial) is .Some(c) {
+                c.children = new_children
+                let _ = world.items.insert(container_serial, c)
+            }
+        }
+        .Some(.Mobile) => {
+            if world.get_mobile(container_serial) is .Some(c) {
+                c.children = new_children
+                let _ = world.mobiles.insert(container_serial, c)
+            }
+        }
+        .None => {}
+    }
+    actions
+}

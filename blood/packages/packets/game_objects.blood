@@ -1,0 +1,329 @@
+// Port of PacketHandlers.cs lines 6184-6494: UpdateGameObject and the explicit
+// UpdatePlayer overload. World entity state is updated on `Packet5State.world`;
+// profile/cursor lookups and global game/service side effects are explicit state
+// or returned actions. Movement step beginning/ending state is kept in
+// `Packet5State.mobile_extras`.
+
+namespace classicuo.packets
+
+priv fn p5_mask_direction(raw: u8) -> classicuo.game.Direction {
+    classicuo.game.Direction.from_code(raw & 0x07) ?? .North
+}
+
+priv fn p5_mobile_is_dead(m: classicuo.world.WorldMobile) -> bool {
+    let g = m.graphic
+    g == 0x0192
+        || g == 0x0193
+        || (g >= 0x025F && g <= 0x0260)
+        || g == 0x2B6
+        || g == 0x02B7
+        || m.is_dead
+}
+
+priv fn p5_action_context() -> classicuo.world.ActionContext {
+    classicuo.world.ActionContext.new(
+        classicuo.world.ActionProfile.default(),
+        classicuo.world.ActionUiState.none(),
+    )
+}
+
+/// Runs `Mobile.EnqueueStep` over the stored step queue using the existing game
+/// model, returning the updated extra state.
+priv fn p5_mobile_enqueue_step(
+    mob: classicuo.world.WorldMobile,
+    mut extra: Packet5MobileExtra,
+    x: u16,
+    y: u16,
+    z: i8,
+    direction: classicuo.game.Direction,
+    run: bool,
+) -> bool {
+    let state = classicuo.game.MobileState.new(mob.serial.to_u32(), 0, 0)
+    state.base.base.graphic = mob.graphic
+    state.base.base.hue = mob.hue
+    state.base.base.x = mob.x
+    state.base.base.y = mob.y
+    state.base.base.z = mob.z
+    state.base.flags = mob.flags
+    state.base.direction = mob.direction
+    state.is_running = extra.is_running
+    state.steps = extra.steps.clone()
+    let ok = state.enqueue_step(
+        x.to_i32(),
+        y.to_i32(),
+        z,
+        direction,
+        classicuo.game.EnqueueStepOptions { run, is_walking: true },
+        0,
+        0,
+    )
+    extra.steps = state.steps.clone()
+    ok
+}
+
+/// Port of the explicit-argument `UpdateGameObject` overload (the packet-reading
+/// wrapper is outside the ported range). `direction` keeps the raw wire byte so
+/// the `Mask`/`Running` bits behave like the C# enum bit operations.
+pub fn update_game_object(
+    mut ctx: Packet5State,
+    serial: u64,
+    graphic: u16,
+    graphic_inc: u8,
+    count: u16,
+    x: u16,
+    y: u16,
+    z: i8,
+    direction: u8,
+    hue: u16,
+    flags: u8,
+    unk: i32,
+    kind: u8,
+    unk_2: u16,
+) -> Vec<PacketAction5> {
+    let actions: Vec<PacketAction5> = Vec.new()
+    let _ = unk
+    let _ = unk_2
+
+    let hold_container = ctx.cursor.item_hold.container.to_u64()
+    if ctx.cursor.item_hold.is_enabled() && ctx.cursor.item_hold.serial.to_u64() == serial {
+        if classicuo.game.is_valid(ctx.cursor.item_hold.container) {
+            if ctx.cursor.item_hold.layer == .Invalid {
+                actions.push(PacketAction5.RequestGumpUpdate { gump_kind: .ContainerGump, serial: hold_container })
+            } else {
+                actions.push(PacketAction5.RequestGumpUpdate { gump_kind: .PaperDollGump, serial: hold_container })
+            }
+        }
+        ctx.cursor.item_hold.updated_in_world = true
+    }
+
+    let created = ctx.world.get_entity_kind(serial) is .None
+    let is_item = false
+    let is_mobile = false
+    if created {
+        let s32 = serial.to_u32()
+        if classicuo.game.is_mobile(s32) && kind != 3 {
+            let mob = ctx.world.ensure_mobile(serial)
+            mob.graphic = graphic.wrapping_add(graphic_inc.to_u16())
+            mob.direction = p5_mask_direction(direction)
+            mob.hue = classicuo.game.fix_entity_hue(hue)
+            mob.x = x
+            mob.y = y
+            mob.z = z
+            mob.flags = flags
+            let _ = ctx.world.mobiles.insert(serial, mob)
+            let _ = ctx.mobile_extras.insert(serial, Packet5MobileExtra.new())
+            is_mobile = true
+        } else {
+            let item = ctx.world.ensure_item(serial)
+            let _ = ctx.world.items.insert(serial, item)
+            let _ = ctx.item_extras.insert(serial, Packet5ItemExtra.new())
+            is_item = true
+        }
+    } else if ctx.world.get_entity_kind(serial) is .Some(.Item) {
+        is_item = true
+        if ctx.world.get_item(serial) is .Some(it) {
+            if classicuo.game.is_valid(it.container) {
+                let events = ctx.world.remove_item_from_container(serial)
+                p5_push_world_events(mut actions, events)
+            }
+        }
+    } else {
+        is_mobile = true
+    }
+
+    let graphic_var = graphic
+    if is_item {
+        if ctx.world.get_item(serial) is .None {
+            return actions
+        }
+        let item = ctx.world.get_item(serial) ?? classicuo.world.WorldItem.new(serial)
+        if graphic_var != 0x2006 {
+            graphic_var = graphic_var.wrapping_add(graphic_inc.to_u16())
+        }
+        let extra = ctx.item_extra(serial)
+        if kind == 2 {
+            item.is_multi = true
+            extra.want_update_multi = (graphic_var & 0x3FFF) != item.graphic
+                || item.x != x
+                || item.y != y
+                || item.z != z
+                || item.hue != hue
+            item.graphic = graphic_var & 0x3FFF
+        } else {
+            extra.is_damageable = kind == 3
+            if item.is_multi {
+                item.multi_distance_bonus = 0
+                item.multi_info = .None
+            }
+            item.is_multi = false
+            item.graphic = graphic_var
+        }
+        item.x = x
+        item.y = y
+        item.z = z
+        extra.light_id = direction
+        if graphic_var == 0x2006 {
+            item.layer = classicuo.game.Layer.from_code(direction) ?? .Invalid
+        }
+        item.hue = classicuo.game.fix_entity_hue(hue)
+        let final_count = if count == 0 { 1 } else { count }
+        item.amount = final_count
+        item.flags = flags
+        extra.direction = direction
+        let _ = ctx.world.items.insert(serial, item.clone())
+        let _ = ctx.item_extras.insert(serial, extra)
+
+        if created && !item.is_clicked {
+            if graphic_var == 0x2006 && ctx.profile.show_new_corpse_name_incoming {
+                let _ = classicuo.world.single_click(mut ctx.world, serial)
+                actions.push(PacketAction5.SingleClick { serial })
+            }
+        }
+
+        if ctx.cursor.item_hold.serial.to_u64() == serial && ctx.cursor.item_hold.dropped {
+            ctx.cursor.item_hold.set_enabled(false)
+            ctx.cursor.item_hold.dropped = false
+        }
+
+        if item.on_ground() {
+            actions.push(PacketAction5.SetInWorldTile {
+                serial,
+                x: item.x,
+                y: item.y,
+                z: item.z,
+            })
+            if graphic_var == 0x2006 && ctx.profile.auto_open_corpses {
+                if ctx.world.player_serial is .Some(ps) {
+                    actions.push(PacketAction5.OpenCorpses { player: ps })
+                }
+            }
+        }
+    } else if is_mobile {
+        if ctx.world.get_mobile(serial) is .None {
+            return actions
+        }
+        let mob = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(serial)
+        graphic_var = graphic_var.wrapping_add(graphic_inc.to_u16())
+        if ctx.world.player_serial != .Some(serial) {
+            let cleaned_dir = p5_mask_direction(direction)
+            let isrun = (direction & 0x80) != 0
+            let extra = ctx.mobile_extra(serial)
+            let missing = ctx.world.get_entity_kind(serial) != .Some(.Mobile)
+                || (mob.x == 0xFFFF && mob.y == 0xFFFF)
+            if missing {
+                mob.x = x
+                mob.y = y
+                mob.z = z
+                mob.direction = cleaned_dir
+                extra.is_running = isrun
+                extra.steps.clear()
+            }
+            if !p5_mobile_enqueue_step(mob, mut extra, x, y, z, cleaned_dir, isrun) {
+                mob.x = x
+                mob.y = y
+                mob.z = z
+                mob.direction = cleaned_dir
+                extra.is_running = isrun
+                extra.steps.clear()
+            }
+            let _ = ctx.mobile_extras.insert(serial, extra)
+        }
+        mob.graphic = graphic_var & 0x3FFF
+        mob.hue = classicuo.game.fix_entity_hue(hue)
+        mob.flags = flags
+        let _ = ctx.world.mobiles.insert(serial, mob.clone())
+
+        if created && !mob.is_clicked {
+            if ctx.profile.show_new_mobile_name_incoming {
+                let _ = classicuo.world.single_click(mut ctx.world, serial)
+                actions.push(PacketAction5.SingleClick { serial })
+            }
+        }
+
+        actions.push(PacketAction5.SetInWorldTile {
+            serial,
+            x: mob.x,
+            y: mob.y,
+            z: mob.z,
+        })
+        if created {
+            let _ = classicuo.world.request_mobile_status(
+                mut ctx.world,
+                serial,
+                false,
+                p5_action_context(),
+            )
+            actions.push(PacketAction5.RequestMobileStatus { serial })
+        }
+    }
+
+    actions
+}
+
+/// Port of the explicit-argument `UpdatePlayer` overload. It only acts when the
+/// serial is the current player; walker/bank/scene/weather/season side effects are
+/// returned as actions.
+pub fn update_player(
+    mut ctx: Packet5State,
+    serial: u64,
+    graphic: u16,
+    graph_inc: u8,
+    hue: u16,
+    flags: u8,
+    x: u16,
+    y: u16,
+    z: i8,
+    server_id: u16,
+    direction: u8,
+) -> Vec<PacketAction5> {
+    let actions: Vec<PacketAction5> = Vec.new()
+    let _ = graph_inc
+    let _ = server_id
+
+    if ctx.world.player_serial != .Some(serial) {
+        return actions
+    }
+    if ctx.world.get_mobile(serial) is .None {
+        return actions
+    }
+    let player = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(serial)
+    ctx.world.range_x = x.to_i32()
+    ctx.world.range_y = y.to_i32()
+
+    let old_dead = p5_mobile_is_dead(player)
+    actions.push(PacketAction5.CloseBank { serial })
+    actions.push(PacketAction5.SetWalkerWalkingFailed { serial, value: false })
+
+    player.graphic = graphic
+    player.direction = p5_mask_direction(direction)
+    player.hue = classicuo.game.fix_entity_hue(hue)
+    player.flags = flags
+
+    actions.push(PacketAction5.WalkerDenyWalk { serial, sequence: 0xFF, x: -1, y: -1, z: -1 })
+    actions.push(PacketAction5.ResetWeather)
+    actions.push(PacketAction5.SetUpdateDrawPosition { value: true })
+
+    let new_dead = p5_mobile_is_dead(player)
+    if old_dead != new_dead {
+        if new_dead {
+            ctx.world.season = .Desolation
+            actions.push(PacketAction5.ChangeSeason { season: .Desolation, music_index: 42 })
+        } else {
+            let season = ctx.world.old_season
+            let music_index = ctx.world.old_music_index
+            ctx.world.season = season
+            actions.push(PacketAction5.ChangeSeason { season, music_index })
+        }
+    }
+
+    actions.push(PacketAction5.SetWalkerResendPacketResync { serial, value: false })
+    actions.push(PacketAction5.CloseRangedGumps { serial })
+    player.x = x
+    player.y = y
+    player.z = z
+    actions.push(PacketAction5.SetInWorldTile { serial, x, y, z })
+    actions.push(PacketAction5.UpdateAbilities { serial })
+
+    let _ = ctx.world.mobiles.insert(serial, player)
+    actions
+}

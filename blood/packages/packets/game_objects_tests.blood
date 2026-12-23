@@ -1,0 +1,391 @@
+// Tests for UpdateGameObject and UpdatePlayer.
+
+namespace classicuo.packets
+
+priv fn p5_test_action_count(actions: [PacketAction5], want: str) -> i32 {
+    let count: i32 = 0
+    for a in actions {
+        let matched = match a {
+            .CloseBank { .. } => want == "close_bank",
+            .SetWalkerWalkingFailed { .. } => want == "walker_failed",
+            .WalkerDenyWalk { .. } => want == "deny_walk",
+            .ResetWeather => want == "reset_weather",
+            .SetUpdateDrawPosition { .. } => want == "draw_position",
+            .ChangeSeason { .. } => want == "change_season",
+            .SetWalkerResendPacketResync { .. } => want == "resend_resync",
+            .CloseRangedGumps { .. } => want == "close_ranged",
+            .SetInWorldTile { .. } => want == "set_in_world_tile",
+            .UpdateAbilities { .. } => want == "update_abilities",
+            .SingleClick { .. } => want == "single_click",
+            .RequestMobileStatus { .. } => want == "mobile_status",
+            .OpenCorpses { .. } => want == "open_corpses",
+            .RequestGumpUpdate { .. } => want == "gump_update",
+            _ => false,
+        }
+        if matched {
+            count += 1
+        }
+    }
+    count
+}
+
+test "packet5_update_game_object_creates_and_updates_items" {
+    let ctx = Packet5State.new()
+    let serial: u64 = 0x4000_0001
+    let actions = update_game_object(
+        mut ctx,
+        serial,
+        0x0EED,
+        2,
+        0,
+        10,
+        20,
+        -3,
+        0x03,
+        0x0BB8,
+        0x20,
+        99,
+        0,
+        77,
+    )
+    let item = ctx.world.get_item(serial) ?? classicuo.world.WorldItem.new(0)
+    assert item.graphic == 0x0EEF
+    assert item.amount == 1
+    assert item.hue == 1
+    assert item.x == 10 && item.y == 20 && item.z == -3
+    assert item.flags == 0x20
+    assert !item.is_multi
+    let extra = ctx.item_extra(serial)
+    assert extra.light_id == 3 && extra.direction == 3
+    assert !extra.is_damageable && extra.want_update_multi
+    assert p5_test_action_count(actions.view_of(), "set_in_world_tile") == 1
+    assert p5_test_action_count(actions.view_of(), "single_click") == 0
+
+    // type 2 turns the item into a multi and masks graphic to 14 bits.
+    let actions2 = update_game_object(
+        mut ctx,
+        serial,
+        0x2000,
+        0,
+        5,
+        11,
+        21,
+        -4,
+        0x05,
+        0x0444,
+        0x10,
+        0,
+        2,
+        0,
+    )
+    let multi = ctx.world.get_item(serial) ?? classicuo.world.WorldItem.new(0)
+    assert multi.is_multi
+    assert multi.graphic == 0x2000
+    assert multi.amount == 5 && multi.x == 11 && multi.y == 21 && multi.z == -4
+    assert multi.hue == 0x0444 && multi.flags == 0x10
+    let extra2 = ctx.item_extra(serial)
+    assert extra2.want_update_multi
+    assert extra2.light_id == 5 && extra2.direction == 5
+    assert p5_test_action_count(actions2.view_of(), "set_in_world_tile") == 1
+
+    // Repeating the same multi update clears WantUpdateMulti.
+    let _ = update_game_object(mut ctx, serial, 0x2000, 0, 5, 11, 21, -4, 0x05, 0x0444, 0x10, 0, 2, 0)
+    assert !ctx.item_extra(serial).want_update_multi
+
+    // type 3 is damageable and clears multi state/bonuses.
+    let cur = ctx.world.get_item(serial) ?? classicuo.world.WorldItem.new(0)
+    cur.multi_distance_bonus = 5
+    cur.multi_info = .Some(classicuo.game.HouseRect { x: 1, y: 2, width: 3, height: 4 })
+    let _ = ctx.world.items.insert(serial, cur)
+    let _ = update_game_object(mut ctx, serial, 0x0EEF, 0, 2, 12, 22, -5, 0x01, 0x0444, 0x08, 0, 3, 0)
+    let after = ctx.world.get_item(serial) ?? classicuo.world.WorldItem.new(0)
+    assert !after.is_multi
+    assert after.multi_distance_bonus == 0 && after.multi_info is .None
+    assert after.graphic == 0x0EEF
+    assert ctx.item_extra(serial).is_damageable
+}
+
+test "packet5_update_game_object_corpse_hold_and_autopen" {
+    let ctx = Packet5State.new()
+    let _ = ctx.world.create_player(0x1122_3344)
+    ctx.profile.auto_open_corpses = true
+    let corpse_serial: u64 = 0x4000_0020
+    let actions = update_game_object(
+        mut ctx,
+        corpse_serial,
+        0x2006,
+        0,
+        1,
+        15,
+        25,
+        0,
+        0x01,
+        0x0444,
+        0x20,
+        0,
+        0,
+        0,
+    )
+    let item = ctx.world.get_item(corpse_serial) ?? classicuo.world.WorldItem.new(0)
+    assert item.graphic == 0x2006
+    assert item.layer is .OneHanded
+    assert item.is_clicked
+    assert p5_test_action_count(actions.view_of(), "single_click") == 1
+    assert p5_test_action_count(actions.view_of(), "open_corpses") == 1
+    assert p5_test_action_count(actions.view_of(), "set_in_world_tile") == 1
+
+    // Dropped hold is only disabled, not cleared.
+    ctx.cursor.item_hold.serial = corpse_serial.to_u32()
+    ctx.cursor.item_hold.dropped = true
+    ctx.cursor.item_hold.set_enabled(true)
+    let _ = update_game_object(mut ctx, corpse_serial, 0x2006, 0, 1, 15, 25, 0, 0x01, 0x0444, 0x20, 0, 0, 0)
+    assert !ctx.cursor.item_hold.is_enabled()
+    assert !ctx.cursor.item_hold.dropped
+
+    // Hold enabled on the updated item requests the matching container gump and marks updated.
+    // Re-enable with layer Invalid (container gump branch).
+    ctx.cursor.item_hold.set_enabled(true)
+    ctx.cursor.item_hold.dropped = false
+    ctx.cursor.item_hold.container = 0x4000_0030
+    ctx.cursor.item_hold.layer = .Invalid
+    let actions_hold = update_game_object(
+        mut ctx,
+        corpse_serial,
+        0x2006,
+        0,
+        1,
+        15,
+        25,
+        0,
+        0x01,
+        0x0444,
+        0x20,
+        0,
+        0,
+        0,
+    )
+    assert ctx.cursor.item_hold.updated_in_world
+    assert p5_test_has_action(actions_hold.view_of(), .ContainerGump, 0x4000_0030)
+    ctx.cursor.item_hold.layer = .Backpack
+    let actions_hold2 = update_game_object(
+        mut ctx,
+        corpse_serial,
+        0x2006,
+        0,
+        1,
+        15,
+        25,
+        0,
+        0x01,
+        0x0444,
+        0x20,
+        0,
+        0,
+        0,
+    )
+    assert p5_test_has_action(actions_hold2.view_of(), .PaperDollGump, 0x4000_0030)
+}
+
+test "packet5_update_game_object_existing_item_leaves_container" {
+    let ctx = Packet5State.new()
+    let container_serial: u64 = 0x4000_0040
+    let item_serial: u64 = 0x4000_0041
+    let container = classicuo.world.WorldItem.new(container_serial)
+    container.graphic = 0x0E75
+    let _ = ctx.world.add_item(container)
+    let item = classicuo.world.WorldItem.new(item_serial)
+    item.graphic = 0x0EED
+    let _ = ctx.world.add_item(item)
+    let _ = ctx.world.attach_item_to_container(item_serial, container_serial)
+    let actions = update_game_object(
+        mut ctx,
+        item_serial,
+        0x0EED,
+        1,
+        1,
+        7,
+        8,
+        0,
+        0x00,
+        0x0000,
+        0x00,
+        0,
+        0,
+        0,
+    )
+    let after = ctx.world.get_item(item_serial) ?? classicuo.world.WorldItem.new(0)
+    assert after.container == classicuo.world.WORLD_CONTAINER_NONE
+    assert after.graphic == 0x0EEE
+    let c = ctx.world.get_item(container_serial) ?? classicuo.world.WorldItem.new(0)
+    assert c.children.len() == 0
+    assert p5_test_has_action(actions.view_of(), .ContainerGump, container_serial)
+}
+
+test "packet5_update_game_object_mobile_creation_and_steps" {
+    let ctx = Packet5State.new()
+    let serial: u64 = 0x22
+    let actions = update_game_object(
+        mut ctx,
+        serial,
+        0x0190,
+        2,
+        0,
+        5,
+        6,
+        -1,
+        0x01,
+        0x1234,
+        0x40,
+        0,
+        0,
+        0,
+    )
+    let mob = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(0)
+    assert mob.graphic == 0x0192
+    assert mob.direction is .Right
+    assert mob.hue == 1
+    assert mob.x == 5 && mob.y == 6 && mob.z == -1
+    assert mob.flags == 0x40
+    assert mob.is_clicked
+    assert p5_test_action_count(actions.view_of(), "single_click") == 1
+    assert p5_test_action_count(actions.view_of(), "mobile_status") == 1
+    assert p5_test_action_count(actions.view_of(), "set_in_world_tile") == 1
+    assert ctx.mobile_extra(serial).steps.len() == 0
+
+    // Existing mobile: sentinel coordinates reset position and IsRunning.
+    let mob2 = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(0)
+    mob2.x = 0xFFFF
+    mob2.y = 0xFFFF
+    let _ = ctx.world.mobiles.insert(serial, mob2)
+    let _ = update_game_object(
+        mut ctx,
+        serial,
+        0x0190,
+        0,
+        0,
+        10,
+        20,
+        0,
+        0x83,
+        0x1234,
+        0x40,
+        0,
+        0,
+        0,
+    )
+    let mob3 = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(0)
+    assert mob3.x == 10 && mob3.y == 20 && mob3.z == 0
+    assert mob3.direction is .Down
+    assert ctx.mobile_extra(serial).is_running
+    assert ctx.mobile_extra(serial).steps.len() == 0
+
+    // Existing mobile moving normally enqueues a step and does not set IsRunning.
+    let mob4 = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(0)
+    mob4.x = 10
+    mob4.y = 20
+    mob4.z = 0
+    let _ = ctx.world.mobiles.insert(serial, mob4)
+    let extra = ctx.mobile_extra(serial)
+    extra.is_running = false
+    let _ = ctx.mobile_extras.insert(serial, extra)
+    let _ = update_game_object(
+        mut ctx,
+        serial,
+        0x0190,
+        0,
+        0,
+        11,
+        20,
+        0,
+        0x81,
+        0x1234,
+        0x40,
+        0,
+        0,
+        0,
+    )
+    assert ctx.mobile_extra(serial).steps.len() > 0
+    assert !ctx.mobile_extra(serial).is_running
+    let mob5 = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(0)
+    assert mob5.x == 10 && mob5.y == 20
+}
+
+test "packet5_update_player_updates_fields_and_emits_actions" {
+    let ctx = Packet5State.new()
+    let serial: u64 = 0x1122_3344
+    let _ = ctx.world.create_player(serial)
+    ctx.world.old_season = .Winter
+    ctx.world.old_music_index = 7
+    let player = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(0)
+    player.graphic = 0x0190
+    let _ = ctx.world.mobiles.insert(serial, player)
+    let actions = update_player(
+        mut ctx,
+        serial,
+        0x0190,
+        2,
+        0x0444,
+        0x40,
+        100,
+        200,
+        -5,
+        0,
+        0x83,
+    )
+    let p = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(0)
+    assert p.graphic == 0x0190
+    assert p.direction is .Down
+    assert p.hue == 0x0444
+    assert p.flags == 0x40
+    assert p.x == 100 && p.y == 200 && p.z == -5
+    assert ctx.world.range_x == 100 && ctx.world.range_y == 200
+    assert p5_test_action_count(actions.view_of(), "close_bank") == 1
+    assert p5_test_action_count(actions.view_of(), "walker_failed") == 1
+    assert p5_test_action_count(actions.view_of(), "deny_walk") == 1
+    assert p5_test_action_count(actions.view_of(), "reset_weather") == 1
+    assert p5_test_action_count(actions.view_of(), "draw_position") == 1
+    assert p5_test_action_count(actions.view_of(), "resend_resync") == 1
+    assert p5_test_action_count(actions.view_of(), "close_ranged") == 1
+    assert p5_test_action_count(actions.view_of(), "set_in_world_tile") == 1
+    assert p5_test_action_count(actions.view_of(), "update_abilities") == 1
+    assert p5_test_action_count(actions.view_of(), "change_season") == 0
+}
+
+test "packet5_update_player_death_and_revival_change_season" {
+    let ctx = Packet5State.new()
+    let serial: u64 = 0x1122_3344
+    let _ = ctx.world.create_player(serial)
+    ctx.world.old_season = .Winter
+    ctx.world.old_music_index = 9
+    let player = ctx.world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(0)
+    player.graphic = 0x0190
+    let _ = ctx.world.mobiles.insert(serial, player)
+    let dead_actions = update_player(mut ctx, serial, 0x0192, 0, 0, 0, 50, 60, 0, 0, 0)
+    assert ctx.world.season is .Desolation
+    let mut_found_dead = false
+    for a in dead_actions {
+        if a is .ChangeSeason { season, music_index } {
+            assert season is .Desolation && music_index == 42
+            mut_found_dead = true
+        }
+    }
+    assert mut_found_dead
+
+    // Revive: IsDead is recomputed from the new graphic, restoring OldSeason/OldMusic.
+    let revive_actions = update_player(mut ctx, serial, 0x0190, 0, 0, 0, 51, 61, 0, 0, 0)
+    assert ctx.world.season is .Winter
+    let mut_found_revive = false
+    for a in revive_actions {
+        if a is .ChangeSeason { season, music_index } {
+            assert season is .Winter && music_index == 9
+            mut_found_revive = true
+        }
+    }
+    assert mut_found_revive
+
+    // Non-player serial is ignored completely.
+    let bytes_before = ctx.world.range_x
+    let other = update_player(mut ctx, 0x9999, 0x0190, 0, 0, 0, 1, 2, 3, 0, 0)
+    assert other.len() == 0
+    assert ctx.world.range_x == bytes_before
+}

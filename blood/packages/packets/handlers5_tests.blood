@@ -1,0 +1,244 @@
+// Tests for packet list framing and login-scene packet handlers.
+
+namespace classicuo.packets
+
+priv fn p5_test_push_ascii(mut bytes: Vec<u8>, text: str, width: u64) {
+    let i: u64 = 0
+    while i < width {
+        if i < text.len() {
+            bytes.push_byte(text.byte(i))
+        } else {
+            bytes.push_byte(0)
+        }
+        i += 1
+    }
+}
+
+priv fn p5_test_push_character(mut bytes: Vec<u8>, name: str) {
+    p5_test_push_ascii(mut bytes, name, 30)
+    let i: u64 = 0
+    while i < 30 {
+        bytes.push_byte(0)
+        i += 1
+    }
+}
+
+priv fn p5_test_push_server(mut bytes: Vec<u8>, index: u16, name: str, full: u8, tz: u8, address: u32) {
+    bytes.push_u16_be(index)
+    p5_test_push_ascii(mut bytes, name, 32)
+    bytes.push_byte(full)
+    bytes.push_byte(tz)
+    bytes.push_u32_be(address)
+}
+
+priv fn p5_test_world_in_game() -> Packet5State {
+    let s = Packet5State.new()
+    let _ = s.world.create_player(0x1122_3344)
+    s.world.map_index = .Some(0)
+    s
+}
+
+test "packet5_packet_list_requires_player_and_preserves_reader" {
+    let s = Packet5State.new()
+    let bytes: Vec<u8> = []
+    bytes.push_u16_be(1)
+    bytes.push_byte(0xF3)
+    let p = classicuo.io.StackDataReader.new(bytes.view_of())
+    let actions = packet_list(s.world, mut p)
+    assert actions.len() == 0
+    assert p.position() == 0
+}
+
+test "packet5_packet_list_frames_item_sa_and_logs_unknown_id" {
+    let s = Packet5State.new()
+    let _ = s.world.create_player(0x1122_3344)
+    let bytes: Vec<u8> = []
+    bytes.push_u16_be(2)
+    bytes.push_byte(0xF3)
+    let i: u8 = 0
+    while i < 25 {
+        bytes.push_byte(i)
+        i += 1
+    }
+    bytes.push_byte(0xF3)
+    let j: u8 = 0
+    while j < 25 {
+        bytes.push_byte(0x80 + j)
+        j += 1
+    }
+    let p = classicuo.io.StackDataReader.new(bytes.view_of())
+    let actions = packet_list(s.world, mut p)
+    assert actions.len() == 2
+    assert p.position() == bytes.len().to_i64()
+    match actions[0] {
+        .UpdateItemSA { id, payload } => {
+            assert id == 0xF3
+            assert payload.len() == 25
+            assert payload[0] == 0 && payload[24] == 24
+        }
+        _ => assert false,
+    }
+    match actions[1] {
+        .UpdateItemSA { id, payload } => {
+            assert id == 0xF3
+            assert payload[0] == 0x80 && payload[24] == 0x98
+        }
+        _ => assert false,
+    }
+
+    let unknown: Vec<u8> = []
+    unknown.push_u16_be(3)
+    unknown.push_byte(0x12)
+    unknown.push_byte(0x34)
+    let up = classicuo.io.StackDataReader.new(unknown.view_of())
+    let ua = packet_list(s.world, mut up)
+    assert ua.len() == 1
+    assert up.position() == 3
+    match ua[0] {
+        .Log { level, message } => {
+            assert level is .Warn
+            assert message == "Unknown packet ID: [0x12] in 0xF7"
+        }
+        _ => assert false,
+    }
+}
+
+test "packet5_login_handlers_skip_when_world_in_game" {
+    let s = p5_test_world_in_game()
+    let scene = classicuo.scenes.LoginScene.new()
+    let features = classicuo.game.ClientFeatures.new()
+    let bytes: Vec<u8> = []
+    bytes.push_byte(0)
+    bytes.push_u16_be(0)
+    let p = classicuo.io.StackDataReader.new(bytes.view_of())
+    let settings = classicuo.configuration.Settings.new()
+    let a1 = server_list_received(s.world, mut scene, mut p, settings)
+    let a2 = receive_server_relay(s.world, mut scene, mut p, false)
+    let a3 = update_character_list(s.world, mut scene, mut p)
+    let a4 = receive_character_list(s.world, mut features, mut scene, mut p, classicuo.utility.CV_7000)
+    let a5 = login_delay(s.world, mut scene, mut p)
+    let a6 = receive_login_rejection(s.world, mut scene, mut p)
+    assert a1.len() == 0 && a2.len() == 0 && a3.len() == 0
+    assert a4.len() == 0 && a5.len() == 0 && a6.len() == 0
+    assert p.position() == 0
+    assert scene.current_login_step is .Main
+    assert features.flags == 0
+}
+
+test "packet5_server_list_and_relay_and_delay_and_rejection_parse" {
+    let s = Packet5State.new()
+    let bytes: Vec<u8> = []
+    bytes.push_byte(0)
+    bytes.push_u16_be(2)
+    p5_test_push_server(mut bytes, 7, "Atlantic", 50, 1, 0x0102_0304)
+    p5_test_push_server(mut bytes, 9, "Pacific", 25, 2, 0x0506_0708)
+    let p = classicuo.io.StackDataReader.new(bytes.view_of())
+    let scene = classicuo.scenes.LoginScene.new()
+    let settings = classicuo.configuration.Settings.new()
+    let actions = server_list_received(s.world, mut scene, mut p, settings)
+    assert actions.len() == 0
+    assert scene.servers.len() == 2
+    assert scene.servers[0].name == "Atlantic"
+    assert scene.servers[0].index == 7
+    assert scene.servers[1].address == 0x0506_0708
+    assert scene.current_login_step is .ServerSelection
+    assert p.position() == bytes.len().to_i64()
+
+    let relay_bytes: Vec<u8> = []
+    relay_bytes.push_u32_le(0x0102_0304)
+    relay_bytes.push_u16_be(2593)
+    relay_bytes.push_u32_be(0xDEAD_BEEF)
+    let rp = classicuo.io.StackDataReader.new(relay_bytes.view_of())
+    let rscene = classicuo.scenes.LoginScene.new()
+    rscene.account = "acct"
+    rscene.password = "pw"
+    let ractions = receive_server_relay(s.world, mut rscene, mut rp, true)
+    assert ractions.len() == 6
+    assert rp.position() == 10
+    match ractions[1] {
+        .RelayConnect { ip_u32, port, seed, ignore_relay } => {
+            assert ip_u32 == 0x0102_0304
+            assert port == 2593
+            assert seed == 0xDEAD_BEEF
+            assert ignore_relay
+        }
+        _ => assert false,
+    }
+    match ractions[5] {
+        .SendSecondLogin { account, password, seed } => {
+            assert account == "acct" && password == "pw" && seed == 0xDEAD_BEEF
+        }
+        _ => assert false,
+    }
+
+    let delay_bytes: Vec<u8> = []
+    delay_bytes.push_byte(5)
+    let dp = classicuo.io.StackDataReader.new(delay_bytes.view_of())
+    let dscene = classicuo.scenes.LoginScene.new()
+    let dactions = login_delay(s.world, mut dscene, mut dp)
+    assert dactions.len() == 0
+    assert dscene.login_delay_min == 40
+    assert dscene.login_delay_max == 50
+    assert dp.position() == 1
+
+    let error_bytes: Vec<u8> = []
+    error_bytes.push_byte(0x82)
+    error_bytes.push_byte(0)
+    let ep = classicuo.io.StackDataReader.new(error_bytes.view_of())
+    ep.skip(1)
+    let escene = classicuo.scenes.LoginScene.new()
+    escene.login_delay_min = 99
+    let eactions = receive_login_rejection(s.world, mut escene, mut ep)
+    assert eactions.len() == 0
+    assert escene.current_login_step is .PopUpMessage
+    assert escene.popup_message == "Incorrect name/password."
+    assert escene.login_delay_min == 0 && escene.login_delay_max == 0
+    assert ep.position() == 2
+}
+
+test "packet5_character_lists_parse_and_update_client_features" {
+    let s = Packet5State.new()
+    let ubytes: Vec<u8> = []
+    ubytes.push_byte(1)
+    p5_test_push_character(mut ubytes, "Hero")
+    let up = classicuo.io.StackDataReader.new(ubytes.view_of())
+    let uscene = classicuo.scenes.LoginScene.new()
+    uscene.current_login_step = .PopUpMessage
+    uscene.popup_message = "Notice"
+    let uactions = update_character_list(s.world, mut uscene, mut up)
+    assert uscene.characters.len() == 1
+    assert uscene.characters[0] == "Hero"
+    assert uscene.current_login_step is .CharacterSelection
+    assert uscene.popup_message.is_empty()
+    assert uactions.len() == 3
+    match uactions[2] {
+        .ShowPopupMessage(text) => assert text == "Notice",
+        _ => assert false,
+    }
+    assert up.position() == 61
+
+    let rbytes: Vec<u8> = []
+    rbytes.push_byte(1)
+    p5_test_push_character(mut rbytes, "Hero")
+    rbytes.push_byte(0) // no cities
+    rbytes.push_u32_be(0x0000_0068)
+    let rp = classicuo.io.StackDataReader.new(rbytes.view_of())
+    let rscene = classicuo.scenes.LoginScene.new()
+    let features = classicuo.game.ClientFeatures.new()
+    let ractions = receive_character_list(
+        s.world,
+        mut features,
+        mut rscene,
+        mut rp,
+        classicuo.utility.CV_7000,
+    )
+    assert rp.position() == rbytes.len().to_i64()
+    assert rscene.characters.len() == 1
+    assert rscene.characters[0] == "Hero"
+    assert rscene.client_flags == 0x68
+    assert features.flags == 0x68
+    assert features.max_chars == 6
+    assert features.tooltips_enabled
+    assert features.paperdoll_books
+    assert ractions.len() == 0
+}
