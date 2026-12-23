@@ -1,0 +1,1505 @@
+// Port of ClassicUO.Client/Network/PacketHandlers.cs lines 3705-4861:
+// DisplayDeath, OpenGump, ChatMessage, Help, CharacterProfile, EnableLockedFeatures,
+// DisplayQuestArrow, UltimaMessengerR, Season, ClientVersion, AssistVersion,
+// ExtendedCommand and DisplayClilocString.
+//
+// World/UIManager/NetClient/asset globals are explicit in `Packet3Context` and
+// `Packet3Assets`. Side effects (UI gump operations, socket sends, message manager,
+// world text, map loader patches, chat manager and party manager state) are applied to
+// the explicit context where it owns that state, or emitted as `Packet3Action` values
+// in the same order as the C# calls. Byte parsing uses `classicuo.io.StackDataReader`
+// with the exact C# read order, including branches that stop before trailing fields.
+
+namespace classicuo.packets
+
+pub const P3_MESSAGE_TYPE_REGULAR: u8 = 0
+pub const P3_MESSAGE_TYPE_SYSTEM: u8 = 1
+pub const P3_MESSAGE_TYPE_LABEL: u8 = 6
+pub const P3_AFFIX_PREPEND: u8 = 0x01
+pub const P3_AFFIX_SYSTEM: u8 = 0x02
+pub const P3_EQUIP_INFO_HUE: u16 = 0x03B2
+pub const P3_EQUIP_INFO_FONT: u8 = 3
+pub const P3_CHAT_PRINT_FONT: u8 = 1
+pub const P3_CRAFTED_BY: str = "Crafted by "
+pub const P3_IDENTIFIED_MARKER: u32 = 0xFFFF_FFFC
+pub const P3_CRAFTER_MARKER: u32 = 0xFFFF_FFFD
+
+/// One message handed to `MessageManager.HandleMessage` / `GameActions.Print`.
+@derive(Eq)
+pub struct Packet3Message {
+    pub parent_serial: Option<u32>
+    pub text: str
+    pub name: str
+    pub hue: u16
+    pub message_type_code: u8
+    pub font: u8
+    pub text_type: classicuo.game.TextType
+    pub unicode: bool
+}
+
+pub fn Packet3Message.new(
+    parent_serial: Option<u32>,
+    text: str,
+    name: str,
+    hue: u16,
+    message_type_code: u8,
+    font: u8,
+    text_type: classicuo.game.TextType,
+    unicode: bool,
+) -> Packet3Message {
+    Packet3Message {
+        parent_serial,
+        text: text.clone(),
+        name: name.clone(),
+        hue,
+        message_type_code,
+        font,
+        text_type,
+        unicode,
+    }
+}
+
+pub fn Packet3Message.message_type(m: Packet3Message) -> Option<classicuo.game.MessageType> {
+    classicuo.game.MessageType.from_code(m.message_type_code)
+}
+
+/// Mobile snapshot used by explicit `world.Mobiles` lookups.
+pub struct Packet3Mobile {
+    pub serial: u32
+    pub graphic: u16
+    pub direction: classicuo.game.Direction
+    pub is_dead: bool
+    pub is_destroyed: bool
+    pub name: str
+    pub item_serials: Vec<u32>
+}
+
+pub fn Packet3Mobile.new(serial: u32, graphic: u16, direction: classicuo.game.Direction) -> Packet3Mobile {
+    Packet3Mobile {
+        serial,
+        graphic,
+        direction,
+        is_dead: false,
+        is_destroyed: false,
+        name: "",
+        item_serials: Vec.new(),
+    }
+}
+
+/// Item snapshot used by explicit `world.Items` lookups.
+pub struct Packet3Item {
+    pub serial: u32
+    pub graphic: u16
+    pub name: str
+    pub is_destroyed: bool
+}
+
+pub fn Packet3Item.new(serial: u32, graphic: u16, name: str) -> Packet3Item {
+    Packet3Item {
+        serial,
+        graphic,
+        name: name.clone(),
+        is_destroyed: false,
+    }
+}
+
+/// House snapshot used by the `0x1D` house revision subcommand.
+@derive(Copy)
+pub struct Packet3House {
+    pub is_custom: bool
+    pub revision: u32
+    pub player_inside: bool
+}
+
+/// Animation/def metadata backing the `DisplayDeath` and `0x19`/`0x2B` paths.
+///
+/// `table` is `classicuo.renderer.Animations`; `convert_file_zero` records graphics
+/// whose C# index has `FileIndex == 0` (the condition for `ConvertBodyIfNeeded`).
+pub struct Packet3Animations {
+    pub table: classicuo.renderer.Animations
+    pub body_replacements: classicuo.assets.BodyReplacements
+    pub convert_file_zero: Set<u16>
+    pub group_replaces_low: Vec<classicuo.assets.GroupReplace>
+    pub group_replaces_people: Vec<classicuo.assets.GroupReplace>
+}
+
+pub fn Packet3Animations.new() -> Packet3Animations {
+    Packet3Animations {
+        table: classicuo.renderer.Animations.new(),
+        body_replacements: classicuo.assets.parse_body_def(""),
+        convert_file_zero: Set.new(),
+        group_replaces_low: Vec.new(),
+        group_replaces_people: Vec.new(),
+    }
+}
+
+/// Mirrors one `IndexAnimation` entry plus the body-conversion eligibility flag.
+pub fn Packet3Animations.set_animation(
+    mut a: Packet3Animations,
+    graphic: u16,
+    anim_type: classicuo.renderer.AnimationGroupsType,
+    flags: u32,
+    file_index: i32 = 0,
+) {
+    let index = classicuo.renderer.IndexAnimation.new(file_index, 0, flags, anim_type)
+    a.table.set_index(graphic, move index)
+    if file_index == 0 && (flags & classicuo.renderer.ANIMATION_FLAG_USE_UOP_ANIMATION) == 0 {
+        let _ = a.convert_file_zero.insert(graphic)
+    } else {
+        let _ = a.convert_file_zero.remove(graphic)
+    }
+}
+
+pub fn Packet3Animations.set_body_def(mut a: Packet3Animations, text: str) {
+    a.body_replacements = classicuo.assets.parse_body_def(text)
+}
+
+pub fn Packet3Animations.set_anim1_def(mut a: Packet3Animations, text: str) {
+    a.group_replaces_low = classicuo.assets.parse_group_replaces_def(text)
+}
+
+pub fn Packet3Animations.set_anim2_def(mut a: Packet3Animations, text: str) {
+    a.group_replaces_people = classicuo.assets.parse_group_replaces_def(text)
+}
+
+/// Asset inputs needed by packet handlers.
+pub struct Packet3Assets {
+    pub animations: Packet3Animations
+    pub clilocs: classicuo.assets.ClilocLoader
+    pub unicode_font_mask: u32
+}
+
+pub fn Packet3Assets.new() -> Packet3Assets {
+    Packet3Assets {
+        animations: Packet3Animations.new(),
+        clilocs: classicuo.assets.ClilocLoader.from_payload(b""),
+        unicode_font_mask: 0,
+    }
+}
+
+pub fn Packet3Assets.set_cliloc_bytes(mut a: Packet3Assets, data: [u8]) {
+    a.clilocs = classicuo.assets.ClilocLoader.from_bytes(data)
+}
+
+pub fn Packet3Assets.set_cliloc_payload(mut a: Packet3Assets, data: [u8]) {
+    a.clilocs = classicuo.assets.ClilocLoader.from_payload(data)
+}
+
+/// Explicit world/profile state read or updated by the ported packet handlers.
+pub struct Packet3Context {
+    pub in_game: bool
+    pub has_player: bool
+    pub player_serial: u32
+    pub version: u32
+    pub player_is_dead: bool
+    pub auto_open_corpses: bool
+    pub world_season: classicuo.game.Season
+    pub old_season: classicuo.game.Season
+    pub old_music_index: i32
+    pub chat_message_hue: u16
+    pub client_version: str
+    pub locked_features: u32
+    pub chat: classicuo.game.ChatManager
+    pub party: classicuo.game.PartyManager
+    pub party_message_hue: u16
+    pub party_invite_gump: bool
+    pub map_index: i32
+    pub maps: classicuo.assets.MapLoader
+    pub map_patch_files: Vec<classicuo.assets.MapPatchFiles>
+    pub last_mouse_x: i32
+    pub last_mouse_y: i32
+    pub has_house_customization_gump: bool
+    pub spell_buttons: Vec<u16>
+    pub quest_arrow_serials: Vec<u32>
+    pub mobiles: Map<u32, Packet3Mobile>
+    pub items: Map<u32, Packet3Item>
+    pub houses: Map<u32, Packet3House>
+}
+
+pub fn Packet3Context.new() -> Packet3Context {
+    Packet3Context {
+        in_game: false,
+        has_player: false,
+        player_serial: 0,
+        version: classicuo.utility.CV_7000,
+        player_is_dead: false,
+        auto_open_corpses: false,
+        world_season: classicuo.game.Season.Summer,
+        old_season: classicuo.game.Season.Summer,
+        old_music_index: 0,
+        chat_message_hue: 0x0256,
+        client_version: "",
+        locked_features: 0,
+        chat: classicuo.game.ChatManager.new(),
+        party: classicuo.game.PartyManager.new(),
+        party_message_hue: 0x0044,
+        party_invite_gump: false,
+        map_index: 0,
+        maps: classicuo.assets.MapLoader.new(),
+        map_patch_files: Vec.new(),
+        last_mouse_x: 0,
+        last_mouse_y: 0,
+        has_house_customization_gump: false,
+        spell_buttons: Vec.new(),
+        quest_arrow_serials: Vec.new(),
+        mobiles: Map.new(),
+        items: Map.new(),
+        houses: Map.new(),
+    }
+}
+
+pub fn Packet3Context.add_mobile(mut ctx: Packet3Context, move mobile: Packet3Mobile) {
+    let _ = ctx.mobiles.insert(mobile.serial, mobile)
+}
+
+pub fn Packet3Context.add_item(mut ctx: Packet3Context, move item: Packet3Item) {
+    let _ = ctx.items.insert(item.serial, item)
+}
+
+pub fn Packet3Context.add_house(mut ctx: Packet3Context, serial: u32, house: Packet3House) {
+    let _ = ctx.houses.insert(serial, house)
+}
+
+/// Side effects emitted in C# call order.
+pub enum Packet3Action {
+    // DisplayDeath
+    MobileCorpseSerialChanged { old_serial: u32, new_serial: u32, item_serials: Vec<u32> }
+    CorpseAddRequest {
+        corpse_serial: u32
+        object_serial: u32
+        direction: classicuo.game.Direction
+        is_running: bool
+    }
+    MobileDeathAnimation {
+        serial: u32
+        graphic: u16
+        animation_group: u8
+        interval: u8
+        frame_count: u8
+        repeat_count: u16
+        repeat: bool
+        forward: bool
+        from_server: bool
+        anim_index: u8
+    }
+    AutoOpenCorpsesRequest
+
+    // OpenGump
+    CreateGumpRequest {
+        sender: u32
+        gump_id: u32
+        x: i32
+        y: i32
+        command: str
+        text_lines: Vec<str>
+    }
+
+    // ChatMessage / DisplayClilocString / equip info
+    PrintMessage(Packet3Message)
+    SetChatCurrentChannelName { name: str }
+    ChatAddChannel { name: str, has_password: bool }
+    ChatRemoveChannel { name: str }
+    SetChatStatus { status: classicuo.game.ChatStatus }
+    ChatClear
+    ChatGumpUpdateRequest
+    ChatGumpUpdateConferenceRequest
+    ChatGumpDisposeRequest
+    ChatUsernameAccepted { username: str }
+    SendChatJoinCommand { channel_name: str }
+    ChatUserAdded { user_type: u16, username: str }
+    ChatUserRemoved { username: str }
+
+    // CharacterProfile
+    ProfileGumpDisposeRequest { serial: u32 }
+    ProfileGumpOpenRequest {
+        serial: u32
+        header: str
+        footer: str
+        body: str
+        is_own_profile: bool
+    }
+
+    // EnableLockedFeatures
+    SetLockedFeatures { flags: u32 }
+    UpdateAnimationTable { flags: u32 }
+
+    // DisplayQuestArrow
+    QuestArrowCreate { serial: u32, x: u16, y: u16 }
+    QuestArrowSetPosition { serial: u32, x: u16, y: u16 }
+    QuestArrowDispose { serial: u32 }
+
+    // Season / ClientVersion
+    ChangeSeason {
+        season: classicuo.game.Season
+        music_index: i32
+        old_season: classicuo.game.Season
+        old_music_index: i32
+    }
+    SendClientVersion { version: str }
+
+    // ExtendedCommand
+    FastWalkStackSet { index: u64, value: u32 }
+    FastWalkStackAdd { value: u32 }
+    CloseGenericGump { server_serial: u32, button: i32 }
+    PartyPacket(Vec<classicuo.game.PartyEvent>)
+    SetMapIndex { map_index: i32 }
+    DisposeHealthBarGump { serial: u32 }
+    ItemNameUpdated { item_serial: u32, name: str }
+    SendMegaClilocRequestOld { item_serial: u32 }
+    ShowPopupMenu {
+        serial: u32
+        items: Vec<classicuo.game.PopupMenuItem>
+        x: i32
+        y: i32
+    }
+    DisposePaperDollGump { serial: u32 }
+    DisposeStatusGump
+    DisposeProfileGump
+    DisposeContainerGump { serial: u32 }
+    MapPatchesApplied { map_index: i32 }
+    SetMobileDead { serial: u32, is_dead: bool }
+    PlayerLocksSet {
+        serial: u32
+        update_gump: u8
+        str_lock: u8
+        dex_lock: u8
+        int_lock: u8
+    }
+    StatusGumpUpdateRequest
+    MobileAnimationOverride {
+        serial: u32
+        source_animation: u16
+        animation_group: u8
+        anim_index: u8
+        execute_animation: bool
+    }
+    SpellbookContent {
+        serial: u32
+        graphic: u16
+        book_type: u16
+        created_item: bool
+        spell_ids: Vec<u16>
+    }
+    SpellbookGumpUpdateRequest { serial: u32 }
+    HouseManagerRemove { serial: u32 }
+    CustomHouseRequest { serial: u32 }
+    HouseGenerate { serial: u32 }
+    BoatMovingClearSteps { serial: u32 }
+    MiniMapUpdateRequest
+    SceneUpdateMaxDrawZ { enabled: bool }
+    HouseCustomizationOpen { serial: u32, width: i32, height: i32 }
+    HouseCustomizationDispose { serial: u32 }
+    MaskPlayerAbilities { mask: u8, count: u8 }
+    WorldTextDamage { serial: u32, damage: u8 }
+    SpellButtonSetActive { spell: u16, active: bool, hue: u16 }
+    SetPlayerSpeedMode { mode: classicuo.game.CharacterSpeedType }
+    RaceChangeGumpDisposeRequest
+    RaceChangeGumpOpenRequest { is_female: bool, race: u8 }
+    ClassicUoCommand { command: u16 }
+    UnhandledExtendedCommand { cmd: u16 }
+
+    // DisplayClilocString
+    DisposePartyInviteGumps
+    SetEntityName { serial: u32, name: str }
+}
+
+/// Port of `DisplayDeath`.
+pub fn display_death(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+    assets: Packet3Assets,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    if !ctx.in_game {
+        return actions
+    }
+
+    let serial = p.read_u32_be()
+    let corpse_serial = p.read_u32_be()
+    let running = p.read_u32_be()
+
+    let owner = ctx.mobiles.get_cloned(serial)
+    if owner is .None || serial == ctx.player_serial {
+        return actions
+    }
+    let owner = owner ?? Packet3Mobile.new(serial, 0, .North)
+
+    let new_serial = serial | 0x8000_0000
+    actions.push(Packet3Action.MobileCorpseSerialChanged {
+        old_serial: serial,
+        new_serial,
+        item_serials: owner.item_serials.clone(),
+    })
+
+    if classicuo.game.is_valid(corpse_serial) {
+        actions.push(Packet3Action.CorpseAddRequest {
+            corpse_serial,
+            object_serial: new_serial,
+            direction: owner.direction,
+            is_running: running != 0,
+        })
+    }
+
+    let gfx = owner.graphic
+    gfx = p3_convert_body_if_needed(gfx, assets)
+    let anim_group = p3_anim_type_to_assets(assets.animations.table.get_anim_type(gfx))
+    let anim_flags = assets.animations.table.get_anim_flags(gfx)
+    let death_frame: classicuo.assets.DeathActionFrame = if running != 0 {
+        classicuo.assets.DeathActionFrame.Second
+    } else {
+        classicuo.assets.DeathActionFrame.First
+    }
+    let group = classicuo.assets.get_death_action(gfx, anim_flags, anim_group, death_frame, true)
+    actions.push(Packet3Action.MobileDeathAnimation {
+        serial: new_serial,
+        graphic: gfx,
+        animation_group: group,
+        interval: 0,
+        frame_count: 5,
+        repeat_count: 1,
+        repeat: false,
+        forward: false,
+        from_server: false,
+        anim_index: 0,
+    })
+
+    if ctx.auto_open_corpses {
+        actions.push(Packet3Action.AutoOpenCorpsesRequest)
+    }
+    actions
+}
+
+/// Port of `OpenGump`.
+pub fn open_gump(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    if !ctx.has_player {
+        return actions
+    }
+
+    let sender = p.read_u32_be()
+    let gump_id = p.read_u32_be()
+    let x = p.read_u32_be().to_i32()
+    let y = p.read_u32_be().to_i32()
+    let cmd_len = p.read_u16_be()
+    let command = p.read_ascii(cmd_len.to_i64())
+    let text_lines_count = p.read_u16_be()
+    let lines: Vec<str> = Vec.with_capacity(text_lines_count.to_u64())
+
+    for _ in 0..text_lines_count.to_u64() {
+        let length = p.read_u16_be()
+        if length > 0 {
+            lines.push(p.read_unicode_be(length.to_i64()))
+        } else {
+            lines.push("")
+        }
+    }
+
+    actions.push(Packet3Action.CreateGumpRequest {
+        sender,
+        gump_id,
+        x,
+        y,
+        command,
+        text_lines: lines,
+    })
+    actions
+}
+
+/// Port of `ChatMessage`.
+pub fn chat_message(
+    mut p: classicuo.io.StackDataReader,
+    mut ctx: Packet3Context,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    let cmd = p.read_u16_be()
+
+    if cmd == 0x03E8 {
+        p.skip(4)
+        let channel_name = p.read_unicode_be()
+        let has_password = p.read_u16_be() == 0x31
+
+        ctx.chat.current_channel_name = channel_name.clone()
+        actions.push(Packet3Action.SetChatCurrentChannelName { name: channel_name.clone() })
+        ctx.chat.add_channel(channel_name, has_password)
+        actions.push(Packet3Action.ChatAddChannel {
+            name: channel_name.clone(),
+            has_password,
+        })
+        actions.push(Packet3Action.ChatGumpUpdateRequest)
+    } else if cmd == 0x03E9 {
+        p.skip(4)
+        let channel_name = p.read_unicode_be()
+        ctx.chat.remove_channel(channel_name)
+        actions.push(Packet3Action.ChatRemoveChannel { name: channel_name })
+        actions.push(Packet3Action.ChatGumpUpdateRequest)
+    } else if cmd == 0x03EB {
+        ctx.chat.chat_is_enabled = .EnabledUserRequest
+        actions.push(Packet3Action.SetChatStatus { status: .EnabledUserRequest })
+    } else if cmd == 0x03EC {
+        ctx.chat.clear()
+        ctx.chat.chat_is_enabled = .Disabled
+        actions.push(Packet3Action.ChatClear)
+        actions.push(Packet3Action.SetChatStatus { status: .Disabled })
+        actions.push(Packet3Action.ChatGumpDisposeRequest)
+    } else if cmd == 0x03ED {
+        p.skip(4)
+        let username = p.read_unicode_be()
+        ctx.chat.chat_is_enabled = .Enabled
+        actions.push(Packet3Action.ChatUsernameAccepted { username })
+        actions.push(Packet3Action.SetChatStatus { status: .Enabled })
+        actions.push(Packet3Action.SendChatJoinCommand { channel_name: "General" })
+    } else if cmd == 0x03EE {
+        p.skip(4)
+        let user_type = p.read_u16_be()
+        let username = p.read_unicode_be()
+        actions.push(Packet3Action.ChatUserAdded { user_type, username })
+    } else if cmd == 0x03EF {
+        p.skip(4)
+        let username = p.read_unicode_be()
+        actions.push(Packet3Action.ChatUserRemoved { username })
+    } else if cmd == 0x03F0 {
+        // clear all players: no action.
+    } else if cmd == 0x03F1 {
+        p.skip(4)
+        let channel_name = p.read_unicode_be()
+        ctx.chat.current_channel_name = channel_name.clone()
+        actions.push(Packet3Action.SetChatCurrentChannelName { name: channel_name.clone() })
+        actions.push(Packet3Action.ChatGumpUpdateConferenceRequest)
+        let text = "You have joined the '${channel_name}' channel."
+        actions.push(Packet3Action.PrintMessage(Packet3Message.new(
+            .None,
+            text,
+            "System",
+            ctx.chat_message_hue,
+            P3_MESSAGE_TYPE_REGULAR,
+            P3_CHAT_PRINT_FONT,
+            .System,
+            true,
+        )))
+    } else if cmd == 0x03F4 {
+        p.skip(4)
+        let channel_name = p.read_unicode_be()
+        let text = "You have left the '${channel_name}' channel."
+        actions.push(Packet3Action.PrintMessage(Packet3Message.new(
+            .None,
+            text,
+            "System",
+            ctx.chat_message_hue,
+            P3_MESSAGE_TYPE_REGULAR,
+            P3_CHAT_PRINT_FONT,
+            .System,
+            true,
+        )))
+    } else if cmd == 0x0025 || cmd == 0x0026 || cmd == 0x0027 {
+        p.skip(4)
+        let _msg_type = p.read_u16_be()
+        let username = p.read_unicode_be()
+        let raw_sent = p.read_unicode_be()
+        let msg_sent = raw_sent
+        if !msg_sent.is_empty() {
+            let idx = p3_index_of_byte(msg_sent, '{')
+            let idx_last = p3_index_of_byte(msg_sent, '}') + 1
+            if idx_last > idx && idx > -1 {
+                msg_sent = p3_remove_brace_segment(msg_sent, idx, idx_last)
+            }
+        }
+        let text = "${username}: ${msg_sent}"
+        actions.push(Packet3Action.PrintMessage(Packet3Message.new(
+            .None,
+            text,
+            "System",
+            ctx.chat_message_hue,
+            P3_MESSAGE_TYPE_REGULAR,
+            P3_CHAT_PRINT_FONT,
+            .System,
+            true,
+        )))
+    } else if (cmd >= 0x0001 && cmd <= 0x0024) || (cmd >= 0x0028 && cmd <= 0x002C) {
+        let msg_index = cmd.to_i64() - 1
+        let raw_msg = classicuo.game.ChatManager.get_message(msg_index)
+        if raw_msg.is_empty() {
+            return actions
+        }
+        let msg = raw_msg
+        p.skip(4)
+        let text = p.read_unicode_be()
+        if !text.is_empty() {
+            if p3_index_of_byte(msg, '%') >= 0 && p3_contains_two(msg, '%', '1') {
+                msg = msg.replace("%1", text)
+            }
+            if msg_index == 0x000A || msg_index == 0x0017 {
+                if p3_contains_two(msg, '%', '2') {
+                    msg = msg.replace("%2", text)
+                }
+            }
+        }
+        actions.push(Packet3Action.PrintMessage(Packet3Message.new(
+            .None,
+            msg,
+            "System",
+            ctx.chat_message_hue,
+            P3_MESSAGE_TYPE_REGULAR,
+            P3_CHAT_PRINT_FONT,
+            .System,
+            true,
+        )))
+    }
+
+    actions
+}
+
+/// Port of `Help` (empty body).
+pub fn help(_p: classicuo.io.StackDataReader, _ctx: Packet3Context) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    actions
+}
+
+/// Port of `CharacterProfile`.
+pub fn character_profile(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    if !ctx.in_game {
+        return actions
+    }
+
+    let serial = p.read_u32_be()
+    let header = p.read_ascii()
+    let footer = p.read_unicode_be()
+    let body = p.read_unicode_be()
+    let is_own_profile = serial == ctx.player_serial
+
+    actions.push(Packet3Action.ProfileGumpDisposeRequest { serial })
+    actions.push(Packet3Action.ProfileGumpOpenRequest {
+        serial,
+        header,
+        footer,
+        body,
+        is_own_profile,
+    })
+    actions
+}
+
+/// Port of `EnableLockedFeatures`.
+pub fn enable_locked_features(
+    mut p: classicuo.io.StackDataReader,
+    mut ctx: Packet3Context,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+
+    let flags: u32 = 0
+    if ctx.version >= classicuo.utility.CV_60142 {
+        flags = p.read_u32_be()
+    } else {
+        flags = p.read_u16_be().to_u32()
+    }
+
+    ctx.locked_features = flags
+    actions.push(Packet3Action.SetLockedFeatures { flags })
+
+    let chat_status: classicuo.game.ChatStatus = if (flags & classicuo.game.LOCKED_FEATURE_T2A) != 0 {
+        classicuo.game.ChatStatus.Enabled
+    } else {
+        classicuo.game.ChatStatus.Disabled
+    }
+    ctx.chat.chat_is_enabled = chat_status
+    actions.push(Packet3Action.SetChatStatus { status: chat_status })
+
+    let bc_flags: u32 = 0
+    if (flags & classicuo.game.LOCKED_FEATURE_UOR) != 0 {
+        bc_flags |= classicuo.assets.BODY_CONV_FLAG_ANIM1 | classicuo.assets.BODY_CONV_FLAG_ANIM2
+    }
+    if (flags & classicuo.game.LOCKED_FEATURE_LBR) != 0 {
+        bc_flags |= classicuo.assets.BODY_CONV_FLAG_ANIM1
+    }
+    if (flags & classicuo.game.LOCKED_FEATURE_AOS) != 0 {
+        bc_flags |= classicuo.assets.BODY_CONV_FLAG_ANIM2
+    }
+    if (flags & classicuo.game.LOCKED_FEATURE_SE) != 0 {
+        bc_flags |= classicuo.assets.BODY_CONV_FLAG_ANIM3
+    }
+    if (flags & classicuo.game.LOCKED_FEATURE_ML) != 0 {
+        bc_flags |= classicuo.assets.BODY_CONV_FLAG_ANIM4
+    }
+    actions.push(Packet3Action.UpdateAnimationTable { flags: bc_flags })
+    actions
+}
+
+/// Port of `DisplayQuestArrow`.
+pub fn display_quest_arrow(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+
+    let display = p.read_bool()
+    let mx = p.read_u16_be()
+    let my = p.read_u16_be()
+    let serial: u32 = 0
+    if ctx.version >= classicuo.utility.CV_7090 {
+        serial = p.read_u32_be()
+    }
+
+    let arrow_exists = p3_vec_contains_u32(ctx.quest_arrow_serials, serial)
+    if display {
+        if !arrow_exists {
+            actions.push(Packet3Action.QuestArrowCreate { serial, x: mx, y: my })
+        } else {
+            actions.push(Packet3Action.QuestArrowSetPosition { serial, x: mx, y: my })
+        }
+    } else if arrow_exists {
+        actions.push(Packet3Action.QuestArrowDispose { serial })
+    }
+    actions
+}
+
+/// Port of `UltimaMessengerR` (empty body).
+pub fn ultima_messenger_r(_p: classicuo.io.StackDataReader, _ctx: Packet3Context) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    actions
+}
+
+/// Port of `Season`.
+pub fn season(
+    mut p: classicuo.io.StackDataReader,
+    mut ctx: Packet3Context,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    if !ctx.has_player {
+        return actions
+    }
+
+    let season_byte = p.read_u8()
+    let music = p.read_u8()
+    if season_byte > 4 {
+        season_byte = 0
+    }
+    if ctx.player_is_dead && season_byte == 4 {
+        return actions
+    }
+
+    let new_season = classicuo.game.Season.from_code(season_byte) ?? classicuo.game.Season.Spring
+    ctx.old_season = new_season
+    ctx.old_music_index = music.to_i32()
+    if ctx.world_season is classicuo.game.Season.Desolation {
+        ctx.old_music_index = 42
+    }
+    let old_music_index = ctx.old_music_index
+    let old_season = ctx.old_season
+    ctx.world_season = new_season
+    actions.push(Packet3Action.ChangeSeason {
+        season: new_season,
+        music_index: music.to_i32(),
+        old_season,
+        old_music_index,
+    })
+    actions
+}
+
+/// Port of `ClientVersion`: sends the configured `Settings.GlobalSettings.ClientVersion`.
+pub fn client_version(_p: classicuo.io.StackDataReader, ctx: Packet3Context) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    actions.push(Packet3Action.SendClientVersion { version: ctx.client_version.clone() })
+    actions
+}
+
+/// Port of `AssistVersion` (commented out in C#, empty body).
+pub fn assist_version(_p: classicuo.io.StackDataReader, _ctx: Packet3Context) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    actions
+}
+
+/// Port of `ExtendedCommand` (0xBF subcommands).
+pub fn extended_command(
+    mut p: classicuo.io.StackDataReader,
+    mut ctx: Packet3Context,
+    assets: Packet3Assets,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    let cmd = p.read_u16_be()
+
+    if cmd == 0 {
+        // no-op
+    } else if cmd == 1 {
+        for i in 0..6 {
+            let value = p.read_u32_be()
+            actions.push(Packet3Action.FastWalkStackSet { index: i, value })
+        }
+    } else if cmd == 2 {
+        let value = p.read_u32_be()
+        actions.push(Packet3Action.FastWalkStackAdd { value })
+    } else if cmd == 4 {
+        let ser = p.read_u32_be()
+        let button = p.read_u32_be().to_i32()
+        actions.push(Packet3Action.CloseGenericGump { server_serial: ser, button })
+    } else if cmd == 6 {
+        let party_events = classicuo.game.PartyManager.parse_packet(
+            mut ctx.party,
+            mut p,
+            ctx.player_serial,
+            ctx.party_message_hue,
+            ctx.party_invite_gump,
+        )
+        actions.push(Packet3Action.PartyPacket(party_events))
+    } else if cmd == 8 {
+        let value = p.read_u8()
+        ctx.map_index = value.to_i32()
+        actions.push(Packet3Action.SetMapIndex { map_index: value.to_i32() })
+    } else if cmd == 0x0C {
+        let serial = p.read_u32_be()
+        actions.push(Packet3Action.DisposeHealthBarGump { serial })
+    } else if cmd == 0x10 {
+        p3_extended_equip_info(mut p, ctx, assets, mut actions)
+    } else if cmd == 0x11 {
+        // no-op
+    } else if cmd == 0x14 {
+        let data = classicuo.game.PopupMenuData.parse(mut p)
+        let serial = data.serial
+        let items = data.items
+        actions.push(Packet3Action.ShowPopupMenu {
+            serial,
+            items,
+            x: ctx.last_mouse_x,
+            y: ctx.last_mouse_y,
+        })
+    } else if cmd == 0x16 {
+        let id = p.read_u32_be()
+        let serial = p.read_u32_be()
+        if id == 1 {
+            actions.push(Packet3Action.DisposePaperDollGump { serial })
+        } else if id == 2 {
+            actions.push(Packet3Action.DisposeHealthBarGump { serial })
+            if ctx.has_player && serial == ctx.player_serial {
+                actions.push(Packet3Action.DisposeStatusGump)
+            }
+        } else if id == 8 {
+            actions.push(Packet3Action.DisposeProfileGump)
+        } else if id == 0x0C {
+            actions.push(Packet3Action.DisposeContainerGump { serial })
+        }
+    } else if cmd == 0x18 {
+        let applied = p3_apply_map_patches(mut p, mut ctx)
+        if applied {
+            actions.push(Packet3Action.MapPatchesApplied { map_index: ctx.map_index })
+        }
+    } else if cmd == 0x19 {
+        p3_extended_stats(mut p, ctx, assets, mut actions)
+    } else if cmd == 0x1B {
+        p3_extended_spellbook(mut p, ctx, mut actions)
+    } else if cmd == 0x1D {
+        let serial = p.read_u32_be()
+        let revision = p.read_u32_be()
+        p3_extended_house_revision(serial, revision, ctx, mut actions)
+    } else if cmd == 0x20 {
+        p3_extended_house_customization(mut p, ctx, mut actions)
+    } else if cmd == 0x21 {
+        actions.push(Packet3Action.MaskPlayerAbilities { mask: 0x7F, count: 2 })
+    } else if cmd == 0x22 {
+        p.skip(1)
+        let serial = p.read_u32_be()
+        if p3_entity_exists(ctx, serial) {
+            let damage = p.read_u8()
+            if damage > 0 {
+                actions.push(Packet3Action.WorldTextDamage { serial, damage })
+            }
+        }
+    } else if cmd == 0x25 {
+        let spell = p.read_u16_be()
+        let active = p.read_bool()
+        if p3_vec_contains_u16(ctx.spell_buttons, spell) {
+            let hue: u16 = if active { 38 } else { 0 }
+            actions.push(Packet3Action.SpellButtonSetActive { spell, active, hue })
+        }
+    } else if cmd == 0x26 {
+        let val = p.read_u8()
+        if val > 3 {
+            val = 0
+        }
+        let mode = classicuo.game.CharacterSpeedType.from_code(val) ?? classicuo.game.CharacterSpeedType.Normal
+        actions.push(Packet3Action.SetPlayerSpeedMode { mode })
+    } else if cmd == 0x2A {
+        let is_female = p.read_bool()
+        let race = p.read_u8()
+        actions.push(Packet3Action.RaceChangeGumpDisposeRequest)
+        actions.push(Packet3Action.RaceChangeGumpOpenRequest { is_female, race })
+    } else if cmd == 0x2B {
+        let short_serial = p.read_u16_be()
+        let anim_id = p.read_u8()
+        let frame_count = p.read_u8()
+        let keys = ctx.mobiles.keys_view()
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if ctx.mobiles.get_view(key) is .Some(m) {
+                if (m.serial & 0xFFFF) == short_serial.to_u32() {
+                    actions.push(Packet3Action.MobileAnimationOverride {
+                        serial: m.serial,
+                        source_animation: anim_id.to_u16(),
+                        animation_group: anim_id,
+                        anim_index: frame_count,
+                        execute_animation: false,
+                    })
+                    break
+                }
+            }
+        }
+    } else if cmd == 0xBEEF {
+        let command = p.read_u16_be()
+        actions.push(Packet3Action.ClassicUoCommand { command })
+    } else {
+        actions.push(Packet3Action.UnhandledExtendedCommand { cmd })
+    }
+
+    actions
+}
+
+/// Port of `DisplayClilocString`.
+pub fn display_cliloc_string(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+    assets: Packet3Assets,
+) -> Vec<Packet3Action> {
+    let actions: Vec<Packet3Action> = Vec.new()
+    if !ctx.has_player {
+        return actions
+    }
+
+    let serial = p.read_u32_be()
+    let entity_name = p3_entity_name(ctx, serial)
+    let _graphic = p.read_u16_be()
+    let type_code = p.read_u8()
+    let hue = p.read_u16_be()
+    let font = p.read_u16_be()
+    let cliloc = p.read_u32_be()
+    let extended = p3_packet_byte(p, 0) == 0xCC
+    let flags: u8 = if extended { p.read_u8() } else { 0x00 }
+    let name = p.read_ascii(30)
+    let affix: str = if extended { p.read_ascii() } else { "" }
+
+    if cliloc == 1008092 || cliloc == 1005445 {
+        actions.push(Packet3Action.DisposePartyInviteGumps)
+    }
+
+    let remains = p.remaining()
+    let arguments = ""
+    if remains > 0 {
+        if extended {
+            arguments = p.read_unicode_be(remains)
+        } else {
+            arguments = p.read_unicode_le(remains / 2)
+        }
+    }
+
+    let text = assets.clilocs.translate(cliloc.to_i32(), arguments)
+    if !p3_is_blank(affix) {
+        if (flags & P3_AFFIX_PREPEND) != 0 {
+            text = "${affix}${text}"
+        } else {
+            text = "${text}${affix}"
+        }
+    }
+    if (flags & P3_AFFIX_SYSTEM) != 0 {
+        type_code = P3_MESSAGE_TYPE_SYSTEM
+    }
+    let font_byte = font.to_u8()
+    if !p3_unicode_font_exists(assets.unicode_font_mask, font_byte) {
+        font = 0
+    }
+
+    let system_serial = serial == 0xFFFF_FFFF || serial == 0 || p3_is_system_name(name)
+    let text_type = classicuo.game.TextType.System
+    if system_serial {
+        // do nothing: text_type stays System
+    } else if entity_name is .Some(current_name) {
+        text_type = classicuo.game.TextType.Object
+        if current_name.is_empty() {
+            actions.push(Packet3Action.SetEntityName { serial, name: name.clone() })
+        }
+    } else if type_code == P3_MESSAGE_TYPE_LABEL {
+        return actions
+    }
+
+    let parent: Option<u32> = if entity_name is .Some(_) { .Some(serial) } else { .None }
+    actions.push(Packet3Action.PrintMessage(Packet3Message.new(
+        parent,
+        text,
+        name,
+        hue,
+        type_code,
+        font.to_u8(),
+        text_type,
+        true,
+    )))
+    actions
+}
+
+// --------------------------------------------------------------------------------------------
+// Private helpers
+// --------------------------------------------------------------------------------------------
+
+priv fn p3_packet_byte(p: classicuo.io.StackDataReader, index: u64) -> u8 {
+    let buf = p.buffer()
+    if index < buf.len() {
+        return buf[index]
+    }
+    0
+}
+
+priv fn p3_index_of_byte(text: str, needle: u8) -> i64 {
+    for i in 0..text.len() {
+        if text.byte(i) == needle {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn p3_contains_two(text: str, first: u8, second: u8) -> bool {
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) == first && text.byte(i + 1) == second {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn p3_remove_brace_segment(text: str, idx: i64, idx_last: i64) -> str {
+    let start = idx.to_u64()
+    let end = idx_last.to_u64()
+    let out: str = ""
+    out.push(text[..start])
+    out.push(text[end..])
+    out
+}
+
+priv fn p3_is_blank(text: str) -> bool {
+    text.trim().is_empty()
+}
+
+priv fn p3_is_system_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    std.text.lower(name) == "system"
+}
+
+priv fn p3_unicode_font_exists(mask: u32, font: u8) -> bool {
+    if font >= 32 {
+        return false
+    }
+    let bit = 1u32 << font.to_u32()
+    (mask & bit) != 0
+}
+
+priv fn p3_vec_contains_u32(values: Vec<u32>, needle: u32) -> bool {
+    for v in values {
+        if v == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p3_vec_contains_u16(values: Vec<u16>, needle: u16) -> bool {
+    for v in values {
+        if v == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p3_anim_type_to_assets(
+    t: classicuo.renderer.AnimationGroupsType,
+) -> classicuo.assets.AnimationGroupsType {
+    match t {
+        .Monster => .Monster,
+        .SeaMonster => .SeaMonster,
+        .Animal => .Animal,
+        .Human => .Human,
+        .Equipment => .Equipment,
+        .Unknown => .Unknown,
+    }
+}
+
+priv fn p3_convert_body_if_needed(graphic: u16, assets: Packet3Assets) -> u16 {
+    if graphic.to_u64() >= assets.animations.table.max_animation_count() {
+        return graphic
+    }
+    if !assets.animations.convert_file_zero.contains(graphic) {
+        return graphic
+    }
+    let flags = assets.animations.table.get_anim_flags(graphic)
+    if (flags & classicuo.renderer.ANIMATION_FLAG_USE_UOP_ANIMATION) != 0 {
+        return graphic
+    }
+    let (new_graphic, _hue, changed) = assets.animations.body_replacements.replace(graphic, 0)
+    if changed { new_graphic } else { graphic }
+}
+
+priv fn p3_entity_name(ctx: Packet3Context, serial: u32) -> Option<str> {
+    let mobile_check = classicuo.game.is_mobile(serial)
+    let found_name: Option<str> = .None
+    let found_destroyed = false
+    if mobile_check {
+        if ctx.mobiles.get_view(serial) is .Some(m) {
+            found_name = .Some(m.name.clone())
+            found_destroyed = m.is_destroyed
+        } else if ctx.items.get_view(serial) is .Some(it) {
+            found_name = .Some(it.name.clone())
+            found_destroyed = it.is_destroyed
+        }
+    } else {
+        if ctx.items.get_view(serial) is .Some(it) {
+            found_name = .Some(it.name.clone())
+            found_destroyed = it.is_destroyed
+        } else if ctx.mobiles.get_view(serial) is .Some(m) {
+            found_name = .Some(m.name.clone())
+            found_destroyed = m.is_destroyed
+        }
+    }
+    if found_destroyed {
+        return .None
+    }
+    found_name
+}
+
+priv fn p3_entity_exists(ctx: Packet3Context, serial: u32) -> bool {
+    p3_entity_name(ctx, serial) is .Some(_)
+}
+
+priv fn p3_extended_equip_info(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+    assets: Packet3Assets,
+    mut actions: Vec<Packet3Action>,
+) {
+    let serial = p.read_u32_be()
+    let item = ctx.items.get_cloned(serial)
+    if item is .None {
+        return
+    }
+    let item = item ?? Packet3Item.new(serial, 0, "")
+    let item_name = item.name.clone()
+
+    let cliloc = p.read_u32_be()
+    if cliloc > 0 {
+        let text = assets.clilocs.get_string_cased(cliloc.to_i32(), true, "")
+        if !text.is_empty() {
+            item_name = text.clone()
+            actions.push(Packet3Action.ItemNameUpdated { item_serial: serial, name: text.clone() })
+        }
+        actions.push(Packet3Action.PrintMessage(Packet3Message.new(
+            .Some(serial),
+            text,
+            item_name,
+            P3_EQUIP_INFO_HUE,
+            P3_MESSAGE_TYPE_REGULAR,
+            P3_EQUIP_INFO_FONT,
+            .Object,
+            true,
+        )))
+    }
+
+    let buf: str = ""
+    let crafter_name_len: u16 = 0
+    let next = p.read_u32_be()
+    if next == P3_CRAFTER_MARKER {
+        crafter_name_len = p.read_u16_be()
+        if crafter_name_len > 0 {
+            buf.push(P3_CRAFTED_BY)
+            buf.push(p.read_ascii(crafter_name_len.to_i64()))
+        }
+    }
+    if crafter_name_len != 0 {
+        next = p.read_u32_be()
+    }
+    if next == P3_IDENTIFIED_MARKER {
+        buf.push("[Unidentified")
+    }
+
+    let count: u8 = 0
+    while p.position() < p.length() - 4 {
+        if count != 0 || next == P3_CRAFTER_MARKER || next == P3_IDENTIFIED_MARKER {
+            next = p.read_u32_be()
+        }
+        let charges = p.read_u16_be().to_i16()
+        let attr = assets.clilocs.get_string(next.to_i32())
+        if charges == -1 {
+            if count > 0 {
+                buf.push("/")
+                buf.push(attr)
+            } else {
+                buf.push(" [")
+                buf.push(attr)
+            }
+        } else {
+            buf.push("\n[")
+            buf.push(attr)
+            buf.push(" : ")
+            std.text.push_i64(mut buf, charges.to_i64())
+            buf.push("]")
+            count = ((count.to_u32() + 20) & 0xFF).to_u8()
+        }
+        count = ((count.to_u32() + 1) & 0xFF).to_u8()
+    }
+
+    if (count < 20 && count > 0) || (next == P3_IDENTIFIED_MARKER && count == 0) {
+        buf.push("]")
+    }
+    if !buf.is_empty() {
+        actions.push(Packet3Action.PrintMessage(Packet3Message.new(
+            .Some(serial),
+            buf,
+            item_name,
+            P3_EQUIP_INFO_HUE,
+            P3_MESSAGE_TYPE_REGULAR,
+            P3_EQUIP_INFO_FONT,
+            .Object,
+            true,
+        )))
+    }
+    actions.push(Packet3Action.SendMegaClilocRequestOld { item_serial: serial })
+}
+
+priv fn p3_apply_map_patches(
+    mut p: classicuo.io.StackDataReader,
+    mut ctx: Packet3Context,
+) -> bool {
+    let files = ctx.map_patch_files.clone()
+    let maps = ctx.maps.clone()
+    let reader = classicuo.io.StackDataReader.new(p.buffer())
+    reader.seek(p.position())
+    let applied = maps.apply_patches(mut reader, files)
+    p.seek(reader.position())
+    ctx.maps = maps
+    applied
+}
+
+priv fn p3_extended_stats(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+    assets: Packet3Assets,
+    mut actions: Vec<Packet3Action>,
+) {
+    let version = p.read_u8()
+    let serial = p.read_u32_be()
+
+    if version == 0 {
+        p3_extended_stats_case0(mut p, ctx, serial, mut actions)
+    } else if version == 2 {
+        p3_extended_stats_case2(mut p, ctx, serial, mut actions)
+    } else if version == 5 {
+        let pos = p.position()
+        let zero = p.read_u8()
+        let type2 = p.read_u8()
+        if type2 == 0xFF {
+            let status = p.read_u8()
+            let animation = p.read_u16_be()
+            let frame = p.read_u16_be()
+            if status == 0 && animation == 0 && frame == 0 {
+                p.seek(pos)
+                p3_extended_stats_case0(mut p, ctx, serial, mut actions)
+                return
+            }
+            if ctx.mobiles.get_view(serial) is .Some(mobile) {
+                let replaced = p3_get_replaced_object_animation(mobile.graphic, animation, assets)
+                actions.push(Packet3Action.MobileAnimationOverride {
+                    serial,
+                    source_animation: animation,
+                    animation_group: replaced,
+                    anim_index: frame.to_u8(),
+                    execute_animation: false,
+                })
+            }
+        } else if ctx.has_player && serial == ctx.player_serial {
+            p.seek(pos)
+            p3_extended_stats_case2(mut p, ctx, serial, mut actions)
+        }
+        let _ = zero
+    }
+}
+
+priv fn p3_extended_stats_case0(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+    serial: u32,
+    mut actions: Vec<Packet3Action>,
+) {
+    if ctx.mobiles.get_view(serial) is .Some(_) {
+        let dead = p.read_bool()
+        actions.push(Packet3Action.SetMobileDead { serial, is_dead: dead })
+    }
+}
+
+priv fn p3_extended_stats_case2(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+    serial: u32,
+    mut actions: Vec<Packet3Action>,
+) {
+    if ctx.has_player && serial == ctx.player_serial {
+        let update_gump = p.read_u8()
+        let state = p.read_u8()
+        let str_lock = (state >> 4) & 3
+        let dex_lock = (state >> 2) & 3
+        let int_lock = state & 3
+        actions.push(Packet3Action.PlayerLocksSet {
+            serial,
+            update_gump,
+            str_lock,
+            dex_lock,
+            int_lock,
+        })
+        actions.push(Packet3Action.StatusGumpUpdateRequest)
+    }
+}
+
+priv fn p3_find_group_replace(
+    list: Vec<classicuo.assets.GroupReplace>,
+    idx: u16,
+    walk_idx: u16,
+) -> u16 {
+    for item in list {
+        if item.group() == idx {
+            if item.replace() == 0xFF {
+                return walk_idx
+            }
+            return item.replace().to_u16()
+        }
+    }
+    idx
+}
+
+priv fn p3_get_replaced_object_animation(
+    graphic: u16,
+    index: u16,
+    assets: Packet3Assets,
+) -> u8 {
+    let anim_type = assets.animations.table.get_anim_type(graphic)
+    match anim_type {
+        .Animal => {
+            let replaced = p3_find_group_replace(
+                assets.animations.group_replaces_low,
+                index,
+                0,
+            )
+            (replaced % classicuo.assets.LOW_ANIMATION_COUNT.to_u16()).to_u8()
+        },
+        .Human | .Equipment => {
+            let replaced = p3_find_group_replace(
+                assets.animations.group_replaces_people,
+                index,
+                0,
+            )
+            (replaced % classicuo.assets.PEOPLE_ANIMATION_COUNT.to_u16()).to_u8()
+        },
+        .Monster | .SeaMonster | .Unknown => {
+            (index % classicuo.assets.HIGH_ANIMATION_COUNT.to_u16()).to_u8()
+        },
+    }
+}
+
+priv fn p3_extended_spellbook(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+    mut actions: Vec<Packet3Action>,
+) {
+    p.skip(2)
+    let serial = p.read_u32_be()
+    let created_item = true
+    if ctx.items.get_view(serial) is .Some(item) {
+        if !item.is_destroyed {
+            created_item = false
+        }
+    }
+    let graphic = p.read_u16_be()
+    let book_type = p.read_u16_be()
+
+    let spell_ids: Vec<u16> = Vec.new()
+    for j in 0..2u64 {
+        let spells: u32 = 0
+        for i in 0..4u64 {
+            let b = p.read_u8().to_u32()
+            spells |= b << (i.to_u32() * 8)
+        }
+        for i in 0..32u64 {
+            let bit_value: i32 = (1u32 << i.to_u32()).to_i32()
+            let mask64: i64 = bit_value.to_i64()
+            let spells64: i64 = spells.to_u64().to_i64()
+            if (spells64 & mask64) != 0 {
+                let cc = (j * 32 + i + 1).to_u16()
+                spell_ids.push(cc)
+            }
+        }
+    }
+
+    actions.push(Packet3Action.SpellbookContent {
+        serial,
+        graphic,
+        book_type,
+        created_item,
+        spell_ids,
+    })
+    actions.push(Packet3Action.SpellbookGumpUpdateRequest { serial })
+}
+
+priv fn p3_extended_house_revision(
+    serial: u32,
+    revision: u32,
+    ctx: Packet3Context,
+    mut actions: Vec<Packet3Action>,
+) {
+    if !ctx.items.contains(serial) {
+        actions.push(Packet3Action.HouseManagerRemove { serial })
+    }
+
+    let house = ctx.houses.get_cloned(serial)
+    let needs_request = true
+    if house is .Some(h) {
+        if h.is_custom && h.revision == revision {
+            needs_request = false
+        }
+    }
+    if needs_request {
+        actions.push(Packet3Action.CustomHouseRequest { serial })
+        return
+    }
+    let h = house ?? Packet3House { is_custom: true, revision, player_inside: false }
+    actions.push(Packet3Action.HouseGenerate { serial })
+    actions.push(Packet3Action.BoatMovingClearSteps { serial })
+    actions.push(Packet3Action.MiniMapUpdateRequest)
+    if h.player_inside {
+        actions.push(Packet3Action.SceneUpdateMaxDrawZ { enabled: true })
+    }
+}
+
+priv fn p3_extended_house_customization(
+    mut p: classicuo.io.StackDataReader,
+    ctx: Packet3Context,
+    mut actions: Vec<Packet3Action>,
+) {
+    let serial = p.read_u32_be()
+    let update_type = p.read_u8()
+    let _graphic = p.read_u16_be()
+    let _x = p.read_u16_be()
+    let _y = p.read_u16_be()
+    let _z = p.read_i8()
+
+    if update_type == 4 {
+        if !ctx.has_house_customization_gump {
+            actions.push(Packet3Action.HouseCustomizationOpen {
+                serial,
+                width: 50,
+                height: 50,
+            })
+        }
+    } else if update_type == 5 {
+        actions.push(Packet3Action.HouseCustomizationDispose { serial })
+    }
+}

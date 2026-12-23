@@ -26,7 +26,7 @@ blood lint          # finish gate
 | `packages/world` | `src/ClassicUO.Client/Game` (root) | Started: World, GameActions, GameCursor, UltimaLive, UoAssist, ChunkMesh |
 | `packages/client` | `src/ClassicUO.Client` (root) | Started: Client/GameController lifecycle models, PluginHost, CuoEnvironment, DllMap parsing, boot/argument planning |
 | `packages/scenes` | `src/ClassicUO.Client/Game/Scenes` | Started: Scene lifecycle, LoginScene, GameScene, RenderLists, drawing sort, input routing |
-| `packages/packets` | `src/ClassicUO.Client/Network/PacketHandlers.cs` | Started: headless packet dispatch + handlers (parts 1 & 4: dispatch, TargetCursor..DropItemAccepted, UnicodePrompt..BoatMoving) |
+| `packages/packets` | `src/ClassicUO.Client/Network/PacketHandlers.cs` | Started: headless packet dispatch + handlers (parts 1, 3 & 4: dispatch, TargetCursor..DropItemAccepted, DisplayDeath..DisplayClilocString, UnicodePrompt..BoatMoving) |
 | `packages/resources` | `src/ClassicUO.Client/Resources` | Started: all 680 resource strings, culture table lookup, formatting, embedded asset names |
 | `packages/bootstrap` | `src/ClassicUO.Bootstrap` | Started: bootstrap plugin host, library loader adapters, internal plugin/reflection model, startup/crash flow |
 | `packages/app` | runnable integration | Headless CLI app (`blood run classicuo.app.main -- --self-check`) wiring config, assets, network, world, scenes, UI/gumps |

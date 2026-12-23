@@ -1,0 +1,876 @@
+// Tests for PacketHandlers lines 3705-4861 (non-ExtendedCommand handlers).
+
+namespace classicuo.packets
+
+priv fn packet3_push_unicode_be(mut out: Vec<u8>, text: str) {
+    for c in text.chars() {
+        out.push_u16_be(c.to_u16())
+    }
+}
+
+priv fn packet3_push_unicode_le(mut out: Vec<u8>, text: str) {
+    for c in text.chars() {
+        out.push_u16_le(c.to_u16())
+    }
+}
+
+priv fn packet3_push_unicode_be_z(mut out: Vec<u8>, text: str) {
+    packet3_push_unicode_be(mut out, text)
+    out.push_u16_be(0)
+}
+
+priv fn packet3_push_unicode_le_z(mut out: Vec<u8>, text: str) {
+    packet3_push_unicode_le(mut out, text)
+    out.push_u16_le(0)
+}
+
+priv fn packet3_push_ascii_z(mut out: Vec<u8>, text: str) {
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn packet3_push_ascii_fixed(mut out: Vec<u8>, text: str, width: u64) {
+    let n = if text.len() <= width { text.len() } else { width }
+    for i in 0..n {
+        out.push_byte(text.byte(i))
+    }
+    for _ in n..width {
+        out.push_byte(0)
+    }
+}
+
+priv fn packet3_push_i32_le_bytes(mut out: Vec<u8>, value: i32) {
+    out.push_u32_le(value.to_u32())
+}
+
+priv fn packet3_cliloc_add(mut out: Vec<u8>, number: i32, text: str) {
+    packet3_push_i32_le_bytes(mut out, number)
+    out.push_byte(0)
+    out.push_u16_le(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn packet3_cliloc_payload() -> Vec<u8> {
+    let out: Vec<u8> = []
+    packet3_push_i32_le_bytes(mut out, 0)
+    out.push_u16_le(0)
+    packet3_cliloc_add(mut out, 100, "Hello ~1_val~")
+    packet3_cliloc_add(mut out, 101, "magic sword")
+    packet3_cliloc_add(mut out, 200, "Label")
+    packet3_cliloc_add(mut out, 300, "First Attr")
+    packet3_cliloc_add(mut out, 301, "Second Attr")
+    out
+}
+
+priv fn packet3_base_context() -> Packet3Context {
+    let ctx = Packet3Context.new()
+    ctx.in_game = true
+    ctx.has_player = true
+    ctx.player_serial = 0x0000_1111
+    ctx
+}
+
+priv fn packet3_death_bytes(serial: u32, corpse: u32, running: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(serial)
+    out.push_u32_be(corpse)
+    out.push_u32_be(running)
+    out
+}
+
+test "packet3_display_death_parses_and_emits_actions" {
+    let ctx = packet3_base_context()
+    ctx.auto_open_corpses = true
+    let mobile = Packet3Mobile.new(0x10, 0x0190, .East)
+    mobile.item_serials.push(0x4000_0030)
+    mobile.item_serials.push(0x4000_0031)
+    ctx.add_mobile(move mobile)
+
+    let assets = Packet3Assets.new()
+    assets.animations.set_animation(0x0190, .Human, 0, 0)
+    let bytes = packet3_death_bytes(0x10, 0x4000_0020, 0)
+    let reader = classicuo.io.StackDataReader.new(bytes.view_of())
+    let actions = display_death(mut reader, ctx, assets)
+    assert reader.position() == 12
+    assert actions.len() == 4
+    if actions[0] is .MobileCorpseSerialChanged {
+        old_serial,
+        new_serial,
+        item_serials,
+    } {
+        assert old_serial == 0x10
+        assert new_serial == 0x8000_0010
+        assert item_serials.len() == 2
+        assert item_serials[0] == 0x4000_0030
+        assert item_serials[1] == 0x4000_0031
+    } else {
+        assert false
+    }
+    assert actions[1] is .CorpseAddRequest {
+        corpse_serial: 0x4000_0020,
+        object_serial: 0x8000_0010,
+        direction: classicuo.game.Direction.East,
+        is_running: false,
+    }
+    assert actions[2] is .MobileDeathAnimation {
+        serial: 0x8000_0010,
+        graphic: 0x0190,
+        animation_group: 21,
+        interval: 0,
+        frame_count: 5,
+        repeat_count: 1,
+        repeat: false,
+        forward: false,
+        from_server: false,
+        anim_index: 0,
+    }
+    assert actions[3] is .AutoOpenCorpsesRequest
+}
+
+test "packet3_display_death_guards_body_conversion_and_running" {
+    // Not in game: no bytes consumed.
+    let ctx = packet3_base_context()
+    ctx.in_game = false
+    let empty: Vec<u8> = []
+    let r0 = classicuo.io.StackDataReader.new(empty)
+    assert display_death(mut r0, ctx, Packet3Assets.new()).len() == 0
+    assert r0.position() == 0
+
+    // Player serial and missing owner consume the three fields but emit nothing.
+    let ctx2 = packet3_base_context()
+    let bytes = packet3_death_bytes(0x1111, 0x4000_0001, 1)
+    let r1 = classicuo.io.StackDataReader.new(bytes.view_of())
+    assert display_death(mut r1, ctx2, Packet3Assets.new()).len() == 0
+    assert r1.position() == 12
+    let bytes2 = packet3_death_bytes(0x22, 0x4000_0001, 1)
+    let r2 = classicuo.io.StackDataReader.new(bytes2.view_of())
+    assert display_death(mut r2, ctx2, Packet3Assets.new()).len() == 0
+    assert r2.position() == 12
+
+    // Invalid corpse serial (0) omits CorpseAdd; running uses the second death frame.
+    let ctx3 = packet3_base_context()
+    ctx3.add_mobile(Packet3Mobile.new(0x33, 0x0190, .North))
+    let assets = Packet3Assets.new()
+    assets.animations.set_animation(0x0190, .Human, 0, 0)
+    let bytes3 = packet3_death_bytes(0x33, 0, 1)
+    let r3 = classicuo.io.StackDataReader.new(bytes3.view_of())
+    let actions = display_death(mut r3, ctx3, assets)
+    assert actions.len() == 2
+    if actions[0] is .MobileCorpseSerialChanged { old_serial, new_serial, item_serials } {
+        assert old_serial == 0x33
+        assert new_serial == 0x8000_0033
+        assert item_serials.len() == 0
+    } else {
+        assert false
+    }
+    assert actions[1] is .MobileDeathAnimation {
+        serial: 0x8000_0033,
+        graphic: 0x0190,
+        animation_group: 22,
+        ..
+    }
+
+    // ConvertBodyIfNeeded maps 100 -> 200 only when the source index is file 0 and not UOP.
+    let ctx4 = packet3_base_context()
+    ctx4.add_mobile(Packet3Mobile.new(0x44, 100, .West))
+    let body_assets = Packet3Assets.new()
+    body_assets.animations.set_animation(100, .Animal, 0, 0)
+    body_assets.animations.set_animation(200, .Animal, 0, 0)
+    body_assets.animations.set_body_def("100 {200} 0\n")
+    let bytes4 = packet3_death_bytes(0x44, 0x4000_0002, 0)
+    let r4 = classicuo.io.StackDataReader.new(bytes4.view_of())
+    let converted = display_death(mut r4, ctx4, body_assets)
+    assert converted.len() == 3
+    if converted[2] is .MobileDeathAnimation { serial, graphic, animation_group, .. } {
+        assert serial == 0x8000_0044
+        assert graphic == 200
+        assert animation_group == 8
+    } else {
+        assert false
+    }
+}
+
+test "packet3_open_gump_reads_ascii_command_and_unicode_lines" {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be(0x0102_0304)
+    bytes.push_u32_be(0x0000_ABCD)
+    bytes.push_u32_be(0xFFFF_FFF6)
+    bytes.push_u32_be(20)
+    bytes.push_u16_be(4)
+    bytes.push_str("test")
+    bytes.push_u16_be(3)
+    bytes.push_u16_be(2)
+    packet3_push_unicode_be(mut bytes, "Hi")
+    bytes.push_u16_be(0)
+    bytes.push_u16_be(3)
+    packet3_push_unicode_be(mut bytes, "abc")
+
+    let ctx = packet3_base_context()
+    let reader = classicuo.io.StackDataReader.new(bytes.view_of())
+    let actions = open_gump(mut reader, ctx)
+    assert reader.position() == bytes.len().to_i64()
+    assert actions.len() == 1
+    if actions[0] is .CreateGumpRequest {
+        sender,
+        gump_id,
+        x,
+        y,
+        command,
+        text_lines,
+    } {
+        assert sender == 0x0102_0304
+        assert gump_id == 0xABCD
+        assert x == -10 && y == 20
+        assert command == "test"
+        assert text_lines.len() == 3
+        assert text_lines[0] == "Hi"
+        assert text_lines[1] == ""
+        assert text_lines[2] == "abc"
+    } else {
+        assert false
+    }
+
+    let no_player = packet3_base_context()
+    no_player.has_player = false
+    let r2 = classicuo.io.StackDataReader.new(bytes.view_of())
+    assert open_gump(mut r2, no_player).len() == 0
+    assert r2.position() == 0
+}
+
+test "packet3_chat_conference_create_remove_and_status" {
+    let ctx = packet3_base_context()
+
+    let create: Vec<u8> = []
+    create.push_u16_be(0x03E8)
+    create.push_u32_be(0)
+    packet3_push_unicode_be_z(mut create, "General")
+    create.push_u16_be(0x31)
+    let r1 = classicuo.io.StackDataReader.new(create.view_of())
+    let a1 = chat_message(mut r1, mut ctx)
+    assert r1.position() == create.len().to_i64()
+    assert ctx.chat.current_channel_name == "General"
+    assert ctx.chat.has_channel("General")
+    assert ctx.chat.chat_is_enabled is .Disabled
+    assert a1.len() == 3
+    assert a1[0] is .SetChatCurrentChannelName { name: "General" }
+    assert a1[1] is .ChatAddChannel { name: "General", has_password: true }
+    assert a1[2] is .ChatGumpUpdateRequest
+    if ctx.chat.channel_view("General") is .Some(ch) {
+        assert ch.has_password
+    } else {
+        assert false
+    }
+
+    let create2: Vec<u8> = []
+    create2.push_u16_be(0x03E8)
+    create2.push_u32_be(0)
+    packet3_push_unicode_be_z(mut create2, "Trade")
+    create2.push_u16_be(0x32)
+    let r2 = classicuo.io.StackDataReader.new(create2.view_of())
+    let a2 = chat_message(mut r2, mut ctx)
+    assert a2.len() == 3
+    assert a2[1] is .ChatAddChannel { name: "Trade", has_password: false }
+    if ctx.chat.channel_view("Trade") is .Some(ch) {
+        assert !ch.has_password
+    } else {
+        assert false
+    }
+
+    let destroy: Vec<u8> = []
+    destroy.push_u16_be(0x03E9)
+    destroy.push_u32_be(0)
+    packet3_push_unicode_be_z(mut destroy, "General")
+    let r3 = classicuo.io.StackDataReader.new(destroy.view_of())
+    let a3 = chat_message(mut r3, mut ctx)
+    assert r3.position() == destroy.len().to_i64()
+    assert !ctx.chat.has_channel("General")
+    assert ctx.chat.has_channel("Trade")
+    assert a3.len() == 2
+    assert a3[0] is .ChatRemoveChannel { name: "General" }
+    assert a3[1] is .ChatGumpUpdateRequest
+
+    let request: Vec<u8> = []
+    request.push_u16_be(0x03EB)
+    let r4 = classicuo.io.StackDataReader.new(request.view_of())
+    let a4 = chat_message(mut r4, mut ctx)
+    assert r4.position() == 2
+    assert ctx.chat.chat_is_enabled is .EnabledUserRequest
+    assert a4.len() == 1
+    assert a4[0] is .SetChatStatus { status: classicuo.game.ChatStatus.EnabledUserRequest }
+
+    let close: Vec<u8> = []
+    close.push_u16_be(0x03EC)
+    let r5 = classicuo.io.StackDataReader.new(close.view_of())
+    let a5 = chat_message(mut r5, mut ctx)
+    assert r5.position() == 2
+    assert ctx.chat.channel_count() == 0
+    assert ctx.chat.chat_is_enabled is .Disabled
+    assert a5.len() == 3
+    assert a5[0] is .ChatClear
+    assert a5[1] is .SetChatStatus { status: classicuo.game.ChatStatus.Disabled }
+    assert a5[2] is .ChatGumpDisposeRequest
+}
+
+test "packet3_chat_username_users_join_and_leave" {
+    let ctx = packet3_base_context()
+    ctx.chat_message_hue = 0x0444
+
+    let accepted: Vec<u8> = []
+    accepted.push_u16_be(0x03ED)
+    accepted.push_u32_be(9)
+    packet3_push_unicode_be_z(mut accepted, "Alice")
+    let r1 = classicuo.io.StackDataReader.new(accepted.view_of())
+    let a1 = chat_message(mut r1, mut ctx)
+    assert r1.position() == accepted.len().to_i64()
+    assert ctx.chat.chat_is_enabled is .Enabled
+    assert a1.len() == 3
+    assert a1[0] is .ChatUsernameAccepted { username: "Alice" }
+    assert a1[1] is .SetChatStatus { status: classicuo.game.ChatStatus.Enabled }
+    assert a1[2] is .SendChatJoinCommand { channel_name: "General" }
+
+    let add: Vec<u8> = []
+    add.push_u16_be(0x03EE)
+    add.push_u32_be(1)
+    add.push_u16_be(7)
+    packet3_push_unicode_be_z(mut add, "Bob")
+    let r2 = classicuo.io.StackDataReader.new(add.view_of())
+    let a2 = chat_message(mut r2, mut ctx)
+    assert r2.position() == add.len().to_i64()
+    assert a2.len() == 1
+    assert a2[0] is .ChatUserAdded { user_type: 7, username: "Bob" }
+
+    let rem: Vec<u8> = []
+    rem.push_u16_be(0x03EF)
+    rem.push_u32_be(2)
+    packet3_push_unicode_be_z(mut rem, "Bob")
+    let r3 = classicuo.io.StackDataReader.new(rem.view_of())
+    let a3 = chat_message(mut r3, mut ctx)
+    assert r3.position() == rem.len().to_i64()
+    assert a3.len() == 1
+    assert a3[0] is .ChatUserRemoved { username: "Bob" }
+
+    let noop: Vec<u8> = []
+    noop.push_u16_be(0x03F0)
+    let r4 = classicuo.io.StackDataReader.new(noop.view_of())
+    let a4 = chat_message(mut r4, mut ctx)
+    assert r4.position() == 2
+    assert a4.len() == 0
+
+    let joined: Vec<u8> = []
+    joined.push_u16_be(0x03F1)
+    joined.push_u32_be(0)
+    packet3_push_unicode_be_z(mut joined, "Trade")
+    let r5 = classicuo.io.StackDataReader.new(joined.view_of())
+    let a5 = chat_message(mut r5, mut ctx)
+    assert r5.position() == joined.len().to_i64()
+    assert ctx.chat.current_channel_name == "Trade"
+    assert a5.len() == 3
+    assert a5[0] is .SetChatCurrentChannelName { name: "Trade" }
+    assert a5[1] is .ChatGumpUpdateConferenceRequest
+    if a5[2] is .PrintMessage(msg) {
+        assert msg.text == "You have joined the 'Trade' channel."
+        assert msg.name == "System"
+        assert msg.hue == 0x0444
+        assert msg.message_type_code == 0
+        assert msg.font == 1
+        assert msg.text_type is classicuo.game.TextType.System
+        assert msg.unicode
+        assert msg.parent_serial is .None
+    } else {
+        assert false
+    }
+
+    let left: Vec<u8> = []
+    left.push_u16_be(0x03F4)
+    left.push_u32_be(0)
+    packet3_push_unicode_be_z(mut left, "Trade")
+    let r6 = classicuo.io.StackDataReader.new(left.view_of())
+    let a6 = chat_message(mut r6, mut ctx)
+    assert r6.position() == left.len().to_i64()
+    assert a6.len() == 1
+    if a6[0] is .PrintMessage(msg) {
+        assert msg.text == "You have left the 'Trade' channel."
+        assert msg.hue == 0x0444
+    } else {
+        assert false
+    }
+}
+
+test "packet3_chat_private_brace_cleanup_and_default_messages" {
+    let ctx = packet3_base_context()
+    ctx.chat_message_hue = 0x0256
+
+    let private: Vec<u8> = []
+    private.push_u16_be(0x0025)
+    private.push_u32_be(0)
+    private.push_u16_be(3)
+    packet3_push_unicode_be_z(mut private, "Bob")
+    packet3_push_unicode_be_z(mut private, "Hi {GM}there")
+    let r1 = classicuo.io.StackDataReader.new(private.view_of())
+    let a1 = chat_message(mut r1, mut ctx)
+    assert r1.position() == private.len().to_i64()
+    assert a1.len() == 1
+    if a1[0] is .PrintMessage(msg) {
+        assert msg.text == "Bob: Hi there"
+        assert msg.font == 1
+        assert msg.message_type_code == 0
+    } else {
+        assert false
+    }
+
+    let reversed: Vec<u8> = []
+    reversed.push_u16_be(0x0026)
+    reversed.push_u32_be(0)
+    reversed.push_u16_be(4)
+    packet3_push_unicode_be_z(mut reversed, "Ann")
+    packet3_push_unicode_be_z(mut reversed, "x}y{z")
+    let r2 = classicuo.io.StackDataReader.new(reversed.view_of())
+    let a2 = chat_message(mut r2, mut ctx)
+    if a2[0] is .PrintMessage(msg) {
+        assert msg.text == "Ann: x}y{z"
+    } else {
+        assert false
+    }
+
+    let empty_sent: Vec<u8> = []
+    empty_sent.push_u16_be(0x0027)
+    empty_sent.push_u32_be(0)
+    empty_sent.push_u16_be(0)
+    packet3_push_unicode_be_z(mut empty_sent, "Ann")
+    empty_sent.push_u16_le(0)
+    let r3 = classicuo.io.StackDataReader.new(empty_sent.view_of())
+    let a3 = chat_message(mut r3, mut ctx)
+    assert r3.position() == empty_sent.len().to_i64()
+    if a3[0] is .PrintMessage(msg) {
+        assert msg.text == "Ann: "
+    } else {
+        assert false
+    }
+
+    // Default message range 1..0x24: index 1 has %1.
+    let def: Vec<u8> = []
+    def.push_u16_be(0x0002)
+    def.push_u32_be(0)
+    packet3_push_unicode_be_z(mut def, "Joe")
+    let r4 = classicuo.io.StackDataReader.new(def.view_of())
+    let a4 = chat_message(mut r4, mut ctx)
+    assert r4.position() == def.len().to_i64()
+    assert a4.len() == 1
+    if a4[0] is .PrintMessage(msg) {
+        assert msg.text == "You are already ignoring Joe."
+    } else {
+        assert false
+    }
+
+    // Empty text still prints the unmodified message.
+    let empty_text: Vec<u8> = []
+    empty_text.push_u16_be(0x0002)
+    empty_text.push_u32_be(0)
+    empty_text.push_u16_le(0)
+    let r5 = classicuo.io.StackDataReader.new(empty_text.view_of())
+    let a5 = chat_message(mut r5, mut ctx)
+    assert r5.position() == empty_text.len().to_i64()
+    if a5[0] is .PrintMessage(msg) {
+        assert msg.text == "You are already ignoring %1."
+    } else {
+        assert false
+    }
+
+    // Missing message text returns immediately without skipping/reading the payload.
+    let missing: Vec<u8> = []
+    missing.push_u16_be(0x002A)
+    let r6 = classicuo.io.StackDataReader.new(missing.view_of())
+    let a6 = chat_message(mut r6, mut ctx)
+    assert r6.position() == 2
+    assert a6.len() == 0
+
+    // Unknown command consumes only the two command bytes.
+    let unknown: Vec<u8> = []
+    unknown.push_u16_be(0x0040)
+    let r7 = classicuo.io.StackDataReader.new(unknown.view_of())
+    let a7 = chat_message(mut r7, mut ctx)
+    assert r7.position() == 2
+    assert a7.len() == 0
+}
+
+test "packet3_character_profile_parses_strings_and_builds_gump" {
+    let ctx = packet3_base_context()
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be(0x0000_1111)
+    packet3_push_ascii_z(mut bytes, "Header")
+    packet3_push_unicode_be_z(mut bytes, "Footer")
+    packet3_push_unicode_be_z(mut bytes, "Body text")
+    let reader = classicuo.io.StackDataReader.new(bytes.view_of())
+    let actions = character_profile(mut reader, ctx)
+    assert reader.position() == bytes.len().to_i64()
+    assert actions.len() == 2
+    assert actions[0] is .ProfileGumpDisposeRequest { serial: 0x1111 }
+    assert actions[1] is .ProfileGumpOpenRequest {
+        serial: 0x1111,
+        header: "Header",
+        footer: "Footer",
+        body: "Body text",
+        is_own_profile: true,
+    }
+
+    let other: Vec<u8> = []
+    other.push_u32_be(0x2222)
+    packet3_push_ascii_z(mut other, "H")
+    packet3_push_unicode_be_z(mut other, "F")
+    packet3_push_unicode_be_z(mut other, "B")
+    let r2 = classicuo.io.StackDataReader.new(other.view_of())
+    let a2 = character_profile(mut r2, ctx)
+    assert a2[1] is .ProfileGumpOpenRequest {
+        serial: 0x2222,
+        header: "H",
+        footer: "F",
+        body: "B",
+        is_own_profile: false,
+    }
+
+    let offline = packet3_base_context()
+    offline.in_game = false
+    let empty: Vec<u8> = []
+    let r3 = classicuo.io.StackDataReader.new(empty)
+    assert character_profile(mut r3, offline).len() == 0
+    assert r3.position() == 0
+}
+
+test "packet3_enable_locked_features_version_branches" {
+    let ctx = packet3_base_context()
+    ctx.version = classicuo.utility.CV_60144
+    let flags_u32: u32 = 0x0000_00DB
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be(flags_u32)
+    let r1 = classicuo.io.StackDataReader.new(bytes.view_of())
+    let a1 = enable_locked_features(mut r1, mut ctx)
+    assert r1.position() == 4
+    assert ctx.locked_features == flags_u32
+    assert ctx.chat.chat_is_enabled is .Enabled
+    assert a1.len() == 3
+    assert a1[0] is .SetLockedFeatures { flags: 0xDB }
+    assert a1[1] is .SetChatStatus { status: classicuo.game.ChatStatus.Enabled }
+    assert a1[2] is .UpdateAnimationTable { flags: 15 }
+
+    let old = packet3_base_context()
+    old.version = classicuo.utility.CV_60142 - 1
+    let old_bytes: Vec<u8> = []
+    old_bytes.push_u16_be(0x0008)
+    old_bytes.push_byte(0xFF)
+    let r2 = classicuo.io.StackDataReader.new(old_bytes.view_of())
+    let a2 = enable_locked_features(mut r2, mut old)
+    assert r2.position() == 2
+    assert old.locked_features == 8
+    assert old.chat.chat_is_enabled is .Disabled
+    assert a2[2] is .UpdateAnimationTable { flags: 1 }
+
+    // LBR only sets Anim1; SE/ML set Anim3/Anim4 without UOR/AOS.
+    let se = packet3_base_context()
+    se.version = classicuo.utility.CV_60144
+    let se_bytes: Vec<u8> = []
+    se_bytes.push_u32_be(0x0000_00C0)
+    let r3 = classicuo.io.StackDataReader.new(se_bytes.view_of())
+    let a3 = enable_locked_features(mut r3, mut se)
+    assert a3[2] is .UpdateAnimationTable { flags: 12 }
+}
+
+test "packet3_display_quest_arrow_version_and_state" {
+    // Pre-7.0.9.0 omits the serial (0) and consumes 5 bytes.
+    let old_ctx = packet3_base_context()
+    old_ctx.version = classicuo.utility.CV_7000
+    let bytes: Vec<u8> = []
+    bytes.push_byte(1)
+    bytes.push_u16_be(100)
+    bytes.push_u16_be(200)
+    let r1 = classicuo.io.StackDataReader.new(bytes.view_of())
+    let a1 = display_quest_arrow(mut r1, old_ctx)
+    assert r1.position() == 5
+    assert a1.len() == 1
+    assert a1[0] is .QuestArrowCreate { serial: 0, x: 100, y: 200 }
+
+    // 7.0.9.0 adds the serial and distinguishes create/update/dispose.
+    let ctx = packet3_base_context()
+    ctx.version = classicuo.utility.CV_7090
+    let b2: Vec<u8> = []
+    b2.push_byte(1)
+    b2.push_u16_be(10)
+    b2.push_u16_be(20)
+    b2.push_u32_be(0x55)
+    let r2 = classicuo.io.StackDataReader.new(b2.view_of())
+    let a2 = display_quest_arrow(mut r2, ctx)
+    assert r2.position() == 9
+    assert a2[0] is .QuestArrowCreate { serial: 0x55, x: 10, y: 20 }
+
+    ctx.quest_arrow_serials.push(0x55)
+    let r3 = classicuo.io.StackDataReader.new(b2.view_of())
+    let a3 = display_quest_arrow(mut r3, ctx)
+    assert a3[0] is .QuestArrowSetPosition { serial: 0x55, x: 10, y: 20 }
+
+    let hide: Vec<u8> = []
+    hide.push_byte(0)
+    hide.push_u16_be(0)
+    hide.push_u16_be(0)
+    hide.push_u32_be(0x55)
+    let r4 = classicuo.io.StackDataReader.new(hide.view_of())
+    let a4 = display_quest_arrow(mut r4, ctx)
+    assert a4[0] is .QuestArrowDispose { serial: 0x55 }
+
+    let r5 = classicuo.io.StackDataReader.new(hide.view_of())
+    ctx.quest_arrow_serials.clear()
+    let a5 = display_quest_arrow(mut r5, ctx)
+    assert a5.len() == 0
+}
+
+test "packet3_season_client_version_and_empty_handlers" {
+    let no_player = Packet3Context.new()
+    let empty: Vec<u8> = []
+    let r0 = classicuo.io.StackDataReader.new(empty)
+    assert season(mut r0, mut no_player).len() == 0
+    assert r0.position() == 0
+
+    let ctx = packet3_base_context()
+    ctx.world_season = .Desolation
+    ctx.player_is_dead = false
+    let bytes: Vec<u8> = []
+    bytes.push_byte(2)
+    bytes.push_byte(7)
+    let r1 = classicuo.io.StackDataReader.new(bytes.view_of())
+    let a1 = season(mut r1, mut ctx)
+    assert r1.position() == 2
+    assert ctx.old_season is .Fall
+    assert ctx.old_music_index == 42
+    assert ctx.world_season is .Fall
+    assert a1.len() == 1
+    assert a1[0] is .ChangeSeason {
+        season: classicuo.game.Season.Fall,
+        music_index: 7,
+        old_season: classicuo.game.Season.Fall,
+        old_music_index: 42,
+    }
+
+    // Out-of-range season resets to 0 (Spring); dead + Desolation returns after reading.
+    let bytes2: Vec<u8> = []
+    bytes2.push_byte(9)
+    bytes2.push_byte(12)
+    let r2 = classicuo.io.StackDataReader.new(bytes2.view_of())
+    let a2 = season(mut r2, mut ctx)
+    assert r2.position() == 2
+    assert a2[0] is .ChangeSeason {
+        season: classicuo.game.Season.Spring,
+        music_index: 12,
+        old_season: classicuo.game.Season.Spring,
+        old_music_index: 12,
+    }
+
+    let dead_ctx = packet3_base_context()
+    dead_ctx.player_is_dead = true
+    let bytes3: Vec<u8> = []
+    bytes3.push_byte(4)
+    bytes3.push_byte(1)
+    let r3 = classicuo.io.StackDataReader.new(bytes3.view_of())
+    assert season(mut r3, mut dead_ctx).len() == 0
+    assert r3.position() == 2
+    assert dead_ctx.world_season is classicuo.game.Season.Summer
+
+    let ctx2 = packet3_base_context()
+    ctx2.client_version = "7.0.90.0"
+    let r4 = classicuo.io.StackDataReader.new(empty)
+    let a4 = client_version(r4, ctx2)
+    assert r4.position() == 0
+    assert a4.len() == 1
+    assert a4[0] is .SendClientVersion { version: "7.0.90.0" }
+
+    let r5 = classicuo.io.StackDataReader.new(empty)
+    assert help(r5, ctx2).len() == 0
+    let r6 = classicuo.io.StackDataReader.new(empty)
+    assert ultima_messenger_r(r6, ctx2).len() == 0
+    let r7 = classicuo.io.StackDataReader.new(empty)
+    assert assist_version(r7, ctx2).len() == 0
+}
+
+priv fn packet3_cliloc_normal_packet(
+    serial: u32,
+    msg_type: u8,
+    font: u16,
+    cliloc: u32,
+    name: str,
+    arguments: str,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(0xC1) // full packet buffer[0] = packet id
+    out.push_u32_be(serial)
+    out.push_u16_be(0x0FAA)
+    out.push_byte(msg_type)
+    out.push_u16_be(0x0123)
+    out.push_u16_be(font)
+    out.push_u32_be(cliloc)
+    packet3_push_ascii_fixed(mut out, name, 30)
+    packet3_push_unicode_le(mut out, arguments)
+    out
+}
+
+test "packet3_display_cliloc_basic_entity_and_font_mask" {
+    let ctx = packet3_base_context()
+    ctx.add_mobile(Packet3Mobile.new(0x500, 0x0190, .North))
+    let assets = Packet3Assets.new()
+    assets.set_cliloc_payload(packet3_cliloc_payload())
+    assets.unicode_font_mask = 0x2 // font 1 exists
+    let bytes = packet3_cliloc_normal_packet(0x500, 0, 1, 100, "Bob", "World")
+    let reader = classicuo.io.StackDataReader.new(bytes.view_of())
+    reader.seek(1)
+    let actions = display_cliloc_string(mut reader, ctx, assets)
+    assert reader.position() == bytes.len().to_i64()
+    assert actions.len() == 2
+    assert actions[0] is .SetEntityName { serial: 0x500, name: "Bob" }
+    if actions[1] is .PrintMessage(msg) {
+        assert msg.parent_serial is .Some(0x500)
+        assert msg.text == "Hello World"
+        assert msg.name == "Bob"
+        assert msg.hue == 0x0123
+        assert msg.message_type_code == 0
+        assert msg.font == 1
+        assert msg.text_type is classicuo.game.TextType.Object
+        assert msg.unicode
+    } else {
+        assert false
+    }
+
+    // Missing unicode font resets font to 0; existing entity keeps its name.
+    let ctx2 = packet3_base_context()
+    let named = Packet3Mobile.new(0x501, 0x0190, .North)
+    named.name = "Existing"
+    ctx2.add_mobile(move named)
+    let assets2 = Packet3Assets.new()
+    assets2.set_cliloc_payload(packet3_cliloc_payload())
+    let bytes2 = packet3_cliloc_normal_packet(0x501, 1, 5, 100, "Wire", "X")
+    let r2 = classicuo.io.StackDataReader.new(bytes2.view_of())
+    r2.seek(1)
+    let a2 = display_cliloc_string(mut r2, ctx2, assets2)
+    assert a2.len() == 1
+    if a2[0] is .PrintMessage(msg) {
+        assert msg.text == "Hello X"
+        assert msg.font == 0
+        assert msg.message_type_code == 1
+        assert msg.text_type is classicuo.game.TextType.Object
+    } else {
+        assert false
+    }
+}
+
+test "packet3_display_cliloc_label_and_system_branches" {
+    let ctx = packet3_base_context()
+    let assets = Packet3Assets.new()
+    assets.set_cliloc_payload(packet3_cliloc_payload())
+
+    // Missing entity + Label type returns without a message but consumes the packet.
+    let bytes = packet3_cliloc_normal_packet(0x600, 6, 0, 100, "", "")
+    let r1 = classicuo.io.StackDataReader.new(bytes.view_of())
+    r1.seek(1)
+    let a1 = display_cliloc_string(mut r1, ctx, assets)
+    assert r1.position() == bytes.len().to_i64()
+    assert a1.len() == 0
+
+    // Missing entity + non-label type emits a System message with parent None.
+    let bytes2 = packet3_cliloc_normal_packet(0x600, 0, 0, 101, "Sys", "")
+    let r2 = classicuo.io.StackDataReader.new(bytes2.view_of())
+    r2.seek(1)
+    let a2 = display_cliloc_string(mut r2, ctx, assets)
+    assert a2.len() == 1
+    if a2[0] is .PrintMessage(msg) {
+        assert msg.parent_serial is .None
+        assert msg.text == "magic sword"
+        assert msg.text_type is classicuo.game.TextType.System
+    } else {
+        assert false
+    }
+
+    // name "system" (case-insensitive) forces System even when an entity exists.
+    let ctx2 = packet3_base_context()
+    ctx2.add_mobile(Packet3Mobile.new(0x601, 0x0190, .North))
+    let bytes3 = packet3_cliloc_normal_packet(0x601, 0, 0, 101, "SyStEm", "")
+    let r3 = classicuo.io.StackDataReader.new(bytes3.view_of())
+    r3.seek(1)
+    let a3 = display_cliloc_string(mut r3, ctx2, assets)
+    assert a3.len() == 1
+    if a3[0] is .PrintMessage(msg) {
+        assert msg.parent_serial is .Some(0x601)
+        assert msg.text_type is classicuo.game.TextType.System
+        assert msg.text == "magic sword"
+    } else {
+        assert false
+    }
+
+    // Party invite cliloc disposes invite gumps before the label early return.
+    let bytes4 = packet3_cliloc_normal_packet(0x700, 6, 0, 1008092, "", "")
+    let ctx3 = packet3_base_context()
+    let r4 = classicuo.io.StackDataReader.new(bytes4.view_of())
+    r4.seek(1)
+    let a4 = display_cliloc_string(mut r4, ctx3, assets)
+    assert a4.len() == 1
+    assert a4[0] is .DisposePartyInviteGumps
+}
+
+test "packet3_display_cliloc_extended_affix_and_arguments" {
+    let ctx = packet3_base_context()
+    let assets = Packet3Assets.new()
+    assets.set_cliloc_payload(packet3_cliloc_payload())
+    assets.unicode_font_mask = 0x8
+
+    let bytes: Vec<u8> = []
+    bytes.push_byte(0xCC) // full packet id -> extended affix layout
+    bytes.push_u32_be(0x800)
+    bytes.push_u16_be(0)
+    bytes.push_byte(0)
+    bytes.push_u16_be(0x0222)
+    bytes.push_u16_be(3)
+    bytes.push_u32_be(100)
+    bytes.push_byte(3) // Prepend | System
+    packet3_push_ascii_fixed(mut bytes, "Amy", 30)
+    packet3_push_ascii_z(mut bytes, ">>")
+    packet3_push_unicode_be(mut bytes, "X")
+    let r1 = classicuo.io.StackDataReader.new(bytes.view_of())
+    r1.seek(1)
+    let a1 = display_cliloc_string(mut r1, ctx, assets)
+    assert a1.len() == 1
+    if a1[0] is .PrintMessage(msg) {
+        assert msg.text == ">>Hello X"
+        assert msg.message_type_code == 1
+        assert msg.font == 3
+        assert msg.text_type is classicuo.game.TextType.System
+    } else {
+        assert false
+    }
+    // C# ReadUnicodeBE(remains) treats remaining bytes as char count and over-advances.
+    assert r1.position() == bytes.len().to_i64() + 2
+
+    // Append affix when Prepend bit is clear.
+    let bytes2: Vec<u8> = []
+    bytes2.push_byte(0xCC)
+    bytes2.push_u32_be(0x801)
+    bytes2.push_u16_be(0)
+    bytes2.push_byte(0)
+    bytes2.push_u16_be(0)
+    bytes2.push_u16_be(0)
+    bytes2.push_u32_be(100)
+    bytes2.push_byte(0)
+    packet3_push_ascii_fixed(mut bytes2, "Amy", 30)
+    packet3_push_ascii_z(mut bytes2, "<<")
+    packet3_push_unicode_be(mut bytes2, "Y")
+    let r2 = classicuo.io.StackDataReader.new(bytes2.view_of())
+    r2.seek(1)
+    let a2 = display_cliloc_string(mut r2, ctx, assets)
+    if a2[0] is .PrintMessage(msg) {
+        assert msg.text == "Hello Y<<"
+        assert msg.message_type_code == 0
+    } else {
+        assert false
+    }
+
+    // No player: handler returns before reading bytes.
+    let offline = packet3_base_context()
+    offline.has_player = false
+    let empty: Vec<u8> = []
+    let r3 = classicuo.io.StackDataReader.new(empty)
+    assert display_cliloc_string(mut r3, offline, assets).len() == 0
+    assert r3.position() == 0
+}
