@@ -1,0 +1,277 @@
+// Deterministic request handlers and frame loop for `Session`.
+
+namespace classicuo.session
+
+priv fn ses_request_talk(mut s: Session, text: str) -> bool {
+    if s.phase != .InGame || s.state.world.player().is_none() {
+        return false
+    }
+    let ctx = ses_action_context(s)
+    let events = classicuo.world.say(text, 0xFFFF, .Regular, 3, ctx)
+    let ok = events.len() > 0
+    ses_apply_game_events(mut s, events)
+    ok
+}
+
+priv fn ses_request_walk(
+    mut s: Session,
+    direction: classicuo.game.Direction,
+    run: bool,
+) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let .Some(player) = s.state.world.player() else {
+        return false
+    }
+    let dir_code = classicuo.game.Direction.code(direction) & 0x07
+    let seq = classicuo.game.next_walk_sequence(s.walk_sequence)
+    s.walk_sequence = seq
+    let fast_walk = s.state.walker.fast_walk_stack.get_value()
+    let len = s.net.packet_length(0x02)
+    let bytes = classicuo.network.build_walk_request(len, dir_code, seq, run, fast_walk)
+    ses_queue_packet(mut s, 0x02, bytes)
+
+    let dx: i32 = if dir_code == 1 || dir_code == 2 || dir_code == 3 {
+        1
+    } else if dir_code == 5 || dir_code == 6 || dir_code == 7 {
+        -1
+    } else {
+        0
+    }
+    let dy: i32 = if dir_code == 3 || dir_code == 4 || dir_code == 5 {
+        1
+    } else if dir_code == 7 || dir_code == 0 || dir_code == 1 {
+        -1
+    } else {
+        0
+    }
+    let nx_i = player.x.to_i32() + dx
+    let ny_i = player.y.to_i32() + dy
+    let nx = if nx_i < 0 { 0 } else if nx_i > 65535 { 65535 } else { nx_i.to_u16() }
+    let ny = if ny_i < 0 { 0 } else if ny_i > 65535 { 65535 } else { ny_i.to_u16() }
+
+    let idx = s.state.walker.steps_count.to_u64()
+    if idx < s.state.walker.step_infos.len() {
+        s.state.walker.step_infos[idx] = classicuo.game.StepInfo {
+            direction: dir_code,
+            old_direction: classicuo.game.Direction.code(player.direction),
+            sequence: seq,
+            accepted: false,
+            running: run,
+            no_rotation: false,
+            timer: s.now_ms,
+            x: nx,
+            y: ny,
+            z: player.z,
+        }
+        s.state.walker.current_walk_sequence = idx.to_u8()
+        s.state.walker.steps_count += 1
+        s.state.walker.unaccepted_packets_count += 1
+        s.state.walker.walk_sequence = seq
+    }
+    s.events.push(SessionEvent.WalkRequested {
+        direction,
+        run,
+        sequence: seq,
+        fast_walk,
+    })
+    true
+}
+
+priv fn ses_request_gump_response(mut s: Session, gump: u64, button: i32) -> bool {
+    if gump >= s.p5.ui.controls.len() {
+        return false
+    }
+    let reply_opt = s.p5.ui.gump_reply(gump, button)
+    if reply_opt is .None {
+        return false
+    }
+    let reply = reply_opt ?? classicuo.ui.GumpReply {
+        local_serial: 0,
+        server_serial: 0,
+        button_id: button,
+        switches: Vec.new(),
+        length: 23,
+    }
+    let len = s.net.packet_length(0xB1).to_i64()
+    let entries: Vec<classicuo.network.GumpEntry> = []
+    let bytes = classicuo.network.build_gump_response(
+        len,
+        reply.local_serial,
+        reply.server_serial,
+        reply.button_id,
+        reply.switches.view_of(),
+        entries,
+    )
+    ses_queue_packet(mut s, 0xB1, bytes)
+    s.events.push(SessionEvent.GumpResponse {
+        gump,
+        local_serial: reply.local_serial,
+        server_serial: reply.server_serial,
+        button: reply.button_id,
+    })
+    s.p5.ui.gump_on_button_click(gump, button)
+    true
+}
+
+priv fn ses_request_double_click(mut s: Session, serial: u64) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let ctx = ses_action_context(s)
+    let events = classicuo.world.double_click(mut s.state.world, serial, ctx)
+    let ok = events.len() > 0
+    ses_apply_game_events(mut s, events)
+    ok
+}
+
+priv fn ses_process_input(mut s: Session, input: SessionInput) {
+    match input {
+        .MouseMove { x, y } => {
+            s.p5.ui.mouse_move(x, y)
+        },
+        .MouseDown { x, y, button } => {
+            s.p5.ui.mouse_down(x, y, button)
+        },
+        .MouseUp { x, y, button } => {
+            s.p5.ui.mouse_up(x, y, button)
+        },
+        .MouseWheel { x, y, delta } => {
+            s.p5.ui.mouse_wheel(x, y, delta)
+        },
+        .KeyDown { key, mods } => {
+            s.p5.ui.key_down(key, mods)
+        },
+        .KeyUp { key, mods } => {
+            s.p5.ui.key_up(key, mods)
+        },
+        .TextInput { code_point } => {
+            s.p5.ui.text_input(code_point)
+        },
+    }
+}
+
+priv fn ses_build_render_commands(s: Session) -> Vec<RenderCommand> {
+    let out: Vec<RenderCommand> = Vec.new()
+    out.push(RenderCommand.Clear { color: 0xFF10_1018 })
+    let px: u16 = 0
+    let py: u16 = 0
+    if s.state.world.player() is .Some(p) {
+        px = p.x
+        py = p.y
+    }
+    out.push(RenderCommand.Scene {
+        scene: s.scene,
+        frame: s.tick_count,
+        in_game: s.state.world.in_game(),
+        player_x: px,
+        player_y: py,
+    })
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].is_disposed || !s.p5.ui.controls[i].is_visible {
+            continue
+        }
+        let kind = s.p5.ui.controls[i].kind
+        let x = s.p5.ui.controls[i].x
+        let y = s.p5.ui.controls[i].y
+        let w = s.p5.ui.controls[i].width
+        let h = s.p5.ui.controls[i].height
+        if kind == .Gump {
+            out.push(RenderCommand.Gump {
+                control: i,
+                gump_type: s.p5.ui.controls[i].gump_type,
+                x,
+                y,
+                width: w,
+                height: h,
+                local_serial: s.p5.ui.controls[i].local_serial,
+                server_serial: s.p5.ui.controls[i].server_serial,
+            })
+        } else if kind != .Base {
+            out.push(RenderCommand.Control {
+                control: i,
+                kind,
+                x,
+                y,
+                width: w,
+                height: h,
+            })
+        }
+    }
+    out.push(RenderCommand.Present { frame: s.tick_count })
+    out
+}
+
+priv fn ses_tick(mut s: Session, elapsed_ms: f32) -> Vec<RenderCommand> {
+    s.tick_count += 1
+    s.now_ms += elapsed_ms.to_i64()
+
+    // 1. Poll input events.
+    let inputs = std.mem.take(mut s.input_queue)
+    for input in inputs {
+        ses_process_input(mut s, input)
+    }
+
+    // 2. Update contexts, UI, scene and world.
+    ses_sync_all(mut s)
+    s.p5.ui.now = s.now_ms.to_u64()
+    s.p5.ui.update(s.now_ms.to_u64())
+    if s.phase == .InGame {
+        let _world_events = s.state.world.update(s.now_ms)
+        if s.game.update_ping(s.now_ms) is .Some(.SendPing) {
+            let len = s.net.packet_length(0x73).to_i64()
+            let bytes = classicuo.network.build_ping(len, s.ping_index)
+            ses_queue_packet(mut s, 0x73, bytes)
+            s.ping_index = s.ping_index.wrapping_add(1)
+        }
+        let _cleanup = s.game.needs_cleanup(s.now_ms.to_u64())
+    } else {
+        let settings = s.settings.clone()
+        let key = s.encrypt_key.clone()
+        let dt = elapsed_ms / 1000.0f32
+        let mouse = s.p5.ui.mouse_position
+        let actions = s.login.update(s.now_ms, s.connected, settings, key, dt, mouse)
+        ses_apply_login_actions(mut s, actions)
+    }
+
+    // 3. Convert UI events into session events and gump response packets.
+    let ui_events = s.p5.ui.take_events()
+    for ev in ui_events {
+        let kind = ev.kind
+        let target = ev.target
+        let code = ev.code
+        s.events.push(SessionEvent.Ui { kind, target, code })
+        if kind == .ButtonClick && target < s.p5.ui.controls.len() {
+            if s.p5.ui.controls[target].kind == .Gump {
+                let local = s.p5.ui.controls[target].local_serial
+                if local != 0 {
+                    let server = s.p5.ui.controls[target].server_serial
+                    let button = code.to_i32()
+                    let switches: Vec<u32> = []
+                    let entries: Vec<classicuo.network.GumpEntry> = []
+                    let len = s.net.packet_length(0xB1).to_i64()
+                    let bytes = classicuo.network.build_gump_response(
+                        len,
+                        local,
+                        server,
+                        button,
+                        switches,
+                        entries,
+                    )
+                    ses_queue_packet(mut s, 0xB1, bytes)
+                    s.events.push(SessionEvent.GumpResponse {
+                        gump: target,
+                        local_serial: local,
+                        server_serial: server,
+                        button,
+                    })
+                }
+            }
+        }
+    }
+
+    // 4. Collect deterministic render commands.
+    s.render_commands = ses_build_render_commands(s)
+    s.render_commands.clone()
+}

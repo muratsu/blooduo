@@ -1,0 +1,575 @@
+// End-to-end tests for the headless session wiring packet handlers, world, UI,
+// scenes, network builders and the deterministic frame loop.
+
+namespace classicuo.session
+
+priv fn ses_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn ses_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn ses_inject(mut s: Session, id: u8, body: Vec<u8>) -> u64 {
+    let bytes = ses_packet(s.version, id, body)
+    s.feed_bytes(bytes.view_of())
+}
+
+priv fn ses_find_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for i in 0..packets.len() {
+        if packets[i].id == id {
+            return .Some(packets[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn ses_stage_login(mut s: Session, player_serial: u32) -> bool {
+    if !s.connect("alice", "secret") {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let list: Vec<u8> = []
+    list.push_byte(0)
+    list.push_u16_be(1)
+    list.push_u16_be(3)
+    ses_pad_ascii(mut list, "Atlantic", 32)
+    list.push_byte(50)
+    list.push_byte(1)
+    list.push_u32_be(0x0102_0304)
+    if ses_inject(mut s, 0xA8, list) != 1 {
+        return false
+    }
+    if !s.request_action(.SelectServer(1)) {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let relay: Vec<u8> = []
+    relay.push_u32_le(0x0102_0304)
+    relay.push_u16_be(2593)
+    relay.push_u32_be(0xDEAD_BEEF)
+    if ses_inject(mut s, 0x8C, relay) != 1 {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let chars: Vec<u8> = []
+    chars.push_byte(1)
+    ses_pad_ascii(mut chars, "Hero", 30)
+    for _ in 0..30 {
+        chars.push_byte(0)
+    }
+    chars.push_byte(0)
+    chars.push_u32_be(0)
+    if ses_inject(mut s, 0xA9, chars) != 1 {
+        return false
+    }
+    if !s.request_action(.SelectCharacter(0)) {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let enter: Vec<u8> = []
+    enter.push_u32_be(player_serial)
+    enter.push_u32_be(0)
+    enter.push_u16_be(0x0190)
+    enter.push_u16_be(1000)
+    enter.push_u16_be(1000)
+    enter.push_u16_be(0)
+    enter.push_byte(0)
+    if ses_inject(mut s, 0x1B, enter) != 1 {
+        return false
+    }
+    let complete: Vec<u8> = []
+    if ses_inject(mut s, 0x55, complete) != 1 {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let snap = s.snapshot()
+    snap.phase == .InGame && snap.scene == .Game
+}
+
+test "session_login_handshake_flows_into_game_scene" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let snap0 = s.snapshot()
+    assert snap0.phase == .Disconnected && !snap0.connected
+
+    assert s.connect("alice", "secret")
+    let snap1 = s.snapshot()
+    assert snap1.phase == .Login && snap1.connected && snap1.login_step == .VerifyingAccount
+
+    let out1 = s.drain_outgoing()
+    assert ses_find_outgoing(out1, 0xEF) is .Some(_)
+    if ses_find_outgoing(out1, 0x80) is .Some(login_packet) {
+        assert login_packet.bytes[0] == 0x80
+        assert login_packet.bytes.len() >= 60
+        assert login_packet.bytes[1] == 'a'
+    } else {
+        assert false
+    }
+    let events1 = s.drain_events()
+    let connected_event = false
+    for ev in events1 {
+        if ev is .Connected { account } {
+            if account == "alice" {
+                connected_event = true
+            }
+        }
+    }
+    assert connected_event
+
+    // Partial packet framing across feed_bytes calls.
+    let list_body: Vec<u8> = []
+    list_body.push_byte(0)
+    list_body.push_u16_be(1)
+    list_body.push_u16_be(3)
+    ses_pad_ascii(mut list_body, "Atlantic", 32)
+    list_body.push_byte(50)
+    list_body.push_byte(1)
+    list_body.push_u32_be(0x0102_0304)
+    let list_packet = ses_packet(s.version, 0xA8, list_body)
+    let half = list_packet.len() / 2
+    assert s.feed_bytes(list_packet[0..half].to_vec()) == 0
+    assert s.feed_bytes(list_packet[half..].to_vec()) == 1
+    let snap2 = s.snapshot()
+    assert snap2.servers == 1 && snap2.login_step == .ServerSelection
+
+    assert s.request_action(.SelectServer(1))
+    let out2 = s.drain_outgoing()
+    if ses_find_outgoing(out2, 0xA0) is .Some(select_packet) {
+        assert select_packet.bytes[0] == 0xA0
+        assert select_packet.bytes[2] == 1
+    } else {
+        assert false
+    }
+
+    let relay: Vec<u8> = []
+    relay.push_u32_le(0x0102_0304)
+    relay.push_u16_be(2593)
+    relay.push_u32_be(0xDEAD_BEEF)
+    assert ses_inject(mut s, 0x8C, relay) == 1
+    let out3 = s.drain_outgoing()
+    assert ses_find_outgoing(out3, 0x91) is .Some(_)
+    assert s.snapshot().connected
+
+    let chars: Vec<u8> = []
+    chars.push_byte(1)
+    ses_pad_ascii(mut chars, "Hero", 30)
+    for _ in 0..30 {
+        chars.push_byte(0)
+    }
+    chars.push_byte(0)
+    chars.push_u32_be(0)
+    assert ses_inject(mut s, 0xA9, chars) == 1
+    let snap3 = s.snapshot()
+    assert snap3.characters == 1 && snap3.phase == .CharacterSelection
+    assert snap3.login_step == .CharacterSelection
+
+    assert s.request_action(.SelectCharacter(0))
+    let out4 = s.drain_outgoing()
+    if ses_find_outgoing(out4, 0x5D) is .Some(select_char) {
+        assert select_char.bytes[0] == 0x5D
+    } else {
+        assert false
+    }
+    let snap4 = s.snapshot()
+    assert snap4.login_step == .EnteringBritania
+
+    let enter: Vec<u8> = []
+    enter.push_u32_be(0x1122_3344)
+    enter.push_u32_be(0)
+    enter.push_u16_be(0x0190)
+    enter.push_u16_be(1000)
+    enter.push_u16_be(1000)
+    enter.push_u16_be(0)
+    enter.push_byte(0)
+    assert ses_inject(mut s, 0x1B, enter) == 1
+    let snap5 = s.snapshot()
+    assert snap5.in_game
+    assert snap5.player_serial == .Some(0x1122_3344)
+    assert snap5.player_x == 1000 && snap5.player_y == 1000
+
+    let empty: Vec<u8> = []
+    assert ses_inject(mut s, 0x55, empty) == 1
+    let snap6 = s.snapshot()
+    assert snap6.phase == .InGame && snap6.scene == .Game
+    assert snap6.login_step == .EnteringBritania
+
+    let out5 = s.drain_outgoing()
+    assert ses_find_outgoing(out5, 0x34) is .Some(_)
+    assert ses_find_outgoing(out5, 0xB5) is .Some(_)
+    assert ses_find_outgoing(out5, 0xBF) is .Some(_)
+    assert ses_find_outgoing(out5, 0xC8) is .Some(_)
+}
+
+test "session_talk_request_and_server_message_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    assert s.request_action(.Talk { text: "hello" })
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xAD) is .Some(speech) {
+        assert speech.bytes[0] == 0xAD
+        assert speech.bytes[3] == 0
+        assert speech.bytes[12] == 0x00 && speech.bytes[13] == 0x68
+    } else {
+        assert false
+    }
+
+    let body: Vec<u8> = []
+    body.push_u32_be(0xFFFF_FFFF)
+    body.push_u16_be(0)
+    body.push_byte(1)
+    body.push_u16_be(0x0044)
+    body.push_u16_be(3)
+    ses_pad_ascii(mut body, "SYSTEM", 30)
+    body.push_str("Welcome")
+    assert ses_inject(mut s, 0x1C, body) == 1
+
+    let events = s.drain_events()
+    let found = false
+    for ev in events {
+        if ev is .Message { name, text, hue, font, .. } {
+            if name == "SYSTEM" && text == "Welcome" && hue == 0x0044 && font == 3 {
+                found = true
+            }
+        }
+    }
+    assert found
+    assert s.snapshot().messages == 1
+}
+
+test "session_item_update_open_container_and_add_item_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    // Ground item update (0x1A).
+    let ground: Vec<u8> = []
+    ground.push_u32_be(0x4000_0001)
+    ground.push_u16_be(0x0EED)
+    ground.push_u16_be(100)
+    ground.push_u16_be(200)
+    ground.push_byte(0xFB)
+    assert ses_inject(mut s, 0x1A, ground) == 1
+    assert s.snapshot().items == 1
+
+    // Container item update (0x1A).
+    let container: Vec<u8> = []
+    container.push_u32_be(0x4000_0002)
+    container.push_u16_be(0x0E75)
+    container.push_u16_be(100)
+    container.push_u16_be(200)
+    container.push_byte(0)
+    assert ses_inject(mut s, 0x1A, container) == 1
+    assert s.snapshot().items == 2
+
+    let events_item = s.drain_events()
+    let item_updated = false
+    for ev in events_item {
+        if ev is .ItemUpdated { serial, graphic, amount } {
+            if serial == 0x4000_0001 && graphic == 0x0EED && amount == 1 {
+                item_updated = true
+            }
+        }
+    }
+    assert item_updated
+    if s.state.world.get_item(0x4000_0001) is .Some(it) {
+        assert it.graphic == 0x0EED && it.x == 100 && it.y == 200 && it.z == -5
+    } else {
+        assert false
+    }
+
+    // Open container (0x24).
+    let open: Vec<u8> = []
+    open.push_u32_be(0x4000_0002)
+    open.push_u16_be(0x0E75)
+    assert ses_inject(mut s, 0x24, open) == 1
+    assert s.snapshot().gumps == 1
+    let events_open = s.drain_events()
+    let gump_id: u64 = 0
+    let gump_opened = false
+    for ev in events_open {
+        if ev is .GumpOpened { gump, gump_type, local_serial, server_serial } {
+            if gump_type == .Container && local_serial != 0 && server_serial == 0x4000_0002 {
+                gump_id = gump
+                gump_opened = true
+            }
+        }
+    }
+    assert gump_opened
+
+    // Contained item (0x25).
+    let contained: Vec<u8> = []
+    contained.push_u32_be(0x4000_0010)
+    contained.push_u16_be(0x0EED)
+    contained.push_byte(0)
+    contained.push_u16_be(5)
+    contained.push_u16_be(10)
+    contained.push_u16_be(20)
+    contained.push_byte(0)
+    contained.push_u32_be(0x4000_0002)
+    contained.push_u16_be(0x0444)
+    assert ses_inject(mut s, 0x25, contained) == 1
+    assert s.snapshot().items == 3
+
+    let events_add = s.drain_events()
+    let item_added = false
+    for ev in events_add {
+        if ev is .ItemAdded { serial, container, graphic, amount } {
+            if serial == 0x4000_0010
+                && container == 0x4000_0002
+                && graphic == 0x0EED
+                && amount == 5
+            {
+                item_added = true
+            }
+        }
+    }
+    assert item_added
+    let expected_container: u32 = 0x4000_0002
+    if s.state.world.get_item(0x4000_0010) is .Some(it) {
+        assert it.container == expected_container
+        assert it.amount == 5 && it.x == 10 && it.y == 20 && it.hue == 0x0444
+    } else {
+        assert false
+    }
+
+    // Gump response from the container gump.
+    assert s.request_action(.GumpResponse { gump: gump_id, button: 0 })
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        assert reader.read_u8() == 0xB1
+        let _length = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button = reader.read_u32_be()
+        assert local != 0 && server == 0x4000_0002 && button == 0
+    } else {
+        assert false
+    }
+}
+
+test "session_server_gump_open_and_response_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    let layout = "resizepic 0 0 0x0D60 200 150\nbutton 10 20 0x0FA5 0x0FA6 1 0 7\n"
+    let body: Vec<u8> = []
+    body.push_u32_be(0x0000_0022)
+    body.push_u32_be(0x0000_0007)
+    body.push_u32_be(100)
+    body.push_u32_be(120)
+    body.push_u16_be(layout.len().to_u16())
+    body.push_str(layout)
+    body.push_u16_be(0)
+    assert ses_inject(mut s, 0xB0, body) == 1
+    assert s.snapshot().gumps == 1
+
+    let events = s.drain_events()
+    let gump_id: u64 = 0
+    let opened = false
+    for ev in events {
+        if ev is .GumpOpened { gump, local_serial, server_serial, .. } {
+            if local_serial == 0x22 && server_serial == 7 {
+                gump_id = gump
+                opened = true
+            }
+        }
+    }
+    assert opened
+
+    assert s.request_action(.GumpResponse { gump: gump_id, button: 7 })
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        assert reader.read_u8() == 0xB1
+        let _length = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button = reader.read_u32_be()
+        let switches = reader.read_u32_be()
+        assert local == 0x22 && server == 7 && button == 7 && switches == 0
+    } else {
+        assert false
+    }
+    assert s.snapshot().gumps == 0
+}
+
+test "session_walk_request_confirm_and_deny_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    assert s.request_action(.Walk { direction: .North, run: false })
+    let out1 = s.drain_outgoing()
+    if ses_find_outgoing(out1, 0x02) is .Some(walk) {
+        assert walk.bytes.len() == 7
+        assert walk.bytes[0] == 0x02
+        assert walk.bytes[1] == 0x00
+        assert walk.bytes[2] == 1
+        assert walk.bytes[3] == 0 && walk.bytes[4] == 0 && walk.bytes[5] == 0 && walk.bytes[6] == 0
+    } else {
+        assert false
+    }
+    let snap1 = s.snapshot()
+    assert snap1.walk_sequence == 1 && snap1.walker_steps == 1
+
+    let confirm: Vec<u8> = []
+    confirm.push_byte(1)
+    confirm.push_byte(1)
+    assert ses_inject(mut s, 0x22, confirm) == 1
+    let snap2 = s.snapshot()
+    assert snap2.player_x == 1000 && snap2.player_y == 999
+    let events_c = s.drain_events()
+    let confirmed = false
+    for ev in events_c {
+        if ev is .WalkConfirmed { sequence, x, y, .. } {
+            if sequence == 1 && x == 1000 && y == 999 {
+                confirmed = true
+            }
+        }
+    }
+    assert confirmed
+
+    assert s.request_action(.Walk { direction: .East, run: true })
+    let out2 = s.drain_outgoing()
+    if ses_find_outgoing(out2, 0x02) is .Some(walk2) {
+        assert walk2.bytes[1] == 0x82
+        assert walk2.bytes[2] == 2
+    } else {
+        assert false
+    }
+    let deny: Vec<u8> = []
+    deny.push_byte(2)
+    deny.push_u16_be(1050)
+    deny.push_u16_be(1060)
+    deny.push_byte(2)
+    deny.push_byte(0xFD)
+    assert ses_inject(mut s, 0x21, deny) == 1
+    let snap3 = s.snapshot()
+    assert snap3.player_x == 1050 && snap3.player_y == 1060 && snap3.player_z == -3
+    assert snap3.walk_sequence == 0 && snap3.walker_steps == 0
+    let events_d = s.drain_events()
+    let denied = false
+    for ev in events_d {
+        if ev is .WalkDenied { sequence, x, y, z } {
+            if sequence == 2 && x == 1050 && y == 1060 && z == -3 {
+                denied = true
+            }
+        }
+    }
+    assert denied
+}
+
+test "session_tick_polls_input_updates_world_and_collects_render_and_gump_response" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    let gid = s.p5.ui.new_gump(s.p5.ui.root, 10, 10, 120, 80, .None, 0x55, 0x66)
+    let _bid = s.p5.ui.new_button(gid, 20, 20, 40, 24, 3, .Activate, 0)
+    s.p5.ui.set_button_graphics(_bid, 0x048E, 0x048F, 0x048D, 40, 24)
+
+    assert s.request_action(.Input(.MouseMove { x: 40, y: 40 }))
+    let cmds = s.tick(20.0f32)
+    assert cmds[0] is .Clear { .. }
+    assert cmds[1] is .Scene { scene: classicuo.scenes.SceneType.Game, frame: 1, in_game: true, .. }
+    let saw_gump = false
+    for cmd in cmds {
+        if cmd is .Gump { control, local_serial, server_serial, .. } {
+            if control == gid && local_serial == 0x55 && server_serial == 0x66 {
+                saw_gump = true
+            }
+        }
+    }
+    assert saw_gump
+    assert cmds[cmds.len() - 1] is .Present { frame: 1 }
+    let snap1 = s.snapshot()
+    assert snap1.tick_count == 1 && snap1.now_ms == 20 && snap1.render_commands == cmds.len()
+
+    assert s.request_action(.Input(.MouseDown { x: 40, y: 40, button: .Left }))
+    assert s.request_action(.Input(.MouseUp { x: 40, y: 40, button: .Left }))
+    let cmds2 = s.tick(20.0f32)
+    assert cmds2[0] is .Clear { .. }
+    let snap2 = s.snapshot()
+    assert snap2.tick_count == 2 && snap2.now_ms == 40 && snap2.gumps == 0
+
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        assert reader.read_u8() == 0xB1
+        let _length = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button = reader.read_u32_be()
+        assert local == 0x55 && server == 0x66 && button == 3
+    } else {
+        assert false
+    }
+    let events = s.drain_events()
+    let responded = false
+    for ev in events {
+        if ev is .GumpResponse { local_serial, server_serial, button, .. } {
+            if local_serial == 0x55 && server_serial == 0x66 && button == 3 {
+                responded = true
+            }
+        }
+    }
+    assert responded
+}
+
+test "session_routes_all_handler_groups_and_unknown_packets" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    // Handler group 2 (World): client view range.
+    let view: Vec<u8> = []
+    view.push_byte(19)
+    assert ses_inject(mut s, 0x57, view) == 1
+    assert s.snapshot().map_index == .Some(0)
+
+    // Handler group 4 (Advanced): ping is routed to group 2; use UnicodePrompt 0xC2.
+    let prompt: Vec<u8> = []
+    prompt.push_u32_be(0x0102_0304)
+    prompt.push_u32_be(0x0506_0708)
+    assert ses_inject(mut s, 0xC2, prompt) == 1
+
+    // Unknown packet id still consumes cleanly.
+    let unknown: Vec<u8> = []
+    let result = dispatch_packet(mut s, ses_packet(s.version, 0x63, unknown).view_of(), 1)
+    assert !result.handled && result.group == .Unknown && result.packet_id == 0x63
+}

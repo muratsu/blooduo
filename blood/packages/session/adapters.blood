@@ -1,0 +1,1223 @@
+// State bridges and action adapters between the ported ClassicUO packages.
+
+namespace classicuo.session
+
+priv fn ses_language(s: Session) -> str {
+    if s.settings.language.is_empty() {
+        "ENU"
+    } else {
+        s.settings.language.clone()
+    }
+}
+
+priv fn ses_sync_all(mut s: Session) {
+    let language = ses_language(s)
+    s.state.context.version = s.version
+    s.state.context.profile = s.profile.clone()
+    s.state.context.has_profile = true
+    s.state.context.tooltips_enabled = s.p5.features.tooltips_enabled
+    s.state.context.language = language.clone()
+    s.state.context.client_version = s.settings.client_version.clone()
+    s.state.context.camera_width = s.p5.ui.client_width.to_u32()
+    s.state.context.camera_height = s.p5.ui.client_height.to_u32()
+    s.state.context.ticks = s.now_ms
+    s.state.context.now = s.now_ms.to_u64()
+    s.ctx2.profile = s.profile.clone()
+    s.ctx2.version = s.version
+    s.ctx2.language = language.clone()
+    s.ctx2.tick = s.now_ms
+    s.ctx2.client_width = s.p5.ui.client_width
+    s.ctx2.client_height = s.p5.ui.client_height
+    s.ctx2.viewport_width = s.p5.ui.client_width
+    s.ctx2.viewport_height = s.p5.ui.client_height
+    s.ctx2.clilocs = s.clilocs.clone()
+    s.ctx2.in_login_scene = s.phase != .InGame
+    s.ctx2.game_scene_present = s.phase == .InGame
+    s.ctx2.world = s.state.world.clone()
+    s.p5.world = s.state.world.clone()
+    s.p5.profile = s.profile.clone()
+    s.ctx3.version = s.version
+    s.ctx3.in_game = s.state.world.in_game()
+    s.ctx3.has_player = s.state.world.player_serial is .Some(_)
+    s.ctx3.player_serial = (s.state.world.player_serial ?? 0).to_u32()
+    s.ctx3.client_version = s.settings.client_version.clone()
+    s.ctx3.map_index = s.state.world.map_index ?? 0
+    s.ctx3.world_season = s.state.world.season
+    s.ctx3.old_season = s.state.world.old_season
+    s.ctx3.old_music_index = s.state.world.old_music_index
+    s.ctx3.locked_features = s.state.world.locked_features
+    s.ctx3.chat_message_hue = s.profile.chat_message_hue
+    s.ctx3.party_message_hue = s.profile.party_message_hue
+    let player = s.state.world.player()
+    if player is .Some(p) {
+        s.ctx3.player_is_dead = p.is_dead
+    }
+}
+
+priv fn ses_queue_packet(mut s: Session, id: u8, bytes: Vec<u8>) {
+    let len = bytes.len()
+    s.outgoing.push(OutgoingPacket { id, bytes: bytes.clone() })
+    s.events.push(SessionEvent.Outgoing { id, bytes: len })
+}
+
+priv fn ses_set_phase(mut s: Session, phase: SessionPhase) {
+    if s.phase != phase {
+        s.phase = phase
+        s.events.push(SessionEvent.PhaseChanged { phase })
+    }
+}
+
+priv fn ses_emit_login_step(mut s: Session) {
+    s.events.push(SessionEvent.LoginStep { step: s.login.current_login_step })
+    if s.phase == .InGame {
+        return
+    }
+    if s.phase == .Disconnected {
+        ses_set_phase(mut s, .Login)
+    }
+    if s.login.current_login_step == .CharacterSelection && s.phase != .InGame {
+        ses_set_phase(mut s, .CharacterSelection)
+    }
+}
+
+priv fn ses_enter_game_scene(mut s: Session) {
+    if s.phase != .InGame {
+        s.phase = .InGame
+        s.scene = .Game
+        s.game = classicuo.scenes.GameScene.new(s.now_ms.to_u64())
+        classicuo.scenes.Scene.load(mut s.game.scene)
+        s.events.push(SessionEvent.PhaseChanged { phase: .InGame })
+        s.events.push(SessionEvent.SceneChanged { scene: .Game })
+        if s.login.scene.is_loaded {
+            classicuo.scenes.Scene.unload(mut s.login.scene)
+        }
+    }
+    s.ctx2.in_login_scene = false
+    s.ctx2.game_scene_present = true
+}
+
+priv fn ses_action_context(s: Session) -> classicuo.world.ActionContext {
+    let profile = classicuo.world.ActionProfile.default()
+    profile.enable_music = s.profile.enable_music
+    profile.speech_hue = s.profile.speech_hue
+    let ctx = classicuo.world.ActionContext.new(profile, classicuo.world.ActionUiState.none())
+    ctx.version = s.version
+    ctx.language = ses_language(s)
+    ctx
+}
+
+priv fn ses_apply_login_actions(mut s: Session, move actions: Vec<classicuo.scenes.LoginAction>) {
+    for action in move actions {
+        match action {
+            .Connect { account, password } => {
+                let _ = password
+                s.connected = true
+                s.events.push(SessionEvent.Connected { account })
+            },
+            .Disconnect => {
+                s.connected = false
+                s.events.push(SessionEvent.Disconnected)
+            },
+            .SendPing => {
+                let len = s.net.packet_length(0x73).to_i64()
+                let bytes = classicuo.network.build_ping(len, s.ping_index)
+                ses_queue_packet(mut s, 0x73, bytes)
+                s.ping_index = s.ping_index.wrapping_add(1)
+            },
+            .SendSelectServer(index) => {
+                let len = s.net.packet_length(0xA0).to_i64()
+                let bytes = classicuo.network.build_select_server(len, index)
+                ses_queue_packet(mut s, 0xA0, bytes)
+            },
+            .SendSelectCharacter { index, name } => {
+                let len = s.net.packet_length(0x5D).to_i64()
+                let bytes = classicuo.network.build_select_character(
+                    len,
+                    s.protocol,
+                    index,
+                    name,
+                    s.local_ip,
+                )
+                ses_queue_packet(mut s, 0x5D, bytes)
+            },
+            .SendCreateCharacter { .. } => {
+                s.events.push(SessionEvent.Log { message: "create_character is not wired" })
+            },
+            .SendDeleteCharacter(index) => {
+                let len = s.net.packet_length(0x83).to_i64()
+                let bytes = classicuo.network.build_delete_character(len, index, s.local_ip)
+                ses_queue_packet(mut s, 0x83, bytes)
+            },
+            .SaveCredentials { username, password } => {
+                s.settings.username = username
+                s.settings.password = password
+            },
+            .SaveLastServer { index, name } => {
+                s.settings.last_server_num = index
+                s.settings.last_server_name = name
+            },
+            .SaveLastCharacter { account, server, name } => {
+                s.settings.username = account.clone()
+                s.login.last_characters.save(account, server, name)
+            },
+            .ShowGump(kind) => {
+                s.events.push(SessionEvent.LoginGump { gump: kind })
+            },
+            .ShowPopupMessage(message) => {
+                s.login.popup_message = message.clone()
+                s.messages += 1
+                s.events.push(SessionEvent.Message {
+                    name: "SYSTEM",
+                    text: message,
+                    hue: 0,
+                    message_type: .System,
+                    font: 0,
+                })
+            },
+            .PlayLoginMusic => {},
+            .StopAudio => {},
+            .ClearWorldEntities => {
+                let _ = s.state.world.clear()
+                s.p5.world = s.state.world.clone()
+                s.ctx2.world = s.state.world.clone()
+            },
+            .SetLoadingCursor(loading) => {
+                s.login.cursor_loading = loading
+            },
+            .SendSeed { address, old, major, minor, build, extra } => {
+                if old {
+                    let bytes = classicuo.network.build_seed_old(address)
+                    ses_queue_packet(mut s, 0xEF, bytes)
+                } else {
+                    let len = s.net.packet_length(0xEF).to_i64()
+                    let bytes = classicuo.network.build_seed(len, address, major, minor, build, extra)
+                    ses_queue_packet(mut s, 0xEF, bytes)
+                }
+            },
+            .SendFirstLogin { account, password } => {
+                let len = s.net.packet_length(0x80).to_i64()
+                let bytes = classicuo.network.build_first_login(len, account, password)
+                ses_queue_packet(mut s, 0x80, bytes)
+            },
+            .SendSecondLogin { account, password, seed } => {
+                let len = s.net.packet_length(0x91).to_i64()
+                let bytes = classicuo.network.build_second_login(len, account, password, seed)
+                ses_queue_packet(mut s, 0x91, bytes)
+            },
+            .RelayConnect { ip_u32, port, seed, ignore_relay } => {
+                let _ = ip_u32
+                let _ = port
+                let _ = seed
+                let _ = ignore_relay
+                s.connected = true
+            },
+            .InitializeEncryption { seed, value } => {
+                s.net.initialize_encryption(seed, value)
+            },
+            .EnableCompression => {
+                s.net.enable_compression()
+            },
+            .SendRelaySeed(seed) => {
+                let bytes = classicuo.network.build_seed_old(seed)
+                ses_queue_packet(mut s, 0xEF, bytes)
+            },
+        }
+    }
+    ses_sync_all(mut s)
+}
+
+priv fn ses_apply_game_object(
+    mut s: Session,
+    serial: u64,
+    graphic: u16,
+    graphic_inc: u8,
+    count: u16,
+    x: u16,
+    y: u16,
+    z: i8,
+    direction: u8,
+    hue: u16,
+    flags: u8,
+    unk: i32,
+    kind: u8,
+    unk_2: u16,
+) {
+    s.p5.world = s.state.world.clone()
+    s.p5.profile = s.profile.clone()
+    let actions = classicuo.packets.update_game_object(
+        mut s.p5,
+        serial,
+        graphic,
+        graphic_inc,
+        count,
+        x,
+        y,
+        z,
+        direction,
+        hue,
+        flags,
+        unk,
+        kind,
+        unk_2,
+    )
+    s.state.world = s.p5.world.clone()
+    ses_apply_packet5_actions(mut s, actions)
+    s.events.push(SessionEvent.ItemUpdated { serial, graphic, amount: count })
+}
+
+priv fn ses_apply_update_player(
+    mut s: Session,
+    serial: u64,
+    graphic: u16,
+    graphic_inc: u8,
+    hue: u16,
+    flags: u8,
+    x: u16,
+    y: u16,
+    z: i8,
+    server_id: u16,
+    direction: u8,
+) {
+    s.p5.world = s.state.world.clone()
+    s.p5.profile = s.profile.clone()
+    let actions = classicuo.packets.update_player(
+        mut s.p5,
+        serial,
+        graphic,
+        graphic_inc,
+        hue,
+        flags,
+        x,
+        y,
+        z,
+        server_id,
+        direction,
+    )
+    s.state.world = s.p5.world.clone()
+    ses_apply_packet5_actions(mut s, actions)
+}
+
+priv fn ses_apply_add_item(
+    mut s: Session,
+    serial: u64,
+    graphic: u16,
+    amount: u16,
+    x: u16,
+    y: u16,
+    hue: u16,
+    container: u64,
+) {
+    s.p5.world = s.state.world.clone()
+    s.p5.profile = s.profile.clone()
+    let actions = classicuo.packets.add_item_to_container(
+        mut s.p5,
+        serial,
+        graphic,
+        amount,
+        x,
+        y,
+        hue,
+        container,
+    )
+    s.state.world = s.p5.world.clone()
+    ses_apply_packet5_actions(mut s, actions)
+    s.events.push(SessionEvent.ItemAdded { serial, container, graphic, amount })
+}
+
+priv fn ses_apply_clear_container(mut s: Session, container: u64, remove_unequipped: bool) {
+    s.p5.world = s.state.world.clone()
+    let actions = classicuo.packets.clear_container_and_remove_items(
+        mut s.p5.world,
+        container,
+        remove_unequipped,
+    )
+    s.state.world = s.p5.world.clone()
+    ses_apply_packet5_actions(mut s, actions)
+    s.events.push(SessionEvent.ContainerCleared { container })
+}
+
+priv fn ses_find_gump(
+    ui: classicuo.ui.Ui,
+    kind: classicuo.ui.GumpType,
+    server: u32,
+) -> Option<u64> {
+    for i in 0..ui.controls.len() {
+        if ui.controls[i].kind == .Gump
+            && !ui.controls[i].is_disposed
+            && ui.controls[i].gump_type == kind
+            && ui.controls[i].server_serial == server
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ses_open_gump(
+    mut s: Session,
+    kind: classicuo.ui.GumpType,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    local_serial: u32,
+    server_serial: u32,
+) -> u64 {
+    let id = s.p5.ui.new_gump(
+        s.p5.ui.root,
+        x,
+        y,
+        width,
+        height,
+        kind,
+        local_serial,
+        server_serial,
+    )
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: kind,
+        local_serial,
+        server_serial,
+    })
+    id
+}
+
+priv fn ses_open_container_gump(
+    mut s: Session,
+    serial: u32,
+    x: i32,
+    y: i32,
+) -> u64 {
+    let gone = ses_find_gump(s.p5.ui, .Container, serial)
+    if gone is .Some(existing) {
+        s.p5.ui.dispose(existing)
+        s.events.push(SessionEvent.GumpDisposed { gump: existing })
+    }
+    let local = s.next_gump_serial
+    s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
+    ses_open_gump(mut s, .Container, x, y, 220, 180, local, serial)
+}
+
+priv fn ses_dispose_gump_kind(
+    mut s: Session,
+    kind: classicuo.packets.GumpKind,
+    serial: Option<u32>,
+) {
+    let ui_kind: classicuo.ui.GumpType = match kind {
+        .PaperDoll => .PaperDoll,
+        .Container => .Container,
+        .MiniMap => .MiniMap,
+        .Spellbook => .SpellBook,
+        _ => .None,
+    }
+    if serial is .Some(value) {
+        if ses_find_gump(s.p5.ui, ui_kind, value) is .Some(id) {
+            s.p5.ui.dispose(id)
+            s.events.push(SessionEvent.GumpDisposed { gump: id })
+        }
+        return
+    }
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type == ui_kind
+        {
+            s.p5.ui.dispose(i)
+            s.events.push(SessionEvent.GumpDisposed { gump: i })
+            return
+        }
+    }
+}
+
+priv fn ses_apply_packet5_actions(
+    mut s: Session,
+    move actions: Vec<classicuo.packets.PacketAction5>,
+) {
+    for action in move actions {
+        match action {
+            .Log { level, message } => {
+                let _ = level
+                s.events.push(SessionEvent.Log { message })
+            },
+            .SetInWorldTile { serial, x, y, z } => {
+                if s.state.world.player_serial == .Some(serial) {
+                    s.events.push(SessionEvent.PlayerEnteredWorld { serial, x, y, z })
+                }
+            },
+            .ChangeSeason { season, music_index } => {
+                s.state.world.season = season
+                s.state.world.old_music_index = music_index
+            },
+            .ItemRemoved { serial } => {
+                let _ = serial
+            },
+            .UpdateItemSA { id, payload } => {
+                let _ = id
+                let _ = payload
+            },
+            .CloseBank { serial } => {
+                let _ = serial
+            },
+            .SingleClick { serial } => {
+                let _ = serial
+            },
+            .RequestMobileStatus { serial } => {
+                let _ = serial
+            },
+            .MegaClilocRequest { serial } => {
+                classicuo.packets.add_mega_cliloc_request(mut s.state, serial)
+            },
+            .CreateGridLootGump { serial } => {
+                let local = s.next_gump_serial
+                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
+                let _ = ses_open_gump(
+                    mut s,
+                    .None,
+                    40,
+                    40,
+                    200,
+                    200,
+                    local,
+                    serial.to_u32(),
+                )
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn ses_apply_packet_action(
+    mut s: Session,
+    move actions: Vec<classicuo.packets.PacketAction>,
+) {
+    for action in move actions {
+        match action {
+            .SetEntityName { serial, name } => {
+                let key = serial.to_u64()
+                if s.state.world.mobiles.get_cloned(key) is .Some(m) {
+                    m.name = name
+                    let _ = s.state.world.mobiles.insert(key, m)
+                } else if s.state.world.items.get_cloned(key) is .Some(it) {
+                    let extra = s.state.item_extra(serial)
+                    extra.name = name
+                    s.state.set_item_extra(serial, extra)
+                    let _ = s.state.world.items.insert(key, it)
+                }
+            },
+            .UpdateGameObject {
+                serial,
+                graphic,
+                graphic_inc,
+                amount,
+                x,
+                y,
+                z,
+                direction_raw,
+                hue,
+                flags,
+                unk,
+                update_type,
+                unk2,
+            } => {
+                ses_apply_game_object(
+                    mut s,
+                    serial.to_u64(),
+                    graphic,
+                    graphic_inc,
+                    amount,
+                    x,
+                    y,
+                    z,
+                    direction_raw,
+                    hue,
+                    flags,
+                    unk.to_i32(),
+                    update_type,
+                    unk2,
+                )
+            },
+            .UpdatePlayer {
+                serial,
+                graphic,
+                graphic_inc,
+                hue,
+                flags,
+                x,
+                y,
+                z,
+                server_id,
+                direction_raw,
+            } => {
+                ses_apply_update_player(
+                    mut s,
+                    serial.to_u64(),
+                    graphic,
+                    graphic_inc,
+                    hue,
+                    flags,
+                    x,
+                    y,
+                    z,
+                    server_id,
+                    direction_raw,
+                )
+            },
+            .CreateGump { sender, gump_id, x, y, layout, lines } => {
+                s.p5.world = s.state.world.clone()
+                s.p5.profile = s.profile.clone()
+                let clilocs = s.clilocs.clone()
+                let built = classicuo.packets.create_gump(
+                    mut s.p5,
+                    sender,
+                    gump_id,
+                    x,
+                    y,
+                    layout,
+                    lines.view_of(),
+                    clilocs,
+                )
+                if built is .Some(b) {
+                    s.events.push(SessionEvent.GumpOpened {
+                        gump: b.gump,
+                        gump_type: .None,
+                        local_serial: b.sender,
+                        server_serial: b.server_serial,
+                    })
+                    ses_apply_packet5_actions(mut s, b.actions)
+                }
+            },
+            .AddMegaClilocRequest { serial } => {
+                classicuo.packets.add_mega_cliloc_request(mut s.state, serial)
+            },
+            .DisconnectSocket => {
+                s.connected = false
+                s.events.push(SessionEvent.Disconnected)
+            },
+            .SetLoginScene => {
+                ses_set_phase(mut s, .Login)
+                s.scene = .Login
+                s.events.push(SessionEvent.SceneChanged { scene: .Login })
+            },
+            .WarnLog { message } => {
+                s.events.push(SessionEvent.Log { message })
+            },
+            .MobileStatus { serial, status, attacker_serial } => {
+                let _ = serial
+                let _ = status
+                let _ = attacker_serial
+            },
+            .SetPrompt { prompt } => {
+                let _ = prompt
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn ses_apply_packet1_actions(
+    mut s: Session,
+    move actions: Vec<classicuo.packets.PacketAction1>,
+) {
+    for action in move actions {
+        match action {
+            .UpdateGameObject {
+                serial,
+                graphic,
+                graphic_inc,
+                count,
+                x,
+                y,
+                z,
+                direction,
+                hue,
+                flags,
+                unk,
+                kind,
+                unk_2,
+            } => {
+                ses_apply_game_object(
+                    mut s,
+                    serial.to_u64(),
+                    graphic,
+                    graphic_inc,
+                    count,
+                    x,
+                    y,
+                    z,
+                    direction,
+                    hue,
+                    flags,
+                    unk.to_i32(),
+                    kind,
+                    unk_2,
+                )
+            },
+            .UpdatePlayer {
+                serial,
+                graphic,
+                graphic_inc,
+                hue,
+                flags,
+                x,
+                y,
+                server_id,
+                direction,
+                z,
+            } => {
+                ses_apply_update_player(
+                    mut s,
+                    serial.to_u64(),
+                    graphic,
+                    graphic_inc,
+                    hue,
+                    flags,
+                    x,
+                    y,
+                    z,
+                    server_id,
+                    direction,
+                )
+            },
+            .AddItemToContainer {
+                serial,
+                graphic,
+                amount,
+                x,
+                y,
+                hue,
+                container_serial,
+            } => {
+                ses_apply_add_item(
+                    mut s,
+                    serial.to_u64(),
+                    graphic,
+                    amount,
+                    x,
+                    y,
+                    hue,
+                    container_serial.to_u64(),
+                )
+            },
+            .ClearContainer { serial, remove_unequipped } => {
+                ses_apply_clear_container(mut s, serial.to_u64(), remove_unequipped)
+            },
+            .SendAckTalk => {
+                let len = s.net.packet_length(0x03).to_i64()
+                let bytes = classicuo.network.build_ack_talk(len)
+                ses_queue_packet(mut s, 0x03, bytes)
+            },
+            .SendClickRequest { serial } => {
+                let len = s.net.packet_length(0x09).to_i64()
+                let bytes = classicuo.network.build_click_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x09, bytes)
+            },
+            .SendSkillsRequest { serial } => {
+                let len = s.net.packet_length(0x34).to_i64()
+                let bytes = classicuo.network.build_skills_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x34, bytes)
+            },
+            .SendGameWindowSize { width, height } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_game_window_size(len, width, height)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .SendLanguage { language } => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_language(len, language)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .SendClientVersion { version } => {
+                let len = s.net.packet_length(0xBD).to_i64()
+                let bytes = classicuo.network.build_client_version(len, version)
+                ses_queue_packet(mut s, 0xBD, bytes)
+            },
+            .SendShowPublicHouseContent { show } => {
+                let len = s.net.packet_length(0xFB)
+                let bytes = classicuo.network.build_show_public_house_content(len, show)
+                ses_queue_packet(mut s, 0xFB, bytes)
+            },
+            .SendResync => {
+                let len = s.net.packet_length(0x22)
+                let bytes = classicuo.network.build_resync(len)
+                ses_queue_packet(mut s, 0x22, bytes)
+            },
+            .SendMegaClilocRequest { serials } => {
+                if s.version >= classicuo.utility.CV_5090 {
+                    let len = s.net.packet_length(0xD6)
+                    let bytes = classicuo.network.build_mega_cliloc_request(len, serials.view_of())
+                    ses_queue_packet(mut s, 0xD6, bytes)
+                } else {
+                    for serial in serials {
+                        let len = s.net.packet_length(0xBF)
+                        let bytes = classicuo.network.build_mega_cliloc_request_old(len, serial)
+                        ses_queue_packet(mut s, 0xBF, bytes)
+                    }
+                }
+            },
+            .SendMegaClilocRequestOld { serial } => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_mega_cliloc_request_old(len, serial)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .SendCustomHouseDataRequest { serial } => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_custom_house_data_request(len, serial)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .OpenContainerGump { serial, graphic, playsound, x, y } => {
+                let _ = graphic
+                let _ = playsound
+                let _ = ses_open_container_gump(mut s, serial, x, y)
+            },
+            .DisposeGump { kind, serial } => {
+                ses_dispose_gump_kind(mut s, kind, serial)
+            },
+            .OpenSpellbookGump { serial, x, y } => {
+                let local = s.next_gump_serial
+                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
+                let _ = ses_open_gump(mut s, .SpellBook, x, y, 200, 200, local, serial)
+            },
+            .OpenShopGump { serial, buy, width, height } => {
+                let _ = buy
+                let local = s.next_gump_serial
+                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
+                let _ = ses_open_gump(mut s, .None, 40, 40, width, height, local, serial)
+            },
+            .OpenTradingGump { serial, name, id1, id2 } => {
+                let _ = name
+                let _ = id1
+                let _ = id2
+                let local = s.next_gump_serial
+                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
+                let _ = ses_open_gump(mut s, .None, 60, 60, 220, 180, local, serial)
+            },
+            .DisposeTradingGump { serial } => {
+                let _ = ses_dispose_gump_by_server(mut s, serial)
+            },
+            .ConfirmWalk { sequence, notoriety } => {
+                let _ = notoriety
+                ses_confirm_walk(mut s, sequence)
+            },
+            .DenyWalk { sequence, x, y, direction, z } => {
+                let _ = direction
+                s.walk_sequence = 0
+                s.events.push(SessionEvent.WalkDenied { sequence, x, y, z })
+            },
+            .PlaySound { sound } => {
+                s.events.push(SessionEvent.Sound { sound })
+            },
+            .Print { message, hue, message_type, font, unicode } => {
+                let _ = unicode
+                s.messages += 1
+                s.events.push(SessionEvent.Message {
+                    name: "",
+                    text: message,
+                    hue,
+                    message_type,
+                    font,
+                })
+            },
+            .HandleMessage { parent, text, name, hue, message_type, font, text_type, cliloc } => {
+                let _ = parent
+                let _ = text_type
+                let _ = cliloc
+                s.messages += 1
+                s.events.push(SessionEvent.Message {
+                    name,
+                    text,
+                    hue,
+                    message_type,
+                    font,
+                })
+            },
+            .SetWindowTitle { name } => {
+                s.events.push(SessionEvent.Log { message: name })
+            },
+            .UpdateLight { overall } => {
+                s.state.context.light_overall = overall
+            },
+            .ChangeSeason { season, music } => {
+                s.state.world.season = season
+                s.state.world.old_music_index = music
+            },
+            .PlayerAddToTile { serial } => {
+                if s.state.world.player_serial == .Some(serial) {
+                }
+            },
+            .SetInWorldTile { serial, x, y, z } => {
+                if s.state.world.player_serial == .Some(serial) {
+                    s.events.push(SessionEvent.PlayerEnteredWorld { serial, x, y, z })
+                }
+            },
+            .CreatePlayer { serial } => {
+                if s.state.world.player_serial == .Some(serial.to_u64()) {
+                    s.events.push(SessionEvent.PlayerEnteredWorld {
+                        serial: serial.to_u64(),
+                        x: s.state.world.range_x.to_u16(),
+                        y: s.state.world.range_y.to_u16(),
+                        z: 0,
+                    })
+                }
+            },
+            .RequestGumpUpdate { kind, serial } => {
+                let _ = kind
+                let _ = serial
+            },
+            .RemoveItem { serial, force } => {
+                let _ = serial
+                let _ = force
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn ses_dispose_gump_by_server(mut s: Session, serial: u32) -> bool {
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].server_serial == serial
+        {
+            s.p5.ui.dispose(i)
+            s.events.push(SessionEvent.GumpDisposed { gump: i })
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_confirm_walk(mut s: Session, sequence: u8) {
+    let mut_x: Option<u16> = .None
+    let mut_y: Option<u16> = .None
+    let mut_z: i8 = 0
+    for i in 0..s.state.walker.steps_count.to_u64() {
+        if s.state.walker.step_infos[i].sequence == sequence {
+            mut_x = .Some(s.state.walker.step_infos[i].x)
+            mut_y = .Some(s.state.walker.step_infos[i].y)
+            mut_z = s.state.walker.step_infos[i].z
+        }
+    }
+    if mut_x is .Some(nx) && mut_y is .Some(ny) {
+        if s.state.world.player_serial is .Some(ps) {
+            if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+                p.x = nx
+                p.y = ny
+                p.z = mut_z
+                p.distance = 0
+                let _ = s.state.world.mobiles.insert(ps, p)
+            }
+        }
+        s.events.push(SessionEvent.WalkConfirmed { sequence, x: nx, y: ny, z: mut_z })
+    }
+}
+
+priv fn ses_apply_packet2_actions(
+    mut s: Session,
+    move actions: Vec<classicuo.packets.PacketAction2>,
+) {
+    for action in move actions {
+        match action {
+            .UpdateGameObject {
+                serial,
+                graphic,
+                graphic_inc,
+                count,
+                x,
+                y,
+                z,
+                direction,
+                hue,
+                flags,
+                unk,
+                kind,
+                unk2,
+            } => {
+                ses_apply_game_object(
+                    mut s,
+                    serial,
+                    graphic,
+                    graphic_inc,
+                    count,
+                    x,
+                    y,
+                    z,
+                    direction,
+                    hue,
+                    flags,
+                    unk,
+                    kind,
+                    unk2,
+                )
+            },
+            .ClearContainerAndRemoveItems { container, remove_unequipped } => {
+                ses_apply_clear_container(mut s, container, remove_unequipped)
+            },
+            .AddItemToContainer {
+                serial,
+                graphic,
+                amount,
+                x,
+                y,
+                hue,
+                container,
+            } => {
+                ses_apply_add_item(mut s, serial, graphic, amount, x, y, hue, container)
+            },
+            .SwitchToGameScene => {
+                ses_enter_game_scene(mut s)
+            },
+            .OpenChat => {
+                let len = s.net.packet_length(0xB5)
+                let bytes = classicuo.network.build_open_chat(len, "")
+                ses_queue_packet(mut s, 0xB5, bytes)
+            },
+            .SendSkillsRequest { serial } => {
+                let len = s.net.packet_length(0x34).to_i64()
+                let bytes = classicuo.network.build_skills_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x34, bytes)
+            },
+            .SendStatusRequest { serial } => {
+                let len = s.net.packet_length(0x34).to_i64()
+                let bytes = classicuo.network.build_status_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x34, bytes)
+            },
+            .SendCloseStatus { serial } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_close_status_bar_gump(len, serial.to_u32())
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .DoubleClickDelayed { serial } => {
+                s.game.double_click_delayed(serial.to_u32())
+            },
+            .SendClientType => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_client_type(len, s.protocol)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .SendClientViewRange { range } => {
+                let len = s.net.packet_length(0xC8)
+                let bytes = classicuo.network.build_client_view_range(len, range)
+                ses_queue_packet(mut s, 0xC8, bytes)
+            },
+            .SendChangeWarMode { war } => {
+                let len = s.net.packet_length(0x72).to_i64()
+                let bytes = classicuo.network.build_change_war_mode(len, war)
+                ses_queue_packet(mut s, 0x72, bytes)
+            },
+            .SendTargetCancel { state, cursor_id, target_type } => {
+                let len = s.net.packet_length(0x6C).to_i64()
+                let cursor_type = classicuo.game.CursorTarget.code(state).to_u8()
+                let bytes = classicuo.network.build_target_cancel(
+                    len,
+                    classicuo.game.TargetType.code(target_type),
+                    cursor_id,
+                    cursor_type,
+                )
+                ses_queue_packet(mut s, 0x6C, bytes)
+            },
+            .SendRawPacket { bytes } => {
+                let id: u8 = if bytes.len() > 0 { bytes[0] } else { 0 }
+                ses_queue_packet(mut s, id, bytes)
+            },
+            .PlaySound { index, audio, x, y, z } => {
+                let _ = audio
+                let _ = x
+                let _ = y
+                let _ = z
+                s.events.push(SessionEvent.Sound { sound: index })
+            },
+            .LogWarning { message } => {
+                s.events.push(SessionEvent.Log { message })
+            },
+            .Message {
+                parent,
+                text,
+                name,
+                hue,
+                message_type_raw,
+                packet_font,
+                font,
+                text_type,
+                unicode,
+                language,
+            } => {
+                let _ = parent
+                let _ = packet_font
+                let _ = text_type
+                let _ = unicode
+                let _ = language
+                let mtype = match message_type_raw {
+                    0 => classicuo.game.MessageType.Regular,
+                    1 => classicuo.game.MessageType.System,
+                    2 => classicuo.game.MessageType.Emote,
+                    6 => classicuo.game.MessageType.System,
+                    _ => classicuo.game.MessageType.Regular,
+                }
+                s.messages += 1
+                s.events.push(SessionEvent.Message {
+                    name,
+                    text,
+                    hue,
+                    message_type: mtype,
+                    font,
+                })
+            },
+            .OpenShopGump { vendor, is_buy, x, y } => {
+                let _ = is_buy
+                let local = s.next_gump_serial
+                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
+                let _ = ses_open_gump(mut s, .None, x, y, 300, 300, local, vendor.to_u32())
+            },
+            .DisposeShopGump { serial } => {
+                let _ = ses_dispose_gump_by_server(mut s, serial.to_u32())
+            },
+            .OpenPaperdoll { serial, can_lift, x, y, title, flags } => {
+                let _ = can_lift
+                let _ = title
+                let _ = flags
+                let local = s.next_gump_serial
+                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
+                if ses_find_gump(s.p5.ui, .PaperDoll, serial.to_u32()) is .None {
+                    let _ = ses_open_gump(mut s, .PaperDoll, x, y, 260, 240, local, serial.to_u32())
+                }
+            },
+            .ChangeSeason { season, music_index } => {
+                s.state.world.season = season
+                s.state.world.old_music_index = music_index
+            },
+            .ClientViewRangeChanged { range } => {
+                s.state.world.view_range = range
+            },
+            .PingReceived { index } => {
+                let _ = index
+            },
+            .RefreshContainerGump { serial } => {
+                let _ = serial
+            },
+            .RefreshPaperdoll { serial } => {
+                let _ = serial
+            },
+            .RefreshGridLoot { serial } => {
+                let _ = serial
+            },
+            .UpdatePlayerAbilities { serial } => {
+                let _ = serial
+            },
+            .SetWindowTitle { name } => {
+                s.events.push(SessionEvent.Log { message: name })
+            },
+            .SetPrompt { prompt, data } => {
+                let _ = prompt
+                let _ = data
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn ses_apply_game_events(
+    mut s: Session,
+    move events: Vec<classicuo.world.GameActionEvent>,
+) {
+    for event in move events {
+        match event {
+            .UnicodeSpeech { message, msg_type, font, hue, language } => {
+                let len = s.net.packet_length(0xAD).to_i64()
+                let empty: Vec<i16> = []
+                let bytes = classicuo.network.build_unicode_speech_request(
+                    len,
+                    message,
+                    msg_type,
+                    font,
+                    hue,
+                    language,
+                    empty.view_of(),
+                )
+                ses_queue_packet(mut s, 0xAD, bytes)
+            },
+            .AsciiSpeech { message, msg_type, font, hue } => {
+                let len = s.net.packet_length(0x03).to_i64()
+                let bytes = classicuo.network.build_ascii_speech_request(
+                    len,
+                    message,
+                    msg_type,
+                    font,
+                    hue,
+                    false,
+                )
+                ses_queue_packet(mut s, 0x03, bytes)
+            },
+            .SendDoubleClick { serial } => {
+                let len = s.net.packet_length(0x06).to_i64()
+                let bytes = classicuo.network.build_double_click(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x06, bytes)
+            },
+            .SendClickRequest { serial } => {
+                let len = s.net.packet_length(0x09).to_i64()
+                let bytes = classicuo.network.build_click_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x09, bytes)
+            },
+            .SendAttackRequest { serial } => {
+                let len = s.net.packet_length(0x05).to_i64()
+                let bytes = classicuo.network.build_attack_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x05, bytes)
+            },
+            .SendSkillsRequest { serial } => {
+                let len = s.net.packet_length(0x34).to_i64()
+                let bytes = classicuo.network.build_skills_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x34, bytes)
+            },
+            .SendChangeWarMode { war } => {
+                let len = s.net.packet_length(0x72).to_i64()
+                let bytes = classicuo.network.build_change_war_mode(len, war)
+                ses_queue_packet(mut s, 0x72, bytes)
+            },
+            .GumpResponse { local, server, button, switches, entries } => {
+                let len = s.net.packet_length(0xB1).to_i64()
+                let net_entries: Vec<classicuo.network.GumpEntry> = Vec.new()
+                for e in move entries {
+                    net_entries.push(classicuo.network.GumpEntry { id: e.cliloc, text: e.text })
+                }
+                let bytes = classicuo.network.build_gump_response(
+                    len,
+                    local,
+                    server,
+                    button,
+                    switches.view_of(),
+                    net_entries.view_of(),
+                )
+                ses_queue_packet(mut s, 0xB1, bytes)
+                s.events.push(SessionEvent.GumpResponse {
+                    gump: 0,
+                    local_serial: local,
+                    server_serial: server,
+                    button,
+                })
+            },
+            .SendPartyMessage { message, serial } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_party_message(len, message, serial.to_u32())
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .SendPartyAccept { serial } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_party_accept(len, serial.to_u32())
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .Print { parent, message, name, hue, msg_type, font, unicode, text_type } => {
+                let _ = parent
+                let _ = unicode
+                let _ = text_type
+                s.messages += 1
+                s.events.push(SessionEvent.Message {
+                    name,
+                    text: message,
+                    hue,
+                    message_type: msg_type,
+                    font,
+                })
+            },
+            _ => {},
+        }
+    }
+}

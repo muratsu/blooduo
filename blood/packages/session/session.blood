@@ -1,0 +1,300 @@
+// Headless deterministic ClassicUO client session.
+//
+// `Session` owns one coherent set of ported layer states (world, packet contexts,
+// login/game scenes, UI/control tree and renderer-visible state) and routes bytes
+// through the existing packet-handler parts. Outgoing packets are produced with
+// the existing network builders and drained by the host.
+
+namespace classicuo.session
+
+pub struct Session {
+    version: u32
+    settings: classicuo.configuration.Settings
+    profile: classicuo.configuration.Profile
+    encrypt_key: str
+    phase: SessionPhase
+    scene: classicuo.scenes.SceneType
+    connected: bool
+    local_ip: u32
+    protocol: u32
+    net: classicuo.network.NetClient
+    recv: Vec<u8>
+    state: classicuo.packets.PacketState
+    ctx2: classicuo.packets.Packet2Context
+    ctx3: classicuo.packets.Packet3Context
+    p5: classicuo.packets.Packet5State
+    login: classicuo.scenes.LoginScene
+    game: classicuo.scenes.GameScene
+    clilocs: classicuo.assets.ClilocLoader
+    outgoing: Vec<OutgoingPacket>
+    events: Vec<SessionEvent>
+    input_queue: Vec<SessionInput>
+    render_commands: Vec<RenderCommand>
+    tick_count: u64
+    now_ms: i64
+    walk_sequence: u8
+    ping_index: u8
+    last_packet_id: u8
+    packets_handled: u64
+    messages: u64
+    next_gump_serial: u32
+}
+
+priv fn ses_version_from_settings(settings: classicuo.configuration.Settings) -> u32 {
+    if settings.client_version.is_empty() {
+        return classicuo.utility.CV_7000
+    }
+    classicuo.utility.is_client_version_valid(settings.client_version) ?? classicuo.utility.CV_7000
+}
+
+pub fn Session.new(settings: classicuo.configuration.Settings) -> Session {
+    let version = ses_version_from_settings(settings)
+    Session.with_version(settings, version)
+}
+
+pub fn Session.with_version(
+    settings: classicuo.configuration.Settings,
+    version: u32,
+) -> Session {
+    let profile = classicuo.configuration.Profile.new()
+    let net = classicuo.network.NetClient.new()
+    let _ = net.load(version, .None)
+    let p5 = classicuo.packets.Packet5State.with_size(1024, 768)
+    p5.profile = profile.clone()
+    let ctx2 = classicuo.packets.Packet2Context.new()
+    ctx2.version = version
+    let ctx3 = classicuo.packets.Packet3Context.new()
+    ctx3.version = version
+    let login = classicuo.scenes.LoginScene.new()
+    login.scene.is_loaded = true
+    let game = classicuo.scenes.GameScene.new(0)
+    let session = Session {
+        version,
+        settings: settings.clone(),
+        profile: profile.clone(),
+        encrypt_key: "",
+        phase: .Disconnected,
+        scene: .None,
+        connected: false,
+        local_ip: 0x0100_007F,
+        protocol: classicuo.client.compute_protocol_flags(version),
+        net,
+        recv: Vec.new(),
+        state: classicuo.packets.PacketState.new(version),
+        ctx2,
+        ctx3,
+        p5,
+        login,
+        game,
+        clilocs: classicuo.assets.ClilocLoader.from_payload([]),
+        outgoing: Vec.new(),
+        events: Vec.new(),
+        input_queue: Vec.new(),
+        render_commands: Vec.new(),
+        tick_count: 0,
+        now_ms: 0,
+        walk_sequence: 0,
+        ping_index: 0,
+        last_packet_id: 0,
+        packets_handled: 0,
+        messages: 0,
+        next_gump_serial: 1,
+    }
+    ses_sync_all(mut session)
+    session
+}
+
+pub fn Session.set_profile(mut s: Session, profile: classicuo.configuration.Profile) {
+    s.profile = profile.clone()
+    ses_sync_all(mut s)
+}
+
+pub fn Session.set_encrypt_key(mut s: Session, key: str) {
+    s.encrypt_key = key.clone()
+}
+
+/// Connects to the login server with the supplied credentials. The headless session
+/// treats the TCP connection as established immediately and emits the login seed +
+/// first-login packets via the ported `LoginScene` actions.
+pub fn Session.connect(mut s: Session, account: str, password: str) -> bool {
+    if s.connected || s.phase != .Disconnected {
+        return false
+    }
+    s.phase = .Login
+    s.scene = .Login
+    s.events.push(SessionEvent.PhaseChanged { phase: .Login })
+    s.events.push(SessionEvent.SceneChanged { scene: .Login })
+    let settings = s.settings.clone()
+    let key = s.encrypt_key.clone()
+    let actions = s.login.connect(account, password, settings, key)
+    ses_apply_login_actions(mut s, actions)
+    let connected_actions = s.login.receive_connected(s.local_ip, s.version)
+    ses_apply_login_actions(mut s, connected_actions)
+    s.events.push(SessionEvent.Connected { account: s.login.account.clone() })
+    ses_emit_login_step(mut s)
+    true
+}
+
+/// Appends incoming bytes and dispatches every complete packet. Partial packets stay
+/// buffered until more bytes arrive. Returns the number of complete packets processed.
+pub fn Session.feed_bytes(mut s: Session, data: [u8]) -> u64 {
+    for b in data {
+        s.recv.push(b)
+    }
+    let table = classicuo.network.PacketsTable.new(s.version)
+    let processed: u64 = 0
+    while s.recv.len() > 0 {
+        let info = classicuo.packets.get_packet_info(
+            table,
+            s.recv.view_of(),
+            s.recv.len().to_i64(),
+        )
+        if !info.ok {
+            break
+        }
+        if info.length <= 0 {
+            s.events.push(SessionEvent.PacketWarning {
+                kind: .InvalidId,
+                packet_id: info.packet_id,
+            })
+            s.recv.clear()
+            break
+        }
+        let len = info.length.to_u64()
+        if s.recv.len() < len {
+            break
+        }
+        let packet = s.recv[0..len].to_vec()
+        let rest = s.recv[len..].to_vec()
+        s.recv = rest
+        let _ = ses_dispatch_packet(mut s, packet.view_of(), info.offset)
+        processed += 1
+    }
+    processed
+}
+
+/// Unified single-packet entry point. `offset` is the value returned by
+/// `get_packet_info` (1 for fixed packets, 3 for variable packets).
+pub fn dispatch_packet(mut s: Session, packet: [u8], offset: i64) -> PacketDispatch {
+    ses_dispatch_packet(mut s, packet, offset)
+}
+
+pub fn Session.request_action(mut s: Session, action: SessionRequest) -> bool {
+    match action {
+        .Connect { account, password } => s.connect(account, password),
+        .SelectServer(index) => {
+            if s.connected && s.login.current_login_step == .ServerSelection {
+                let settings = s.settings.clone()
+                let actions = s.login.select_server(index, settings)
+                let ok = actions.len() > 0
+                ses_apply_login_actions(mut s, actions)
+                ses_emit_login_step(mut s)
+                return ok
+            }
+            false
+        },
+        .SelectCharacter(index) => {
+            if s.connected && s.login.current_login_step == .CharacterSelection {
+                let actions = s.login.select_character(index)
+                let ok = actions.len() > 0
+                ses_apply_login_actions(mut s, actions)
+                ses_emit_login_step(mut s)
+                return ok
+            }
+            false
+        },
+        .Talk { text } => ses_request_talk(mut s, text),
+        .Walk { direction, run } => ses_request_walk(mut s, direction, run),
+        .GumpResponse { gump, button } => ses_request_gump_response(mut s, gump, button),
+        .DoubleClick { serial } => ses_request_double_click(mut s, serial),
+        .Ping => {
+            let len = s.net.packet_length(0x73).to_i64()
+            let bytes = classicuo.network.build_ping(len, s.ping_index)
+            ses_queue_packet(mut s, 0x73, bytes)
+            s.ping_index = s.ping_index.wrapping_add(1)
+            true
+        },
+        .Input(input) => {
+            s.input_queue.push(input)
+            true
+        },
+    }
+}
+
+/// Advances the deterministic frame loop by `elapsed_ms`:
+/// poll input -> update scenes/UI/world -> collect render commands.
+pub fn Session.tick(mut s: Session, elapsed_ms: f32) -> Vec<RenderCommand> {
+    ses_tick(mut s, elapsed_ms)
+}
+
+pub fn Session.drain_outgoing(mut s: Session) -> Vec<OutgoingPacket> {
+    std.mem.take(mut s.outgoing)
+}
+
+pub fn Session.drain_outgoing_bytes(mut s: Session) -> Vec<u8> {
+    let packets = std.mem.take(mut s.outgoing)
+    let bytes: Vec<u8> = Vec.new()
+    for packet in move packets {
+        for b in packet.bytes {
+            bytes.push(b)
+        }
+    }
+    bytes
+}
+
+pub fn Session.drain_events(mut s: Session) -> Vec<SessionEvent> {
+    std.mem.take(mut s.events)
+}
+
+pub fn Session.render_commands(s: Session) -> Vec<RenderCommand> {
+    s.render_commands.clone()
+}
+
+pub fn Session.snapshot(s: Session) -> SessionSnapshot {
+    let player = s.state.world.player()
+    let player_serial: Option<u64> = s.state.world.player_serial
+    let player_x: u16 = 0
+    let player_y: u16 = 0
+    let player_z: i8 = 0
+    if player is .Some(p) {
+        player_serial = .Some(p.serial)
+        player_x = p.x
+        player_y = p.y
+        player_z = p.z
+    }
+    let gumps: u64 = 0
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump && !s.p5.ui.controls[i].is_disposed {
+            gumps += 1
+        }
+    }
+    SessionSnapshot {
+        phase: s.phase,
+        scene: s.scene,
+        connected: s.connected,
+        in_game: s.state.world.in_game(),
+        player_serial,
+        player_x,
+        player_y,
+        player_z,
+        map_index: s.state.world.map_index,
+        items: s.state.world.items.len(),
+        mobiles: s.state.world.mobiles.len(),
+        ui_controls: s.p5.ui.controls.len(),
+        gumps,
+        messages: s.messages,
+        walk_sequence: s.walk_sequence,
+        walker_steps: s.state.walker.steps_count,
+        tick_count: s.tick_count,
+        now_ms: s.now_ms,
+        login_step: s.login.current_login_step,
+        characters: s.login.characters.len(),
+        servers: s.login.servers.len(),
+        cities: s.login.cities.len(),
+        render_commands: s.render_commands.len(),
+        pending_outgoing: s.outgoing.len(),
+        pending_events: s.events.len(),
+        last_packet_id: s.last_packet_id,
+        packets_handled: s.packets_handled,
+    }
+}
