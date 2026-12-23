@@ -1,0 +1,45 @@
+# BloodUO — Blood port workspace
+
+This directory is the incremental Blood port of ClassicUO. The C# tree under `../src` stays as the
+reference implementation and remains untouched while modules are ported bottom-up.
+
+## Commands
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd blood
+blood test          # inner loop
+blood check         # finish gate
+blood lint          # finish gate
+```
+
+## Layout
+
+| Blood package | C# source | Status |
+| --- | --- | --- |
+| `packages/utility` | `src/ClassicUO.Utility` | Started: StringHelper/CP1252, HuesHelper, UInt16Converter, TextFileParser, MathHelper, ClientVersion, Easings, AverageOverTime, FileSystemHelper |
+| `packages/io` | `src/ClassicUO.IO` | Started: StackDataReader, StackDataWriter (ported tests included) |
+| `packages/assets` | `src/ClassicUO.Assets` | Started: headless decoders for URL cache, string dictionary, hues, lights, texmaps, skills, speeches |
+
+## Ported modules
+
+- `classicuo.utility`
+  - `StringHelper`: CP1252 conversion, safe-char filtering, casing helpers, abbreviation formatting.
+  - `HuesHelper`: BGRA/ARGB packing, 15-bit hue conversion, grayscale.
+  - `UInt16Converter`: permissive decimal/hex/negative parsing.
+  - `TextFileParser`: delimiter/comment/quote tokenizer across lines.
+- `classicuo.io`
+  - `StackDataReader`: bounds-checked numeric readers, ASCII/UTF-16/UTF-8 string decoding with the
+    original fixed-length, null-termination and safe-char rules.
+  - `StackDataWriter`: growable endian writer with seek/patch, zero padding, CP1252/UTF-16/UTF-8 text.
+
+## Next steps
+
+1. Remaining pure utility modules (`MathHelper`, `ClientVersion` parsing, `Easings`, collections).
+2. `DefReader`, `UOFilesOverrideMap` and then file-backed IO (`UOFile`, `UOFileMul`, `UOFileUop`).
+3. Asset loaders (`ClassicUO.Assets`), starting with headless format decoders.
+4. Network packet framing and handlers, then renderer/UI behind Blood's `gpu`/`ui` packages.
+
+Note: the C# `CapitalizeWordsByLimitator` test expects the first word after `". "` to be
+capitalized, while the C# implementation capitalizes the delimiter-following scalar (the space).
+The port follows the implementation.
