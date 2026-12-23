@@ -1,0 +1,760 @@
+// Headless port of ClassicUO.Game.UltimaLive.
+//
+// File readers/writers, the shard directory, map loader and socket sends are replaced
+// by in-memory byte stores, parsed packet values, explicit write plans and warning
+// events. CRC, hash-query neighbor math, statics-index allocation, map definition
+// clamping and terrain-update chunk expansion follow the C# code exactly.
+
+namespace classicuo.world
+
+pub const UL_STATICS_MEMORY_SIZE: u64 = 200_000_000
+pub const UL_CRC_LENGTH: u64 = 25
+pub const UL_LAND_BLOCK_LENGTH: u64 = 192
+pub const UL_MAP_MAX: u8 = 127
+pub const UL_WARNING_COOLDOWN_MS: u64 = 100_000
+
+pub const UL_CMD_STATICS_UPDATE: u8 = 0x00
+pub const UL_CMD_MAP_DEFINITION: u8 = 0x01
+pub const UL_CMD_LOGIN_CONFIRMATION: u8 = 0x02
+pub const UL_CMD_HASH_QUERY: u8 = 0xFF
+
+/// `Fletcher16` over the assembled land+statics block.
+pub fn fletcher16(data: [u8]) -> u16 {
+    let sum1: u32 = 0
+    let sum2: u32 = 0
+    for idx in 0..data.len() {
+        sum1 = (sum1 + data[idx].to_u32()) % 255
+        sum2 = (sum2 + sum1) % 255
+    }
+    let hi = (sum2 & 0xFF) << 8
+    (hi | (sum1 & 0xFF)).to_u16()
+}
+
+pub struct UltimaLiveMapFiles {
+    pub map: Vec<u8>
+    pub staidx: Vec<u8>
+    pub statics: Vec<u8>
+}
+
+pub fn UltimaLiveMapFiles.new() -> UltimaLiveMapFiles {
+    UltimaLiveMapFiles { map: Vec.new(), staidx: Vec.new(), statics: Vec.new() }
+}
+
+pub struct UltimaLiveFileStore {
+    maps: Map<u8, UltimaLiveMapFiles>
+}
+
+pub fn UltimaLiveFileStore.new() -> UltimaLiveFileStore {
+    UltimaLiveFileStore { maps: Map.new() }
+}
+
+pub fn UltimaLiveFileStore.insert(
+    mut store: UltimaLiveFileStore,
+    map_id: u8,
+    move files: UltimaLiveMapFiles,
+) {
+    let _ = store.maps.insert(map_id, move files)
+}
+
+pub fn UltimaLiveFileStore.contains(store: UltimaLiveFileStore, map_id: u8) -> bool {
+    store.maps.contains(map_id)
+}
+
+pub fn UltimaLiveFileStore.clear(mut store: UltimaLiveFileStore) {
+    store.maps.clear()
+}
+
+priv fn w9_read_u32_le(data: [u8], at: u64) -> u32 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+priv fn w9_read_u32_be(data: [u8], at: u64) -> u32 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    (data[at].to_u32() << 24)
+        | (data[at + 1].to_u32() << 16)
+        | (data[at + 2].to_u32() << 8)
+        | data[at + 3].to_u32()
+}
+
+priv fn w9_read_u16_be(data: [u8], at: u64) -> u16 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    ((data[at].to_u32() << 8) | data[at + 1].to_u32()).to_u16()
+}
+
+/// Mirrors `UltimaLive.GetBlockCrc` using in-memory `staidx`/`map`/`statics` bytes.
+pub fn block_crc(
+    map: [u8],
+    staidx: [u8],
+    statics: [u8],
+    block: u64,
+) -> u16 {
+    let idx_offset = block * 12
+    let lookup = w9_read_u32_le(staidx, idx_offset)
+    let raw_len = w9_read_u32_le(staidx, idx_offset + 4).to_i32()
+    let byte_count = if raw_len < 0 { 0 } else { raw_len.to_u64() }
+    let total = UL_LAND_BLOCK_LENGTH + byte_count
+    let block_data = Vec.filled<u8>(total, 0)
+
+    let mut_map_pos = block * 196 + 4
+    let map_len = map.len()
+    for x in 0..UL_LAND_BLOCK_LENGTH {
+        if mut_map_pos + 1 >= map_len {
+            break
+        }
+        block_data[x] = map[mut_map_pos]
+        mut_map_pos += 1
+    }
+
+    if lookup != 0xFFFF_FFFF && byte_count > 0 {
+        if lookup.to_u64() < statics.len() {
+            let mut_static_pos = lookup.to_u64()
+            for x in UL_LAND_BLOCK_LENGTH..total {
+                if mut_static_pos + 1 >= statics.len() {
+                    break
+                }
+                block_data[x] = statics[mut_static_pos]
+                mut_static_pos += 1
+            }
+        }
+    }
+    fletcher16(block_data)
+}
+
+pub fn file_store_block_crc(store: UltimaLiveFileStore, map_id: u8, block: u64) -> u16 {
+    if store.maps.get_view(map_id) is .Some(files) {
+        return block_crc(files.map, files.staidx, files.statics, block)
+    }
+    0
+}
+
+@derive(Copy, Eq)
+pub struct UltimaLiveMapDefinition {
+    pub map_id: u8
+    pub width: u16
+    pub height: u16
+    pub wrap_width: u16
+    pub wrap_height: u16
+}
+
+@derive(Copy, Eq)
+pub struct UltimaLiveMapSize {
+    pub width: u16
+    pub height: u16
+    pub wrap_width: u16
+    pub wrap_height: u16
+}
+
+pub fn UltimaLiveMapSize.blocks_width(s: UltimaLiveMapSize) -> i32 {
+    (s.width >> 3).to_i32()
+}
+
+pub fn UltimaLiveMapSize.blocks_height(s: UltimaLiveMapSize) -> i32 {
+    (s.height >> 3).to_i32()
+}
+
+pub struct TerrainPacket {
+    pub block: u32
+    pub land_data: Vec<u8>
+    pub map_id: u8
+}
+
+pub enum UltimaLivePacket {
+    HashQuery { block: u32, map_id: u8 }
+    StaticsUpdate { block: u32, map_id: u8, length_units: u32, statics_data: Vec<u8> }
+    MapDefinition { maps: Vec<UltimaLiveMapDefinition> }
+    LoginConfirmation { shard_path: str }
+    Unknown { command: u8 }
+    Malformed
+}
+
+priv fn w9_parse_ascii_z(data: [u8], start: u64) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    let idx = start
+    while idx < data.len() {
+        let b = data[idx]
+        if b == 0 {
+            break
+        }
+        bytes.push(b)
+        idx += 1
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Parses one 0x3F UltimaLive packet (`OnUltimaLivePacket`).
+pub fn parse_ultima_live_packet(data: [u8]) -> UltimaLivePacket {
+    if data.len() < 14 {
+        return .Malformed
+    }
+    let command = data[13]
+    if command == UL_CMD_HASH_QUERY {
+        if data.len() < 15 {
+            return .Malformed
+        }
+        let block = w9_read_u32_be(data, 3)
+        let map_id = data[14]
+        return .HashQuery { block, map_id }
+    }
+    if command == UL_CMD_STATICS_UPDATE {
+        if data.len() < 15 {
+            return .Malformed
+        }
+        let block = w9_read_u32_be(data, 3)
+        let length = w9_read_u32_be(data, 7)
+        let total = length.to_u64() * 7
+        if data.len() < total + 15 {
+            return .Malformed
+        }
+        let map_id = data[14]
+        let statics_data = data[15..15 + total].to_vec()
+        return .StaticsUpdate {
+            block,
+            map_id,
+            length_units: length,
+            statics_data,
+        }
+    }
+    if command == UL_CMD_MAP_DEFINITION {
+        if data.len() < 15 {
+            return .Malformed
+        }
+        let maps_raw = (w9_read_u32_be(data, 7).to_u64() * 7) / 9
+        if data.len() < maps_raw * 9 + 15 {
+            return .Malformed
+        }
+        let defs: Vec<UltimaLiveMapDefinition> = Vec.new()
+        let pos: u64 = 15
+        for _ in 0..maps_raw {
+            let map_id = data[pos]
+            let width = w9_read_u16_be(data, pos + 1)
+            let height = w9_read_u16_be(data, pos + 3)
+            let wrap_width = w9_read_u16_be(data, pos + 5)
+            let wrap_height = w9_read_u16_be(data, pos + 7)
+            defs.push(UltimaLiveMapDefinition {
+                map_id,
+                width,
+                height,
+                wrap_width,
+                wrap_height,
+            })
+            pos += 9
+        }
+        return .MapDefinition { maps: defs }
+    }
+    if command == UL_CMD_LOGIN_CONFIRMATION {
+        if data.len() < 43 {
+            return .Malformed
+        }
+        let shard_path = w9_parse_ascii_z(data, 15)
+        return .LoginConfirmation { shard_path }
+    }
+    .Unknown { command }
+}
+
+/// Parses the 0x40 terrain update packet (`OnUpdateTerrainPacket`).
+pub fn parse_terrain_packet(data: [u8]) -> Option<TerrainPacket> {
+    if data.len() < 201 {
+        return .None
+    }
+    let block = w9_read_u32_be(data, 0)
+    let land_data = data[4..196].to_vec()
+    let map_id = data[200]
+    .Some(TerrainPacket { block, land_data, map_id })
+}
+
+/// Mirrors `UltimaLive.ValidatePath`'s name restriction (no directory separators).
+pub fn validate_shard_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    for c in trimmed.chars() {
+        if c == '/' || c == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves a raw shard name under an application-data base directory.
+pub fn resolve_shard_path(base_dir: str, raw_name: str) -> Option<str> {
+    if !validate_shard_name(raw_name) {
+        return .None
+    }
+    let trimmed = raw_name.trim()
+    if base_dir.is_empty() {
+        return .Some(trimmed)
+    }
+    .Some(std.path.join(base_dir, trimmed))
+}
+
+/// Splits on `/` and `\` and returns the last non-empty segment.
+pub fn shard_real_name(path: str) -> str {
+    let last = ""
+    let cur = ""
+    for c in path.chars() {
+        if c == '/' || c == '\\' {
+            if cur.len() > 0 {
+                last = cur
+                cur = ""
+            }
+        } else {
+            cur.push_scalar(c)
+        }
+    }
+    if cur.len() > 0 {
+        last = cur
+    }
+    last
+}
+
+pub struct UltimaLiveState {
+    pub shard_name: str
+    pub real_shard_name: str
+    pub valid_maps: Vec<u8>
+    pub map_sizes: Map<u8, UltimaLiveMapSize>
+    pub map_crcs: Map<u8, Vec<u16>>
+    pub eof: Map<u8, u32>
+    pub sent_warning: u64
+    pub files_map_count: u8
+}
+
+pub fn UltimaLiveState.new() -> UltimaLiveState {
+    UltimaLiveState {
+        shard_name: "",
+        real_shard_name: "",
+        valid_maps: Vec.new(),
+        map_sizes: Map.new(),
+        map_crcs: Map.new(),
+        eof: Map.new(),
+        sent_warning: 0,
+        files_map_count: 0,
+    }
+}
+
+pub fn UltimaLiveState.active(s: UltimaLiveState) -> bool {
+    !s.shard_name.is_empty()
+}
+
+@derive(Copy, Eq)
+pub enum LoginResult {
+    Ignored
+    Unchanged
+    Updated
+    Invalid
+}
+
+/// Mirrors the 0x02 login confirmation branch.
+pub fn UltimaLiveState.apply_login_confirmation(
+    mut s: UltimaLiveState,
+    raw_shard_name: str,
+    base_dir: str,
+) -> LoginResult {
+    if !validate_shard_name(raw_shard_name) {
+        s.shard_name = ""
+        s.real_shard_name = ""
+        return .Invalid
+    }
+    let path = match resolve_shard_path(base_dir, raw_shard_name) {
+        .Some(p) => p,
+        .None => return .Invalid,
+    }
+    if s.active() && s.shard_name == path {
+        return .Unchanged
+    }
+    s.shard_name = path.clone()
+    s.real_shard_name = shard_real_name(path)
+    .Updated
+}
+
+pub struct MapDefinitionResult {
+    pub maps_parsed: u64
+    pub reload_maps: bool
+    pub valid_maps: Vec<u8>,
+}
+
+/// Mirrors the 0x01 map definition branch. `default_width`/`default_height` stand in
+/// for `MapsDefaultSize[0,0]` / `[0,1]`.
+pub fn UltimaLiveState.apply_map_definition(
+    mut s: UltimaLiveState,
+    defs: [UltimaLiveMapDefinition],
+    default_width: u16,
+    default_height: u16,
+) -> MapDefinitionResult {
+    s.map_crcs.clear()
+    s.map_sizes.clear()
+    let parsed_valid: Vec<u8> = Vec.new()
+    for d in defs {
+        parsed_valid.push(d.map_id)
+        let width = if d.width < default_width { d.width } else { default_width }
+        let height = if d.height < default_height { d.height } else { default_height }
+        let wrap_w = if d.wrap_width < width { d.wrap_width } else { width }
+        let wrap_h = if d.wrap_height < height { d.wrap_height } else { height }
+        let _ = s.map_sizes.insert(d.map_id, UltimaLiveMapSize {
+            width,
+            height,
+            wrap_width: wrap_w,
+            wrap_height: wrap_h,
+        })
+    }
+    let mut_reload = false
+    if s.valid_maps.len() == 0 || parsed_valid.len() > s.valid_maps.len() {
+        mut_reload = true
+    } else {
+        for i in 0..parsed_valid.len() {
+            if !s.valid_maps.contains(parsed_valid[i]) {
+                mut_reload = true
+                break
+            }
+        }
+    }
+    if mut_reload {
+        s.valid_maps = parsed_valid
+        s.files_map_count = UL_MAP_MAX
+    }
+    MapDefinitionResult {
+        maps_parsed: defs.len(),
+        reload_maps: mut_reload,
+        valid_maps: s.valid_maps.clone(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum UpdateIgnoredReason {
+    NotActive
+    WrongMap
+    OutOfRange
+    WarningCooldown
+    WarningEmitted
+    Malformed
+}
+
+priv fn w9_warn_map_access(mut s: UltimaLiveState, tick: u64) -> bool {
+    if tick >= s.sent_warning {
+        s.sent_warning = tick + UL_WARNING_COOLDOWN_MS
+        return true
+    }
+    false
+}
+
+pub enum HashQueryOutcome {
+    Ignored { reason: UpdateIgnoredReason }
+    Warning { map_id: u8, available_maps: u8 }
+    Response { block: u32, map_id: u8, checksums: Vec<u16> }
+}
+
+/// Mirrors the 0xFF hash-query branch, filling `MapCRCs` and computing 5x5 block CRCs.
+pub fn UltimaLiveState.handle_hash_query(
+    mut s: UltimaLiveState,
+    block_in: u32,
+    map_id: u8,
+    world_map_index: Option<i32>,
+    store: UltimaLiveFileStore,
+    tick: u64,
+) -> HashQueryOutcome {
+    if !s.active() {
+        return .Ignored { reason: .NotActive }
+    }
+    if map_id >= s.files_map_count {
+        if w9_warn_map_access(mut s, tick) {
+            return .Warning { map_id, available_maps: s.files_map_count }
+        }
+        return .Ignored { reason: .WarningCooldown }
+    }
+    if world_map_index != .Some(map_id.to_i32()) {
+        return .Ignored { reason: .WrongMap }
+    }
+    let size_opt = s.map_sizes.get_cloned(map_id)
+    if size_opt is .None {
+        return .Ignored { reason: .OutOfRange }
+    }
+    let size = size_opt ?? UltimaLiveMapSize { width: 0, height: 0, wrap_width: 0, wrap_height: 0 }
+    let width_blocks = size.blocks_width()
+    let height_blocks = size.blocks_height()
+    let blocks = width_blocks * height_blocks
+    let block = block_in.to_i32()
+    if block < 0 || block >= blocks {
+        return .Ignored { reason: .OutOfRange }
+    }
+    let cache_opt = s.map_crcs.get_cloned(map_id)
+    let cache: Vec<u16> = if cache_opt is .Some(c) {
+        if c.len().to_i32() == blocks { c } else { Vec.filled<u16>(blocks.to_u64(), 0xFFFF) }
+    } else {
+        Vec.filled<u16>(blocks.to_u64(), 0xFFFF)
+    }
+    let block_x = block / height_blocks
+    let block_y = block % height_blocks
+    let wrap_w_blocks = (size.wrap_width >> 3).to_i32()
+    let wrap_h_blocks = (size.wrap_height >> 3).to_i32()
+    let map_width = if block_x < wrap_w_blocks { wrap_w_blocks } else { width_blocks }
+    let map_height = if block_y < wrap_h_blocks { wrap_h_blocks } else { height_blocks }
+    let checksums: Vec<u16> = Vec.filled<u16>(UL_CRC_LENGTH, 0)
+    let x: i32 = -2
+    while x <= 2 {
+        let mut_x_block = (block_x + x) % map_width
+        if mut_x_block < 0 && mut_x_block > -3 {
+            mut_x_block += map_width
+        }
+        let y: i32 = -2
+        while y <= 2 {
+            let mut_y_block = (block_y + y) % map_height
+            if mut_y_block < 0 {
+                mut_y_block += map_height
+            }
+            let block_number = mut_x_block * map_height + mut_y_block
+            let slot = ((x + 2) * 5 + y + 2).to_u64()
+            if block_number >= 0 && block_number < blocks {
+                let bn_u64 = block_number.to_u64()
+                let mut_crc = cache[bn_u64]
+                if mut_crc == 0xFFFF {
+                    if mut_x_block >= map_width || mut_y_block >= map_height {
+                        mut_crc = 0
+                    } else {
+                        mut_crc = file_store_block_crc(store, map_id, bn_u64)
+                    }
+                    cache[bn_u64] = mut_crc
+                }
+                checksums[slot] = mut_crc
+            } else {
+                checksums[slot] = 0
+            }
+            y += 1
+        }
+        x += 1
+    }
+    let _ = s.map_crcs.insert(map_id, cache)
+    .Response { block: block_in, map_id, checksums }
+}
+
+pub struct StaticsWritePlan {
+    pub map_id: u8
+    pub block: u32
+    pub index_offset: u64
+    pub lookup: u32
+    pub existing_lookup: u32
+    pub existing_length: u32
+    pub reuse_existing: bool
+    pub new_eof: u32,
+    pub index_entry: [u8; 8],
+    pub statics_data: Vec<u8>,
+    pub reload_chunk: bool,
+}
+
+pub enum StaticsUpdateOutcome {
+    Ignored { reason: UpdateIgnoredReason }
+    Warning { map_id: u8, available_maps: u8 }
+    Plan(StaticsWritePlan)
+}
+
+priv fn w9_index_entry(lookup: u32, length: u32) -> [u8; 8] {
+    [
+        (lookup & 0xFF).to_u8(),
+        ((lookup >> 8) & 0xFF).to_u8(),
+        ((lookup >> 16) & 0xFF).to_u8(),
+        ((lookup >> 24) & 0xFF).to_u8(),
+        (length & 0xFF).to_u8(),
+        ((length >> 8) & 0xFF).to_u8(),
+        ((length >> 16) & 0xFF).to_u8(),
+        ((length >> 24) & 0xFF).to_u8(),
+    ]
+}
+
+/// Mirrors the 0x00 statics-update branch and returns the staidx/statics write plan.
+pub fn UltimaLiveState.handle_statics_update(
+    mut s: UltimaLiveState,
+    block_in: u32,
+    map_id: u8,
+    move statics_data: Vec<u8>,
+    world_map_index: Option<i32>,
+    store: UltimaLiveFileStore,
+    tick: u64,
+) -> StaticsUpdateOutcome {
+    if !s.active() {
+        return .Ignored { reason: .NotActive }
+    }
+    if map_id >= s.files_map_count {
+        if w9_warn_map_access(mut s, tick) {
+            return .Warning { map_id, available_maps: s.files_map_count }
+        }
+        return .Ignored { reason: .WarningCooldown }
+    }
+    if world_map_index != .Some(map_id.to_i32()) {
+        return .Ignored { reason: .WrongMap }
+    }
+    let size_opt = s.map_sizes.get_cloned(map_id)
+    if size_opt is .None {
+        return .Ignored { reason: .OutOfRange }
+    }
+    let size = size_opt ?? UltimaLiveMapSize { width: 0, height: 0, wrap_width: 0, wrap_height: 0 }
+    let blocks = size.blocks_width() * size.blocks_height()
+    let block = block_in.to_i32()
+    if block < 0 || block >= blocks {
+        return .Ignored { reason: .OutOfRange }
+    }
+    let total_length = statics_data.len().to_u32()
+    let index_offset = (block * 12).to_u64()
+    let mut_lookup: u32 = 0xFFFF_FFFF
+    let mut_existing_len: u32 = 0
+    let mut_existing_lookup: u32 = 0xFFFF_FFFF
+    let mut_existing_length: u32 = 0
+    let mut_reuse = false
+    let mut_new_eof = s.eof.get_cloned(map_id) ?? 0
+    let mut_entry = w9_index_entry(0xFFFF_FFFF, 0)
+    if total_length == 0 {
+        mut_entry = w9_index_entry(0xFFFF_FFFF, 0)
+    } else {
+        if store.maps.get_view(map_id) is .Some(files) {
+            mut_lookup = w9_read_u32_le(files.staidx, index_offset)
+            mut_existing_len = w9_read_u32_le(files.staidx, index_offset + 4)
+        }
+        mut_existing_lookup = mut_lookup
+        mut_existing_length = mut_existing_len
+        if mut_existing_len >= total_length && mut_lookup != 0xFFFF_FFFF {
+            mut_reuse = true
+        } else {
+            mut_lookup = s.eof.get_cloned(map_id) ?? 0
+            mut_new_eof = mut_lookup + total_length
+            let _ = s.eof.insert(map_id, mut_new_eof)
+        }
+        mut_entry = w9_index_entry(mut_lookup, total_length)
+    }
+    // CRC reset is done at the end of the valid-block branch.
+    let cache_opt = s.map_crcs.get_cloned(map_id)
+    let mut_cache: Vec<u16> = if cache_opt is .Some(c) {
+        c
+    } else {
+        Vec.filled<u16>(blocks.to_u64(), 0xFFFF)
+    }
+    if mut_cache.len().to_i32() > block {
+        mut_cache[block.to_u64()] = 0xFFFF
+    }
+    let _ = s.map_crcs.insert(map_id, mut_cache)
+    .Plan(StaticsWritePlan {
+        map_id,
+        block: block_in,
+        index_offset,
+        lookup: mut_lookup,
+        existing_lookup: mut_existing_lookup,
+        existing_length: mut_existing_length,
+        reuse_existing: mut_reuse,
+        new_eof: mut_new_eof,
+        index_entry: mut_entry,
+        statics_data,
+        reload_chunk: total_length > 0,
+    })
+}
+
+pub struct TerrainUpdatePlan {
+    pub map_id: u8,
+    pub block: u32,
+    pub file_offset: u64,
+    pub land_data: Vec<u8>,
+    pub chunks_to_reload: Vec<u32>,
+}
+
+pub enum TerrainUpdateOutcome {
+    Ignored { reason: UpdateIgnoredReason }
+    Plan(TerrainUpdatePlan)
+}
+
+/// Mirrors `OnUpdateTerrainPacket`'s block write and affected-chunk expansion.
+pub fn UltimaLiveState.apply_terrain_update(
+    mut s: UltimaLiveState,
+    move packet: TerrainPacket,
+    world_map_index: Option<i32>,
+) -> TerrainUpdateOutcome {
+    if !s.active() {
+        return .Ignored { reason: .NotActive }
+    }
+    if world_map_index != .Some(packet.map_id.to_i32()) {
+        return .Ignored { reason: .WrongMap }
+    }
+    let size_opt = s.map_sizes.get_cloned(packet.map_id)
+    if size_opt is .None {
+        return .Ignored { reason: .OutOfRange }
+    }
+    let size = size_opt ?? UltimaLiveMapSize { width: 0, height: 0, wrap_width: 0, wrap_height: 0 }
+    let width_blocks = size.blocks_width()
+    let height_blocks = size.blocks_height()
+    let blocks = width_blocks * height_blocks
+    let block = packet.block.to_i32()
+    if block < 0 || block >= blocks {
+        return .Ignored { reason: .OutOfRange }
+    }
+    let block_x0 = block / height_blocks
+    let block_y0 = block % height_blocks
+    let min_x = if block_x0 - 1 > 0 { block_x0 - 1 } else { 0 }
+    let min_y = if block_y0 - 1 > 0 { block_y0 - 1 } else { 0 }
+    let mut_block_x = if block_x0 + 1 < width_blocks { block_x0 + 1 } else { width_blocks }
+    let mut_block_y = if block_y0 + 1 < height_blocks { block_y0 + 1 } else { height_blocks }
+    let chunks: Vec<u32> = Vec.new()
+    while mut_block_x >= min_x {
+        let mut_by = mut_block_y
+        while mut_by >= min_y {
+            chunks.push((mut_block_x * height_blocks + mut_by).to_u32())
+            mut_by -= 1
+        }
+        mut_block_x -= 1
+    }
+    let cache_opt = s.map_crcs.get_cloned(packet.map_id)
+    let mut_cache: Vec<u16> = if cache_opt is .Some(c) {
+        c
+    } else {
+        Vec.filled<u16>(blocks.to_u64(), 0xFFFF)
+    }
+    if mut_cache.len().to_i32() > block {
+        mut_cache[block.to_u64()] = 0xFFFF
+    }
+    let _ = s.map_crcs.insert(packet.map_id, mut_cache)
+    .Plan(TerrainUpdatePlan {
+        map_id: packet.map_id,
+        block: packet.block,
+        file_offset: (block * 196 + 4).to_u64(),
+        land_data: packet.land_data,
+        chunks_to_reload: chunks,
+    })
+}
+
+/// First 196-byte block written by `ULMapLoader.CreateNewPersistentMap`: 4 zero header
+/// bytes followed by 64 copies of `0x44, 0x02, 0x00`.
+pub fn blank_map_block() -> Vec<u8> {
+    let block: Vec<u8> = Vec.with_capacity(196)
+    block.push(0)
+    block.push(0)
+    block.push(0)
+    block.push(0)
+    for _ in 0..64 {
+        block.push(0x44)
+        block.push(0x02)
+        block.push(0x00)
+    }
+    block
+}
+
+/// First 12-byte staidx block written for a blank map.
+pub fn blank_staidx_block() -> Vec<u8> {
+    let block: Vec<u8> = Vec.with_capacity(12)
+    block.push(0xFF)
+    block.push(0xFF)
+    block.push(0xFF)
+    block.push(0xFF)
+    for _ in 0..8 {
+        block.push(0)
+    }
+    block
+}
+
+/// The 8-byte empty statics index entry written for a zero-length statics update.
+pub fn empty_statics_index_entry() -> [u8; 8] {
+    [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]
+}

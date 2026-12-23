@@ -1,0 +1,763 @@
+// Headless port of ClassicUO.Game.Map.ChunkMesh (and TextureBucketTracker).
+//
+// FNA texture objects are opaque `u64` handles; GPU vertex-buffer uploads are omitted.
+// The two-pass texture bucket sorting, land/static/multi eligibility and exclusion,
+// depth/position math, regular quads and stretched-land vertices are fully ported.
+
+namespace classicuo.world
+
+pub const CHUNK_TILE_SIDE: u64 = 8
+pub const CHUNK_LAND_TEXMAP_UV_INSET: f32 = 0.5
+
+/// Tracks per-texture sprite counts and write cursors for bucket-insert building.
+pub struct TextureBucketTracker {
+    textures: Vec<u64>
+    counts: Vec<u32>
+    cursors: Vec<u32>
+}
+
+pub fn TextureBucketTracker.new(initial_capacity: u64) -> TextureBucketTracker {
+    TextureBucketTracker {
+        textures: Vec.with_capacity(initial_capacity),
+        counts: Vec.with_capacity(initial_capacity),
+        cursors: Vec.with_capacity(initial_capacity),
+    }
+}
+
+pub fn TextureBucketTracker.bucket_count(t: TextureBucketTracker) -> u64 {
+    t.textures.len()
+}
+
+pub fn TextureBucketTracker.clear(mut t: TextureBucketTracker) {
+    t.textures.clear()
+    t.counts.clear()
+    t.cursors.clear()
+}
+
+/// Pass 1: count one sprite for `texture`, appending a new bucket on first use.
+pub fn TextureBucketTracker.count(mut t: TextureBucketTracker, texture: u64) {
+    for i in 0..t.textures.len() {
+        if t.textures[i] == texture {
+            t.counts[i] += 1
+            return
+        }
+    }
+    t.textures.push(texture)
+    t.counts.push(1)
+    t.cursors.push(0)
+}
+
+pub fn TextureBucketTracker.count_for(t: TextureBucketTracker, texture: u64) -> u32 {
+    for i in 0..t.textures.len() {
+        if t.textures[i] == texture {
+            return t.counts[i]
+        }
+    }
+    0
+}
+
+/// Computes prefix-sum offsets and returns the total sprite count.
+pub fn TextureBucketTracker.compute_offsets(mut t: TextureBucketTracker) -> u32 {
+    let offset: u32 = 0
+    for i in 0..t.textures.len() {
+        t.cursors[i] = offset
+        offset += t.counts[i]
+    }
+    offset
+}
+
+/// Pass 2: returns the next sprite index for `texture`, or -1 if not counted.
+pub fn TextureBucketTracker.get_next_index(mut t: TextureBucketTracker, texture: u64) -> i32 {
+    for i in 0..t.textures.len() {
+        if t.textures[i] == texture {
+            let idx = t.cursors[i]
+            t.cursors[i] += 1
+            return idx.to_i32()
+        }
+    }
+    -1
+}
+
+@derive(Copy, Eq)
+pub enum ChunkObjectKind {
+    Land
+    Static
+    Multi
+}
+
+@derive(Copy, Eq)
+pub enum ChunkLayerKind {
+    Land
+    Statics
+}
+
+@derive(Copy, Eq)
+pub struct YOffsets {
+    pub top: i32
+    pub right: i32
+    pub left: i32
+    pub bottom: i32
+}
+
+pub fn YOffsets.zero() -> YOffsets {
+    YOffsets { top: 0, right: 0, left: 0, bottom: 0 }
+}
+
+@derive(Copy, Eq)
+pub struct ChunkVertex {
+    pub position: classicuo.renderer.Vec3
+    pub normal: classicuo.renderer.Vec3
+    pub tex_coord: classicuo.renderer.Vec3
+    pub hue: classicuo.renderer.Vec3
+}
+
+@derive(Eq)
+pub struct ChunkQuad {
+    pub texture: u64
+    pub vertices: [ChunkVertex; 4]
+}
+
+pub fn ChunkQuad.zero() -> ChunkQuad {
+    let z = classicuo.renderer.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let v = ChunkVertex { position: z, normal: z, tex_coord: z, hue: z }
+    ChunkQuad { texture: 0, vertices: [v, v, v, v] }
+}
+
+/// Input snapshot of one Land, Static or Multi object in a chunk tile list.
+pub struct ChunkObject {
+    pub object_id: u64
+    pub tile_x: u8
+    pub tile_y: u8
+    pub kind: ChunkObjectKind
+    pub x: u16
+    pub y: u16
+    pub z: i8
+    pub graphic: u16
+    pub hue: u16
+    pub allowed_to_draw: bool
+    pub is_destroyed: bool
+    pub is_stretched: bool
+    pub is_wet: bool
+    pub is_multi_state_zero: bool
+    pub is_internal: bool
+    pub is_animated: bool
+    pub is_foliage: bool
+    pub is_partial_hue: bool
+    pub is_tree: bool
+    pub priority_z: i16
+    pub offset_x: f32
+    pub offset_y: f32
+    pub offset_z: f32
+    pub tex_id: u16
+    pub texmap_texture: Option<u64>
+    pub texmap_width: i32
+    pub texmap_height: i32
+    pub texmap_uv: classicuo.renderer.Rect
+    pub art_texture: Option<u64>
+    pub art_width: i32
+    pub art_height: i32
+    pub art_uv: classicuo.renderer.Rect
+    pub y_offsets: YOffsets
+    pub normal_top: classicuo.renderer.Vec3
+    pub normal_right: classicuo.renderer.Vec3
+    pub normal_left: classicuo.renderer.Vec3
+    pub normal_bottom: classicuo.renderer.Vec3
+}
+
+pub fn ChunkObject.new(
+    object_id: u64,
+    kind: ChunkObjectKind,
+    tile_x: u8,
+    tile_y: u8,
+    x: u16,
+    y: u16,
+    z: i8,
+    graphic: u16,
+) -> ChunkObject {
+    let normal = classicuo.renderer.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let rect = classicuo.renderer.Rect { x: 0, y: 0, width: 0, height: 0 }
+    ChunkObject {
+        object_id,
+        tile_x,
+        tile_y,
+        kind,
+        x,
+        y,
+        z,
+        graphic,
+        hue: 0,
+        allowed_to_draw: true,
+        is_destroyed: false,
+        is_stretched: false,
+        is_wet: false,
+        is_multi_state_zero: true,
+        is_internal: false,
+        is_animated: false,
+        is_foliage: false,
+        is_partial_hue: false,
+        is_tree: false,
+        priority_z: z.to_i16(),
+        offset_x: 0.0,
+        offset_y: 0.0,
+        offset_z: 0.0,
+        tex_id: 0,
+        texmap_texture: .None,
+        texmap_width: 0,
+        texmap_height: 0,
+        texmap_uv: rect,
+        art_texture: .None,
+        art_width: 0,
+        art_height: 0,
+        art_uv: rect,
+        y_offsets: YOffsets.zero(),
+        normal_top: normal,
+        normal_right: normal,
+        normal_left: normal,
+        normal_bottom: normal,
+    }
+}
+
+priv fn w9_max_zero_i32(v: i32) -> i32 {
+    if v > 0 { v } else { 0 }
+}
+
+pub fn tile_depth_value(x: i32, y: i32, z: i32) -> f32 {
+    (x + y).to_f32() + (127 + z).to_f32() * 0.01
+}
+
+/// Mirrors `GameObject.CalculateDepthZ` with the object's offsets/priority z.
+pub fn chunk_object_depth_z(o: ChunkObject) -> f32 {
+    let x = o.x.to_i32()
+    let y = o.y.to_i32()
+    let z = o.priority_z.to_i32()
+    let ox = o.offset_x
+    let oy = o.offset_y
+    if ox > 0.0 && oy < 0.0 {
+        return tile_depth_value(x, y, z)
+    }
+    if ox > 0.0 && oy == 0.0 {
+        return tile_depth_value(x + 1, y, z)
+    }
+    if ox > 0.0 && oy > 0.0 {
+        let nz = z + w9_max_zero_i32(o.offset_z.to_i32())
+        return tile_depth_value(x + 1, y, nz)
+    }
+    if ox == 0.0 && oy > 0.0 {
+        return tile_depth_value(x + 1, y + 1, z)
+    }
+    if ox < 0.0 && oy > 0.0 {
+        let nz = z + w9_max_zero_i32(o.offset_z.to_i32())
+        return tile_depth_value(x, y + 1, nz)
+    }
+    if ox < 0.0 && oy == 0.0 {
+        return tile_depth_value(x, y + 1, z)
+    }
+    tile_depth_value(x, y, z)
+}
+
+/// `baseX = (x - y) * 22 - 22`, `baseY = (x + y) * 22 - (z << 2) - 22`.
+pub fn chunk_base_position(x: i32, y: i32, z: i32) -> (i32, i32) {
+    ((x - y) * 22 - 22, (x + y) * 22 - (z << 2) - 22)
+}
+
+/// Static/multi art placement size: `((uv.Width >> 1) - 22, uv.Height - 44)`.
+pub fn static_art_size(uv_width: i32, uv_height: i32) -> (i32, i32) {
+    ((uv_width >> 1) - 22, uv_height - 44)
+}
+
+/// Flags read from `StaticTiles` plus the resolved tree-filter flag.
+@derive(Copy, Eq)
+pub struct StaticExclusionFlags {
+    pub is_internal: bool,
+    pub is_animated: bool,
+    pub is_foliage: bool,
+    pub is_tree: bool,
+}
+
+/// `ChunkMesh.IsStaticExcludedFromMesh` (the tree flag is supplied by the caller in
+/// place of `StaticFilters.IsTree`).
+pub fn is_static_excluded_from_mesh(
+    graphic: u16,
+    flags: StaticExclusionFlags,
+) -> bool {
+    if flags.is_internal {
+        return true
+    }
+    if flags.is_animated {
+        return true
+    }
+    if flags.is_foliage {
+        return true
+    }
+    if flags.is_tree {
+        return true
+    }
+    classicuo.game.is_rock(graphic)
+}
+
+@derive(Copy, Eq)
+pub struct ChunkSpriteAssignment {
+    pub object_id: u64
+    pub layer: ChunkLayerKind,
+    pub sprite_index: i32,
+    pub in_chunk_mesh: bool,
+}
+
+pub struct ChunkMeshBuildReport {
+    pub land_total: u64
+    pub statics_total: u64,
+    pub assignments: Vec<ChunkSpriteAssignment>,
+}
+
+pub struct ChunkMesh {
+    pub is_dirty: bool
+    pub land_quads: Vec<ChunkQuad>
+    pub statics_quads: Vec<ChunkQuad>
+    animated_water_effect: bool
+    land_buckets: TextureBucketTracker
+    statics_buckets: TextureBucketTracker
+}
+
+pub fn ChunkMesh.new() -> ChunkMesh {
+    ChunkMesh {
+        is_dirty: true,
+        land_quads: Vec.new(),
+        statics_quads: Vec.new(),
+        animated_water_effect: false,
+        land_buckets: TextureBucketTracker.new(16),
+        statics_buckets: TextureBucketTracker.new(32),
+    }
+}
+
+pub fn ChunkMesh.mark_dirty(mut m: ChunkMesh) {
+    m.is_dirty = true
+}
+
+/// `MarkDirtyIfNeeded`: only Land/Static/Multi kinds touch the chunk mesh.
+pub fn ChunkMesh.mark_dirty_if_needed(mut m: ChunkMesh, kind: ChunkObjectKind) {
+    if !m.is_dirty {
+        match kind {
+            .Land | .Static | .Multi => m.is_dirty = true,
+        }
+    }
+}
+
+pub fn ChunkMesh.clear(mut m: ChunkMesh) {
+    m.land_quads.clear()
+    m.statics_quads.clear()
+    m.land_buckets.clear()
+    m.statics_buckets.clear()
+    m.is_dirty = true
+}
+
+/// Pool-reuse reset: keeps allocated capacities but drops mesh contents.
+pub fn ChunkMesh.soft_clear(mut m: ChunkMesh) {
+    m.land_quads.clear()
+    m.statics_quads.clear()
+    m.land_buckets.clear()
+    m.statics_buckets.clear()
+    m.is_dirty = true
+}
+
+pub fn ChunkMesh.land_count(m: ChunkMesh) -> u64 {
+    m.land_quads.len()
+}
+
+pub fn ChunkMesh.statics_count(m: ChunkMesh) -> u64 {
+    m.statics_quads.len()
+}
+
+@derive(Copy)
+pub struct TextureRef {
+    pub texture: u64,
+    pub width: i32,
+    pub height: i32,
+    pub uv: classicuo.renderer.Rect,
+    pub from_texmap: bool,
+}
+
+priv fn w9_land_texture(o: ChunkObject) -> Option<TextureRef> {
+    if o.is_stretched {
+        if o.texmap_texture is .Some(tex) {
+            return .Some(TextureRef {
+                texture: tex,
+                width: o.texmap_width,
+                height: o.texmap_height,
+                uv: o.texmap_uv,
+                from_texmap: true,
+            })
+        }
+    }
+    if o.art_texture is .Some(tex) {
+        return .Some(TextureRef {
+            texture: tex,
+            width: o.art_width,
+            height: o.art_height,
+            uv: o.art_uv,
+            from_texmap: false,
+        })
+    }
+    .None
+}
+
+priv fn w9_static_texture(o: ChunkObject) -> Option<TextureRef> {
+    if o.art_texture is .Some(tex) {
+        return .Some(TextureRef {
+            texture: tex,
+            width: o.art_width,
+            height: o.art_height,
+            uv: o.art_uv,
+            from_texmap: false,
+        })
+    }
+    .None
+}
+
+priv fn w9_land_eligible(o: ChunkObject, animated_water: bool) -> bool {
+    if !o.allowed_to_draw || o.is_destroyed {
+        return false
+    }
+    if animated_water && o.is_wet {
+        return false
+    }
+    true
+}
+
+priv fn w9_static_like_eligible(o: ChunkObject, animated_water: bool) -> bool {
+    let _ = animated_water
+    if !o.allowed_to_draw || o.is_destroyed {
+        return false
+    }
+    if o.kind is .Multi && !o.is_multi_state_zero {
+        return false
+    }
+    if is_static_excluded_from_mesh(
+        o.graphic,
+        StaticExclusionFlags {
+            is_internal: o.is_internal,
+            is_animated: o.is_animated,
+            is_foliage: o.is_foliage,
+            is_tree: o.is_tree,
+        },
+    ) {
+        return false
+    }
+    true
+}
+
+pub fn regular_quad(
+    texture: u64,
+    texture_width: i32,
+    texture_height: i32,
+    uv: classicuo.renderer.Rect,
+    pos_x: f32,
+    pos_y: f32,
+    hue: classicuo.renderer.Vec3,
+    depth: f32,
+    uv_inset: f32,
+) -> ChunkQuad {
+    let tw = texture_width.to_f32()
+    let th = texture_height.to_f32()
+    let source_x = (uv.x.to_f32() + uv_inset) / tw
+    let source_y = (uv.y.to_f32() + uv_inset) / th
+    let source_w = (uv.width.to_f32() - uv_inset * 2.0) / tw
+    let source_h = (uv.height.to_f32() - uv_inset * 2.0) / th
+    let w = uv.width.to_f32()
+    let h = uv.height.to_f32()
+    let normal = classicuo.renderer.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let v0 = ChunkVertex {
+        position: classicuo.renderer.Vec3 { x: pos_x, y: pos_y, z: depth },
+        normal,
+        tex_coord: classicuo.renderer.Vec3 { x: source_x, y: source_y, z: 0.0 },
+        hue,
+    }
+    let v1 = ChunkVertex {
+        position: classicuo.renderer.Vec3 { x: pos_x + w, y: pos_y, z: depth },
+        normal,
+        tex_coord: classicuo.renderer.Vec3 { x: source_x + source_w, y: source_y, z: 0.0 },
+        hue,
+    }
+    let v2 = ChunkVertex {
+        position: classicuo.renderer.Vec3 { x: pos_x, y: pos_y + h, z: depth },
+        normal,
+        tex_coord: classicuo.renderer.Vec3 { x: source_x, y: source_y + source_h, z: 0.0 },
+        hue,
+    }
+    let v3 = ChunkVertex {
+        position: classicuo.renderer.Vec3 { x: pos_x + w, y: pos_y + h, z: depth },
+        normal,
+        tex_coord: classicuo.renderer.Vec3 { x: source_x + source_w, y: source_y + source_h, z: 0.0 },
+        hue,
+    }
+    ChunkQuad { texture, vertices: [v0, v1, v2, v3] }
+}
+
+/// `ChunkMesh.WriteStretchedLand` with half-pixel UV inset and the four slope normals.
+pub fn stretched_land_quad(
+    texture: u64,
+    texture_width: i32,
+    texture_height: i32,
+    uv: classicuo.renderer.Rect,
+    pos_x: i32,
+    pos_y: i32,
+    offsets: YOffsets,
+    normal_top: classicuo.renderer.Vec3,
+    normal_right: classicuo.renderer.Vec3,
+    normal_left: classicuo.renderer.Vec3,
+    normal_bottom: classicuo.renderer.Vec3,
+    hue: classicuo.renderer.Vec3,
+    depth: f32,
+) -> ChunkQuad {
+    let tw = texture_width.to_f32()
+    let th = texture_height.to_f32()
+    let source_x = (uv.x.to_f32() + CHUNK_LAND_TEXMAP_UV_INSET) / tw
+    let source_y = (uv.y.to_f32() + CHUNK_LAND_TEXMAP_UV_INSET) / th
+    let source_w = (uv.width.to_f32() - 1.0) / tw
+    let source_h = (uv.height.to_f32() - 1.0) / th
+    let v0 = ChunkVertex {
+        position: classicuo.renderer.Vec3 {
+            x: (pos_x + 22).to_f32(),
+            y: (pos_y - offsets.top).to_f32(),
+            z: depth,
+        },
+        normal: normal_top,
+        tex_coord: classicuo.renderer.Vec3 { x: source_x, y: source_y, z: 0.0 },
+        hue,
+    }
+    let v1 = ChunkVertex {
+        position: classicuo.renderer.Vec3 {
+            x: (pos_x + 44).to_f32(),
+            y: (pos_y + (22 - offsets.right)).to_f32(),
+            z: depth,
+        },
+        normal: normal_right,
+        tex_coord: classicuo.renderer.Vec3 { x: source_x + source_w, y: source_y, z: 0.0 },
+        hue,
+    }
+    let v2 = ChunkVertex {
+        position: classicuo.renderer.Vec3 {
+            x: pos_x.to_f32(),
+            y: (pos_y + (22 - offsets.left)).to_f32(),
+            z: depth,
+        },
+        normal: normal_left,
+        tex_coord: classicuo.renderer.Vec3 { x: source_x, y: source_y + source_h, z: 0.0 },
+        hue,
+    }
+    let v3 = ChunkVertex {
+        position: classicuo.renderer.Vec3 {
+            x: (pos_x + 22).to_f32(),
+            y: (pos_y + (44 - offsets.bottom)).to_f32(),
+            z: depth,
+        },
+        normal: normal_bottom,
+        tex_coord: classicuo.renderer.Vec3 { x: source_x + source_w, y: source_y + source_h, z: 0.0 },
+        hue,
+    }
+    ChunkQuad { texture, vertices: [v0, v1, v2, v3] }
+}
+
+priv fn w9_land_hue(o: ChunkObject) -> classicuo.renderer.Vec3 {
+    if o.hue != 0 {
+        let shader = if o.is_stretched {
+            classicuo.renderer.SHADER_LAND_HUED
+        } else {
+            classicuo.renderer.SHADER_HUED
+        }
+        classicuo.renderer.Vec3 {
+            x: o.hue.to_f32() - 1.0,
+            y: shader.to_f32(),
+            z: 1.0,
+        }
+    } else {
+        let shader = if o.is_stretched {
+            classicuo.renderer.SHADER_LAND
+        } else {
+            classicuo.renderer.SHADER_NONE
+        }
+        classicuo.renderer.Vec3 { x: 0.0, y: shader.to_f32(), z: 1.0 }
+    }
+}
+
+priv fn w9_static_hue(o: ChunkObject) -> classicuo.renderer.Vec3 {
+    classicuo.renderer.get_hue_vector_full(
+        o.hue.to_i32(),
+        1.0f32,
+        classicuo.renderer.HueOptions {
+            partial: o.is_partial_hue,
+            gump: false,
+            effect: false,
+            circletrans: false,
+        },
+    )
+}
+
+/// Mirrors `ChunkMesh.Build` without vertex-buffer uploads. Pass 1 resets all object
+/// flags and counts textures; pass 2 writes quads at bucket-sorted indices.
+pub fn ChunkMesh.build(
+    mut m: ChunkMesh,
+    objects: [ChunkObject],
+    animated_water_effect: bool,
+) -> ChunkMeshBuildReport {
+    m.land_quads.clear()
+    m.statics_quads.clear()
+    m.is_dirty = false
+    m.animated_water_effect = animated_water_effect
+    m.land_buckets.clear()
+    m.statics_buckets.clear()
+
+    let assignments: Vec<ChunkSpriteAssignment> = Vec.with_capacity(objects.len())
+    // Pass 1: count sprites per texture and reset per-object mesh state.
+    for i in 0..objects.len() {
+        let o = objects[i]
+        assignments.push(ChunkSpriteAssignment {
+            object_id: o.object_id,
+            layer: .Land,
+            sprite_index: -1,
+            in_chunk_mesh: false,
+        })
+        match o.kind {
+            .Land => {
+                if w9_land_eligible(o, m.animated_water_effect) {
+                    if w9_land_texture(o) is .Some(tex) {
+                        m.land_buckets.count(tex.texture)
+                    }
+                }
+            }
+            .Static | .Multi => {
+                if w9_static_like_eligible(o, m.animated_water_effect) {
+                    if w9_static_texture(o) is .Some(tex) {
+                        m.statics_buckets.count(tex.texture)
+                    }
+                }
+            }
+        }
+    }
+    let land_total = m.land_buckets.compute_offsets()
+    let statics_total = m.statics_buckets.compute_offsets()
+    let land_quads: Vec<ChunkQuad> = Vec.with_capacity(land_total.to_u64())
+    for _ in 0..land_total {
+        land_quads.push(ChunkQuad.zero())
+    }
+    m.land_quads = land_quads
+    let statics_quads: Vec<ChunkQuad> = Vec.with_capacity(statics_total.to_u64())
+    for _ in 0..statics_total {
+        statics_quads.push(ChunkQuad.zero())
+    }
+    m.statics_quads = statics_quads
+
+    // Pass 2: write sprites at their final sorted bucket positions.
+    for i in 0..objects.len() {
+        let o = objects[i]
+        match o.kind {
+            .Land => {
+                if !w9_land_eligible(o, m.animated_water_effect) {
+                    continue
+                }
+                if w9_land_texture(o) is .None {
+                    continue
+                }
+                let tex = w9_land_texture(o) ?? return ChunkMeshBuildReport {
+                    land_total: land_total.to_u64(),
+                    statics_total: statics_total.to_u64(),
+                    assignments,
+                }
+                let idx = m.land_buckets.get_next_index(tex.texture)
+                if idx < 0 {
+                    continue
+                }
+                let hue = w9_land_hue(o)
+                let depth = chunk_object_depth_z(o) + 0.5f32
+                let z_shift = o.z.to_i32() << 2
+                let pos = chunk_base_position(o.x.to_i32(), o.y.to_i32(), o.z.to_i32())
+                let base_x = pos.0
+                let base_y = pos.1
+                let quad: ChunkQuad = if o.is_stretched && tex.from_texmap {
+                    stretched_land_quad(
+                        tex.texture,
+                        tex.width,
+                        tex.height,
+                        tex.uv,
+                        base_x,
+                        base_y + z_shift,
+                        o.y_offsets,
+                        o.normal_top,
+                        o.normal_right,
+                        o.normal_left,
+                        o.normal_bottom,
+                        hue,
+                        depth,
+                    )
+                } else {
+                    let y = if o.is_stretched { base_y + z_shift } else { base_y }
+                    regular_quad(
+                        tex.texture,
+                        tex.width,
+                        tex.height,
+                        tex.uv,
+                        base_x.to_f32(),
+                        y.to_f32(),
+                        hue,
+                        depth,
+                        0.0,
+                    )
+                }
+                m.land_quads[idx.to_u64()] = quad
+                assignments[i] = ChunkSpriteAssignment {
+                    object_id: o.object_id,
+                    layer: .Land,
+                    sprite_index: idx,
+                    in_chunk_mesh: true,
+                }
+            }
+            .Static | .Multi => {
+                if !w9_static_like_eligible(o, m.animated_water_effect) {
+                    continue
+                }
+                if w9_static_texture(o) is .None {
+                    continue
+                }
+                let tex = w9_static_texture(o) ?? return ChunkMeshBuildReport {
+                    land_total: land_total.to_u64(),
+                    statics_total: statics_total.to_u64(),
+                    assignments,
+                }
+                let idx = m.statics_buckets.get_next_index(tex.texture)
+                if idx < 0 {
+                    continue
+                }
+                let hue = w9_static_hue(o)
+                let depth = chunk_object_depth_z(o) + 0.5f32
+                let pos = chunk_base_position(o.x.to_i32(), o.y.to_i32(), o.z.to_i32())
+                let base_x = pos.0
+                let base_y = pos.1
+                let size = static_art_size(tex.uv.width, tex.uv.height)
+                let pos_x = base_x - size.0
+                let pos_y = base_y - size.1
+                let quad = regular_quad(
+                    tex.texture,
+                    tex.width,
+                    tex.height,
+                    tex.uv,
+                    pos_x.to_f32(),
+                    pos_y.to_f32(),
+                    hue,
+                    depth,
+                    0.0,
+                )
+                m.statics_quads[idx.to_u64()] = quad
+                assignments[i] = ChunkSpriteAssignment {
+                    object_id: o.object_id,
+                    layer: .Statics,
+                    sprite_index: idx,
+                    in_chunk_mesh: true,
+                }
+            }
+        }
+    }
+    ChunkMeshBuildReport {
+        land_total: land_total.to_u64(),
+        statics_total: statics_total.to_u64(),
+        assignments,
+    }
+}

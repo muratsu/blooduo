@@ -1,0 +1,455 @@
+namespace classicuo.world
+
+priv fn w9_put_u32_be(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = ((value >> 24) & 0xFF).to_u8()
+    bytes[at + 1] = ((value >> 16) & 0xFF).to_u8()
+    bytes[at + 2] = ((value >> 8) & 0xFF).to_u8()
+    bytes[at + 3] = (value & 0xFF).to_u8()
+}
+
+priv fn w9_put_u16_be(mut bytes: Vec<u8>, at: u64, value: u16) {
+    bytes[at] = ((value >> 8) & 0xFF).to_u8()
+    bytes[at + 1] = (value & 0xFF).to_u8()
+}
+
+priv fn w9_put_u32_le(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = (value & 0xFF).to_u8()
+    bytes[at + 1] = ((value >> 8) & 0xFF).to_u8()
+    bytes[at + 2] = ((value >> 16) & 0xFF).to_u8()
+    bytes[at + 3] = ((value >> 24) & 0xFF).to_u8()
+}
+
+priv fn w9_hash_packet(block: u32, map_id: u8) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(15, 0)
+    w9_put_u32_be(mut bytes, 3, block)
+    bytes[13] = UL_CMD_HASH_QUERY
+    bytes[14] = map_id
+    bytes
+}
+
+priv fn w9_statics_packet(block: u32, map_id: u8, length_units: u32, data: [u8]) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(15 + data.len(), 0)
+    w9_put_u32_be(mut bytes, 3, block)
+    w9_put_u32_be(mut bytes, 7, length_units)
+    bytes[13] = UL_CMD_STATICS_UPDATE
+    bytes[14] = map_id
+    for i in 0..data.len() {
+        bytes[15 + i] = data[i]
+    }
+    bytes
+}
+
+priv fn w9_map_packet(defs: [UltimaLiveMapDefinition]) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(15 + defs.len() * 9, 0)
+    // maps = raw * 7 / 9; choose raw = defs.len() * 9 / 7 rounded up.
+    let raw = (defs.len() * 9 + 6) / 7
+    w9_put_u32_be(mut bytes, 7, raw.to_u32())
+    bytes[13] = UL_CMD_MAP_DEFINITION
+    for i in 0..defs.len() {
+        let d = defs[i]
+        let at = 15 + i * 9
+        bytes[at] = d.map_id
+        w9_put_u16_be(mut bytes, at + 1, d.width)
+        w9_put_u16_be(mut bytes, at + 3, d.height)
+        w9_put_u16_be(mut bytes, at + 5, d.wrap_width)
+        w9_put_u16_be(mut bytes, at + 7, d.wrap_height)
+    }
+    bytes
+}
+
+priv fn w9_login_packet(name: str) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(43 + name.len(), 0)
+    bytes[13] = UL_CMD_LOGIN_CONFIRMATION
+    for i in 0..name.len() {
+        bytes[15 + i] = name.byte(i)
+    }
+    bytes
+}
+
+priv fn w9_terrain_packet(block: u32, map_id: u8, fill: u8) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(201, 0)
+    w9_put_u32_be(mut bytes, 0, block)
+    for i in 0..192 {
+        bytes[4 + i] = (fill.to_u64() + i).to_u8()
+    }
+    bytes[13] = 0
+    bytes[200] = map_id
+    bytes
+}
+
+priv fn w9_ul_state(blocks_per_side: u16) -> UltimaLiveState {
+    let s = UltimaLiveState.new()
+    assert s.apply_login_confirmation("ShardA", "/data") is .Updated
+    let def = UltimaLiveMapDefinition {
+        map_id: 0,
+        width: blocks_per_side * 8,
+        height: blocks_per_side * 8,
+        wrap_width: blocks_per_side * 8,
+        wrap_height: blocks_per_side * 8,
+    }
+    let res = s.apply_map_definition([def], 4096, 4096)
+    assert res.reload_maps
+    assert s.files_map_count == 127
+    s
+}
+
+priv fn w9_file_store(blocks: u64) -> UltimaLiveFileStore {
+    let store = UltimaLiveFileStore.new()
+    let files = UltimaLiveMapFiles.new()
+    let map_len = blocks * 196 + 8
+    files.map = Vec.filled<u8>(map_len, 0)
+    files.staidx = Vec.filled<u8>(blocks * 12, 0xFF)
+    files.statics = Vec.filled<u8>(16, 0)
+    for b in 0..blocks {
+        let start = b * 196 + 4
+        files.map[start] = (b + 1).to_u8()
+    }
+    store.insert(0, move files)
+    store
+}
+
+test "ultima live fletcher crc and parsing" {
+    assert fletcher16([]) == 0
+    assert fletcher16([1]) == 0x0101
+    assert fletcher16([1, 2]) == 0x0403
+    assert fletcher16([255, 255]) == 0
+
+    let p1 = parse_ultima_live_packet(w9_hash_packet(0x0102_0304, 2))
+    match p1 {
+        .HashQuery { block, map_id } => {
+            assert block == 0x0102_0304 && map_id == 2
+        }
+        _ => assert false
+    }
+    let short = Vec.filled<u8>(10, 0)
+    assert parse_ultima_live_packet(short) is .Malformed
+
+    let p2 = parse_ultima_live_packet(w9_statics_packet(7, 1, 2, [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12, 13, 14]))
+    match p2 {
+        .StaticsUpdate { block, map_id, length_units, statics_data } => {
+            assert block == 7 && map_id == 1 && length_units == 2
+            assert statics_data.len() == 14
+            assert statics_data[0] == 9 && statics_data[13] == 14
+        }
+        _ => assert false
+    }
+    let bad_statics = Vec.filled<u8>(20, 0)
+    w9_put_u32_be(mut bad_statics, 7, 3)
+    assert parse_ultima_live_packet(bad_statics) is .Malformed
+
+    let defs: [UltimaLiveMapDefinition; 2] = [
+        UltimaLiveMapDefinition { map_id: 0, width: 0x0300, height: 0x0200, wrap_width: 0x0200, wrap_height: 0x0100 },
+        UltimaLiveMapDefinition { map_id: 3, width: 0x0100, height: 0x0100, wrap_width: 0x0100, wrap_height: 0x0100 },
+    ]
+    let p3 = parse_ultima_live_packet(w9_map_packet(defs))
+    match p3 {
+        .MapDefinition { maps } => {
+            assert maps.len() == 2
+            assert maps[0].map_id == 0 && maps[0].width == 0x0300 && maps[0].wrap_height == 0x0100
+            assert maps[1].map_id == 3 && maps[1].width == 0x0100
+        }
+        _ => assert false
+    }
+
+    let p4 = parse_ultima_live_packet(w9_login_packet("ShardA"))
+    match p4 {
+        .LoginConfirmation { shard_path } => assert shard_path == "ShardA",
+        _ => assert false
+    }
+    let small_login = Vec.filled<u8>(20, 0)
+    small_login[13] = UL_CMD_LOGIN_CONFIRMATION
+    assert parse_ultima_live_packet(small_login) is .Malformed
+    let unknown = Vec.filled<u8>(15, 0)
+    unknown[13] = 0x55
+    match parse_ultima_live_packet(unknown) {
+        .Unknown { command } => assert command == 0x55,
+        _ => assert false
+    }
+
+    let good = parse_terrain_packet(w9_terrain_packet(19, 1, 7))
+    match good {
+        .Some(t) => {
+            assert t.block == 19 && t.map_id == 1 && t.land_data.len() == 192
+            assert t.land_data[0] == 7 && t.land_data[1] == 8
+        }
+        .None => assert false
+    }
+    assert parse_terrain_packet([]).is_none()
+}
+
+test "ultima live shard path validation and login state" {
+    assert validate_shard_name("ShardA")
+    assert !validate_shard_name("")
+    assert !validate_shard_name("   ")
+    assert !validate_shard_name("bad/name")
+    assert !validate_shard_name("bad\\name")
+    let resolved = resolve_shard_path("/data", "ShardA") ?? ""
+    assert resolved == "/data/ShardA"
+    assert resolve_shard_path("/data", "bad/name").is_none()
+    assert resolve_shard_path("", "ShardA") == .Some("ShardA")
+    assert shard_real_name("/data/uo/ShardA") == "ShardA"
+    assert shard_real_name("C:\\uo\\ShardB\\") == "ShardB"
+    assert shard_real_name("plain") == "plain"
+
+    let s = UltimaLiveState.new()
+    assert !s.active()
+    assert s.apply_login_confirmation("ShardA", "/data") is .Updated
+    assert s.active()
+    assert s.shard_name == "/data/ShardA"
+    assert s.real_shard_name == "ShardA"
+    assert s.apply_login_confirmation("ShardA", "/data") is .Unchanged
+    assert s.apply_login_confirmation("bad/name", "/data") is .Invalid
+    assert !s.active()
+    assert s.apply_login_confirmation("ShardB", "") is .Updated
+    assert s.shard_name == "ShardB" && s.real_shard_name == "ShardB"
+}
+
+test "ultima live block crc assembly" {
+    let map = Vec.filled<u8>(197, 0)
+    for i in 0..192 {
+        map[4 + i] = (i + 1).to_u8()
+    }
+    let staidx = Vec.filled<u8>(12, 0)
+    w9_put_u32_le(mut staidx, 0, 3)
+    w9_put_u32_le(mut staidx, 4, 5)
+    let statics = Vec.filled<u8>(20, 0)
+    for i in 0..5 {
+        statics[i] = (200 + i).to_u8()
+    }
+    let expected_data = Vec.filled<u8>(197, 0)
+    for i in 0..192 {
+        expected_data[i] = map[4 + i]
+    }
+    for i in 0..5 {
+        expected_data[192 + i] = statics[3 + i]
+    }
+    let expected = fletcher16(expected_data)
+    assert block_crc(map, staidx, statics, 0) == expected
+
+    // lookup == 0xFFFFFFFF skips statics; negative byte count becomes 0.
+    let staidx_empty = Vec.filled<u8>(12, 0)
+    w9_put_u32_le(mut staidx_empty, 0, 0xFFFF_FFFF)
+    w9_put_u32_le(mut staidx_empty, 4, 5)
+    let expected_land = Vec.filled<u8>(197, 0)
+    for i in 0..192 {
+        expected_land[i] = map[4 + i]
+    }
+    let land_only = fletcher16(expected_land)
+    assert block_crc(map, staidx_empty, statics, 0) == land_only
+    // out-of-bounds block reads zero index entry -> zero land bytes
+    let out = block_crc([], [], [], 5)
+    assert out == fletcher16(Vec.filled<u8>(192, 0))
+
+    let store = UltimaLiveFileStore.new()
+    assert !store.contains(0)
+    let files = UltimaLiveMapFiles.new()
+    files.map = map.clone()
+    files.staidx = staidx.clone()
+    files.statics = statics.clone()
+    store.insert(0, move files)
+    assert store.contains(0)
+    assert file_store_block_crc(store, 0, 0) == expected
+    assert file_store_block_crc(store, 9, 0) == 0
+    store.clear()
+    assert !store.contains(0)
+}
+
+test "ultima live map definition clamping and reload rule" {
+    let s = UltimaLiveState.new()
+    let d0 = UltimaLiveMapDefinition {
+        map_id: 0,
+        width: 200,
+        height: 50,
+        wrap_width: 300,
+        wrap_height: 80,
+    }
+    let r = s.apply_map_definition([d0], 100, 64)
+    assert r.maps_parsed == 1
+    assert r.reload_maps
+    assert s.valid_maps.len() == 1 && s.valid_maps[0] == 0
+    let size = s.map_sizes.get_cloned(0) ?? UltimaLiveMapSize { width: 0, height: 0, wrap_width: 0, wrap_height: 0 }
+    assert size.width == 100 && size.height == 50
+    assert size.wrap_width == 100 && size.wrap_height == 50
+    assert size.blocks_width() == 12 && size.blocks_height() == 6
+
+    // Same map set is not a reload; its clamped sizes still refresh.
+    let r2 = s.apply_map_definition([d0], 100, 64)
+    assert !r2.reload_maps
+    let d1 = UltimaLiveMapDefinition {
+        map_id: 1,
+        width: 16,
+        height: 16,
+        wrap_width: 16,
+        wrap_height: 16,
+    }
+    let r3 = s.apply_map_definition([d0, d1], 100, 64)
+    assert r3.reload_maps
+    assert s.valid_maps.len() == 2 && s.valid_maps[1] == 1
+    let r4 = s.apply_map_definition([d1], 100, 64)
+    assert !r4.reload_maps
+    assert s.valid_maps.len() == 2
+}
+
+test "ultima live hash query neighbor crc and warnings" {
+    let blocks: u64 = 64
+    let store = w9_file_store(blocks)
+    let s = w9_ul_state(8)
+    assert s.apply_login_confirmation("ShardA", "/data") is .Unchanged
+
+    let outcome = s.handle_hash_query(19, 0, .Some(0), store, 100)
+    match outcome {
+        .Response { block, map_id, checksums } => {
+            assert block == 19 && map_id == 0 && checksums.len() == 25
+            // Center slot (x=0,y=0 -> index 12) is block 19.
+            assert checksums[12] == file_store_block_crc(store, 0, 19)
+            // x=-2,y=-2 -> slot 0 is block (0*8 + 1) = 1.
+            assert checksums[0] == file_store_block_crc(store, 0, 1)
+            // x=2,y=2 -> slot 24 is block (4*8 + 5) = 37.
+            assert checksums[24] == file_store_block_crc(store, 0, 37)
+            assert checksums[12] != 0
+        }
+        _ => assert false
+    }
+    // Edge block wraps negative offsets into the map.
+    let edge = s.handle_hash_query(0, 0, .Some(0), store, 110)
+    match edge {
+        .Response { checksums, .. } => {
+            // blockX=0,x=-2 -> 6; blockY=0,y=-2 -> 6; block = 6*8+6 = 54.
+            assert checksums[0] == file_store_block_crc(store, 0, 54)
+        }
+        _ => assert false
+    }
+    assert s.handle_hash_query(64, 0, .Some(0), store, 120) is .Ignored { reason: .OutOfRange }
+    assert s.handle_hash_query(19, 0, .Some(1), store, 130) is .Ignored { reason: .WrongMap }
+    assert s.handle_hash_query(19, 1, .Some(0), store, 140) is .Ignored { reason: .WrongMap }
+
+    // Map id >= files_map_count warns once per cooldown.
+    match s.handle_hash_query(0, 127, .Some(127), store, 1000) {
+        .Warning { map_id, available_maps } => {
+            assert map_id == 127 && available_maps == 127
+        }
+        _ => assert false
+    }
+    assert s.handle_hash_query(0, 127, .Some(127), store, 1001) is .Ignored { reason: .WarningCooldown }
+    assert s.handle_hash_query(0, 127, .Some(127), store, 101_000) is .Warning { .. }
+
+    let inactive = UltimaLiveState.new()
+    assert inactive.handle_hash_query(0, 0, .Some(0), store, 0) is .Ignored { reason: .NotActive }
+}
+
+test "ultima live statics update allocation and crc reset" {
+    let blocks: u64 = 64
+    let store = UltimaLiveFileStore.new()
+    let files = UltimaLiveMapFiles.new()
+    files.map = Vec.filled<u8>(blocks * 196 + 8, 0)
+    files.staidx = Vec.filled<u8>(blocks * 12, 0xFF)
+    // Prepare an existing index entry for block 2: lookup 0x10, length 100.
+    w9_put_u32_le(mut files.staidx, 2 * 12, 0x10)
+    w9_put_u32_le(mut files.staidx, 2 * 12 + 4, 100)
+    files.statics = Vec.filled<u8>(16, 0)
+    store.insert(0, move files)
+    let s = w9_ul_state(8)
+    // Seed CRC cache to observe the reset.
+    let cache = Vec.filled<u16>(blocks, 1)
+    let _ = s.map_crcs.insert(0, cache)
+
+    let data = Vec.filled<u8>(70, 0xAA)
+    let reuse = s.handle_statics_update(2, 0, data.clone(), .Some(0), store, 500)
+    match reuse {
+        .Plan(p) => {
+            assert p.map_id == 0 && p.block == 2
+            assert p.index_offset == 24
+            assert p.lookup == 0x10 && p.existing_lookup == 0x10
+            assert p.existing_length == 100 && p.reuse_existing
+            assert p.new_eof == 0 && p.reload_chunk
+            assert p.index_entry[0] == 0x10 && p.index_entry[4] == 70
+            assert p.statics_data.len() == 70
+        }
+        _ => assert false
+    }
+    let after_reuse: Vec<u16> = s.map_crcs.get_cloned(0) ?? []
+    assert after_reuse[2] == 0xFFFF
+
+    // No room for existing entry -> append at EOF and update eof.
+    let no_room = s.handle_statics_update(2, 0, Vec.filled<u8>(140, 1), .Some(0), store, 510)
+    match no_room {
+        .Plan(p) => {
+            assert !p.reuse_existing
+            assert p.lookup == 0 && p.new_eof == 140
+            assert p.index_entry[0] == 0 && p.index_entry[1] == 0
+            assert p.index_entry[4] == 140 && p.index_entry[5] == 0
+        }
+        _ => assert false
+    }
+    let grow = s.handle_statics_update(3, 0, Vec.filled<u8>(35, 2), .Some(0), store, 520)
+    match grow {
+        .Plan(p) => {
+            assert p.lookup == 140 && p.new_eof == 175
+            assert p.index_entry[0] == 140 && p.index_entry[4] == 35
+        }
+        _ => assert false
+    }
+    // Zero length writes the empty index entry and does not reload the chunk.
+    let zero = s.handle_statics_update(4, 0, [], .Some(0), store, 530)
+    match zero {
+        .Plan(p) => {
+            assert !p.reload_chunk
+            assert p.index_entry == empty_statics_index_entry()
+        }
+        _ => assert false
+    }
+    assert s.handle_statics_update(64, 0, [], .Some(0), store, 540) is .Ignored { reason: .OutOfRange }
+    assert s.handle_statics_update(0, 0, [], .Some(2), store, 550) is .Ignored { reason: .WrongMap }
+    assert s.handle_statics_update(0, 127, [], .Some(0), store, 560) is .Warning { .. }
+    let inactive = UltimaLiveState.new()
+    assert inactive.handle_statics_update(0, 0, [], .Some(0), store, 0) is .Ignored { reason: .NotActive }
+}
+
+test "ultima live terrain expansion and blank blocks" {
+    let s = w9_ul_state(8)
+    let packet = parse_terrain_packet(w9_terrain_packet(19, 0, 5)) ?? TerrainPacket { block: 0, land_data: [], map_id: 0 }
+    let outcome = s.apply_terrain_update(packet, .Some(0))
+    match outcome {
+        .Plan(p) => {
+            assert p.map_id == 0 && p.block == 19
+            assert p.file_offset == 19 * 196 + 4
+            assert p.land_data.len() == 192 && p.land_data[0] == 5
+            assert p.chunks_to_reload.len() == 9
+            assert p.chunks_to_reload[0] == 28
+            assert p.chunks_to_reload[1] == 27
+            assert p.chunks_to_reload[2] == 26
+            assert p.chunks_to_reload[3] == 20
+            assert p.chunks_to_reload[4] == 19
+            assert p.chunks_to_reload[8] == 10
+        }
+        _ => assert false
+    }
+    let cache: Vec<u16> = s.map_crcs.get_cloned(0) ?? []
+    assert cache[19] == 0xFFFF
+    let corner = parse_terrain_packet(w9_terrain_packet(0, 0, 1)) ?? TerrainPacket { block: 0, land_data: [], map_id: 0 }
+    match s.apply_terrain_update(corner, .Some(0)) {
+        .Plan(p) => {
+            assert p.chunks_to_reload.len() == 4
+            assert p.chunks_to_reload[0] == 9 && p.chunks_to_reload[1] == 8
+            assert p.chunks_to_reload[2] == 1 && p.chunks_to_reload[3] == 0
+        }
+        _ => assert false
+    }
+    let wrong = parse_terrain_packet(w9_terrain_packet(0, 0, 1)) ?? TerrainPacket { block: 0, land_data: [], map_id: 0 }
+    assert s.apply_terrain_update(wrong, .Some(1)) is .Ignored { reason: .WrongMap }
+    let bad = parse_terrain_packet(w9_terrain_packet(64, 0, 1)) ?? TerrainPacket { block: 0, land_data: [], map_id: 0 }
+    assert s.apply_terrain_update(bad, .Some(0)) is .Ignored { reason: .OutOfRange }
+    let inactive = UltimaLiveState.new()
+    let any = parse_terrain_packet(w9_terrain_packet(0, 0, 1)) ?? TerrainPacket { block: 0, land_data: [], map_id: 0 }
+    assert inactive.apply_terrain_update(any, .Some(0)) is .Ignored { reason: .NotActive }
+
+    let block = blank_map_block()
+    assert block.len() == 196
+    assert block[0] == 0 && block[1] == 0 && block[2] == 0 && block[3] == 0
+    assert block[4] == 0x44 && block[5] == 0x02 && block[6] == 0x00
+    assert block[193] == 0x44 && block[194] == 0x02 && block[195] == 0x00
+    let sta = blank_staidx_block()
+    assert sta.len() == 12
+    assert sta[0] == 0xFF && sta[3] == 0xFF && sta[4] == 0 && sta[11] == 0
+    assert empty_statics_index_entry() == [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]
+}

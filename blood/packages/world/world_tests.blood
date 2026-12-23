@@ -1,0 +1,336 @@
+namespace classicuo.world
+
+priv fn w9_item(serial: u64, graphic: u16, x: u16, y: u16) -> WorldItem {
+    let item = WorldItem.new(serial)
+    item.graphic = graphic
+    item.x = x
+    item.y = y
+    item
+}
+
+priv fn w9_mobile(serial: u64, x: u16, y: u16) -> WorldMobile {
+    let mob = WorldMobile.new(serial)
+    mob.x = x
+    mob.y = y
+    mob.hits = 50
+    mob.hits_max = 100
+    mob
+}
+
+priv fn w9_player_world() -> WorldState {
+    let w = WorldState.new()
+    let _ = w.create_player(1)
+    if w.mobiles.get_cloned(1) is .Some(p) {
+        p.x = 100
+        p.y = 100
+        let _ = w.mobiles.insert(1, p)
+    }
+    let _ = w.set_map_index(0, 5)
+    w
+}
+
+test "world create player entities and fallback lookup" {
+    let w = WorldState.new()
+    assert !w.in_game()
+    let events = w.create_player(1)
+    assert events.len() == 0
+    assert w.player_serial == .Some(1)
+    assert w.player() is .Some(_)
+    assert !w.in_game()
+    let r = w.set_map_index(0, 5)
+    assert r.changed && w.in_game()
+
+    let item_serial: u64 = 0x4000_0001
+    let mob_serial: u64 = 0x0000_0002
+    let item = w9_item(item_serial, 0x0EED, 10, 20)
+    assert w.add_item(move item)
+    assert !w.add_item(w9_item(item_serial, 1, 0, 0))
+    assert w.contains(item_serial)
+    assert w.get_entity_kind(item_serial) == .Some(.Item)
+    assert w.get_item(item_serial) is .Some(_)
+
+    // Wrong serial range still falls back to the other collection like C# World.Get.
+    let odd = w9_mobile(0x4000_0002, 1, 2)
+    assert w.add_mobile(move odd)
+    assert w.get_entity_kind(0x4000_0002) == .Some(.Mobile)
+
+    let m = w9_mobile(mob_serial, 5, 6)
+    m.name = "Bob"
+    assert w.add_mobile(move m)
+    assert w.get_entity_kind(mob_serial) == .Some(.Mobile)
+    assert w.entity_name(mob_serial) == .Some("Bob")
+
+    let _ = w.set_entity_clicked(item_serial, true)
+    assert (w.get_item(item_serial) ?? WorldItem.new(0)).is_clicked
+    assert w.set_hits_request(item_serial, .Pending)
+    assert w.hits_request(item_serial) is .Pending
+
+    // Destroyed entities are hidden and ensure_* recreates them.
+    let _ = w.remove_item(item_serial, false)
+    assert (w.get_item(item_serial) ?? WorldItem.new(0)).is_destroyed
+    assert w.get_entity_kind(item_serial).is_none()
+    let fresh = w.ensure_item(item_serial)
+    assert !fresh.is_destroyed
+    assert w.get_entity_kind(item_serial) == .Some(.Item)
+}
+
+test "world container hierarchy attach and recursive removal" {
+    let w = WorldState.new()
+    let _ = w.create_player(1)
+    let backpack_serial: u64 = 0x4000_0010
+    let child_a: u64 = 0x4000_0011
+    let child_b: u64 = 0x4000_0012
+    let bag = w9_item(backpack_serial, 0x0E75, 1, 1)
+    bag.layer = .Backpack
+    let _ = w.add_item(move bag)
+    let _ = w.add_item(w9_item(child_a, 0x0EED, 1, 1))
+    let _ = w.add_item(w9_item(child_b, 0x0E21, 1, 1))
+    assert w.attach_item_to_container(child_a, 1)
+    assert w.attach_item_to_container(child_b, backpack_serial)
+    assert (w.get_mobile(1) ?? WorldMobile.new(0)).children.contains(child_a)
+    assert (w.get_item(backpack_serial) ?? WorldItem.new(0)).children.contains(child_b)
+    assert !(w.get_item(child_b) ?? WorldItem.new(0)).on_ground()
+
+    let events = w.remove_item_from_container(child_b)
+    assert events.len() == 1
+    match events[0] {
+        .ContainerRefresh { serial, kind } => {
+            assert serial == backpack_serial
+            assert kind is .Item
+        }
+        _ => assert false
+    }
+    assert (w.get_item(child_b) ?? WorldItem.new(0)).container == WORLD_CONTAINER_NONE
+    assert (w.get_item(child_b) ?? WorldItem.new(0)).on_ground()
+    assert !(w.get_item(backpack_serial) ?? WorldItem.new(0)).children.contains(child_b)
+
+    // The detached child stays untouched when the bag itself is force-removed.
+    assert w.remove_item(backpack_serial, true)
+    assert !w.items.contains(backpack_serial)
+    assert w.get_item(child_b) is .Some(_)
+    assert !(w.get_item(child_b) ?? WorldItem.new(0)).is_destroyed
+
+    let kept_child: u64 = 0x4000_0013
+    let bag2: u64 = 0x4000_0014
+    let _ = w.add_item(w9_item(bag2, 0x0E75, 1, 1))
+    let _ = w.add_item(w9_item(kept_child, 0x0EED, 1, 1))
+    assert w.attach_item_to_container(kept_child, bag2)
+    assert w.remove_item(bag2, false)
+    assert (w.get_item(kept_child) ?? WorldItem.new(0)).is_destroyed
+    assert w.items.contains(kept_child)
+
+    let mob_child: u64 = 0x4000_0020
+    let _ = w.add_item(w9_item(mob_child, 0x0EED, 1, 1))
+    assert w.attach_item_to_container(mob_child, 1)
+    assert w.remove_mobile(1, true)
+    assert !w.mobiles.contains(1)
+    assert w.get_item(mob_child).is_none()
+}
+
+test "world find nearest and next scans with wrap" {
+    let w = w9_player_world()
+    let _ = w.add_item(w9_item(0x4000_0001, 0x0EED, 101, 100))
+    let _ = w.add_item(w9_item(0x4000_0002, 0x0EED, 105, 105))
+    let _ = w.add_item(w9_item(0x4000_0003, 0x0EED, 107, 107))
+    let multi = w9_item(0x4000_0004, 0x4000, 101, 101)
+    multi.is_multi = true
+    let _ = w.add_item(move multi)
+    let _ = w.update(0)
+    assert w.find_nearest(.Objects) == 0x4000_0001
+    assert w.find_next(.Objects, 0, false) == 0x4000_0001
+    assert w.find_next(.Objects, 0x4000_0001, false) == 0x4000_0002
+    assert w.find_next(.Objects, 0x4000_0003, false) == 0x4000_0001
+    assert w.find_next(.Objects, 0, true) == 0x4000_0003
+    assert w.find_next(.Objects, 0x4000_0001, true) == 0x4000_0003
+
+    let ally = w9_mobile(0x0000_0010, 102, 100)
+    ally.notoriety = .Ally
+    let _ = w.add_mobile(ally)
+    let hostile = w9_mobile(0x0000_0011, 101, 100)
+    hostile.notoriety = .Enemy
+    let _ = w.add_mobile(hostile)
+    let follower = w9_mobile(0x0000_0012, 103, 100)
+    follower.is_renamable = true
+    follower.notoriety = .Innocent
+    let _ = w.add_mobile(follower)
+    let party = w9_mobile(0x0000_0013, 104, 100)
+    party.notoriety = .Innocent
+    let _ = w.add_mobile(party)
+    let _ = w.party_members.insert(0x0000_0013)
+    w.party_leader = 0x0000_0013
+    let _ = w.update(10)
+    assert w.find_nearest(.Hostile) == 0x0000_0011
+    assert w.find_nearest(.Party) == 0x0000_0013
+    assert w.find_nearest(.Followers) == 0x0000_0012
+    assert w.find_next(.Hostile, 0, false) == 0x0000_0011
+    assert w.find_next(.Mobiles, 0, false) == 0x0000_0010
+    assert w.find_next(.Mobiles, 0x0000_0013, false) == 0x0000_0010
+    assert w.find_nearest(.Objects) == 0x4000_0001
+}
+
+test "world update removal sweep and world map events" {
+    let w = w9_player_world()
+    w.view_range = 5
+    let weapon = w9_item(0x4000_0001, 0x0F5E, 101, 100)
+    weapon.layer = .OneHanded
+    weapon.container = 1
+    let _ = w.add_item(move weapon)
+    let _ = w.attach_item_to_container(0x4000_0001, 1)
+    w.object_to_remove = 0x4000_0001
+    let events = w.update(100)
+    assert events.len() == 2
+    let saw_abilities = false
+    let saw_container = false
+    for ev in events {
+        match ev {
+            .PlayerAbilitiesRefresh => saw_abilities = true,
+            .ContainerRefresh { serial, kind } => {
+                assert serial == 1 && kind is .Mobile
+                saw_container = true
+            }
+            _ => {}
+        }
+    }
+    assert saw_abilities && saw_container
+    assert w.get_item(0x4000_0001).is_none()
+
+    let far = w9_mobile(0x0000_0020, 200, 200)
+    let _ = w.add_mobile(far)
+    let ally = w9_mobile(0x0000_0021, 101, 101)
+    ally.notoriety = .Ally
+    ally.name = "Ally"
+    let _ = w.add_mobile(ally)
+    let party = w9_mobile(0x0000_0022, 102, 100)
+    party.name = "Party"
+    let _ = w.add_mobile(party)
+    let _ = w.party_members.insert(0x0000_0022)
+    w.party_leader = 0x0000_0022
+    let two = w.update(200)
+    let ally_updates: u64 = 0
+    let party_updates: u64 = 0
+    for ev in two {
+        match ev {
+            .WMapUpdate { is_guild, hp, name, .. } => {
+                assert hp == 50
+                if is_guild {
+                    ally_updates += 1
+                    assert name == "Ally"
+                } else {
+                    party_updates += 1
+                    assert name == "Party"
+                }
+            }
+            _ => {}
+        }
+    }
+    assert ally_updates == 1 && party_updates == 1
+    // Out-of-range mobile was marked destroyed in the same sweep and then dropped.
+    assert w.get_mobile(0x0000_0020).is_none()
+}
+
+test "world update multi house removal and destroyed cleanup" {
+    let w = w9_player_world()
+    w.view_range = 5
+    let multi = w9_item(0x4000_0100, 0x4000, 200, 200)
+    multi.is_multi = true
+    let _ = w.add_item(move multi)
+    w.house_manager.add(0x4000_0100, 77)
+    let events = w.update(100)
+    let found = false
+    for ev in events {
+        match ev {
+            .HouseRemoved { serial } => {
+                assert serial == 0x4000_0100
+                found = true
+            }
+            _ => {}
+        }
+    }
+    assert found
+    assert w.get_item(0x4000_0100).is_none()
+    assert !w.house_manager.exists(0x4000_0100)
+}
+
+test "world map index switch preserves player-root items and clamps" {
+    let w = WorldState.new()
+    let _ = w.create_player(1)
+    if w.mobiles.get_cloned(1) is .Some(p) {
+        p.x = 500
+        p.y = 600
+        p.z = -4
+        let _ = w.mobiles.insert(1, p)
+    }
+    let r0 = w.set_map_index(2, 5)
+    assert r0.changed && r0.new_map == .Some(2)
+    let r1 = w.set_map_index(1, 5)
+    assert r1.changed
+    assert r1.old_map == .Some(2)
+    assert r1.new_map == .Some(1)
+    assert !r0.player_tile_reset
+    assert r1.cursor_reset
+    assert r1.uoa_map_signal == .Some(1)
+    assert r1.player_tile_reset && r1.clear_steps
+    assert w.map_index == .Some(1)
+
+    // Item rooted at the player survives a map switch; the other item and mobile don't.
+    let root_item = w9_item(0x4000_0001, 0x0EED, 500, 600)
+    root_item.container = 1
+    root_item.root_container = 1
+    let _ = w.add_item(move root_item)
+    let other = w9_item(0x4000_0002, 0x0EED, 501, 600)
+    other.root_container = 99
+    let _ = w.add_item(move other)
+    let other_mobile = w9_mobile(0x0000_0002, 501, 600)
+    let _ = w.add_mobile(move other_mobile)
+    let r2 = w.set_map_index(3, 5)
+    assert r2.changed
+    assert r2.old_map == .Some(1) && r2.new_map == .Some(3)
+    assert r2.player_tile_reset && r2.clear_steps && r2.cursor_reset
+    assert r2.uoa_map_signal == .Some(3)
+    assert w.get_item(0x4000_0001) is .Some(_)
+    assert w.get_item(0x4000_0002).is_none()
+    assert w.get_mobile(0x0000_0002).is_none()
+    let saw_tile = false
+    for ev in r2.events {
+        if ev is .PlayerTileReset { .. } {
+            saw_tile = true
+        }
+    }
+    assert saw_tile
+
+    let r3 = w.set_map_index(9, 5)
+    assert r3.new_map == .Some(0)
+    assert r3.uoa_map_signal == .Some(0)
+    let r4 = w.set_map_index(-1, 5)
+    assert r4.changed
+    assert r4.new_map == .None
+    assert !r4.cursor_reset
+    assert r4.uoa_map_signal.is_none()
+    assert w.map_index.is_none()
+    let r5 = w.set_map_index(-1, 5)
+    assert !r5.changed
+}
+
+test "world clear resets state" {
+    let w = w9_player_world()
+    let _ = w.add_item(w9_item(0x4000_0001, 0x0EED, 100, 100))
+    let _ = w.add_mobile(w9_mobile(0x0000_0002, 101, 100))
+    w.last_object = 5
+    w.skills_requested = true
+    w.locked_features = 16
+    w.season = .Winter
+    w.party_leader = 7
+    let _ = w.party_members.insert(7)
+    let events = w.clear()
+    assert events.len() >= 2
+    assert w.items.len() == 0
+    assert w.mobiles.len() == 0
+    assert w.player_serial.is_none()
+    assert w.map_index.is_none()
+    assert !w.in_game()
+    assert w.last_object == 0 && w.object_to_remove == 0
+    assert !w.skills_requested && w.locked_features == 0
+    assert w.season is .Summer && w.old_season is .Summer
+    assert w.party_leader == 0 && w.party_members.len() == 0
+    assert w.target.last_attack == 0
+}

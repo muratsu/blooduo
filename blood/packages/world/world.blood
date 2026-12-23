@@ -1,0 +1,1143 @@
+// Headless port of ClassicUO.Game.World.
+//
+// Client globals (profile, gumps, audio, map loader, file manager) are replaced by
+// explicit state plus event lists. Entity/container/tile state lives in `WorldState`;
+// UI refreshes, world-map updates and map-switch side effects are returned as
+// `WorldEvent`s instead of touching UIManager, socket or asset loaders.
+
+namespace classicuo.world
+
+pub const WORLD_CONTAINER_NONE: u32 = 0xFFFF_FFFF
+pub const WORLD_DELETE_INTERVAL_MS: i64 = 50
+
+@derive(Copy, Eq)
+pub enum EntityKind {
+    Item
+    Mobile
+}
+
+@derive(Copy, Eq)
+pub enum ContainerKind {
+    Item
+    Mobile
+}
+
+@derive(Eq)
+pub enum WorldEvent {
+    ContainerRefresh { serial: u64, kind: ContainerKind }
+    GridLootRefresh { serial: u64 }
+    PlayerAbilitiesRefresh
+    WMapUpdate {
+        serial: u64
+        x: i32
+        y: i32
+        hp: i32
+        map_index: i32
+        is_guild: bool
+        name: str
+    }
+    HouseRemoved { serial: u64 }
+    ObjectRemoved { serial: u64 }
+    MobileRemoved { serial: u64 }
+    MapChanged { map_index: i32 }
+    MapDestroyed
+    PlayerTileReset { x: u16, y: u16, z: i8 }
+    ClearSteps
+    CursorReset
+    PlayerDestroyed { serial: u64 }
+}
+
+/// Headless item entity state. `children` replaces the intrusive `LinkedObject.Items`
+/// chain; container operations keep it in sync with each child's `container`.
+pub struct WorldItem {
+    pub serial: u64
+    pub graphic: u16
+    pub hue: u16
+    pub x: u16
+    pub y: u16
+    pub z: i8
+    pub container: u32
+    pub layer: classicuo.game.Layer
+    pub amount: u16
+    pub flags: u8
+    pub distance: i32
+    pub is_multi: bool
+    pub is_destroyed: bool
+    pub is_clicked: bool
+    pub is_locked: bool
+    pub is_stackable: bool
+    pub is_wearable: bool
+    pub is_partial_hue: bool
+    pub is_translucent: bool
+    pub weight: u8
+    pub root_container: u64
+    pub multi_distance_bonus: i32
+    pub multi_info: Option<classicuo.game.HouseRect>
+    pub children: Vec<u64>
+    pub hits_request: classicuo.game.HitsRequestStatus
+}
+
+pub fn WorldItem.new(serial: u64) -> WorldItem {
+    WorldItem {
+        serial,
+        graphic: 0,
+        hue: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        container: WORLD_CONTAINER_NONE,
+        layer: .Invalid,
+        amount: 0,
+        flags: 0,
+        distance: 0,
+        is_multi: false,
+        is_destroyed: false,
+        is_clicked: false,
+        is_locked: false,
+        is_stackable: false,
+        is_wearable: false,
+        is_partial_hue: false,
+        is_translucent: false,
+        weight: 0,
+        root_container: 0,
+        multi_distance_bonus: 0,
+        multi_info: .None,
+        children: Vec.new(),
+        hits_request: .None,
+    }
+}
+
+pub fn WorldItem.on_ground(i: WorldItem) -> bool {
+    !classicuo.game.is_valid(i.container)
+}
+
+pub fn WorldItem.is_corpse(i: WorldItem) -> bool {
+    i.graphic == 0x2006
+}
+
+pub fn WorldItem.is_coin(i: WorldItem) -> bool {
+    i.graphic == 0x0EEA || i.graphic == 0x0EED || i.graphic == 0x0EF0
+}
+
+pub fn WorldItem.snapshot(i: WorldItem) -> classicuo.game.HoldItem {
+    classicuo.game.HoldItem {
+        serial: (i.serial & 0xFFFF_FFFF).to_u32(),
+        graphic: i.graphic,
+        displayed_graphic: i.graphic,
+        is_coin: i.is_coin(),
+        x: i.x,
+        y: i.y,
+        z: i.z,
+        on_ground: i.on_ground(),
+        container: i.container,
+        hue: i.hue,
+        amount: i.amount,
+        item_data: classicuo.game.HoldItemData {
+            is_stackable: i.is_stackable,
+            is_partial_hue: i.is_partial_hue,
+            is_translucent: i.is_translucent,
+            is_wearable: i.is_wearable,
+        },
+        layer: i.layer,
+        flags: i.flags,
+    }
+}
+
+pub fn WorldItem.as_house_item(i: WorldItem) -> classicuo.game.HouseItem {
+    classicuo.game.HouseItem {
+        x: i.x.to_i32(),
+        y: i.y.to_i32(),
+        multi_distance_bonus: i.multi_distance_bonus,
+        multi_info: i.multi_info,
+    }
+}
+
+/// Headless mobile state. The player is simply the mobile whose serial matches
+/// `WorldState.player_serial`; extra player fields are always present on mobiles.
+pub struct WorldMobile {
+    pub serial: u64
+    pub graphic: u16
+    pub hue: u16
+    pub x: u16
+    pub y: u16
+    pub z: i8
+    pub direction: classicuo.game.Direction
+    pub flags: u8
+    pub name: str
+    pub distance: i32
+    pub is_destroyed: bool
+    pub is_clicked: bool
+    pub is_renamable: bool
+    pub in_war_mode: bool
+    pub is_dead: bool
+    pub is_human: bool
+    pub is_poisoned: bool
+    pub notoriety: classicuo.game.NotorietyFlag
+    pub hits: u16
+    pub hits_max: u16
+    pub hits_percentage: u8
+    pub strength: u16
+    pub intelligence: u16
+    pub dexterity: u16
+    pub weight: u16
+    pub tithing_points: u32
+    pub abilities_primary: u16
+    pub abilities_secondary: u16
+    pub children: Vec<u64>
+    pub manual_opened_corpses: Vec<u64>
+    pub hits_request: classicuo.game.HitsRequestStatus
+}
+
+pub fn WorldMobile.new(serial: u64) -> WorldMobile {
+    WorldMobile {
+        serial,
+        graphic: 0,
+        hue: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        direction: .North,
+        flags: 0,
+        name: "",
+        distance: 0,
+        is_destroyed: false,
+        is_clicked: false,
+        is_renamable: false,
+        in_war_mode: false,
+        is_dead: false,
+        is_human: true,
+        is_poisoned: false,
+        notoriety: .Unknown,
+        hits: 0,
+        hits_max: 0,
+        hits_percentage: 0,
+        strength: 0,
+        intelligence: 0,
+        dexterity: 0,
+        weight: 0,
+        tithing_points: 0,
+        abilities_primary: 0xFF,
+        abilities_secondary: 0xFF,
+        children: Vec.new(),
+        manual_opened_corpses: Vec.new(),
+        hits_request: .None,
+    }
+}
+
+pub struct WorldState {
+    pub items: Map<u64, WorldItem>
+    pub mobiles: Map<u64, WorldMobile>
+    pub player_serial: Option<u64>
+    pub map_index: Option<i32>
+    pub view_range: u8
+    pub season: classicuo.game.Season
+    pub old_season: classicuo.game.Season
+    pub old_music_index: i32
+    pub skills_requested: bool
+    pub last_object: u64
+    pub object_to_remove: u64
+    pub time_to_delete: i64
+    pub last_update_tick: i64
+    pub server_name: str
+    pub target: classicuo.game.TargetState
+    pub house_manager: classicuo.game.HouseManager
+    pub party_leader: u64
+    pub party_members: Set<u64>
+    pub range_x: i32
+    pub range_y: i32
+    pub locked_features: u32
+}
+
+pub fn WorldState.new() -> WorldState {
+    WorldState {
+        items: Map.new(),
+        mobiles: Map.new(),
+        player_serial: .None,
+        map_index: .None,
+        view_range: classicuo.game.MAX_VIEW_RANGE.to_u8(),
+        season: .Summer,
+        old_season: .Summer,
+        old_music_index: 0,
+        skills_requested: false,
+        last_object: 0,
+        object_to_remove: 0,
+        time_to_delete: 0,
+        last_update_tick: 0,
+        server_name: "_",
+        target: classicuo.game.TargetState.new(),
+        house_manager: classicuo.game.HouseManager.new(),
+        party_leader: 0,
+        party_members: Set.new(),
+        range_x: 0,
+        range_y: 0,
+        locked_features: 0,
+    }
+}
+
+pub fn WorldState.in_game(w: WorldState) -> bool {
+    w.player_serial.is_some() && w.map_index.is_some()
+}
+
+pub fn WorldState.player(w: WorldState) -> Option<WorldMobile> {
+    if w.player_serial is .Some(serial) {
+        return w.get_mobile(serial)
+    }
+    .None
+}
+
+pub fn WorldState.get_item(w: WorldState, serial: u64) -> Option<WorldItem> {
+    w.items.get_cloned(serial)
+}
+
+pub fn WorldState.get_mobile(w: WorldState, serial: u64) -> Option<WorldMobile> {
+    w.mobiles.get_cloned(serial)
+}
+
+pub fn WorldState.contains(w: WorldState, serial: u64) -> bool {
+    if classicuo.game.is_item(serial.to_u32()) {
+        return w.items.contains(serial)
+    }
+    classicuo.game.is_mobile(serial.to_u32()) && w.mobiles.contains(serial)
+}
+
+/// Mirrors `World.Get`: prefers the collection implied by the serial, falls back to
+/// the other dictionary, and hides destroyed entities.
+pub fn WorldState.get_entity_kind(w: WorldState, serial: u64) -> Option<EntityKind> {
+    let s32 = serial.to_u32()
+    let found_item = false
+    let found_mobile = false
+    if classicuo.game.is_mobile(s32) {
+        if w.mobiles.get_view(serial) is .Some(m) {
+            if !m.is_destroyed {
+                found_mobile = true
+            }
+        }
+        if !found_mobile {
+            if w.items.get_view(serial) is .Some(i) {
+                if !i.is_destroyed {
+                    found_item = true
+                }
+            }
+        }
+    } else {
+        if w.items.get_view(serial) is .Some(i) {
+            if !i.is_destroyed {
+                found_item = true
+            }
+        }
+        if !found_item {
+            if w.mobiles.get_view(serial) is .Some(m) {
+                if !m.is_destroyed {
+                    found_mobile = true
+                }
+            }
+        }
+    }
+    if found_item {
+        .Some(.Item)
+    } else if found_mobile {
+        .Some(.Mobile)
+    } else {
+        .None
+    }
+}
+
+pub fn WorldState.entity_name(w: WorldState, serial: u64) -> Option<str> {
+    match w.get_entity_kind(serial) {
+        .Some(.Item) => {
+            if w.items.get_view(serial) is .Some(i) {
+                if i.is_corpse() {
+                    return .Some("a corpse")
+                }
+            }
+            .None
+        }
+        .Some(.Mobile) => {
+            if w.mobiles.get_cloned(serial) is .Some(m) {
+                return .Some(m.name.clone())
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+pub fn WorldState.add_item(mut w: WorldState, move item: WorldItem) -> bool {
+    if w.items.contains(item.serial) {
+        return false
+    }
+    let serial = item.serial
+    w.items.insert(serial, move item)
+    true
+}
+
+pub fn WorldState.add_mobile(mut w: WorldState, move mob: WorldMobile) -> bool {
+    if w.mobiles.contains(mob.serial) {
+        return false
+    }
+    let serial = mob.serial
+    w.mobiles.insert(serial, move mob)
+    true
+}
+
+pub fn WorldState.ensure_item(mut w: WorldState, serial: u64) -> WorldItem {
+    if w.items.get_cloned(serial) is .Some(existing) {
+        if existing.is_destroyed {
+            let _ = w.items.remove(serial)
+        } else {
+            return existing
+        }
+    }
+    let item = WorldItem.new(serial)
+    let _ = w.items.insert(serial, item.clone())
+    item
+}
+
+pub fn WorldState.ensure_mobile(mut w: WorldState, serial: u64) -> WorldMobile {
+    if w.mobiles.get_cloned(serial) is .Some(existing) {
+        if existing.is_destroyed {
+            let _ = w.mobiles.remove(serial)
+        } else {
+            return existing
+        }
+    }
+    let mob = WorldMobile.new(serial)
+    let _ = w.mobiles.insert(serial, mob.clone())
+    mob
+}
+
+pub fn WorldState.create_player(mut w: WorldState, serial: u64) -> Vec<WorldEvent> {
+    let events: Vec<WorldEvent> = Vec.new()
+    if w.player_serial.is_some() {
+        let cleared = w.clear()
+        for e in move cleared {
+            events.push(e)
+        }
+    }
+    let player = w.ensure_mobile(serial)
+    let _ = player
+    w.player_serial = .Some(serial)
+    events
+}
+
+pub fn WorldState.set_party_leader(mut w: WorldState, serial: u64) {
+    w.party_leader = serial
+    if serial != 0 {
+        let _ = w.party_members.insert(serial)
+    }
+}
+
+pub fn WorldState.set_item_root_container(mut w: WorldState, serial: u64, root: u64) -> bool {
+    if w.items.get_cloned(serial) is .Some(item) {
+        item.root_container = root
+        let _ = w.items.insert(serial, item)
+        return true
+    }
+    false
+}
+
+/// Links an item into a mobile or item container and keeps both child lists in sync.
+pub fn WorldState.attach_item_to_container(mut w: WorldState, serial: u64, container: u64) -> bool {
+    if w.items.get_cloned(serial) is .Some(item) {
+        if item.is_destroyed {
+            return false
+        }
+        item.container = (container & 0xFFFF_FFFF).to_u32()
+        let _ = w.items.insert(serial, item.clone())
+        let c32 = container.to_u32()
+        if classicuo.game.is_mobile(c32) {
+            if w.mobiles.get_cloned(container) is .Some(m) {
+                if !m.children.contains(serial) {
+                    m.children.push(serial)
+                    let _ = w.mobiles.insert(container, m)
+                }
+            }
+        } else if classicuo.game.is_item(c32) {
+            if w.items.get_cloned(container) is .Some(c) {
+                if !c.children.contains(serial) {
+                    c.children.push(serial)
+                    let _ = w.items.insert(container, c)
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub fn WorldState.set_entity_clicked(mut w: WorldState, serial: u64, value: bool) -> bool {
+    match w.get_entity_kind(serial) {
+        .Some(.Item) => {
+            if w.items.get_cloned(serial) is .Some(i) {
+                i.is_clicked = value
+                let _ = w.items.insert(serial, i)
+                return true
+            }
+        }
+        .Some(.Mobile) => {
+            if w.mobiles.get_cloned(serial) is .Some(m) {
+                m.is_clicked = value
+                let _ = w.mobiles.insert(serial, m)
+                return true
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+pub fn WorldState.hits_request(w: WorldState, serial: u64) -> classicuo.game.HitsRequestStatus {
+    match w.get_entity_kind(serial) {
+        .Some(.Item) => {
+            if w.items.get_view(serial) is .Some(i) {
+                return i.hits_request
+            }
+        }
+        .Some(.Mobile) => {
+            if w.mobiles.get_view(serial) is .Some(m) {
+                return m.hits_request
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+pub fn WorldState.set_hits_request(
+    mut w: WorldState,
+    serial: u64,
+    status: classicuo.game.HitsRequestStatus,
+) -> bool {
+    match w.get_entity_kind(serial) {
+        .Some(.Item) => {
+            if w.items.get_cloned(serial) is .Some(i) {
+                i.hits_request = status
+                let _ = w.items.insert(serial, i)
+                return true
+            }
+        }
+        .Some(.Mobile) => {
+            if w.mobiles.get_cloned(serial) is .Some(m) {
+                m.hits_request = status
+                let _ = w.mobiles.insert(serial, m)
+                return true
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn w9_valid_serial(serial: u64) -> bool {
+    classicuo.game.is_valid(serial.to_u32())
+}
+
+priv fn w9_container_refresh(serial: u64, w: WorldState) -> Option<WorldEvent> {
+    let s32 = serial.to_u32()
+    if classicuo.game.is_mobile(s32) {
+        return .Some(WorldEvent.ContainerRefresh { serial, kind: .Mobile })
+    }
+    if classicuo.game.is_item(s32) {
+        return .Some(WorldEvent.ContainerRefresh { serial, kind: .Item })
+    }
+    .None
+}
+
+pub fn WorldState.remove_item_from_container(mut w: WorldState, serial: u64) -> Vec<WorldEvent> {
+    let events: Vec<WorldEvent> = Vec.new()
+    let found = w.items.get_cloned(serial)
+    if found is .None {
+        return events
+    }
+    let item = found ?? WorldItem.new(0)
+    let container_serial = item.container
+    if container_serial != WORLD_CONTAINER_NONE {
+        let c64 = container_serial.to_u64()
+        if w9_container_refresh(c64, w) is .Some(ev) {
+            events.push(ev)
+        }
+        if w.items.get_view(c64) is .Some(c) {
+            if c.graphic == 0x2006 {
+                events.push(WorldEvent.GridLootRefresh { serial: c64 })
+            }
+        }
+        let c32 = container_serial
+        if classicuo.game.is_mobile(c32) {
+            if w.mobiles.get_cloned(c64) is .Some(m) {
+                m.remove_child(serial)
+                let _ = w.mobiles.insert(c64, m)
+            }
+        } else if classicuo.game.is_item(c32) {
+            if w.items.get_cloned(c64) is .Some(c) {
+                c.remove_child(serial)
+                let _ = w.items.insert(c64, c)
+            }
+        }
+        item.container = WORLD_CONTAINER_NONE
+        if w.items.get_cloned(serial) is .Some(cur) {
+            cur.container = WORLD_CONTAINER_NONE
+            let _ = w.items.insert(serial, cur)
+        }
+    }
+    events
+}
+
+pub fn WorldItem.remove_child(mut i: WorldItem, serial: u64) {
+    let kept: Vec<u64> = Vec.new()
+    for c in i.children {
+        if c != serial {
+            kept.push(c)
+        }
+    }
+    i.children = kept
+}
+
+pub fn WorldMobile.remove_child(mut m: WorldMobile, serial: u64) {
+    let kept: Vec<u64> = Vec.new()
+    for c in m.children {
+        if c != serial {
+            kept.push(c)
+        }
+    }
+    m.children = kept
+}
+
+priv fn w9_force_remove_item_map(mut w: WorldState, serial: u64) {
+    let _ = w.items.remove(serial)
+}
+
+pub fn WorldState.remove_item(mut w: WorldState, serial: u64, force_remove: bool) -> bool {
+    let found = w.items.get_cloned(serial)
+    if found is .None {
+        return false
+    }
+    let item = found ?? WorldItem.new(0)
+    if item.is_destroyed {
+        return false
+    }
+    let first_children = item.children.clone()
+    let events = w.remove_item_from_container(serial)
+    let _ = events
+    for child in first_children {
+        let _ = w.remove_item(child, force_remove)
+    }
+    if w.items.get_cloned(serial) is .Some(cur) {
+        cur.is_destroyed = true
+        cur.is_clicked = false
+        let _ = w.items.insert(serial, cur)
+    }
+    if force_remove {
+        w9_force_remove_item_map(mut w, serial)
+    }
+    true
+}
+
+pub fn WorldState.remove_mobile(mut w: WorldState, serial: u64, force_remove: bool) -> bool {
+    let found = w.mobiles.get_cloned(serial)
+    if found is .None {
+        return false
+    }
+    let mob = found ?? WorldMobile.new(0)
+    if mob.is_destroyed {
+        return false
+    }
+    let first_children = mob.children.clone()
+    for child in first_children {
+        let _ = w.remove_item(child, force_remove)
+    }
+    if w.mobiles.get_cloned(serial) is .Some(cur) {
+        cur.is_destroyed = true
+        cur.is_clicked = false
+        let _ = w.mobiles.insert(serial, cur)
+    }
+    if force_remove {
+        let _ = w.mobiles.remove(serial)
+    }
+    true
+}
+
+priv fn w9_distance_from(x: i32, y: i32, px: i32, py: i32) -> i32 {
+    classicuo.utility.distance(px, py, x, y)
+}
+
+priv fn w9_refresh_distances(mut w: WorldState) {
+    if w.player_serial is .Some(ps) {
+        if w.mobiles.get_view(ps) is .Some(p) {
+            w.range_x = p.x.to_i32()
+            w.range_y = p.y.to_i32()
+        }
+    }
+    let has_player = w.player_serial.is_some()
+    let keys_i = w.items.keys_view().to_vec()
+    for serial in keys_i {
+        if w.items.get_cloned(serial) is .Some(item) {
+            if !has_player {
+                item.distance = 65535
+            } else if w.player_serial == .Some(serial) {
+                item.distance = 0
+            } else {
+                item.distance = w9_distance_from(item.x.to_i32(), item.y.to_i32(), w.range_x, w.range_y)
+            }
+            let _ = w.items.insert(serial, item)
+        }
+    }
+    let keys_m = w.mobiles.keys_view().to_vec()
+    for serial in keys_m {
+        if w.mobiles.get_cloned(serial) is .Some(mob) {
+            if !has_player {
+                mob.distance = 65535
+            } else if w.player_serial == .Some(serial) {
+                mob.distance = 0
+            } else {
+                mob.distance = w9_distance_from(mob.x.to_i32(), mob.y.to_i32(), w.range_x, w.range_y)
+            }
+            let _ = w.mobiles.insert(serial, mob)
+        }
+    }
+}
+
+priv fn w9_mobile_scan_matches(w: WorldState, m: WorldMobile, scan_type: classicuo.game.ScanTypeObject) -> bool {
+    if m.is_destroyed || w.player_serial == .Some(m.serial) {
+        return false
+    }
+    match scan_type {
+        .Party => w.party_members.contains(m.serial),
+        .Followers => m.is_renamable
+            && m.notoriety != .Invulnerable
+            && m.notoriety != .Enemy,
+        .Hostile => m.notoriety != .Ally
+            && m.notoriety != .Innocent
+            && m.notoriety != .Invulnerable,
+        .Objects => false,
+        .Mobiles => true,
+    }
+}
+
+/// Mirrors `World.FindNearest`; party membership is read from `party_members`.
+pub fn WorldState.find_nearest(w: WorldState, scan_type: classicuo.game.ScanTypeObject) -> u64 {
+    let mut_distance: i32 = 2_147_483_647
+    let serial: u64 = 0
+    if scan_type is .Objects {
+        let keys = w.items.keys_view()
+        for idx in 0..keys.len() {
+            let item = w.items.get_cloned(keys[idx]) ?? WorldItem.new(0)
+            if item.is_multi || item.is_destroyed || !item.on_ground() {
+                continue
+            }
+            if item.distance < mut_distance {
+                mut_distance = item.distance
+                serial = item.serial
+            }
+        }
+    } else {
+        let keys = w.mobiles.keys_view()
+        for idx in 0..keys.len() {
+            let mob = w.mobiles.get_cloned(keys[idx]) ?? WorldMobile.new(0)
+            if !w9_mobile_scan_matches(w, mob, scan_type) {
+                continue
+            }
+            if mob.distance < mut_distance {
+                mut_distance = mob.distance
+                serial = mob.serial
+            }
+        }
+    }
+    serial
+}
+
+priv fn w9_find_next_pass(w: WorldState, scan_type: classicuo.game.ScanTypeObject, last_serial: u64, reverse: bool) -> (u64, bool) {
+    let found = false
+    if scan_type is .Objects {
+        let keys = w.items.keys_view()
+        let mut_i: u64 = 0
+        while mut_i < keys.len() {
+            let idx = if reverse { keys.len() - 1 - mut_i } else { mut_i }
+            let item = w.items.get_cloned(keys[idx]) ?? WorldItem.new(0)
+            mut_i += 1
+            if item.is_multi || item.is_destroyed || !item.on_ground() {
+                continue
+            }
+            if last_serial == 0 {
+                return (item.serial, true)
+            } else if item.serial == last_serial {
+                found = true
+            } else if found {
+                return (item.serial, true)
+            }
+        }
+    } else {
+        let keys = w.mobiles.keys_view()
+        let mut_i: u64 = 0
+        while mut_i < keys.len() {
+            let idx = if reverse { keys.len() - 1 - mut_i } else { mut_i }
+            let mob = w.mobiles.get_cloned(keys[idx]) ?? WorldMobile.new(0)
+            mut_i += 1
+            if !w9_mobile_scan_matches(w, mob, scan_type) {
+                continue
+            }
+            if last_serial == 0 {
+                return (mob.serial, true)
+            } else if mob.serial == last_serial {
+                found = true
+            } else if found {
+                return (mob.serial, true)
+            }
+        }
+    }
+    (0, false)
+}
+
+/// Mirrors `World.FindNext`, including the restart-from-first fallback.
+pub fn WorldState.find_next(
+    w: WorldState,
+    scan_type: classicuo.game.ScanTypeObject,
+    last_serial: u64,
+    reverse: bool,
+) -> u64 {
+    let first = w9_find_next_pass(w, scan_type, last_serial, reverse)
+    if first.1 {
+        return first.0
+    }
+    if last_serial != 0 {
+        let again = w9_find_next_pass(w, scan_type, 0, reverse)
+        if again.1 {
+            return again.0
+        }
+    }
+    0
+}
+
+/// Mirrors `World.Update`'s deletion sweep and world-map update emission.
+pub fn WorldState.update(mut w: WorldState, tick: i64) -> Vec<WorldEvent> {
+    let events: Vec<WorldEvent> = Vec.new()
+    w.last_update_tick = tick
+    if w.player_serial.is_none() {
+        return events
+    }
+    let removal_events = w.update_object_to_remove()
+    for ev in move removal_events {
+        events.push(ev)
+    }
+    w9_refresh_distances(mut w)
+
+    let do_delete = w.time_to_delete < tick
+    if do_delete {
+        w.time_to_delete = tick + WORLD_DELETE_INTERVAL_MS
+    }
+
+    let view_range = w.view_range.to_i32()
+    let mobile_keys = w.mobiles.keys_view().to_vec()
+    let to_remove_mobiles: Vec<u64> = Vec.new()
+    for serial in mobile_keys {
+        let mob_opt = w.mobiles.get_cloned(serial)
+        if mob_opt is .None {
+            continue
+        }
+        let mob = mob_opt ?? WorldMobile.new(0)
+        if do_delete && mob.distance > view_range {
+            let _ = w.remove_mobile(serial, false)
+        }
+        let current = w.mobiles.get_cloned(serial) ?? WorldMobile.new(0)
+        if current.is_destroyed {
+            to_remove_mobiles.push(serial)
+        } else if w9_mobile_not_destroyed(current) {
+            let hp = classicuo.utility.percentage_of(
+                current.hits.to_i32(),
+                current.hits_max.to_i32(),
+            )
+            if current.notoriety is .Ally {
+                events.push(WorldEvent.WMapUpdate {
+                    serial: current.serial,
+                    x: current.x.to_i32(),
+                    y: current.y.to_i32(),
+                    hp,
+                    map_index: w.map_index ?? -1,
+                    is_guild: true,
+                    name: current.name.clone(),
+                })
+            } else if w.party_leader != 0 && w.party_members.contains(current.serial) {
+                events.push(WorldEvent.WMapUpdate {
+                    serial: current.serial,
+                    x: current.x.to_i32(),
+                    y: current.y.to_i32(),
+                    hp,
+                    map_index: w.map_index ?? -1,
+                    is_guild: false,
+                    name: current.name.clone(),
+                })
+            }
+        }
+    }
+    for serial in to_remove_mobiles {
+        let _ = w.mobiles.remove(serial)
+    }
+
+    let item_keys = w.items.keys_view().to_vec()
+    let to_remove_items: Vec<u64> = Vec.new()
+    for serial in item_keys {
+        let item_opt = w.items.get_cloned(serial)
+        if item_opt is .None {
+            continue
+        }
+        let item = item_opt ?? WorldItem.new(0)
+        if do_delete && item.on_ground() && item.distance > view_range {
+            if item.is_multi {
+                let house_item = item.as_house_item()
+                if w.house_manager.try_to_remove(
+                    item.serial.to_u32(),
+                    view_range,
+                    w.range_x,
+                    w.range_y,
+                    .Some(house_item),
+                ) {
+                    let _ = w.remove_item(item.serial, false)
+                    events.push(WorldEvent.HouseRemoved { serial: item.serial })
+                }
+            } else {
+                let _ = w.remove_item(item.serial, false)
+            }
+        }
+        let current = w.items.get_cloned(serial) ?? WorldItem.new(0)
+        if current.is_destroyed {
+            to_remove_items.push(serial)
+        }
+    }
+    for serial in to_remove_items {
+        let _ = w.items.remove(serial)
+    }
+    events
+}
+
+priv fn w9_mobile_not_destroyed(m: WorldMobile) -> bool {
+    !m.is_destroyed
+}
+
+priv fn w9_process_object_to_remove(mut w: WorldState) -> Vec<WorldEvent> {
+    let events: Vec<WorldEvent> = Vec.new()
+    let pending = w.object_to_remove
+    if !w9_valid_serial(pending) {
+        return events
+    }
+    w.object_to_remove = 0
+    let rem_opt = w.items.get_cloned(pending)
+    if rem_opt is .None {
+        return events
+    }
+    let rem = rem_opt ?? WorldItem.new(0)
+    let container_serial = rem.container
+    let container_kind = w.get_entity_kind(container_serial.to_u64())
+    let container_graphic = if container_serial != WORLD_CONTAINER_NONE {
+        if w.items.get_view(container_serial.to_u64()) is .Some(c) {
+            c.graphic
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+    let _ = w.remove_item(rem.serial, true)
+    if rem.layer is .OneHanded || rem.layer is .TwoHanded {
+        events.push(WorldEvent.PlayerAbilitiesRefresh)
+    }
+    if container_serial != WORLD_CONTAINER_NONE {
+        match container_kind {
+            .Some(.Mobile) => {
+                events.push(WorldEvent.ContainerRefresh {
+                    serial: container_serial.to_u64(),
+                    kind: .Mobile,
+                })
+            }
+            .Some(.Item) => {
+                events.push(WorldEvent.ContainerRefresh {
+                    serial: container_serial.to_u64(),
+                    kind: .Item,
+                })
+                if container_graphic == 0x2006 {
+                    events.push(WorldEvent.GridLootRefresh {
+                        serial: container_serial.to_u64(),
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    events
+}
+
+pub fn WorldState.update_object_to_remove(mut w: WorldState) -> Vec<WorldEvent> {
+    w9_process_object_to_remove(mut w)
+}
+
+pub fn is_delete_due(time_to_delete: i64, tick: i64) -> bool {
+    time_to_delete < tick
+}
+
+/// Mirrors `World.InternalMapChangeClear` with the always-true `noplayer` path used by
+/// `MapIndex` changes: preserves the player and items rooted at the player.
+pub fn WorldState.internal_map_change_clear(mut w: WorldState) -> Vec<WorldEvent> {
+    let events: Vec<WorldEvent> = Vec.new()
+    let player_ref = w.player_serial
+    let preserve_player = false
+    if player_ref is .Some(ps) {
+        if w.mobiles.get_view(ps) is .Some(p) {
+            if !p.is_destroyed {
+                preserve_player = true
+            }
+        }
+    }
+    let item_keys = w.items.keys_view().to_vec()
+    let to_remove: Vec<u64> = Vec.new()
+    for serial in item_keys {
+        let item = w.items.get_cloned(serial) ?? WorldItem.new(0)
+        if preserve_player {
+            if w.player_serial == .Some(item.root_container) {
+                continue
+            }
+        }
+        if item.on_ground() && item.is_multi {
+            if w.house_manager.remove(item.serial.to_u32()) {
+                events.push(WorldEvent.HouseRemoved { serial: item.serial })
+            }
+        }
+        to_remove.push(serial)
+    }
+    for serial in to_remove {
+        let _ = w.remove_item(serial, true)
+    }
+    let mob_keys = w.mobiles.keys_view().to_vec()
+    let mob_to_remove: Vec<u64> = Vec.new()
+    for serial in mob_keys {
+        if preserve_player && w.player_serial == .Some(serial) {
+            continue
+        }
+        mob_to_remove.push(serial)
+    }
+    for serial in mob_to_remove {
+        let _ = w.remove_mobile(serial, true)
+    }
+    events
+}
+
+pub struct MapChangeReport {
+    pub changed: bool
+    pub old_map: Option<i32>
+    pub new_map: Option<i32>
+    pub player_tile_reset: bool
+    pub clear_steps: bool
+    pub cursor_reset: bool
+    pub uoa_map_signal: Option<i32>
+    pub events: Vec<WorldEvent>
+}
+
+/// Mirrors the `World.MapIndex` setter. `map_count` is `MapLoader.MAPS_COUNT`.
+pub fn WorldState.set_map_index(mut w: WorldState, value: i32, map_count: i32) -> MapChangeReport {
+    let report = MapChangeReport {
+        changed: false,
+        old_map: w.map_index,
+        new_map: w.map_index,
+        player_tile_reset: false,
+        clear_steps: false,
+        cursor_reset: false,
+        uoa_map_signal: .None,
+        events: Vec.new(),
+    }
+    let old_index = w.map_index ?? -1
+    if old_index == value {
+        return report
+    }
+    let old_has_map = w.map_index.is_some()
+    let clear_events = w.internal_map_change_clear()
+    for ev in move clear_events {
+        report.events.push(ev)
+    }
+    report.changed = true
+    if value < 0 && old_has_map {
+        w.map_index = .None
+        report.old_map = .Some(old_index)
+        report.new_map = .None
+        report.events.push(WorldEvent.MapDestroyed)
+        return report
+    }
+    if old_has_map {
+        report.old_map = .Some(old_index)
+        report.events.push(WorldEvent.MapDestroyed)
+        let px: u16 = 0
+        let py: u16 = 0
+        let pz: i8 = 0
+        if w.player_serial is .Some(ps) {
+            if w.mobiles.get_view(ps) is .Some(p) {
+                px = p.x
+                py = p.y
+                pz = p.z
+            }
+        }
+        let mut_next = value
+        if mut_next >= map_count {
+            mut_next = 0
+        }
+        w.map_index = .Some(mut_next)
+        report.new_map = .Some(mut_next)
+        if w.player_serial is .Some(ps) {
+            if w.mobiles.get_cloned(ps) is .Some(p) {
+                p.x = px
+                p.y = py
+                p.z = pz
+                let _ = w.mobiles.insert(ps, p)
+            }
+            report.player_tile_reset = true
+            report.clear_steps = true
+            report.events.push(WorldEvent.PlayerTileReset { x: px, y: py, z: pz })
+            report.events.push(WorldEvent.ClearSteps)
+        }
+        report.cursor_reset = true
+        report.uoa_map_signal = .Some(mut_next)
+        report.events.push(WorldEvent.MapChanged { map_index: mut_next })
+    } else {
+        w.map_index = .Some(value)
+        report.new_map = .Some(value)
+        report.cursor_reset = true
+        report.uoa_map_signal = .Some(value)
+        report.events.push(WorldEvent.MapChanged { map_index: value })
+    }
+    report
+}
+
+pub fn WorldState.clear(mut w: WorldState) -> Vec<WorldEvent> {
+    let events: Vec<WorldEvent> = Vec.new()
+    let mob_keys = w.mobiles.keys_view().to_vec()
+    for serial in mob_keys {
+        let _ = w.remove_mobile(serial, false)
+    }
+    let item_keys = w.items.keys_view().to_vec()
+    for serial in item_keys {
+        let _ = w.remove_item(serial, false)
+    }
+    if w.player_serial is .Some(ps) {
+        events.push(WorldEvent.PlayerDestroyed { serial: ps })
+    }
+    if w.map_index.is_some() {
+        events.push(WorldEvent.MapDestroyed)
+    }
+    w.object_to_remove = 0
+    w.last_object = 0
+    w.items.clear()
+    w.mobiles.clear()
+    if w.player_serial is .Some(ps) {
+        if w.mobiles.get_cloned(ps) is .Some(p) {
+            p.is_destroyed = true
+            let _ = w.mobiles.insert(ps, p)
+        }
+    }
+    w.player_serial = .None
+    w.map_index = .None
+    w.season = .Summer
+    w.old_season = .Summer
+    w.skills_requested = false
+    w.locked_features = 0
+    w.target.reset()
+    w.house_manager.clear()
+    w.party_members.clear()
+    w.party_leader = 0
+    w.time_to_delete = 0
+    events
+}

@@ -1,0 +1,338 @@
+// Headless port of ClassicUO.Game.GameCursor.
+//
+// Cursor texture creation, SDL cursor handles, tooltip drawing and batcher draws are
+// omitted. The cursor graphic state machine, mouse-direction table, fixed-position
+// item-hold release math and drag graphic/offset helpers are ported. SDL cursor
+// selection is returned as `CursorUpdateResult.sdl_cursor`.
+
+namespace classicuo.world
+
+pub const CURSOR_ITEM_GUMP_TEXTURE_OFFSET: i32 = 11369
+
+pub const CURSOR_DATA: [[u16; 16]; 3] = [
+    [
+        0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F, 0x2070, 0x2071,
+        0x2072, 0x2073, 0x2074, 0x2075, 0x2076, 0x2077, 0x2078, 0x2079,
+    ],
+    [
+        0x2053, 0x2054, 0x2055, 0x2056, 0x2057, 0x2058, 0x2059, 0x205A,
+        0x205B, 0x205C, 0x205D, 0x205E, 0x205F, 0x2060, 0x2061, 0x2062,
+    ],
+    [
+        0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F, 0x2070, 0x2071,
+        0x2072, 0x2073, 0x2074, 0x2075, 0x2076, 0x2077, 0x2078, 0x2079,
+    ],
+]
+
+pub fn cursor_data(row: u8, index: u8) -> u16 {
+    if row >= 3 || index >= 16 {
+        return 0
+    }
+    CURSOR_DATA[row.to_u64()][index.to_u64()]
+}
+
+@derive(Copy)
+pub struct GameCursorState {
+    pub graphic: u16
+    need_graphic_update: bool
+    pub is_loading: bool
+    pub is_dragging_cursor_forced: bool
+    pub allow_draw_sdl_cursor: bool
+    pub item_hold: classicuo.game.ItemHold
+}
+
+pub fn GameCursorState.new() -> GameCursorState {
+    GameCursorState {
+        graphic: 0x2073,
+        need_graphic_update: true,
+        is_loading: false,
+        is_dragging_cursor_forced: false,
+        allow_draw_sdl_cursor: true,
+        item_hold: classicuo.game.ItemHold.new(),
+    }
+}
+
+pub fn GameCursorState.need_graphic_update(s: GameCursorState) -> bool {
+    s.need_graphic_update
+}
+
+/// Mirrors the `Graphic` property setter: changing the graphic marks it dirty.
+pub fn GameCursorState.set_graphic(mut s: GameCursorState, value: u16) {
+    if s.graphic != value {
+        s.graphic = value
+        s.need_graphic_update = true
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CursorEnvironment {
+    pub in_game: bool
+    pub player_in_war_mode: bool
+    pub is_targeting: bool
+    pub ui_is_dragging: bool
+    pub editable_text_focus: bool
+    pub is_mouse_over_world: bool
+    pub has_profile: bool
+    pub window_center_x: i32
+    pub window_center_y: i32
+    pub mouse_x: i32
+    pub mouse_y: i32
+}
+
+pub fn CursorEnvironment.none() -> CursorEnvironment {
+    CursorEnvironment {
+        in_game: false,
+        player_in_war_mode: false,
+        is_targeting: false,
+        ui_is_dragging: false,
+        editable_text_focus: false,
+        is_mouse_over_world: false,
+        has_profile: false,
+        window_center_x: 0,
+        window_center_y: 0,
+        mouse_x: 0,
+        mouse_y: 0,
+    }
+}
+
+pub fn CursorEnvironment.at_center(cx: i32, cy: i32, mx: i32, my: i32) -> CursorEnvironment {
+    let env = CursorEnvironment.none()
+    env.window_center_x = cx
+    env.window_center_y = cy
+    env.mouse_x = mx
+    env.mouse_y = my
+    env
+}
+
+pub fn sgn_i32(val: i32) -> i32 {
+    let a = if 0 < val { 1 } else { 0 }
+    let b = if val < 0 { 1 } else { 0 }
+    a - b
+}
+
+/// Mirrors `GameCursor.GetMouseDirection`.
+pub fn get_mouse_direction(
+    x1: i32,
+    y1: i32,
+    to_x: i32,
+    to_y: i32,
+    current_facing: i32,
+) -> i32 {
+    let mut_shift_x = to_x - x1
+    let mut_shift_y = to_y - y1
+    let mut_hash = 100 * (sgn_i32(mut_shift_x) + 2) + 10 * (sgn_i32(mut_shift_y) + 2)
+    if mut_shift_x != 0 && mut_shift_y != 0 {
+        mut_shift_x = mut_shift_x.abs()
+        mut_shift_y = mut_shift_y.abs()
+        if mut_shift_y * 5 <= mut_shift_x * 2 {
+            mut_hash += 1
+        } else if mut_shift_y * 2 >= mut_shift_x * 5 {
+            mut_hash += 3
+        } else {
+            mut_hash += 2
+        }
+    } else if mut_shift_x == 0 {
+        if mut_shift_y == 0 {
+            return current_facing
+        }
+    }
+    match mut_hash {
+        111 => 6,
+        112 => 7,
+        113 => 0,
+        120 => 6,
+        131 => 6,
+        132 => 5,
+        133 => 4,
+        210 => 0,
+        230 => 4,
+        311 => 2,
+        312 => 1,
+        313 => 0,
+        320 => 2,
+        331 => 2,
+        332 => 3,
+        333 => 4,
+        _ => current_facing,
+    }
+}
+
+/// Mirrors `GameCursor.AssignGraphicByState`.
+pub fn assign_graphic_by_state(
+    s: GameCursorState,
+    env: CursorEnvironment,
+) -> u16 {
+    let war: u8 = if env.in_game && env.player_in_war_mode { 1 } else { 0 }
+    if env.is_targeting {
+        return cursor_data(war, 12)
+    }
+    if env.ui_is_dragging || s.is_dragging_cursor_forced {
+        return cursor_data(war, 8)
+    }
+    if s.is_loading {
+        return cursor_data(war, 13)
+    }
+    if env.editable_text_focus {
+        return cursor_data(war, 14)
+    }
+    let result = cursor_data(war, 9)
+    if !env.is_mouse_over_world {
+        return result
+    }
+    if !env.has_profile {
+        return result
+    }
+    let dir = get_mouse_direction(
+        env.window_center_x,
+        env.window_center_y,
+        env.mouse_x,
+        env.mouse_y,
+        1,
+    )
+    cursor_data(war, dir.to_u8())
+}
+
+/// Index of a graphic within its cursor row (`id < 0x206A ? id - 0x2053 : id - 0x206A`).
+pub fn cursor_index_for_graphic(graphic: u16) -> i32 {
+    if graphic < 0x206A {
+        graphic.to_i32() - 0x2053
+    } else {
+        graphic.to_i32() - 0x206A
+    }
+}
+
+/// Mirrors `GameCursor.GetDraggingItemGraphic`.
+pub fn get_dragging_item_graphic(hold: classicuo.game.ItemHold) -> u16 {
+    if hold.is_enabled() {
+        if hold.is_gump_texture {
+            let value = hold.displayed_graphic.to_i32() - CURSOR_ITEM_GUMP_TEXTURE_OFFSET
+            return value.to_u16()
+        }
+        return hold.displayed_graphic
+    }
+    0xFFFF
+}
+
+/// Mirrors `GameCursor.GetDraggingItemOffset` with the art dimensions and scale
+/// supplied by the adapter.
+pub fn get_dragging_item_offset(
+    hold: classicuo.game.ItemHold,
+    art_uv_width: i32,
+    art_uv_height: i32,
+    scale: f32,
+) -> classicuo.game.Point {
+    let graphic = get_dragging_item_graphic(hold)
+    if graphic == 0xFFFF {
+        return classicuo.game.Point.new(0, 0)
+    }
+    let half_w = (art_uv_width >> 1).to_f32() * scale
+    let half_h = (art_uv_height >> 1).to_f32() * scale
+    classicuo.game.Point.new(
+        half_w.to_i32() - hold.mouse_offset.x,
+        half_h.to_i32() - hold.mouse_offset.y,
+    )
+}
+
+@derive(Copy)
+pub struct CursorUpdateEnvironment {
+    pub cursor: CursorEnvironment
+    pub run_mouse_in_separate_thread: bool
+    pub map_index: i32
+    pub art_uv_width: i32
+    pub art_uv_height: i32
+    pub scale_items_inside_containers: bool
+    pub container_scale: f32
+}
+
+pub fn CursorUpdateEnvironment.none() -> CursorUpdateEnvironment {
+    CursorUpdateEnvironment {
+        cursor: CursorEnvironment.none(),
+        run_mouse_in_separate_thread: true,
+        map_index: 0,
+        art_uv_width: 0,
+        art_uv_height: 0,
+        scale_items_inside_containers: false,
+        container_scale: 1.0,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CursorUpdateResult {
+    pub graphic: u16,
+    pub sdl_cursor_requested: bool,
+    pub sdl_cursor_row: u8,
+    pub sdl_cursor_index: u8,
+    pub fixed_position_released: bool,
+    pub ignore_fixed_position_cleared: bool,
+}
+
+/// Mirrors `GameCursor.Update`; the SDL cursor selection and fixed-position release
+/// are reported to the adapter instead of touching SDL/UIManager.
+pub fn update_cursor(mut s: GameCursorState, env: CursorUpdateEnvironment) -> CursorUpdateResult {
+    let assigned = assign_graphic_by_state(s, env.cursor)
+    s.set_graphic(assigned)
+    let result = CursorUpdateResult {
+        graphic: s.graphic,
+        sdl_cursor_requested: false,
+        sdl_cursor_row: 0,
+        sdl_cursor_index: 0,
+        fixed_position_released: false,
+        ignore_fixed_position_cleared: false,
+    }
+    if s.need_graphic_update {
+        s.need_graphic_update = false
+        if s.allow_draw_sdl_cursor && env.run_mouse_in_separate_thread {
+            let id = cursor_index_for_graphic(s.graphic)
+            let war: u8 = if env.cursor.in_game && env.cursor.player_in_war_mode {
+                1
+            } else if env.cursor.in_game && env.map_index != 0 {
+                2
+            } else {
+                0
+            }
+            if id >= 0 && id < 16 {
+                result.sdl_cursor_requested = true
+                result.sdl_cursor_row = war
+                result.sdl_cursor_index = id.to_u8()
+            }
+        }
+    }
+    if !s.item_hold.is_enabled() {
+        return result
+    }
+    let dragging_graphic = get_dragging_item_graphic(s.item_hold)
+    if dragging_graphic == 0xFFFF || !s.item_hold.is_fixed_position {
+        return result
+    }
+    if env.cursor.ui_is_dragging {
+        return result
+    }
+    let mut_scale: f32 = 1.0
+    if env.scale_items_inside_containers {
+        mut_scale = env.container_scale
+    }
+    let offset = get_dragging_item_offset(
+        s.item_hold,
+        env.art_uv_width,
+        env.art_uv_height,
+        mut_scale,
+    )
+    let x = s.item_hold.fixed_x - offset.x
+    let y = s.item_hold.fixed_y - offset.y
+    let inside = env.cursor.mouse_x >= x
+        && env.cursor.mouse_x < x + env.art_uv_width
+        && env.cursor.mouse_y >= y
+        && env.cursor.mouse_y < y + env.art_uv_height
+    if inside {
+        if !s.item_hold.ignore_fixed_position {
+            s.item_hold.is_fixed_position = false
+            s.item_hold.fixed_x = 0
+            s.item_hold.fixed_y = 0
+            result.fixed_position_released = true
+        }
+    } else if s.item_hold.ignore_fixed_position {
+        s.item_hold.ignore_fixed_position = false
+        result.ignore_fixed_position_cleared = true
+    }
+    result
+}
