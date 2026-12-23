@@ -29,6 +29,7 @@ blood lint          # finish gate
 | `packages/packets` | `src/ClassicUO.Client/Network/PacketHandlers.cs` | Started: headless packet dispatch + all 5 handler ranges (dispatch, TargetCursor..DropItemAccepted, DeathScreen..UnicodeTalk, DisplayDeath..DisplayClilocString, UnicodePrompt..BoatMoving, PacketList..ApplyTrans) |
 | `packages/resources` | `src/ClassicUO.Client/Resources` | Started: all 680 resource strings, culture table lookup, formatting, embedded asset names |
 | `packages/bootstrap` | `src/ClassicUO.Bootstrap` | Started: bootstrap plugin host, library loader adapters, internal plugin/reflection model, startup/crash flow |
+| `packages/embed` | `external/FileEmbed` | Started: file discovery/globbing, CUOEMB01 embed format read/write, diagnostics, source/byte-table emission, resource payload helpers |
 | `packages/graphics` | FNA/renderer backend | GPU command encoder, software rasterizer, headless audit backend, `pkg/ui` window backend, PNG smoke output |
 | `packages/uo_renderer` | classic game scene renderer | Real asset-driven isometric world renderer: land/statics/art/gumps/text/texmaps/lights/hues/multis via `UODataSet` + GPU/software backend |
 | `packages/asset_set` | full UO data loading | Unified `UODataSet.load` for all ported asset decoders with verdata/art.def/override/loose-file handling and diagnostics |

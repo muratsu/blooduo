@@ -1,0 +1,169 @@
+namespace classicuo.embed
+
+priv fn emb_diag_test_request_error(req: EmbedRequest, file_len: u64) -> Diagnostic {
+    try {
+        validate_request(req, file_len)?
+        Diagnostic.malformed_attribute()
+    } catch {
+        d => d,
+    }
+}
+
+priv fn emb_diag_test_signature_error(sig: EmbedMethodSignature) -> Diagnostic {
+    try {
+        validate_signature(sig)?
+        Diagnostic.malformed_attribute()
+    } catch {
+        d => d,
+    }
+}
+
+priv fn emb_diag_test_max_error(raw: str) -> Diagnostic {
+    try {
+        let _value = parse_max_embed_size(raw)?
+        Diagnostic.malformed_attribute()
+    } catch {
+        d => d,
+    }
+}
+
+test "diagnostic ids, categories and messages follow FileEmbed01..13" {
+    assert DiagnosticCode.MalformedAttribute.number() == 1
+    assert DiagnosticCode.MultipleAttributes.number() == 2
+    assert DiagnosticCode.InvalidArgument.number() == 3
+    assert DiagnosticCode.MissingArgument.number() == 4
+    assert DiagnosticCode.FileNotFound.number() == 5
+    assert DiagnosticCode.InternalError.number() == 6
+    assert DiagnosticCode.OffsetPastEnd.number() == 7
+    assert DiagnosticCode.OffsetPlusLengthPastEnd.number() == 8
+    assert DiagnosticCode.InvalidSignature.number() == 9
+    assert DiagnosticCode.CouldNotFindAdditionalFile.number() == 10
+    assert DiagnosticCode.ExceedsMaxLength.number() == 11
+    assert DiagnosticCode.NoProjectDir.number() == 12
+    assert DiagnosticCode.InvalidMaxLength.number() == 13
+
+    let malformed = Diagnostic.malformed_attribute()
+    assert malformed.diagnostic_id() == "FileEmbed01"
+    assert malformed.code.category() == "FileEmbed"
+    assert malformed.title() == "Invalid FileEmbedAttribute usage"
+    assert malformed.message == "The FileEmbedAttribute is malformed."
+    assert Diagnostic.multiple_attributes().diagnostic_id() == "FileEmbed02"
+    assert Diagnostic.multiple_attributes().message
+        == "Multiple FileEmbedAttributes were applied to the same method, but only one is allowed."
+    assert Diagnostic.invalid_argument("FilePath", "null").diagnostic_id() == "FileEmbed03"
+    assert Diagnostic.invalid_argument("FilePath", "null").message
+        == "Invalid 'FilePath' value: 'null'."
+    assert Diagnostic.missing_argument("FilePath").message == "Missing 'FilePath' argument."
+    assert Diagnostic.file_not_found("a/b.png").message == "File not found: 'a/b.png'."
+    assert Diagnostic.internal_error("System.IO.IOException", "boom").message
+        == "Internal SourceGenerator error: System.IO.IOException: boom."
+    assert Diagnostic.offset_past_end(4, 4).message
+        == "Offset must be less than the length of the file. Offset is '4', file length is '4'."
+    assert Diagnostic.offset_plus_length_past_end(12, 10).message
+        == "Offset plus Length must be less than or equal to the length of the file. Offset plus Length is '12', file length is '10'."
+    assert Diagnostic.invalid_signature().diagnostic_id() == "FileEmbed09"
+    assert Diagnostic.could_not_find_additional_file("x.bin").message
+        == "No AdditionalFile found with path ending in: 'x.bin'"
+    assert Diagnostic.exceeds_max_length(102400, 102400).message
+        == "Length of '102400' exceeds max allowed length of '102400' bytes. See documentation for how to change this limit."
+    assert Diagnostic.no_project_dir().message == "'ProjectDir' MSBuild property not found."
+    assert Diagnostic.invalid_max_length("abc").message
+        == "Invalid value for 'FileEmbed_MaxEmbedSize' MSBuild property: 'abc'. Value must be an integer in the range 0 - 2147483647."
+}
+
+test "request validation preserves FileEmbed offset and length rules" {
+    validate_request(EmbedRequest.new("file.bin"), 10)?
+    validate_request(EmbedRequest.slice("file.bin", 2, 8), 10)?
+    validate_request(EmbedRequest.slice("file.bin", 2, 0), 10)?
+    validate_request(EmbedRequest { max_embed_size: 3, ..EmbedRequest.slice("x", 0, 3) }, 10)?
+
+    let off = emb_diag_test_request_error(EmbedRequest.slice("file.bin", 11, 0), 10)
+    assert off.code == .OffsetPastEnd && off.diagnostic_id() == "FileEmbed07"
+    let at_end = emb_diag_test_request_error(EmbedRequest.slice("file.bin", 10, 0), 10)
+    assert at_end.code == .OffsetPastEnd
+    let empty = emb_diag_test_request_error(EmbedRequest.new("empty.bin"), 0)
+    assert empty.code == .OffsetPastEnd
+
+    let past = emb_diag_test_request_error(EmbedRequest.slice("file.bin", 8, 5), 10)
+    assert past.code == .OffsetPlusLengthPastEnd && past.diagnostic_id() == "FileEmbed08"
+    assert past.message
+        == "Offset plus Length must be less than or equal to the length of the file. Offset plus Length is '13', file length is '10'."
+
+    // offset+length past end is reported before exceeding a custom max length
+    let past_before_max = emb_diag_test_request_error(
+        EmbedRequest { file_path: "file.bin", offset: 8, length: 5, max_embed_size: 3 },
+        10,
+    )
+    assert past_before_max.code == .OffsetPlusLengthPastEnd
+
+    let tail_too_big = emb_diag_test_request_error(
+        EmbedRequest { file_path: "file.bin", max_embed_size: 3, ..EmbedRequest.new("file.bin") },
+        10,
+    )
+    assert tail_too_big.code == .ExceedsMaxLength
+    assert tail_too_big.message
+        == "Length of '10' exceeds max allowed length of '3' bytes. See documentation for how to change this limit."
+    let slice_too_big = emb_diag_test_request_error(
+        EmbedRequest { file_path: "file.bin", offset: 0, length: 4, max_embed_size: 3 },
+        10,
+    )
+    assert slice_too_big.code == .ExceedsMaxLength
+
+    // zero is a real cap; negative custom maximum selects the 1 MiB default
+    validate_request(
+        EmbedRequest { file_path: "file.bin", offset: 0, length: 2, max_embed_size: 2 },
+        10,
+    )?
+    let zero_rejects = emb_diag_test_request_error(
+        EmbedRequest { file_path: "file.bin", offset: 0, length: 1, max_embed_size: 0 },
+        10,
+    )
+    assert zero_rejects.code == .ExceedsMaxLength
+    validate_request(
+        EmbedRequest { file_path: "file.bin", offset: 0, length: 1, max_embed_size: -5 },
+        10,
+    )?
+    validate_request(
+        EmbedRequest { file_path: "file.bin", offset: 0, length: 0, max_embed_size: 0 },
+        10,
+    )?
+    let negative_length = emb_diag_test_request_error(EmbedRequest.slice("file.bin", 0, -2), 10)
+    assert negative_length.code == .InvalidArgument
+    assert negative_length.message == "Invalid 'Length' value: '-2'."
+}
+
+test "max embed size property parsing matches int range" {
+    assert parse_max_embed_size("102400")? == 102400
+    assert parse_max_embed_size("0")? == 0
+    assert parse_max_embed_size("-1")? == -1
+    assert parse_max_embed_size("2147483647")? == 2147483647
+    assert parse_max_embed_size("-2147483648")? == -2147483648
+    assert parse_max_embed_size(" 1024 ")? == 1024
+    assert emb_diag_test_max_error("abc").code == .InvalidMaxLength
+    assert emb_diag_test_max_error("abc").diagnostic_id() == "FileEmbed13"
+    assert emb_diag_test_max_error("").code == .InvalidMaxLength
+    assert emb_diag_test_max_error("1.5").code == .InvalidMaxLength
+    assert emb_diag_test_max_error("2147483648").code == .InvalidMaxLength
+    assert emb_diag_test_max_error("-2147483649").code == .InvalidMaxLength
+}
+
+test "method signature validation covers every FileEmbed09 clause" {
+    let good = EmbedMethodSignature {
+        is_static: true,
+        is_partial: true,
+        is_abstract: false,
+        parameter_count: 0,
+        type_arity: 0,
+        returns_byte_span: true,
+    }
+    validate_signature(good)?
+    assert emb_diag_test_signature_error(EmbedMethodSignature { is_static: false, ..good }).code == .InvalidSignature
+    assert emb_diag_test_signature_error(EmbedMethodSignature { is_partial: false, ..good }).code == .InvalidSignature
+    assert emb_diag_test_signature_error(EmbedMethodSignature { is_abstract: true, ..good }).code == .InvalidSignature
+    assert emb_diag_test_signature_error(EmbedMethodSignature { parameter_count: 1, ..good }).code == .InvalidSignature
+    assert emb_diag_test_signature_error(EmbedMethodSignature { type_arity: 1, ..good }).code == .InvalidSignature
+    assert emb_diag_test_signature_error(EmbedMethodSignature { returns_byte_span: false, ..good }).code == .InvalidSignature
+    let bad = emb_diag_test_signature_error(EmbedMethodSignature { is_static: false, ..good })
+    assert bad.message
+        == "FileEmbedAttribute method must be static, partial, parameterless, non-generic, non-abstract, and return ReadOnlySpan<byte>."
+}

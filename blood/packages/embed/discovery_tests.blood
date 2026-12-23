@@ -1,0 +1,168 @@
+namespace classicuo.embed
+
+priv fn emb_disc_test_glob_error(pattern: str, path: str) -> DiscoveryError {
+    try {
+        let _matched = glob_match(pattern, path)?
+        DiscoveryError.InvalidGlob
+    } catch {
+        e => e,
+    }
+}
+
+test "relative path normalization handles separators and dot segments" {
+    assert normalize_relative_path("a\\b//c/./d") == "a/b/c/d"
+    assert normalize_relative_path("./a/./b") == "a/b"
+    assert normalize_relative_path("/a/b/") == "a/b"
+    assert normalize_relative_path("//a///b") == "a/b"
+    assert normalize_relative_path("") == ""
+    assert normalize_relative_path(".") == ""
+    assert normalize_relative_path("deep/文件-é.bin") == "deep/文件-é.bin"
+}
+
+test "glob matching supports stars, globstar, question marks and classes" {
+    assert glob_match("*.png", "a.png")?
+    assert !glob_match("*.png", "nested/a.png")?
+    assert glob_match("**/*.png", "a.png")?
+    assert glob_match("**/*.png", "nested/deep/a.png")?
+    assert !glob_match("**/*.png", "nested/deep/a.txt")?
+    assert glob_match("a/**/z.bin", "a/z.bin")?
+    assert glob_match("a/**/z.bin", "a/b/c/z.bin")?
+    assert glob_match("file?.bin", "file1.bin")?
+    assert !glob_match("file?.bin", "file12.bin")?
+    assert glob_match("file?.bin", "fileé.bin")?
+    assert glob_match("[a-c].bin", "b.bin")?
+    assert !glob_match("[a-c].bin", "d.bin")?
+    assert glob_match("[!0-9].bin", "x.bin")?
+    assert !glob_match("[!0-9].bin", "5.bin")?
+    assert glob_match("range/[a-z]-[0-9].dat", "range/q-7.dat")?
+    assert glob_match("文件/*.bin", "文件/数据.bin")?
+    assert !glob_match("文件/*.bin", "文件/子/数据.bin")?
+}
+
+test "invalid glob patterns fail closed" {
+    assert is_valid_glob("**/*.png")
+    assert !is_valid_glob("[abc")
+    assert !is_valid_glob("a/[z-a")
+    assert emb_disc_test_glob_error("[abc", "a") == .InvalidGlob
+    assert emb_disc_test_glob_error("[]", "a") == .InvalidGlob
+}
+
+test "filter_paths filters extensions, hidden entries and sorts" {
+    let filter = DiscoveryFilter.with_extensions([".png"])
+    let paths = filter_paths(["b.PNG", "a.png", "nested/c.png", ".hidden.png", "skip.txt"], "**/*", filter)?
+    assert paths.len() == 3
+    assert paths[0] == "a.png"
+    assert paths[1] == "b.PNG"
+    assert paths[2] == "nested/c.png"
+
+    let plain = filter_paths(["b.bin", "a.bin"], "*.bin", DiscoveryFilter.all())?
+    assert plain.len() == 2 && plain[0] == "a.bin" && plain[1] == "b.bin"
+}
+
+test "discovery walks MemFs deterministically with filters" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/assets/nested/deep")?
+        std.sys.Fs.make_dir_all("/assets/.git")?
+        std.sys.Fs.write("/assets/top.bin", [0, 255, 1])?
+        std.sys.Fs.write("/assets/nested/deep/中文.bin", [2, 3])?
+        std.sys.Fs.write("/assets/nested/empty.bin", [])?
+        std.sys.Fs.write("/assets/nested/skip.txt", [1, 2])?
+        std.sys.Fs.write("/assets/.hidden.bin", [9])?
+        std.sys.Fs.write("/assets/.git/secret.bin", [8])?
+
+        let filter = DiscoveryFilter.with_extensions([".bin"])
+        let found = discover_files("/assets", "**/*.bin", filter)?
+        assert found.len() == 3
+        assert found[0].relative_path == "nested/deep/中文.bin"
+        assert found[0].full_path == "/assets/nested/deep/中文.bin"
+        assert found[0].size == 2
+        assert found[1].relative_path == "nested/empty.bin"
+        assert found[1].size == 0
+        assert found[2].relative_path == "top.bin"
+        assert found[2].size == 3
+
+        let again = discover_files("/assets", "**/*.bin", filter)?
+        assert again.len() == found.len()
+        assert again[0].relative_path == found[0].relative_path
+
+        let include_hidden = DiscoveryFilter {
+            extensions: [],
+            include_hidden: true,
+            min_size: 0,
+            max_size: 0,
+        }
+        let all = discover_files("/assets", "**/*.bin", include_hidden)?
+        assert all.len() == 5
+        let max_two = DiscoveryFilter.with_max_size(DiscoveryFilter.all(), 2)
+        let small = discover_files("/assets", "**/*.bin", max_two)?
+        assert small.len() == 2
+        for file in small {
+            assert file.size <= 2
+        }
+        let none = discover_files("/assets", "**/*.jpg", include_hidden)?
+        assert none.is_empty()
+    }
+}
+
+test "discovery embeds multiple files and reads back exact bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/assets/nested/deep")?
+        std.sys.Fs.write("/root/assets/top.bin", [0, 255, 1])?
+        std.sys.Fs.write("/root/assets/nested/deep/中文.bin", [2, 3, 4])?
+        std.sys.Fs.write("/root/assets/nested/empty.bin", [])?
+        std.sys.Fs.write("/root/assets/nested/skip.txt", b"skip")?
+
+        let filter = DiscoveryFilter.with_extensions([".bin"])
+        let files = discover_files("/root/assets", "**/*.bin", filter)?
+        let entries: Vec<EmbedEntry> = Vec.with_capacity(files.len())
+        let id: u32 = 0
+        for file in files {
+            let bytes = std.sys.Fs.read(file.full_path)?
+            entries.push(EmbedEntry.new(id, file.relative_path, 0, bytes))
+            id += 1
+        }
+        let first = encode(entries)?
+        let table = decode(first)?
+
+        assert table.len() == 3
+        assert table.payload("top.bin") is .Some(data) && data.len() == 3
+            && data[0] == 0 && data[1] == 255 && data[2] == 1
+        assert table.payload("nested/deep/中文.bin") is .Some(data)
+            && data.len() == 3 && data[0] == 2 && data[1] == 3 && data[2] == 4
+        assert table.payload("nested/empty.bin") is .Some(data) && data.len() == 0
+        assert table.payload("nested/skip.txt").is_none()
+
+        let second_files = discover_files("/root/assets", "**/*.bin", filter)?
+        let second_entries: Vec<EmbedEntry> = Vec.with_capacity(second_files.len())
+        let second_id: u32 = 0
+        for file in second_files {
+            let bytes = std.sys.Fs.read(file.full_path)?
+            second_entries.push(EmbedEntry.new(second_id, file.relative_path, 0, bytes))
+            second_id += 1
+        }
+        let second = encode(second_entries)?
+        assert first == second
+    }
+}
+
+test "discovery reports missing roots and invalid globs" {
+    provide { std.sys.MemFs } {
+        let missing = try {
+            let _ = discover_files("/missing", "**/*.bin")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            DiscoveryError.InvalidGlob => false,
+        }
+        assert missing
+
+        let bad_glob = try {
+            let _ = discover_files("/missing", "[bad")?
+            false
+        } catch {
+            std.sys.IoError { .. } => false,
+            DiscoveryError.InvalidGlob => true,
+        }
+        assert bad_glob
+    }
+}

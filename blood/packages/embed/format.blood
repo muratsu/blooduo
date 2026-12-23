@@ -1,0 +1,294 @@
+// Binary embedding container for FileEmbed-style asset entries.
+//
+// FileEmbed itself emits C# source containing byte arrays/UTF-8 literals. For a
+// headless Blood runtime the package also defines a deterministic transport
+// format so discovered files can be stored/loaded without C# source:
+//
+//   Header (20 bytes, little-endian integers):
+//     magic           [8]  b"CUOEMB01"
+//     version         u32  1
+//     entry_count     u32
+//     reserved        u32  0
+//
+//   Entry (repeated entry_count times, in stored order):
+//     id              u32  unique entry id
+//     path_len        u32  UTF-8 byte length of path
+//     path            [u8] UTF-8 path bytes (relative path, forward slashes)
+//     source_offset   u64  FileEmbed Offset into the original source file
+//     data_len        u64  payload byte length (FileEmbed Length)
+//     data            [u8] exact payload bytes
+//
+// Entries keep their order; writers do not reorder, so callers that want a
+// canonical order sort before encoding (discovery does this by path).
+
+namespace classicuo.embed
+
+pub const FORMAT_MAGIC: [u8; 8] = b"CUOEMB01"
+pub const FORMAT_VERSION: u32 = 1
+pub const FORMAT_HEADER_SIZE: u64 = 20
+
+@derive(Copy, Eq, Hash)
+pub enum FormatError {
+    BadMagic
+    UnsupportedVersion
+    Truncated
+    InvalidPath
+    PathTooLong
+    InvalidUtf8Path
+    DuplicateId
+    TooManyEntries
+    TrailingData
+    OffsetOutOfRange
+    LengthOutOfRange
+}
+
+/// One embedded payload: path, FileEmbed source offset and exact bytes.
+@derive(Eq, Show)
+pub struct EmbedEntry {
+    pub id: u32
+    pub path: str
+    pub source_offset: u64
+    pub data: Vec<u8>
+}
+
+pub fn EmbedEntry.new(id: u32, path: str, source_offset: u64, bytes: [u8]) -> EmbedEntry {
+    EmbedEntry {
+        id,
+        path: path.clone(),
+        source_offset,
+        data: bytes.to_vec(),
+    }
+}
+
+pub fn EmbedEntry.byte_len(entry: EmbedEntry) -> u64 {
+    entry.data.len()
+}
+
+/// Creates an entry from a FileEmbed-style slice of an in-memory source file.
+///
+/// Matches FileEmbed's code emitter rules: offset must be strictly less than the
+/// source length (`offset == len` is rejected, including an empty source), then
+/// length -1 means the rest of the file, and explicit length must stay in bounds.
+pub fn EmbedEntry.from_slice(
+    id: u32,
+    path: str,
+    source_offset: u64,
+    source: [u8],
+    length: i64,
+) -> EmbedEntry fails { FormatError } {
+    let payload = slice_payload(source, source_offset, length)?
+    EmbedEntry.new(id, path, source_offset, payload)
+}
+
+/// Slices `source` using FileEmbed Offset/Length semantics, recovering exact bytes.
+pub fn slice_payload(source: [u8], offset: u64, length: i64) -> Vec<u8> fails { FormatError } {
+    let source_len = source.len()
+    if offset >= source_len {
+        fail FormatError.OffsetOutOfRange
+    }
+    if length < -1 {
+        fail FormatError.LengthOutOfRange
+    }
+    if length == -1 {
+        return source[offset..source_len].to_vec()
+    }
+    let len = length.to_u64()
+    if len > source_len - offset {
+        fail FormatError.LengthOutOfRange
+    }
+    source[offset..offset + len].to_vec()
+}
+
+/// A decoded collection of embedded entries. Lookups preserve entry order.
+@derive(Eq, Show)
+pub struct EmbedTable {
+    pub entries: Vec<EmbedEntry>
+}
+
+pub fn EmbedTable.new(move entries: Vec<EmbedEntry>) -> EmbedTable {
+    EmbedTable { entries }
+}
+
+pub fn EmbedTable.empty() -> EmbedTable {
+    EmbedTable { entries: [] }
+}
+
+pub fn EmbedTable.len(table: EmbedTable) -> u64 {
+    table.entries.len()
+}
+
+pub fn EmbedTable.is_empty(table: EmbedTable) -> bool {
+    table.entries.is_empty()
+}
+
+pub fn EmbedTable.find_index(table: EmbedTable, path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < table.entries.len() {
+        if table.entries[i].path == path {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn EmbedTable.find_id_index(table: EmbedTable, id: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < table.entries.len() {
+        if table.entries[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn emb_format_copy_bytes(bytes: [u8]) -> Vec<u8> {
+    bytes.to_vec()
+}
+
+/// Returns an owned copy of the exact payload at `path` (first match in order).
+pub fn EmbedTable.payload(table: EmbedTable, path: str) -> Option<Vec<u8>> {
+    let idx = table.find_index(path)?
+    .Some(emb_format_copy_bytes(table.entries[idx].data))
+}
+
+/// Returns an owned copy of the exact payload for entry `id`.
+pub fn EmbedTable.payload_by_id(table: EmbedTable, id: u32) -> Option<Vec<u8>> {
+    let idx = table.find_id_index(id)?
+    .Some(emb_format_copy_bytes(table.entries[idx].data))
+}
+
+/// Finds the first payload whose last path component equals `name`.
+pub fn EmbedTable.payload_by_name(table: EmbedTable, name: str) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    while i < table.entries.len() {
+        if emb_format_base_name(table.entries[i].path) == name {
+            return .Some(emb_format_copy_bytes(table.entries[i].data))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn emb_format_base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' || path.byte(i) == '\\' {
+            return path[i + 1..].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn emb_push_str(mut w: std.bytes.Writer, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        w.push_u8(text.byte(i))
+        i += 1
+    }
+}
+
+/// Serializes entries into the deterministic CUOEMB01 container.
+///
+/// Preserves input order. Rejects empty paths, duplicate ids and counts/paths
+/// that do not fit their u32 header fields. Path strings are UTF-8 by type.
+pub fn encode(entries: [EmbedEntry]) -> Vec<u8> fails { FormatError } {
+    if entries.len() > 0xFFFF_FFFF {
+        fail FormatError.TooManyEntries
+    }
+    let seen_ids: Set<u32> = Set.new()
+    for entry in entries {
+        if entry.path.is_empty() {
+            fail FormatError.InvalidPath
+        }
+        if entry.path.len() > 0xFFFF_FFFF {
+            fail FormatError.PathTooLong
+        }
+        if !seen_ids.insert(entry.id) {
+            fail FormatError.DuplicateId
+        }
+    }
+
+    let w = std.bytes.Writer.with_capacity(
+        FORMAT_HEADER_SIZE + entries.len() * 32,
+    )
+    w.push_bytes(FORMAT_MAGIC)
+    w.push_u32_le(FORMAT_VERSION)
+    w.push_u32_le(entries.len().to_u32())
+    w.push_u32_le(0)
+    for entry in entries {
+        w.push_u32_le(entry.id)
+        w.push_u32_le(entry.path.len().to_u32())
+        emb_push_str(mut w, entry.path)
+        w.push_u64_le(entry.source_offset)
+        w.push_u64_le(entry.data.len())
+        w.push_bytes(entry.data)
+    }
+    w.into_vec()
+}
+
+priv fn emb_reader_take(mut r: std.bytes.Reader, n: u64) -> [u8] fails { FormatError } {
+    let raw = r.take(n) ?? fail FormatError.Truncated
+    raw
+}
+
+priv fn emb_reader_u32(mut r: std.bytes.Reader) -> u32 fails { FormatError } {
+    r.u32_le() ?? fail FormatError.Truncated
+}
+
+priv fn emb_reader_u64(mut r: std.bytes.Reader) -> u64 fails { FormatError } {
+    r.u64_le() ?? fail FormatError.Truncated
+}
+
+/// Parses a CUOEMB01 container, validating magic, version, bounds and paths.
+///
+/// Rejects trailing bytes after the declared entries and duplicate ids so a
+/// corrupted payload cannot silently change lookup results.
+pub fn decode(bytes: [u8]) -> EmbedTable fails { FormatError } {
+    let r = std.bytes.Reader.new(bytes)
+    let magic = emb_reader_take(mut r, 8)?
+    let i: u64 = 0
+    while i < 8 {
+        if magic[i] != FORMAT_MAGIC[i] {
+            fail FormatError.BadMagic
+        }
+        i += 1
+    }
+    let version = emb_reader_u32(mut r)?
+    if version != FORMAT_VERSION {
+        fail FormatError.UnsupportedVersion
+    }
+    let count = emb_reader_u32(mut r)?
+    let _reserved = emb_reader_u32(mut r)?
+
+    let entries: Vec<EmbedEntry> = Vec.with_capacity(count.to_u64())
+    let seen_ids: Set<u32> = Set.new()
+    let n: u64 = 0
+    while n < count.to_u64() {
+        let id = emb_reader_u32(mut r)?
+        let path_len = emb_reader_u32(mut r)?
+        let path_bytes = emb_reader_take(mut r, path_len.to_u64())?
+        if path_len == 0 {
+            fail FormatError.InvalidPath
+        }
+        let path = try {
+            std.text.from_utf8_slice(path_bytes)?
+        } catch {
+            std.Malformed { .. } => fail FormatError.InvalidUtf8Path,
+        }
+        let source_offset = emb_reader_u64(mut r)?
+        let data_len = emb_reader_u64(mut r)?
+        let data_bytes = emb_reader_take(mut r, data_len)?
+        if !seen_ids.insert(id) {
+            fail FormatError.DuplicateId
+        }
+        entries.push(EmbedEntry.new(id, path, source_offset, data_bytes))
+        n += 1
+    }
+    if r.remaining() != 0 {
+        fail FormatError.TrailingData
+    }
+    EmbedTable.new(move entries)
+}

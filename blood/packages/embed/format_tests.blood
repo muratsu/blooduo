@@ -1,0 +1,151 @@
+namespace classicuo.embed
+
+priv fn emb_format_test_decode_error(bytes: [u8]) -> FormatError {
+    try {
+        let _table = decode(bytes)?
+        FormatError.BadMagic
+    } catch {
+        e => e,
+    }
+}
+
+priv fn emb_format_test_encode_error(entries: [EmbedEntry]) -> FormatError {
+    try {
+        let _encoded = encode(entries)?
+        FormatError.BadMagic
+    } catch {
+        e => e,
+    }
+}
+
+priv fn emb_format_test_slice_error(source: [u8], offset: u64, length: i64) -> FormatError {
+    try {
+        let _payload = slice_payload(source, offset, length)?
+        FormatError.BadMagic
+    } catch {
+        e => e,
+    }
+}
+
+test "embed multiple files round trips exact bytes" {
+    let entries: Vec<EmbedEntry> = []
+    entries.push(EmbedEntry.new(0, "assets/alpha.bin", 0, [0, 1, 2, 255, 128]))
+    entries.push(EmbedEntry.new(1, "assets/beta.txt", 7, b"hello\nworld"))
+    entries.push(EmbedEntry.new(2, "assets/empty.bin", 0, []))
+
+    let encoded = encode(entries)?
+    let table = decode(encoded)?
+
+    assert table.len() == 3
+    assert table.entries[0].id == 0
+    assert table.entries[0].path == "assets/alpha.bin"
+    assert table.entries[0].source_offset == 0
+    assert table.entries[0].data.len() == 5
+    assert table.entries[0].data[0] == 0
+    assert table.entries[0].data[3] == 255
+    assert table.entries[1].source_offset == 7
+    assert table.payload("assets/beta.txt") is .Some(text)
+        && text == std.bytes.of_str("hello\nworld")
+    assert table.payload("assets/empty.bin") is .Some(empty)
+        && empty.len() == 0
+    assert table.payload("assets/missing.bin").is_none()
+}
+
+test "nested and unicode paths survive the container" {
+    let entries: Vec<EmbedEntry> = []
+    entries.push(EmbedEntry.new(42, "deep/nested/文件-é.bin", 3, [9, 8, 7]))
+    let encoded = encode(entries)?
+    let table = decode(encoded)?
+    assert table.len() == 1
+    assert table.entries[0].path == "deep/nested/文件-é.bin"
+    assert table.entries[0].id == 42
+    assert table.entries[0].source_offset == 3
+    assert table.payload("deep/nested/文件-é.bin") is .Some(data)
+        && data.len() == 3 && data[0] == 9 && data[1] == 8 && data[2] == 7
+    assert table.payload_by_name("文件-é.bin") is .Some(data) && data[0] == 9
+    assert table.payload_by_id(42) is .Some(data) && data.len() == 3
+    assert table.payload_by_id(41).is_none()
+    assert table.find_index("deep/nested/文件-é.bin") is .Some(0)
+}
+
+test "encoding is deterministic and follows header layout" {
+    let entries: Vec<EmbedEntry> = []
+    entries.push(EmbedEntry.new(0, "a.bin", 0, [1, 2]))
+    entries.push(EmbedEntry.new(1, "b.bin", 5, []))
+    let first = encode(entries)?
+    let second = encode(entries)?
+    assert first == second
+    assert first.len() == 20 + (4 + 4 + 5 + 8 + 8 + 2) + (4 + 4 + 5 + 8 + 8 + 0)
+    let r = std.bytes.Reader.new(first)
+    assert r.take(8) is .Some(magic) && magic == FORMAT_MAGIC
+    assert r.u32_le() is .Some(1)
+    assert r.u32_le() is .Some(2)
+    assert r.u32_le() is .Some(0)
+}
+
+test "slicing follows FileEmbed offset and length rules" {
+    let source: Vec<u8> = [10, 20, 30, 40, 50]
+    assert slice_payload(source, 0, -1)? == source
+    assert slice_payload(source, 1, 2)? == [20, 30]
+    assert slice_payload(source, 4, 1)? == [50]
+    assert slice_payload(source, 2, 0)? == []
+    let whole = EmbedEntry.from_slice(3, "slice.bin", 1, source, 3)?
+    assert whole.source_offset == 1
+    assert whole.data.len() == 3
+    assert whole.data[0] == 20 && whole.data[1] == 30 && whole.data[2] == 40
+    assert emb_format_test_slice_error(source, 5, 0) == .OffsetOutOfRange
+}
+
+test "format writer rejects invalid entries" {
+    let empty_path: Vec<EmbedEntry> = []
+    empty_path.push(EmbedEntry.new(0, "", 0, [1]))
+    assert emb_format_test_encode_error(empty_path) == .InvalidPath
+
+    let duplicate: Vec<EmbedEntry> = []
+    duplicate.push(EmbedEntry.new(7, "a", 0, [1]))
+    duplicate.push(EmbedEntry.new(7, "b", 0, [2]))
+    assert emb_format_test_encode_error(duplicate) == .DuplicateId
+}
+
+test "format reader reports corruption errors" {
+    let entries: Vec<EmbedEntry> = []
+    entries.push(EmbedEntry.new(0, "ok.bin", 0, [1, 2, 3]))
+    let good = encode(entries)?
+
+    let bad_magic: Vec<u8> = good.clone()
+    bad_magic[0] = 'X'
+    assert emb_format_test_decode_error(bad_magic) == .BadMagic
+
+    let bad_version: Vec<u8> = good.clone()
+    bad_version[8] = 2
+    assert emb_format_test_decode_error(bad_version) == .UnsupportedVersion
+
+    let truncated = good[0..12].to_vec()
+    assert emb_format_test_decode_error(truncated) == .Truncated
+
+    let trailing: Vec<u8> = good.clone()
+    trailing.push_byte(0)
+    assert emb_format_test_decode_error(trailing) == .TrailingData
+
+    let w = std.bytes.Writer.new()
+    w.push_bytes(FORMAT_MAGIC)
+    w.push_u32_le(FORMAT_VERSION)
+    w.push_u32_le(1)
+    w.push_u32_le(0)
+    w.push_u32_le(0)
+    w.push_u32_le(1)
+    w.push_u8(255)
+    w.push_u64_le(0)
+    w.push_u64_le(0)
+    let bad_utf8 = w.into_vec()
+    assert emb_format_test_decode_error(bad_utf8) == .InvalidUtf8Path
+}
+
+test "slice errors cover empty files and out of range lengths" {
+    let source: Vec<u8> = [1, 2, 3]
+    let empty: Vec<u8> = []
+    assert emb_format_test_slice_error(empty, 0, 0) == .OffsetOutOfRange
+    assert emb_format_test_slice_error(source, 3, 0) == .OffsetOutOfRange
+    assert emb_format_test_slice_error(source, 0, 4) == .LengthOutOfRange
+    assert emb_format_test_slice_error(source, 0, -2) == .LengthOutOfRange
+}

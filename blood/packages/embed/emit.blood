@@ -1,0 +1,269 @@
+// Source emission model adapted from FileEmbed.CodeEmitter and Utf8LiteralConverter.
+//
+// FileEmbed emits C# partial methods returning ReadOnlySpan<byte>, choosing a
+// C#11 UTF-8 string literal when all bytes decode as UTF-8, otherwise decimal
+// byte arrays (with a chunked pointer fast path above 1024 bytes on little-endian
+// hosts). This Blood port keeps the deterministic model pieces:
+//   - hint/artifact name allocation (`EMBEDDED__<fileName>.g.cs`, duplicate
+//     basenames get `_0`, `_1`, ... suffixes like CodeEmitter)
+//   - UTF-8 literal eligibility/escaping mirroring Utf8LiteralConverter
+//   - exact byte-table emission in Blood source (`Vec<u8>` array literal)
+//   - a C#-compatible byte array representation helper
+//
+// The pointer-chunk fast path in C# is an implementation optimization for
+// Roslyn SourceText; its output content is the same byte table, so this port
+// emits one deterministic table form for every size.
+
+namespace classicuo.embed
+
+/// One generated source artifact: its hint name, public symbol and Blood source.
+@derive(Eq, Show)
+pub struct SourceArtifact {
+    pub hint_name: str
+    pub symbol: str
+    pub source: str
+}
+
+priv fn emb_emit_base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' || path.byte(i) == '\\' {
+            return path[i + 1..].clone()
+        }
+    }
+    path.clone()
+}
+
+/// FileEmbed hint name for a source path: `EMBEDDED__<fileName>.g.cs`.
+pub fn hint_name(file_path: str) -> str {
+    let name = emb_emit_base_name(file_path)
+    "EMBEDDED__$name.g.cs"
+}
+
+/// Allocates FileEmbed-compatible hint names with deterministic duplicate suffixes.
+pub struct HintAllocator {
+    priv used: Set<str>
+    priv next_id: u64
+}
+
+pub fn HintAllocator.new() -> HintAllocator {
+    HintAllocator { used: Set.new(), next_id: 0 }
+}
+
+/// First use keeps `EMBEDDED__<fileName>.g.cs`; later basename collisions get
+/// `_0`, `_1`, ... using a shared counter, matching CodeEmitter's `id++` rule
+/// while also skipping any suffix that would collide with an earlier explicit name.
+pub fn HintAllocator.allocate(mut a: HintAllocator, file_path: str) -> str {
+    let base = hint_name(file_path)
+    if !a.used.contains(base) {
+        a.used.insert(base.clone())
+        return base
+    }
+    let name = emb_emit_base_name(file_path)
+    loop {
+        let candidate = "EMBEDDED__${name}_${a.next_id}.g.cs"
+        a.next_id += 1
+        if !a.used.contains(candidate) {
+            a.used.insert(candidate.clone())
+            return candidate
+        }
+    }
+}
+
+/// Maps a relative path to a deterministic Blood identifier (lowercase ASCII,
+/// non-alphanumeric bytes become `_`, leading digit gets an `_` prefix).
+pub fn symbol_for_path(path: str) -> str {
+    let out = ""
+    let last_under = false
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        let c: u8 = if b >= 'A' && b <= 'Z' {
+            b - 'A' + 'a'
+        } else {
+            b
+        }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            out.push_byte(c)
+            last_under = false
+        } else if !last_under {
+            out.push_byte('_')
+            last_under = true
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        return "embedded"
+    }
+    if out.byte(0) >= '0' && out.byte(0) <= '9' {
+        return "_$out"
+    }
+    out
+}
+
+/// Escapes valid UTF-8 bytes using the same escape set as Utf8LiteralConverter
+/// (`"`, `\`, NUL, bell, backspace, form feed, newline, carriage return, tab,
+/// vertical tab). Invalid UTF-8 returns `None`, matching CodeEmitter's fallback
+/// from a UTF-8 literal to a byte table.
+pub fn escape_utf8_literal(bytes: [u8]) -> Option<str> {
+    let valid = try {
+        std.bytes.validate_utf8(bytes)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !valid {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    let out = ""
+    for c in text.chars() {
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 0 {
+            out.push("\\0")
+        } else if c == 7 {
+            out.push("\\a")
+        } else if c == 8 {
+            out.push("\\b")
+        } else if c == 12 {
+            out.push("\\f")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 11 {
+            out.push("\\v")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    .Some(out)
+}
+
+/// True when CodeEmitter's UTF-8 literal fast path would accept `bytes`.
+pub fn utf8_literal_eligible(bytes: [u8]) -> bool {
+    escape_utf8_literal(bytes) is .Some(_)
+}
+
+/// Single-line decimal byte table: `[1, 2, 3]` or `[]`.
+pub fn byte_table(bytes: [u8]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < bytes.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, bytes[i].to_u64())
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+/// C#-compatible byte-array expression from CodeEmitter's StringBuilder path:
+/// `new byte[] { 82,0,..., };\n`.
+pub fn csharp_byte_array(bytes: [u8]) -> str {
+    let out = "new byte[] { "
+    for b in bytes {
+        std.text.push_u64(mut out, b.to_u64())
+        out.push(",")
+    }
+    out.push(" };\n")
+    out
+}
+
+/// C#-compatible source for one embedded method body value, mirroring CodeEmitter's
+/// choice between a UTF-8 literal and a byte array (including `u8` suffix).
+pub fn csharp_value(bytes: [u8]) -> str {
+    if escape_utf8_literal(bytes) is .Some(literal) {
+        return "\"${literal}\"u8"
+    }
+    let out = csharp_byte_array(bytes)
+    if out.ends_with(";\n") {
+        return out[0..out.len() - 2].clone()
+    }
+    out
+}
+
+/// Emits deterministic Blood source returning an owned `Vec<u8>` table.
+pub fn emit_blood_source(ns: str, symbol: str, bytes: [u8]) -> str {
+    let out = ""
+    if !ns.is_empty() {
+        out.push("namespace $ns\n\n")
+    }
+    out.push("// Generated by classicuo.embed (FileEmbed-compatible).\n")
+    out.push("pub fn $symbol() -> Vec<u8> {\n")
+    if bytes.is_empty() {
+        out.push("    let bytes: Vec<u8> = []\n")
+    } else {
+        out.push("    let bytes: Vec<u8> = [\n")
+        let i: u64 = 0
+        while i < bytes.len() {
+            out.push("        ")
+            let column: u64 = 0
+            while i < bytes.len() && column < 24 {
+                if column > 0 {
+                    out.push(" ")
+                }
+                std.text.push_u64(mut out, bytes[i].to_u64())
+                i += 1
+                column += 1
+            }
+            out.push("\n")
+        }
+        out.push("    ]\n")
+    }
+    out.push("    bytes\n")
+    out.push("}\n")
+    out
+}
+
+/// Emits one artifact with explicit symbol and namespace.
+pub fn emit_artifact(
+    entry: EmbedEntry,
+    ns: str,
+    symbol: str,
+) -> SourceArtifact {
+    SourceArtifact {
+        hint_name: hint_name(entry.path),
+        symbol: symbol.clone(),
+        source: emit_blood_source(ns, symbol, entry.data),
+    }
+}
+
+/// Emits artifacts for entries in stored order, deriving unique symbols from paths
+/// and allocating hint names with FileEmbed's collision rule.
+pub fn emit_artifacts(entries: [EmbedEntry], ns: str) -> Vec<SourceArtifact> {
+    let hints = HintAllocator.new()
+    let used_symbols: Set<str> = Set.new()
+    let out: Vec<SourceArtifact> = []
+    let index: u64 = 0
+    for entry in entries {
+        let base = symbol_for_path(entry.path)
+        let symbol = if !used_symbols.contains(base) {
+            used_symbols.insert(base.clone())
+            base
+        } else {
+            let candidate = "${base}_${entry.id}"
+            if !used_symbols.contains(candidate) {
+                used_symbols.insert(candidate.clone())
+                candidate
+            } else {
+                let unique = "${base}_${index}"
+                used_symbols.insert(unique.clone())
+                unique
+            }
+        }
+        let hint = hints.allocate(entry.path)
+        let source = emit_blood_source(ns, symbol, entry.data)
+        out.push(SourceArtifact { hint_name: hint, symbol, source })
+        index += 1
+    }
+    out
+}

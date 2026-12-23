@@ -1,0 +1,376 @@
+// File discovery, glob matching and filtering for embedded assets.
+//
+// FileEmbed core takes explicit file paths from attributes; MSBuild/orchestration
+// supplies the project directory. This module supplies the corresponding headless
+// discovery layer: deterministic recursive walking through `std.sys.Fs`, glob
+// patterns (`*`, `?`, `**`, `[abc]` / `[a-z]` / `[!abc]`), extension filtering,
+// hidden-file filtering and forward-slash relative paths used for entry ids.
+
+namespace classicuo.embed
+
+@derive(Copy, Eq, Hash)
+pub enum DiscoveryError {
+    InvalidGlob
+}
+
+/// Filtering knobs applied during recursive discovery.
+@derive(Eq, Show)
+pub struct DiscoveryFilter {
+    pub extensions: Vec<str>
+    pub include_hidden: bool = false
+    pub min_size: u64 = 0
+    /// Zero means no upper bound; nonzero rejects larger files.
+    pub max_size: u64 = 0
+}
+
+pub fn DiscoveryFilter.all() -> DiscoveryFilter {
+    DiscoveryFilter { extensions: [], include_hidden: false, min_size: 0, max_size: 0 }
+}
+
+pub fn DiscoveryFilter.with_extensions(extensions: [str]) -> DiscoveryFilter {
+    let out: Vec<str> = []
+    for ext in extensions {
+        out.push(ext.clone())
+    }
+    DiscoveryFilter {
+        extensions: out,
+        include_hidden: false,
+        min_size: 0,
+        max_size: 0,
+    }
+}
+
+pub fn DiscoveryFilter.with_max_size(filter: DiscoveryFilter, max_size: u64) -> DiscoveryFilter {
+    DiscoveryFilter {
+        extensions: filter.extensions.clone(),
+        include_hidden: filter.include_hidden,
+        min_size: filter.min_size,
+        max_size,
+    }
+}
+
+/// One file found beneath a discovery root.
+@derive(Eq, Show)
+pub struct DiscoveredFile {
+    /// Path relative to the root, normalized to forward slashes.
+    pub relative_path: str
+    /// Full path suitable for `std.sys.Fs.read`.
+    pub full_path: str
+    pub size: u64
+}
+
+/// Normalizes a relative asset path for container storage: `/` separators,
+/// no leading `./`, no duplicate/consecutive separators, and no trailing `/`.
+pub fn normalize_relative_path(path: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= path.len() {
+        let at_end = i == path.len()
+        let b: u8 = if at_end { 0 } else { path.byte(i) }
+        if at_end || b == '/' || b == '\\' {
+            if i > start {
+                let segment = path[start..i]
+                if segment != "." {
+                    if out.len() > 0 {
+                        out.push("/")
+                    }
+                    out.push(segment)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn emb_split_segments(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '/' {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if s.len() > start {
+        out.push(s[start..].clone())
+    }
+    out
+}
+
+priv fn emb_find_class_close(pat: [std.text.Char], start: u64) -> Option<u64> {
+    let i = start
+    while i < pat.len() {
+        if pat[i] == ']' && i > start {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn emb_class_match(pat: [std.text.Char], open: u64, close: u64, c: std.text.Char) -> bool {
+    let i = open + 1
+    let negate = i < close && (pat[i] == '!' || pat[i] == '^')
+    if negate {
+        i += 1
+    }
+    while i < close {
+        if i + 2 < close && pat[i + 1] == '-' {
+            if c >= pat[i] && c <= pat[i + 2] {
+                return !negate
+            }
+            i += 3
+        } else {
+            if pat[i] == c {
+                return !negate
+            }
+            i += 1
+        }
+    }
+    negate
+}
+
+/// Validates glob syntax: unclosed `[` character classes are rejected.
+pub fn validate_glob(pattern: str) -> () fails { DiscoveryError } {
+    let chars = pattern.chars()
+    let pat: Vec<std.text.Char> = []
+    for c in chars {
+        pat.push(c)
+    }
+    let i: u64 = 0
+    while i < pat.len() {
+        if pat[i] == '[' {
+            let close = emb_find_class_close(pat, i + 1) ?? fail DiscoveryError.InvalidGlob
+            i = close + 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Returns whether `pattern` is syntactically valid.
+pub fn is_valid_glob(pattern: str) -> bool {
+    let ok = try {
+        validate_glob(pattern)?
+        true
+    } catch {
+        DiscoveryError.InvalidGlob { .. } => false,
+    }
+    ok
+}
+
+priv fn emb_glob_segment(pattern: str, text: str) -> bool {
+    let pchars = pattern.chars()
+    let schars = text.chars()
+    let pat: Vec<std.text.Char> = []
+    let str_: Vec<std.text.Char> = []
+    for c in pchars {
+        pat.push(c)
+    }
+    for c in schars {
+        str_.push(c)
+    }
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star_p: i64 = -1
+    let star_s: u64 = 0
+    while si < str_.len() {
+        if pi < pat.len() {
+            let pc = pat[pi]
+            if pc == '*' {
+                star_p = pi.to_i64()
+                star_s = si
+                pi += 1
+                continue
+            }
+            if pc == '?' {
+                pi += 1
+                si += 1
+                continue
+            }
+            if pc == '[' {
+                let close = emb_find_class_close(pat, pi + 1) ?? pat.len()
+                if pi + 1 < close {
+                    let end = if close < pat.len() { close } else { pat.len() - 1 }
+                    if emb_class_match(pat, pi, end, str_[si]) {
+                        pi = (end + 1)
+                        si += 1
+                        continue
+                    }
+                }
+            } else if pc == str_[si] {
+                pi += 1
+                si += 1
+                continue
+            }
+        }
+        if star_p >= 0 {
+            pi = star_p.to_u64() + 1
+            star_s += 1
+            si = star_s
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+priv fn emb_glob_segments(pat: [str], pix: u64, path: [str], six: u64) -> bool {
+    if pix == pat.len() {
+        return six == path.len()
+    }
+    if pat[pix] == "**" {
+        if emb_glob_segments(pat, pix + 1, path, six) {
+            return true
+        }
+        if six < path.len() {
+            return emb_glob_segments(pat, pix, path, six + 1)
+        }
+        return false
+    }
+    if six == path.len() {
+        return false
+    }
+    if !emb_glob_segment(pat[pix], path[six]) {
+        return false
+    }
+    emb_glob_segments(pat, pix + 1, path, six + 1)
+}
+
+/// Matches a normalized relative path against a glob pattern.
+///
+/// `*` and `?` stay within one path segment; `**` as a whole segment spans zero
+/// or more segments; `[abc]`, `[a-z]`, `[!abc]` are character classes.
+pub fn glob_match(pattern: str, path: str) -> bool fails { DiscoveryError } {
+    validate_glob(pattern)?
+    let norm_pattern = normalize_relative_path(pattern)
+    let norm_path = normalize_relative_path(path)
+    if norm_pattern.is_empty() {
+        return norm_path.is_empty()
+    }
+    let pat = emb_split_segments(norm_pattern)
+    let parts = emb_split_segments(norm_path)
+    emb_glob_segments(pat, 0, parts, 0)
+}
+
+priv fn emb_extension_matches(path: str, extensions: [str]) -> bool {
+    if extensions.len() == 0 {
+        return true
+    }
+    let lower_path = std.text.lower(path)
+    for ext in extensions {
+        if ext.is_empty() {
+            continue
+        }
+        let lower_ext = std.text.lower(ext)
+        if lower_ext.byte(0) == '.' {
+            if lower_path.ends_with(lower_ext) {
+                return true
+            }
+        } else {
+            if lower_path.ends_with(std.text.concat(".", lower_ext)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn emb_hidden_name(name: str) -> bool {
+    !name.is_empty() && name.byte(0) == '.'
+}
+
+priv fn emb_matches_filter(
+    relative_path: str,
+    size: u64,
+    filter: DiscoveryFilter,
+) -> bool {
+    if size < filter.min_size {
+        return false
+    }
+    if filter.max_size != 0 && size > filter.max_size {
+        return false
+    }
+    emb_extension_matches(relative_path, filter.extensions)
+}
+
+/// Filters already-known paths (pure; useful for tests and in-memory lists).
+pub fn filter_paths(paths: [str], pattern: str, filter: DiscoveryFilter) -> Vec<str> fails { DiscoveryError } {
+    validate_glob(pattern)?
+    let out: Vec<str> = []
+    for raw in paths {
+        let rel = normalize_relative_path(raw)
+        if emb_hidden_name(rel) {
+            continue
+        }
+        if !emb_extension_matches(rel, filter.extensions) {
+            continue
+        }
+        if glob_match(pattern, rel)? {
+            out.push(rel)
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+priv fn emb_walk(
+    current: str,
+    relative: str,
+    pattern: str,
+    filter: DiscoveryFilter,
+    mut out: Vec<DiscoveredFile>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, DiscoveryError } {
+    let entries = std.sys.Fs.list(current)?
+    for entry in entries {
+        if !filter.include_hidden && (entry.hidden || emb_hidden_name(entry.name)) {
+            continue
+        }
+        let child_rel = if relative.is_empty() {
+            entry.name.clone()
+        } else {
+            std.text.concat(std.text.concat(relative, "/"), entry.name)
+        }
+        let child_full = std.path.join(current, entry.name)
+        if entry.kind is .Dir {
+            emb_walk(child_full, child_rel, pattern, filter, mut out)?
+        } else if entry.kind is .File {
+            if !emb_matches_filter(child_rel, std.sys.Fs.lstat(child_full)?.len, filter) {
+                continue
+            }
+            if glob_match(pattern, child_rel)? {
+                out.push(DiscoveredFile {
+                    relative_path: child_rel,
+                    full_path: child_full,
+                    size: std.sys.Fs.lstat(child_full)?.len,
+                })
+            }
+        }
+    }
+}
+
+/// Recursively discovers files under `root`, sorted deterministically by relative path.
+///
+/// Symlinks and non-regular entries are skipped; hidden files/directories are skipped
+/// unless `filter.include_hidden` is set. Relative paths always use forward slashes.
+pub fn discover_files(
+    root: str,
+    pattern: str,
+    filter: DiscoveryFilter = DiscoveryFilter.all(),
+) -> Vec<DiscoveredFile> needs { std.sys.Fs } fails { std.sys.IoError, DiscoveryError } {
+    validate_glob(pattern)?
+    let out: Vec<DiscoveredFile> = []
+    emb_walk(root, "", pattern, filter, mut out)?
+    out.sort_by { a, b => std.text.cmp(a.relative_path, b.relative_path) }
+    out
+}
