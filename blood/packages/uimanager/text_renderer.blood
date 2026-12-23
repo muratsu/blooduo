@@ -1,0 +1,267 @@
+// Headless port of ClassicUO.Game.Managers.TextRenderer.
+// The DLeft/DRight list is represented by a Vec in head (newest) to tail (oldest)
+// order. Overlap transparency, fading alpha, draw-order traversal and hit selection
+// are retained; GPU text drawing is replaced by returned draw items.
+
+namespace classicuo.uimanager
+
+pub struct TextRendererMessage {
+    pub id: u64
+    pub state: classicuo.game.TextObjectState
+}
+
+pub struct TextRenderer {
+    /// Index 0 is FirstNode.DRight (newest/top), the end is the oldest/bottom item.
+    pub messages: Vec<TextRendererMessage>
+    pub draw_pointer: Option<u64>
+    pub bounds: Vec<classicuo.renderer.Rect>
+    pub selected_id: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub struct TextProcessOptions {
+    pub doit: bool = false
+    pub text_fading: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct TextDrawOptions {
+    pub is_gump: bool = false
+    pub start_x: i32 = 0
+    pub start_y: i32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct TextHitTestOptions {
+    pub is_gump: bool = false
+    pub start_x: i32 = 0
+    pub start_y: i32 = 0
+}
+
+@derive(Copy)
+pub struct TextDrawItem {
+    pub id: u64
+    pub x: i32
+    pub y: i32
+    pub alpha: f32
+    pub hue: u16
+}
+
+pub fn TextRenderer.new() -> TextRenderer {
+    TextRenderer {
+        messages: Vec.new(),
+        draw_pointer: .None,
+        bounds: Vec.new(),
+        selected_id: .None,
+    }
+}
+
+pub fn TextRenderer.len(r: TextRenderer) -> u64 {
+    r.messages.len()
+}
+
+pub fn TextRenderer.add_message(
+    mut r: TextRenderer,
+    id: u64,
+    obj: classicuo.game.TextObjectState,
+) {
+    let i: u64 = 0
+    while i < r.messages.len() {
+        if r.messages[i].id == id {
+            let _ = r.messages.remove(i) ?? TextRendererMessage { id, state: obj.clone() }
+        } else {
+            i += 1
+        }
+    }
+    r.messages.insert(0, TextRendererMessage { id, state: obj.clone() }) ?? ()
+}
+
+pub fn TextRenderer.move_to_top(mut r: TextRenderer, id: u64) -> bool {
+    let found: i64 = -1
+    for i in 0..r.messages.len() {
+        if r.messages[i].id == id {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found < 0 {
+        return false
+    }
+    let idx = found.to_u64()
+    let msg = r.messages[idx].clone()
+    let _ = r.messages.remove(idx) ?? msg
+    r.messages.insert(0, msg) ?? ()
+    true
+}
+
+pub fn TextRenderer.process_world_text(
+    mut r: TextRenderer,
+    now: i64,
+    options: TextProcessOptions,
+) {
+    if options.doit {
+        r.bounds.clear()
+    }
+    let len = r.messages.len()
+    for i in 0..len {
+        let t = r.messages[i].state.clone()
+        let updated = t
+        if options.doit {
+            if updated.time >= now && updated.rendered_present && !updated.rendered_destroyed {
+                if updated.owner is .Some(_) {
+                    let rect = classicuo.renderer.Rect.new(
+                        updated.real_screen_x,
+                        updated.real_screen_y,
+                        updated.rendered_width,
+                        updated.rendered_height,
+                    )
+                    let collision = um6_text_collides(mut r.bounds, rect)
+                    updated.is_transparent = collision
+                    um6_text_calculate_alpha(mut updated, now, options.text_fading)
+                }
+            }
+        }
+        r.messages[i].state = updated
+    }
+    if len == 0 {
+        r.draw_pointer = .None
+    } else {
+        r.draw_pointer = .Some(r.messages[len - 1].id)
+    }
+}
+
+priv fn um6_text_collides(
+    mut bounds: Vec<classicuo.renderer.Rect>,
+    rect: classicuo.renderer.Rect,
+) -> bool {
+    let result: bool = for i in 0..bounds.len() {
+        if classicuo.ui.rects_intersect(bounds[i], rect) {
+            break true
+        }
+    } else {
+        false
+    }
+    bounds.push(rect)
+    result
+}
+
+priv fn um6_text_calculate_alpha(
+    mut msg: classicuo.game.TextObjectState,
+    now: i64,
+    text_fading: bool,
+) {
+    if !text_fading {
+        return
+    }
+    let delta_i64 = msg.time - now
+    if delta_i64 >= 0 && delta_i64 <= 1000 {
+        let delta = delta_i64.to_i32() / 10
+        if delta > 100 {
+            delta = 100
+        } else if delta < 1 {
+            delta = 0
+        }
+        delta = 255 * delta / 100
+        if !msg.is_transparent || delta <= 0x7F {
+            msg.alpha = delta.to_u8()
+        }
+        msg.is_transparent = true
+    }
+}
+
+pub fn TextRenderer.clear(mut r: TextRenderer) {
+    for i in 0..r.messages.len() {
+        let t = r.messages[i].state.clone()
+        classicuo.game.TextObjectState.destroy(mut t)
+    }
+    r.messages.clear()
+    r.bounds.clear()
+    r.draw_pointer = .None
+}
+
+pub fn TextRenderer.draw(
+    mut r: TextRenderer,
+    now: i64,
+    mouse_x: i32,
+    mouse_y: i32,
+    options: TextDrawOptions,
+) -> Vec<TextDrawItem> {
+    let items = Vec.new<TextDrawItem>()
+    let len = r.messages.len()
+    let i = len
+    while i > 0 {
+        i -= 1
+        let msg = r.messages[i].clone()
+        let o = msg.state.clone()
+        if o.is_destroyed
+            || !o.rendered_present
+            || o.rendered_destroyed
+            || !o.rendered_has_content
+            || o.time < now
+        {
+            continue
+        }
+        let alpha = o.alpha.to_f32() / 255.0f32
+        if o.is_transparent {
+            if o.alpha == 0xFF {
+                alpha = 127.0f32 / 255.0f32
+            }
+        }
+        let base_x = o.real_screen_x
+        let base_y = o.real_screen_y
+        let hit = mouse_x - base_x >= 0
+            && mouse_y - base_y >= 0
+            && mouse_x - base_x < o.rendered_width
+            && mouse_y - base_y < o.rendered_height
+        if hit {
+            r.selected_id = .Some(msg.id)
+        }
+        let x = if options.is_gump { base_x + options.start_x } else { base_x }
+        let y = if options.is_gump { base_y + options.start_y } else { base_y }
+        let hue: u16 = 0
+        if !options.is_gump {
+            if o.owner is .Some(_) && r.selected_id == .Some(msg.id) {
+                hue = 0x0035
+            }
+        }
+        items.push(TextDrawItem { id: msg.id, x, y, alpha, hue })
+    }
+    items
+}
+
+pub fn TextRenderer.hit_test(
+    r: TextRenderer,
+    now: i64,
+    mouse_x: i32,
+    mouse_y: i32,
+    options: TextHitTestOptions,
+) -> Option<u64> {
+    let len = r.messages.len()
+    let i = len
+    let result: Option<u64> = .None
+    while i > 0 {
+        i -= 1
+        let msg = r.messages[i].clone()
+        let o = msg.state.clone()
+        if o.is_destroyed
+            || !o.rendered_present
+            || o.rendered_destroyed
+            || !o.rendered_has_content
+            || o.time < now
+        {
+            continue
+        }
+        // Mirrors Draw: pixel checks use pre-offset RealScreenPosition coordinates.
+        let _ = options
+        let x = o.real_screen_x
+        let y = o.real_screen_y
+        if mouse_x >= x
+            && mouse_y >= y
+            && mouse_x < x + o.rendered_width
+            && mouse_y < y + o.rendered_height
+        {
+            result = .Some(msg.id)
+        }
+    }
+    result
+}

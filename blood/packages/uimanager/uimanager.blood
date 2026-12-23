@@ -1,0 +1,1090 @@
+// Headless port of ClassicUO.Game.Managers.UIManager.
+// The gump registry, layer sorting/topmost rules, modal filtering, mouse/keyboard
+// routing, dragging, position cache, popup/context menu tracking and update pass are
+// kept over the classicuo.ui control arena. Global Profile/World/Cursor dependencies
+// are explicit parameters or fields.
+
+namespace classicuo.uimanager
+
+@derive(Copy, Eq)
+pub struct DragAttemptOptions {
+    pub attempt_always_successful: bool = false
+    pub item_hold_blocks: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct MouseOverWorldOptions {
+    pub profile_present: bool = false
+    pub allow_draw_sdl_cursor: bool = false
+    pub camera_bounds: classicuo.renderer.Rect = classicuo.renderer.Rect.empty()
+}
+
+pub struct UiManager {
+    pub ui: classicuo.ui.Ui
+    /// Gump registry in C# LinkedList order: index 0 = First (topmost), end = Last.
+    pub gumps: Vec<u64>
+    pub container_scale: f32
+    pub mouse_over_control: Option<u64>
+    pub is_modal_open: bool
+    pub dragging_control: Option<u64>
+    pub keyboard_focus_control: Option<u64>
+    pub last_focus: Option<u64>
+    pub mouse_down_controls: [Option<u64>; 7]
+    pub is_dragging: bool
+    pub drag_origin: classicuo.renderer.Point
+    pub click_position: classicuo.renderer.Point
+    pub need_sort: bool
+    pub context_menu: Option<u64>
+    pub popup_menu: Option<u64>
+    pub system_chat: Option<u64>
+    pub system_chat_textbox: Option<u64>
+    pub gump_position_cache: Vec<(u32, classicuo.renderer.Point)>
+}
+
+pub fn UiManager.new(width: i32, height: i32) -> UiManager {
+    UiManager {
+        ui: classicuo.ui.Ui.new(width, height),
+        gumps: Vec.new(),
+        container_scale: 1.0f32,
+        mouse_over_control: .None,
+        is_modal_open: false,
+        dragging_control: .None,
+        keyboard_focus_control: .None,
+        last_focus: .None,
+        mouse_down_controls: [.None; 7],
+        is_dragging: false,
+        drag_origin: classicuo.renderer.Point.zero(),
+        click_position: classicuo.renderer.Point.zero(),
+        need_sort: false,
+        context_menu: .None,
+        popup_menu: .None,
+        system_chat: .None,
+        system_chat_textbox: .None,
+        gump_position_cache: Vec.new(),
+    }
+}
+
+priv fn um6_sync_root(mut m: UiManager) {
+    let root = m.ui.root
+    m.ui.controls[root].children.clear()
+    for i in 0..m.gumps.len() {
+        let gid = m.gumps[i]
+        m.ui.controls[root].children.push(gid)
+    }
+}
+
+pub fn UiManager.add_gump(mut m: UiManager, gump: u64, front: bool = true) {
+    if gump >= m.ui.controls.len() {
+        return
+    }
+    if m.ui.controls[gump].is_disposed {
+        return
+    }
+    let root = m.ui.root
+    if m.ui.controls[gump].parent != .Some(root) {
+        m.ui.set_parent(gump, .Some(root))
+    }
+    // Keep one registry entry per control.
+    let i: u64 = 0
+    while i < m.gumps.len() {
+        if m.gumps[i] == gump {
+            let _ = m.gumps.remove(i) ?? 0
+        } else {
+            i += 1
+        }
+    }
+    if front {
+        m.gumps.insert(0, gump) ?? ()
+    } else {
+        m.gumps.push(gump)
+    }
+    m.need_sort = m.gumps.len() > 1
+    um6_sync_root(mut m)
+}
+
+pub fn UiManager.clear_gumps(mut m: UiManager) {
+    for i in 0..m.gumps.len() {
+        let gid = m.gumps[i]
+        if !m.ui.controls[gid].is_disposed {
+            m.ui.dispose(gid)
+        }
+    }
+}
+
+pub fn UiManager.is_modal_control_open(m: UiManager) -> bool {
+    for i in 0..m.gumps.len() {
+        let gid = m.gumps[i]
+        if m.ui.controls[gid].is_modal {
+            return true
+        }
+    }
+    false
+}
+
+pub fn UiManager.is_dragging(m: UiManager) -> bool {
+    m.is_dragging && m.dragging_control is .Some(_)
+}
+
+priv fn um6_priority_rank(p: classicuo.ui.ClickPriority) -> u8 {
+    match p {
+        .High => 0,
+        .Default => 1,
+        .Low => 2,
+    }
+}
+
+priv fn um6_hit_test_node(
+    ui: classicuo.ui.Ui,
+    id: u64,
+    px: i32,
+    py: i32,
+    x: i32,
+    y: i32,
+    current: Option<u64>,
+) -> Option<u64> {
+    let c = ui.controls[id]
+    if !c.is_visible || !c.is_enabled || c.is_disposed {
+        return current
+    }
+    let left = px + c.x + c.offset_x
+    let top = py + c.y + c.offset_y
+    if !(x >= left && x < left + c.width && y >= top && y < top + c.height) {
+        return current
+    }
+    let local_x = x - px - c.x
+    let local_y = y - py - c.y
+    if !ui.contains(id, local_x, local_y) {
+        return current
+    }
+    let res = current
+    if ui.accepts_mouse_input(id) {
+        if res is .Some(rid) {
+            if um6_priority_rank(ui.controls[rid].priority) >= um6_priority_rank(c.priority) {
+                res = .Some(id)
+            }
+        } else {
+            res = .Some(id)
+        }
+    }
+    let child_px = px + c.x
+    let child_py = py + c.y
+    let active_page = c.active_page
+    let len = c.children.len()
+    for i in 0..len {
+        let cid = c.children[i]
+        let cc = ui.controls[cid]
+        if cc.page == 0 || cc.page == active_page {
+            res = um6_hit_test_node(ui, cid, child_px, child_py, x, y, res)
+        }
+    }
+    res
+}
+
+pub fn UiManager.get_mouse_over_control(mut m: UiManager) -> Option<u64> {
+    if m.is_dragging {
+        return m.dragging_control
+    }
+    let pos = m.ui.mouse_position
+    let modal = UiManager.is_modal_control_open(m)
+    m.is_modal_open = modal
+    for i in 0..m.gumps.len() {
+        let cid = m.gumps[i]
+        let c = m.ui.controls[cid]
+        if (modal && !c.is_modal) || !c.is_visible || !c.is_enabled || c.is_disposed {
+            continue
+        }
+        let res = um6_hit_test_node(m.ui, cid, 0, 0, pos.x, pos.y, .None)
+        if res is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+pub fn UiManager.get_all_mouse_over_controls_of_type(mut m: UiManager, gump_type: classicuo.ui.GumpType) -> Vec<u64> {
+    let results = Vec.new<u64>()
+    let pos = m.ui.mouse_position
+    let modal = UiManager.is_modal_control_open(m)
+    m.is_modal_open = modal
+    for i in 0..m.gumps.len() {
+        let cid = m.gumps[i]
+        let c = m.ui.controls[cid]
+        if (modal && !c.is_modal) || !c.is_visible || !c.is_enabled || c.is_disposed {
+            continue
+        }
+        if c.kind != .Gump || c.gump_type != gump_type {
+            continue
+        }
+        let res = um6_hit_test_node(m.ui, cid, 0, 0, pos.x, pos.y, .None)
+        if res is .Some(hit) {
+            results.push(hit)
+        }
+    }
+    results
+}
+
+priv fn um6_top_gump(ui: classicuo.ui.Ui, control: u64) -> Option<u64> {
+    if control >= ui.controls.len() || ui.controls[control].is_disposed {
+        return .None
+    }
+    if ui.controls[control].kind == .Gump {
+        return .Some(control)
+    }
+    let cur = control
+    while ui.controls[cur].parent is .Some(p) {
+        if p == ui.root {
+            break
+        }
+        cur = p
+    }
+    if cur != control && ui.controls[cur].kind == .Gump {
+        .Some(cur)
+    } else {
+        .None
+    }
+}
+
+pub fn UiManager.make_top_most_gump(mut m: UiManager, control: u64) {
+    if um6_top_gump(m.ui, control) is .Some(gump) {
+        let found: i64 = -1
+        for i in 0..m.gumps.len() {
+            if m.gumps[i] == gump {
+                found = i.to_i64()
+                break
+            }
+        }
+        if found >= 0 {
+            let idx = found.to_u64()
+            let layer = m.ui.controls[gump].layer_order
+            if layer == .Under {
+                if idx != m.gumps.len() - 1 {
+                    let _ = m.gumps.remove(idx) ?? 0
+                    if m.gumps.len() > 0 {
+                        m.gumps.insert(m.gumps.len() - 1, gump) ?? ()
+                    } else {
+                        m.gumps.push(gump)
+                    }
+                }
+            } else {
+                let _ = m.gumps.remove(idx) ?? 0
+                m.gumps.insert(0, gump) ?? ()
+            }
+        }
+        m.need_sort = m.gumps.len() > 1
+        um6_sync_root(mut m)
+    }
+}
+
+pub fn UiManager.sort_controls_by_info(mut m: UiManager) {
+    if !m.need_sort {
+        return
+    }
+    let snapshot = m.gumps.clone()
+    for i in 0..snapshot.len() {
+        let cid = snapshot[i]
+        let layer = m.ui.controls[cid].layer_order
+        if layer == .Default {
+            continue
+        }
+        let idx: i64 = -1
+        for j in 0..m.gumps.len() {
+            if m.gumps[j] == cid {
+                idx = j.to_i64()
+                break
+            }
+        }
+        if idx < 0 {
+            continue
+        }
+        if layer == .Under {
+            if idx.to_u64() != m.gumps.len() - 1 {
+                let _ = m.gumps.remove(idx.to_u64()) ?? 0
+                if m.gumps.len() > 0 {
+                    m.gumps.insert(m.gumps.len() - 1, cid) ?? ()
+                } else {
+                    m.gumps.push(cid)
+                }
+            }
+        } else if layer == .Over {
+            let _ = m.gumps.remove(idx.to_u64()) ?? 0
+            m.gumps.insert(0, cid) ?? ()
+        }
+    }
+    m.need_sort = false
+    um6_sync_root(mut m)
+}
+
+pub fn UiManager.save_position(mut m: UiManager, server_serial: u32, point: classicuo.renderer.Point) {
+    for i in 0..m.gump_position_cache.len() {
+        if m.gump_position_cache[i].0 == server_serial {
+            m.gump_position_cache[i] = (server_serial, point)
+            return
+        }
+    }
+    m.gump_position_cache.push((server_serial, point))
+}
+
+pub fn UiManager.remove_position(mut m: UiManager, server_serial: u32) -> bool {
+    for i in 0..m.gump_position_cache.len() {
+        if m.gump_position_cache[i].0 == server_serial {
+            let _ = m.gump_position_cache.remove(i) ?? (0u32, classicuo.renderer.Point.zero())
+            return true
+        }
+    }
+    false
+}
+
+pub fn UiManager.get_gump_cache_position(m: UiManager, id: u32) -> Option<classicuo.renderer.Point> {
+    for i in 0..m.gump_position_cache.len() {
+        if m.gump_position_cache[i].0 == id {
+            return .Some(m.gump_position_cache[i].1)
+        }
+    }
+    .None
+}
+
+pub fn UiManager.show_context_menu(mut m: UiManager, menu: Option<u64>) {
+    if m.context_menu is .Some(old) {
+        if !m.ui.controls[old].is_disposed {
+            m.ui.dispose(old)
+        }
+    }
+    m.context_menu = menu
+    if menu is .Some(id) {
+        if !m.ui.controls[id].is_disposed {
+            UiManager.add_gump(mut m, id, true)
+        }
+    }
+}
+
+pub fn UiManager.show_game_popup(mut m: UiManager, popup: Option<u64>) {
+    if m.popup_menu is .Some(old) {
+        if !m.ui.controls[old].is_disposed {
+            m.ui.dispose(old)
+        }
+    }
+    m.popup_menu = popup
+    if popup is .Some(id) {
+        if !m.ui.controls[id].is_disposed {
+            UiManager.add_gump(mut m, id, true)
+        }
+    }
+}
+
+pub fn UiManager.get_gump(m: UiManager, serial: u32) -> Option<u64> {
+    let i = m.gumps.len()
+    while i > 0 {
+        i -= 1
+        let gid = m.gumps[i]
+        let c = m.ui.controls[gid]
+        if !c.is_disposed && c.kind == .Gump && c.local_serial == serial {
+            return .Some(gid)
+        }
+    }
+    .None
+}
+
+pub fn UiManager.get_gump_by_type(m: UiManager, gump_type: classicuo.ui.GumpType) -> Option<u64> {
+    for i in 0..m.gumps.len() {
+        let gid = m.gumps[i]
+        let c = m.ui.controls[gid]
+        if !c.is_disposed && c.kind == .Gump && c.gump_type == gump_type {
+            return .Some(gid)
+        }
+    }
+    .None
+}
+
+pub fn UiManager.get_gump_by_type_serial(
+    m: UiManager,
+    gump_type: classicuo.ui.GumpType,
+    serial: u32,
+) -> Option<u64> {
+    let i = m.gumps.len()
+    while i > 0 {
+        i -= 1
+        let gid = m.gumps[i]
+        let c = m.ui.controls[gid]
+        if !c.is_disposed && c.kind == .Gump && c.gump_type == gump_type && c.local_serial == serial {
+            return .Some(gid)
+        }
+    }
+    .None
+}
+
+pub fn UiManager.last_control_mouse_down(m: UiManager, button: classicuo.input.MouseButtonType) -> Option<u64> {
+    let idx = button.code().to_u64()
+    if idx < 7 {
+        m.mouse_down_controls[idx]
+    } else {
+        .None
+    }
+}
+
+pub fn UiManager.set_keyboard_focus_control(mut m: UiManager, value: Option<u64>) {
+    if m.keyboard_focus_control == value {
+        return
+    }
+    if m.keyboard_focus_control is .Some(old) {
+        if !m.ui.controls[old].is_disposed {
+            m.ui.controls[old].is_focused = false
+            m.ui.push_event(classicuo.ui.UiEvent { kind: .FocusLost, target: old })
+        }
+    }
+    m.keyboard_focus_control = value
+    m.ui.keyboard_focus = value
+    if value is .Some(fresh) {
+        if !m.ui.controls[fresh].is_disposed && m.ui.controls[fresh].accept_keyboard_input {
+            if !m.ui.controls[fresh].is_focused {
+                m.ui.controls[fresh].is_focused = true
+                m.ui.push_event(classicuo.ui.UiEvent { kind: .FocusEnter, target: fresh })
+            }
+        }
+    }
+}
+
+pub fn UiManager.is_mouse_over_world(m: UiManager, options: MouseOverWorldOptions) -> bool {
+    let pos = m.ui.mouse_position
+    options.profile_present
+        && options.allow_draw_sdl_cursor
+        && m.dragging_control is .None
+        && m.mouse_over_control is .None
+        && !m.is_modal_open
+        && options.camera_bounds.contains(pos.x, pos.y)
+}
+
+priv fn um6_local_x(ui: classicuo.ui.Ui, id: u64, pos: classicuo.renderer.Point) -> i32 {
+    pos.x - ui.screen_x(id)
+}
+
+priv fn um6_local_y(ui: classicuo.ui.Ui, id: u64, pos: classicuo.renderer.Point) -> i32 {
+    pos.y - ui.screen_y(id)
+}
+
+priv fn um6_dispatch_mouse_down(
+    mut ui: classicuo.ui.Ui,
+    id: u64,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) {
+    let kind = ui.controls[id].kind
+    if kind == .Button {
+        if button == .Left {
+            ui.controls[id].button.is_clicked = true
+        }
+        return
+    }
+    if kind == .ScrollBar || kind == .ScrollFlag {
+        if button == .Left {
+            ui.scroll_mouse_down(id, x, y)
+        }
+        return
+    }
+    if ui.controls[id].parent is .Some(p) {
+        if p != ui.root {
+            um6_dispatch_mouse_down(mut ui, p, x + ui.controls[id].x, y + ui.controls[id].y, button)
+        }
+    }
+}
+
+priv fn um6_invoke_mouse_down(mut m: UiManager, id: u64, button: classicuo.input.MouseButtonType) {
+    let pos = m.ui.mouse_position
+    let lx = um6_local_x(m.ui, id, pos)
+    let ly = um6_local_y(m.ui, id, pos)
+    um6_dispatch_mouse_down(mut m.ui, id, lx, ly, button)
+    m.ui.push_event(classicuo.ui.UiEvent {
+        kind: .MouseDown,
+        target: id,
+        x: lx,
+        y: ly,
+        button,
+    })
+}
+
+priv fn um6_top_gump_id(ui: classicuo.ui.Ui, id: u64) -> u64 {
+    let top = id
+    while ui.controls[top].parent is .Some(p) {
+        if p == ui.root {
+            break
+        }
+        top = p
+    }
+    top
+}
+
+priv fn um6_button_on_mouse_up(
+    mut m: UiManager,
+    id: u64,
+    button: classicuo.input.MouseButtonType,
+) {
+    if button != .Left {
+        return
+    }
+    m.ui.controls[id].button.is_clicked = false
+    if m.mouse_over_control != .Some(id) {
+        return
+    }
+    if !m.ui.controls[id].entered {
+        return
+    }
+    let action = m.ui.controls[id].button.action
+    let to_page = m.ui.controls[id].button.to_page
+    let button_id = m.ui.controls[id].button.button_id
+    match action {
+        .SwitchPage => {
+            m.ui.change_page(id, to_page)
+        }
+        .Activate => {
+            m.ui.on_button_click(id, button_id)
+        }
+    }
+    m.ui.last_left_click_time = 0
+    m.ui.cancel_double_click = true
+}
+
+priv fn um6_dispatch_mouse_up(
+    mut m: UiManager,
+    id: u64,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) {
+    let kind = m.ui.controls[id].kind
+    if kind == .Button {
+        um6_button_on_mouse_up(mut m, id, button)
+        return
+    }
+    if kind == .Checkbox || kind == .RadioButton {
+        if button == .Left && m.mouse_over_control == .Some(id) {
+            let next = !m.ui.controls[id].checkbox.is_checked
+            m.ui.set_checked(id, next)
+        }
+        return
+    }
+    if kind == .ScrollBar || kind == .ScrollFlag {
+        if button == .Left {
+            m.ui.scroll_mouse_up(id)
+        }
+        return
+    }
+    if kind == .ClickableColorBox {
+        if button == .Left {
+            let hue = m.ui.controls[id].color_box.hue
+            m.ui.push_event(classicuo.ui.UiEvent {
+                kind: .ColorPickRequested,
+                target: id,
+                code: hue.to_i64(),
+            })
+        }
+        return
+    }
+    if kind == .Combobox {
+        if button == .Left {
+            let _ = m.ui.combobox_request_dropdown(id)
+        }
+    }
+    if m.ui.controls[id].parent is .Some(p) {
+        if p != m.ui.root {
+            um6_dispatch_mouse_up(mut m, p, x + m.ui.controls[id].x, y + m.ui.controls[id].y, button)
+        }
+    }
+    if button == .Right
+        && !m.ui.controls[id].is_disposed
+        && !m.ui.controls[id].can_close_with_right_click
+        && !m.ui.alt_down
+        && !m.ui.shift_down
+        && !m.ui.ctrl_down
+    {
+        m.ui.push_event(classicuo.ui.UiEvent {
+            kind: .ContextMenuRequested,
+            target: id,
+            x,
+            y,
+            button,
+        })
+    }
+    if kind == .HoveredLabel && button == .Left && m.ui.controls[id].combobox_source is .Some(cb) {
+        let tag = m.ui.controls[id].tag
+        if tag >= 0 {
+            if m.ui.combobox_select(cb, tag.to_i32()) {
+                let top = um6_top_gump_id(m.ui, id)
+                if m.ui.controls[top].kind == .Gump && !m.ui.controls[top].is_disposed {
+                    m.ui.dispose(top)
+                }
+            }
+        }
+    }
+}
+
+priv fn um6_invoke_mouse_up(mut m: UiManager, id: u64, button: classicuo.input.MouseButtonType) {
+    let pos = m.ui.mouse_position
+    let lx = um6_local_x(m.ui, id, pos)
+    let ly = um6_local_y(m.ui, id, pos)
+    um6_dispatch_mouse_up(mut m, id, lx, ly, button)
+    m.ui.push_event(classicuo.ui.UiEvent {
+        kind: .MouseUp,
+        target: id,
+        x: lx,
+        y: ly,
+        button,
+    })
+}
+
+pub fn UiManager.handle_mouse_input(mut m: UiManager) {
+    let hovered = UiManager.get_mouse_over_control(mut m)
+    let pos = m.ui.mouse_position
+    if m.mouse_over_control is .Some(old) && hovered != .Some(old) {
+        if !m.ui.controls[old].is_disposed {
+            m.ui.controls[old].entered = false
+            let lx = um6_local_x(m.ui, old, pos)
+            let ly = um6_local_y(m.ui, old, pos)
+            m.ui.push_event(classicuo.ui.UiEvent { kind: .MouseExit, target: old, x: lx, y: ly })
+            if m.ui.root_parent(old) is .Some(rootp) {
+                if hovered is .None || m.ui.root_parent(hovered ?? 0) != .Some(rootp) {
+                    if !m.ui.controls[rootp].is_disposed {
+                        let rx = um6_local_x(m.ui, rootp, pos)
+                        let ry = um6_local_y(m.ui, rootp, pos)
+                        m.ui.push_event(classicuo.ui.UiEvent {
+                            kind: .MouseExit,
+                            target: rootp,
+                            x: rx,
+                            y: ry,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if hovered is .Some(fresh) {
+        if m.mouse_over_control != .Some(fresh) {
+            if !m.ui.controls[fresh].is_disposed {
+                m.ui.controls[fresh].entered = true
+                let lx = um6_local_x(m.ui, fresh, pos)
+                let ly = um6_local_y(m.ui, fresh, pos)
+                m.ui.push_event(classicuo.ui.UiEvent { kind: .MouseEnter, target: fresh, x: lx, y: ly })
+                if m.ui.root_parent(fresh) is .Some(rootp) {
+                    let old_root: Option<u64> = .None
+                    if m.mouse_over_control is .Some(old) {
+                        old_root = m.ui.root_parent(old)
+                    }
+                    if old_root != .Some(rootp) {
+                        if !m.ui.controls[rootp].is_disposed {
+                            m.ui.controls[rootp].entered = true
+                            let rx = um6_local_x(m.ui, rootp, pos)
+                            let ry = um6_local_y(m.ui, rootp, pos)
+                            m.ui.push_event(classicuo.ui.UiEvent {
+                                kind: .MouseEnter,
+                                target: rootp,
+                                x: rx,
+                                y: ry,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if !m.ui.controls[fresh].is_disposed {
+            let lx = um6_local_x(m.ui, fresh, pos)
+            let ly = um6_local_y(m.ui, fresh, pos)
+            m.ui.push_event(classicuo.ui.UiEvent { kind: .MouseOver, target: fresh, x: lx, y: ly })
+        }
+    }
+    m.mouse_over_control = hovered
+    m.ui.mouse_over = hovered
+}
+
+pub fn UiManager.mouse_move(mut m: UiManager, x: i32, y: i32) -> Option<u64> {
+    m.ui.mouse_position = classicuo.renderer.Point.new(x, y)
+    UiManager.handle_mouse_input(mut m)
+    m.mouse_over_control
+}
+
+pub fn UiManager.set_mouse_position(mut m: UiManager, x: i32, y: i32) {
+    m.ui.mouse_position = classicuo.renderer.Point.new(x, y)
+}
+
+pub fn UiManager.on_mouse_button_down(mut m: UiManager, button: classicuo.input.MouseButtonType) {
+    UiManager.handle_mouse_input(mut m)
+    if m.mouse_over_control is .Some(hit) {
+        if m.ui.controls[hit].is_enabled && m.ui.controls[hit].is_visible && !m.ui.controls[hit].is_disposed {
+            if m.last_focus != .Some(hit) {
+                if m.last_focus is .Some(old_focus) {
+                    if !m.ui.controls[old_focus].is_disposed {
+                        m.ui.push_event(classicuo.ui.UiEvent { kind: .FocusLost, target: old_focus })
+                    }
+                }
+                m.ui.push_event(classicuo.ui.UiEvent { kind: .FocusEnter, target: hit })
+                m.last_focus = .Some(hit)
+            }
+            UiManager.make_top_most_gump(mut m, hit)
+            um6_invoke_mouse_down(mut m, hit, button)
+            if m.ui.controls[hit].accept_keyboard_input {
+                m.keyboard_focus_control = .Some(hit)
+                m.ui.keyboard_focus = .Some(hit)
+                m.ui.controls[hit].is_focused = true
+            }
+            let idx = button.code().to_u64()
+            if idx < 7 {
+                m.mouse_down_controls[idx] = .Some(hit)
+            }
+            m.ui.mouse_down = .Some(hit)
+            m.ui.capture = .Some(hit)
+            match button {
+                .Left => {
+                    m.ui.left_pressed = true
+                }
+                .Right => {
+                    m.ui.right_pressed = true
+                }
+                .Middle => {
+                    m.ui.middle_pressed = true
+                }
+                _ => {}
+            }
+        }
+    } else {
+        for i in 0..m.gumps.len() {
+            let gid = m.gumps[i]
+            if !m.ui.controls[gid].is_disposed
+                && m.ui.controls[gid].is_modal
+                && m.ui.controls[gid].modal_click_outside_area_closes
+            {
+                m.ui.dispose(gid)
+                m.ui.cancel_double_click = true
+            }
+        }
+    }
+    if button == .Left {
+        m.click_position = m.ui.mouse_position
+    }
+    if m.popup_menu is .Some(popup) {
+        if !m.ui.controls[popup].is_disposed {
+            let b = m.ui.screen_bounds(popup)
+            let pos = m.ui.mouse_position
+            if !b.contains(pos.x, pos.y) {
+                UiManager.show_game_popup(mut m, .None)
+            }
+        }
+    }
+}
+
+pub fn UiManager.on_mouse_button_up(
+    mut m: UiManager,
+    button: classicuo.input.MouseButtonType,
+    item_hold_enabled: bool = false,
+) {
+    let pos = m.ui.mouse_position
+    UiManager.end_drag_control(mut m, pos)
+    UiManager.handle_mouse_input(mut m)
+    let idx = button.code().to_u64()
+    if idx >= 7 {
+        return
+    }
+    let down = m.mouse_down_controls[idx]
+    if m.mouse_over_control is .Some(hit) {
+        if (down is .Some(d) && hit == d) || item_hold_enabled {
+            if !m.ui.controls[hit].is_disposed {
+                um6_invoke_mouse_up(mut m, hit, button)
+            }
+        } else if down is .Some(d) && hit != d {
+            if !m.ui.controls[d].is_disposed {
+                um6_invoke_mouse_up(mut m, d, button)
+            }
+        }
+    } else if down is .Some(d) && !m.ui.controls[d].is_disposed {
+        um6_invoke_mouse_up(mut m, d, button)
+    }
+    if button == .Right {
+        if down is .Some(d) && m.mouse_over_control == .Some(d) && !m.ui.controls[d].is_disposed {
+            m.ui.invoke_mouse_close_gump_with_right_click(d)
+        }
+    }
+    m.mouse_down_controls[idx] = .None
+    m.ui.mouse_down = .None
+    m.ui.capture = .None
+    match button {
+        .Left => {
+            m.ui.left_pressed = false
+        }
+        .Right => {
+            m.ui.right_pressed = false
+        }
+        .Middle => {
+            m.ui.middle_pressed = false
+        }
+        _ => {}
+    }
+}
+
+priv fn um6_dispatch_double_click(
+    ui: classicuo.ui.Ui,
+    id: u64,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if ui.controls[id].parent is .Some(p) {
+        if p != ui.root {
+            return um6_dispatch_double_click(ui, p, x + ui.controls[id].x, y + ui.controls[id].y, button)
+        }
+    }
+    false
+}
+
+pub fn UiManager.on_mouse_double_click(mut m: UiManager, button: classicuo.input.MouseButtonType) -> bool {
+    UiManager.handle_mouse_input(mut m)
+    if m.mouse_over_control is .Some(hit) {
+        let pos = m.ui.mouse_position
+        let lx = um6_local_x(m.ui, hit, pos)
+        let ly = um6_local_y(m.ui, hit, pos)
+        let handled = um6_dispatch_double_click(m.ui, hit, lx, ly, button)
+        m.ui.push_event(classicuo.ui.UiEvent {
+            kind: .MouseDoubleClick,
+            target: hit,
+            x: lx,
+            y: ly,
+            button,
+            handled,
+        })
+        if handled {
+            return true
+        }
+    }
+    false
+}
+
+priv fn um6_dispatch_mouse_wheel(
+    mut ui: classicuo.ui.Ui,
+    id: u64,
+    delta: classicuo.input.MouseEventType,
+) {
+    let kind = ui.controls[id].kind
+    if kind == .ScrollBar || kind == .ScrollFlag {
+        ui.scroll_mouse_wheel(id, delta)
+        return
+    }
+    if kind == .ScrollArea {
+        ui.scroll_area_mouse_wheel(id, delta)
+        return
+    }
+    if ui.controls[id].parent is .Some(p) {
+        if p != ui.root {
+            um6_dispatch_mouse_wheel(mut ui, p, delta)
+        }
+    }
+}
+
+pub fn UiManager.on_mouse_wheel(mut m: UiManager, is_up: bool) {
+    let delta: classicuo.input.MouseEventType = if is_up { .WheelScrollUp } else { .WheelScrollDown }
+    if m.mouse_over_control is .Some(hit) {
+        if !m.ui.controls[hit].is_disposed && m.ui.controls[hit].accept_mouse_input {
+            let pos = m.ui.mouse_position
+            let lx = um6_local_x(m.ui, hit, pos)
+            let ly = um6_local_y(m.ui, hit, pos)
+            um6_dispatch_mouse_wheel(mut m.ui, hit, delta)
+            m.ui.push_event(classicuo.ui.UiEvent {
+                kind: .MouseWheel,
+                target: hit,
+                x: lx,
+                y: ly,
+                wheel: delta,
+            })
+        }
+    }
+}
+
+pub fn UiManager.on_mouse_dragging(mut m: UiManager, hold_alt_to_move_gumps: bool = false) {
+    UiManager.handle_mouse_input(mut m)
+    let left_idx = classicuo.input.MouseButtonType.Left.code().to_u64()
+    if m.mouse_down_controls[left_idx] is .Some(control) {
+        if !hold_alt_to_move_gumps || m.ui.alt_down {
+            UiManager.attempt_drag_control(
+                mut m,
+                control,
+                DragAttemptOptions { attempt_always_successful: true, item_hold_blocks: false },
+            )
+        }
+    }
+    if m.is_dragging {
+        UiManager.do_drag_control(mut m)
+    }
+}
+
+pub fn UiManager.attempt_drag_control(mut m: UiManager, control: u64, options: DragAttemptOptions) {
+    if (m.is_dragging && !options.attempt_always_successful) || options.item_hold_blocks {
+        return
+    }
+    if control >= m.ui.controls.len() || m.ui.controls[control].is_disposed {
+        return
+    }
+    let drag_target = control
+    let target = drag_target
+    if !m.ui.controls[target].can_move {
+        return
+    }
+    while m.ui.controls[target].parent is .Some(p) {
+        if p == m.ui.root {
+            break
+        }
+        target = p
+    }
+    if !m.ui.controls[target].can_move {
+        return
+    }
+    if options.attempt_always_successful || !m.is_dragging {
+        m.dragging_control = .Some(target)
+        m.drag_origin = m.click_position
+        for slot in mut m.mouse_down_controls {
+            slot = .None
+        }
+    }
+    let pos = m.ui.mouse_position
+    let delta = classicuo.renderer.Point.new(pos.x - m.drag_origin.x, pos.y - m.drag_origin.y)
+    if options.attempt_always_successful || delta.x != 0 || delta.y != 0 {
+        m.is_dragging = true
+        let lx = delta.x - m.ui.screen_x(target)
+        let ly = delta.y - m.ui.screen_y(target)
+        m.ui.push_event(classicuo.ui.UiEvent {
+            kind: .DragBegin,
+            target,
+            x: lx,
+            y: ly,
+            button: .Left,
+        })
+    }
+}
+
+pub fn UiManager.do_drag_control(mut m: UiManager) {
+    if m.dragging_control is .Some(target) {
+        if m.ui.controls[target].is_disposed {
+            return
+        }
+        let pos = m.ui.mouse_position
+        let dx = pos.x - m.drag_origin.x
+        let dy = pos.y - m.drag_origin.y
+        m.ui.controls[target].x += dx
+        m.ui.controls[target].y += dy
+        m.drag_origin = pos
+    }
+}
+
+pub fn UiManager.end_drag_control(mut m: UiManager, mouse_position: classicuo.renderer.Point) {
+    if m.is_dragging {
+        UiManager.do_drag_control(mut m)
+    }
+    if m.dragging_control is .Some(target) {
+        if !m.ui.controls[target].is_disposed {
+            let lx = mouse_position.x - m.ui.screen_x(target)
+            let ly = mouse_position.y - m.ui.screen_y(target)
+            m.ui.push_event(classicuo.ui.UiEvent {
+                kind: .DragEnd,
+                target,
+                x: lx,
+                y: ly,
+                button: .Left,
+            })
+        }
+    }
+    m.dragging_control = .None
+    m.is_dragging = false
+}
+
+priv fn um6_first_keyboard_control(ui: classicuo.ui.Ui, id: u64) -> Option<u64> {
+    if ui.controls[id].is_disposed {
+        return .None
+    }
+    if ui.controls[id].accept_keyboard_input {
+        return .Some(id)
+    }
+    for i in 0..ui.controls[id].children.len() {
+        let cid = ui.controls[id].children[i]
+        if um6_first_keyboard_control(ui, cid) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+pub fn UiManager.handle_keyboard_input(mut m: UiManager) {
+    if m.keyboard_focus_control is .Some(f) {
+        if m.ui.controls[f].is_disposed {
+            m.keyboard_focus_control = .None
+            m.ui.keyboard_focus = .None
+        }
+    }
+    if m.keyboard_focus_control is .None {
+        let chat = m.system_chat
+        let chat_live = chat is .Some(chat_id) && !m.ui.controls[chat_id].is_disposed
+        if chat_live {
+            if m.system_chat_textbox is .Some(tb) {
+                if !m.ui.controls[tb].is_disposed {
+                    m.keyboard_focus_control = .Some(tb)
+                    m.ui.keyboard_focus = .Some(tb)
+                    m.ui.controls[tb].is_focused = true
+                    m.ui.push_event(classicuo.ui.UiEvent { kind: .FocusEnter, target: tb })
+                }
+            }
+        } else {
+            for i in 0..m.gumps.len() {
+                let gid = m.gumps[i]
+                let c = m.ui.controls[gid]
+                if !c.is_disposed && c.is_visible && c.is_enabled {
+                    if um6_first_keyboard_control(m.ui, gid) is .Some(found) {
+                        m.keyboard_focus_control = .Some(found)
+                        m.ui.keyboard_focus = .Some(found)
+                        m.ui.controls[found].is_focused = true
+                        m.ui.push_event(classicuo.ui.UiEvent { kind: .FocusEnter, target: found })
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn UiManager.update(mut m: UiManager, now: u64) {
+    UiManager.sort_controls_by_info(mut m)
+    um6_sync_root(mut m)
+    m.ui.update(now)
+    let i: u64 = 0
+    while i < m.gumps.len() {
+        let gid = m.gumps[i]
+        if m.ui.controls[gid].is_disposed {
+            let _ = m.gumps.remove(i) ?? 0
+        } else {
+            i += 1
+        }
+    }
+    um6_sync_root(mut m)
+    UiManager.handle_keyboard_input(mut m)
+    UiManager.handle_mouse_input(mut m)
+}
+
+pub fn UiManager.key_down(mut m: UiManager, key: u32, mods: u32) {
+    if m.keyboard_focus_control is .Some(f) {
+        if !m.ui.controls[f].is_disposed {
+            m.ui.push_event(classicuo.ui.UiEvent { kind: .KeyDown, target: f, key, mods })
+        }
+    }
+}
+
+pub fn UiManager.key_up(mut m: UiManager, key: u32, mods: u32) {
+    if m.keyboard_focus_control is .Some(f) {
+        if !m.ui.controls[f].is_disposed {
+            m.ui.push_event(classicuo.ui.UiEvent { kind: .KeyUp, target: f, key, mods })
+        }
+    }
+}
+
+pub fn UiManager.text_input(mut m: UiManager, code_point: u32) {
+    if m.keyboard_focus_control is .Some(f) {
+        if !m.ui.controls[f].is_disposed {
+            m.ui.push_event(classicuo.ui.UiEvent {
+                kind: .TextInput,
+                target: f,
+                code: code_point.to_i64(),
+            })
+        }
+    }
+}

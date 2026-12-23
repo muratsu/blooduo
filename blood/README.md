@@ -35,7 +35,8 @@ blood lint          # finish gate
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
 | `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core (geometry, camera, scissor stack, batching data, texture/font atlases, pixel picker, sprite/font layout, mesh layer) |
 | `packages/textedit` | `src/ClassicUO.Utility/StbTextedit` + book/text controls | Started: text editing state machine, BookDocument/BookPages, StbTextBox, LongTextBox |
-| `packages/ui` | `src/ClassicUO.Client/Game/UI` | Started: headless control tree, layout/hit testing/events, gump lifecycle, basic controls, scrollbars/scroll areas, combobox, tooltips |
+| `packages/ui` | `src/ClassicUO.Client/Game/UI` | Started: headless control tree, layout/hit testing/events, gump lifecycle, basic + remaining controls (ColorPickerBox, HtmlControl, HotkeyBox, HSliderBar, ContextMenu, MacroControl, ItemGump, PaperDollInteractable, etc.), scrollbars/scroll areas, combobox, tooltips |
+| `packages/uimanager` | `src/ClassicUO.Client/Game/Managers/UIManager.cs`, `TextRenderer.cs` | Started: gump registry/layering/routing/drag/focus and text renderer draw-order/hit-testing model |
 | `packages/gumps` | `src/ClassicUO.Client/Game/UI/Gumps` | Started: headless gump state/layout/event models (OptionsGump, WorldMapGump, HouseCustomizationGump, Login/CharCreation, Container, Paperdoll, Trading, Journal, CombatBook, RaceChange, etc.) |
 
 ## Ported modules
