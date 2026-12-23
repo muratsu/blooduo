@@ -1,0 +1,451 @@
+// Headless port of ClassicUO.Game.Managers.AnchorManager / AnchorGroup.
+//
+// AnchorableGumps become numeric control ids with geometry in `AnchorControl`; the
+// reverse map and matrix logic are preserved. XML saving and UI top-most calls are
+// left to adapters.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub struct AnchorControl {
+    pub id: u32
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub width_multiplier: i32
+    pub height_multiplier: i32
+    pub group_matrix_width: i32
+    pub group_matrix_height: i32
+    pub anchor_type: i32
+    pub is_disposed: bool
+}
+
+pub fn AnchorControl.new(
+    id: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    width_multiplier: i32,
+    height_multiplier: i32,
+    group_matrix_width: i32,
+    group_matrix_height: i32,
+    anchor_type: i32,
+) -> AnchorControl {
+    AnchorControl {
+        id,
+        x,
+        y,
+        width,
+        height,
+        width_multiplier,
+        height_multiplier,
+        group_matrix_width,
+        group_matrix_height,
+        anchor_type,
+        is_disposed: false,
+    }
+}
+
+pub fn AnchorControl.simple(id: u32, x: i32, y: i32, width: i32, height: i32, anchor_type: i32) -> AnchorControl {
+    AnchorControl.new(id, x, y, width, height, 1, 1, 44, 44, anchor_type)
+}
+
+pub struct AnchorGroup {
+    pub matrix_w: i32,
+    pub matrix_h: i32,
+    pub cells: Vec<u32>
+}
+
+pub fn AnchorGroup.new(width: i32, height: i32) -> AnchorGroup {
+    let cells: Vec<u32> = Vec.new()
+    if width > 0 && height > 0 {
+        for _ in 0..(width.to_i64() * height.to_i64()).to_u64() {
+            cells.push(0)
+        }
+    }
+    AnchorGroup { matrix_w: width, matrix_h: height, cells }
+}
+
+pub fn AnchorGroup.cell(g: AnchorGroup, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || x >= g.matrix_w || y >= g.matrix_h {
+        return 0
+    }
+    let idx = y.to_i64() * g.matrix_w.to_i64() + x.to_i64()
+    if idx < 0 || idx.to_u64() >= g.cells.len() {
+        return 0
+    }
+    g.cells[idx.to_u64()]
+}
+
+priv fn anchor_group_set(mut g: AnchorGroup, x: i32, y: i32, value: u32) {
+    if x < 0 || y < 0 || x >= g.matrix_w || y >= g.matrix_h {
+        return
+    }
+    let idx = (y.to_i64() * g.matrix_w.to_i64() + x.to_i64()).to_u64()
+    g.cells[idx] = value
+}
+
+priv fn anchor_group_resize(mut g: AnchorGroup, new_w: i32, new_h: i32, x_init: i32, y_init: i32) {
+    let next = AnchorGroup.new(new_w, new_h)
+    for y in 0..g.matrix_h {
+        for x in 0..g.matrix_w {
+            let id = g.cell(x, y)
+            if id != 0 {
+                let nx = x + x_init
+                let ny = y + y_init
+                if nx >= 0 && ny >= 0 && nx < new_w && ny < new_h {
+                    anchor_group_set(mut next, nx, ny, id)
+                }
+            }
+        }
+    }
+    g.matrix_w = new_w
+    g.matrix_h = new_h
+    g.cells = next.cells
+}
+
+priv fn anchor_group_add_control(
+    mut g: AnchorGroup,
+    x_init: i32,
+    y_init: i32,
+    control_id: u32,
+    wm: i32,
+    hm: i32,
+) {
+    for x in 0..wm {
+        for y in 0..hm {
+            anchor_group_set(mut g, x + x_init, y + y_init, control_id)
+        }
+    }
+}
+
+priv fn anchor_group_detach(mut g: AnchorGroup, control_id: u32) {
+    for y in 0..g.matrix_h {
+        for x in 0..g.matrix_w {
+            if g.cell(x, y) == control_id {
+                anchor_group_set(mut g, x, y, 0)
+            }
+        }
+    }
+}
+
+pub fn AnchorGroup.is_empty_direction(g: AnchorGroup, x: i32, y: i32) -> bool {
+    if x < 0 || x > g.matrix_w - 1 || y < 0 || y > g.matrix_h - 1 {
+        return true
+    }
+    g.cell(x, y) == 0
+}
+
+pub fn AnchorGroup.control_coordinates(g: AnchorGroup, control_id: u32) -> Option<(i32, i32)> {
+    for x in 0..g.matrix_w {
+        for y in 0..g.matrix_h {
+            if g.cell(x, y) == control_id {
+                return .Some((x, y))
+            }
+        }
+    }
+    .None
+}
+
+/// Mirrors `AnchorManager.IsOverlapping`.
+pub fn anchor_is_overlapping(control: AnchorControl, host: AnchorControl) -> bool {
+    if control.id == host.id {
+        return false
+    }
+    let c_bottom = control.y + control.height
+    let h_bottom = host.y + host.height
+    if control.y > h_bottom || c_bottom < host.y {
+        return false
+    }
+    let c_right = control.x + control.width
+    let h_right = host.x + host.width
+    if c_right < host.x || control.x > h_right {
+        return false
+    }
+    true
+}
+
+pub struct AnchorManager {
+    pub controls: Map<u32, AnchorControl>,
+    pub groups: Map<u64, AnchorGroup>,
+    pub reverse_map: Map<u32, u64>,
+    next_group_id: u64,
+}
+
+pub fn AnchorManager.new() -> AnchorManager {
+    AnchorManager {
+        controls: Map.new(),
+        groups: Map.new(),
+        reverse_map: Map.new(),
+        next_group_id: 1,
+    }
+}
+
+pub fn AnchorManager.add_control(mut m: AnchorManager, control: AnchorControl) {
+    let _ = m.controls.insert(control.id, control)
+}
+
+pub fn AnchorManager.control(m: AnchorManager, id: u32) -> Option<AnchorControl> {
+    m.controls.get_cloned(id)
+}
+
+pub fn AnchorManager.group_for(m: AnchorManager, control_id: u32) -> Option<u64> {
+    m.reverse_map.get_cloned(control_id)
+}
+
+pub fn AnchorManager.get_group(m: AnchorManager, group_id: u64) -> Option<AnchorGroup> {
+    m.groups.get_cloned(group_id)
+}
+
+/// Mirrors `AnchorManager.GetAnchorDirection`; the second value is the owner control
+/// used for matrix-space offsets (host or dragged control).
+pub fn AnchorManager.get_anchor_direction(m: AnchorManager, dragged_id: u32, host_id: u32) -> (Option<(i32, i32)>, u32) {
+    let dragged = m.controls.get_cloned(dragged_id) ?? return (.None, dragged_id)
+    let host = m.controls.get_cloned(host_id) ?? return (.None, dragged_id)
+    let xdistancescale = (dragged.x - host.x).abs() * 100 / host.width
+    let ydistancescale = (dragged.y - host.y).abs() * 100 / host.height
+    if xdistancescale > ydistancescale {
+        if dragged.x > host.x {
+            return (.Some((host.width_multiplier, 0)), host_id)
+        }
+        return (.Some((-dragged.width_multiplier, 0)), dragged_id)
+    }
+    if dragged.y > host.y {
+        return (.Some((0, host.height_multiplier)), host_id)
+    }
+    (.Some((0, -dragged.height_multiplier)), dragged_id)
+}
+
+priv fn anchor_new_group_for(mut m: AnchorManager, host_id: u32) -> Option<u64> {
+    let host = m.controls.get_cloned(host_id) ?? return .None
+    let gid = m.next_group_id
+    m.next_group_id += 1
+    let g = AnchorGroup.new(host.width_multiplier, host.height_multiplier)
+    let g = g
+    anchor_group_add_control(mut g, 0, 0, host_id, host.width_multiplier, host.height_multiplier)
+    let _ = m.groups.insert(gid, g)
+    let _ = m.reverse_map.insert(host_id, gid)
+    .Some(gid)
+}
+
+/// Mirrors `AnchorGroup.IsEmptyDirection` for a dragged control.
+pub fn AnchorManager.group_is_empty_direction(
+    m: AnchorManager,
+    group_id: u64,
+    dragged_id: u32,
+    host_id: u32,
+    rel_x: i32,
+    rel_y: i32,
+) -> bool {
+    let g = m.groups.get_cloned(group_id) ?? return true
+    let dragged = m.controls.get_cloned(dragged_id) ?? return true
+    let host_pos = g.control_coordinates(host_id) ?? return true
+    let tx = host_pos.0 + rel_x
+    let ty = host_pos.1 + rel_y
+    for x_off in 0..dragged.width_multiplier {
+        for y_off in 0..dragged.height_multiplier {
+            if !g.is_empty_direction(tx + x_off, ty + y_off) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn anchor_anchor_control_at(
+    mut m: AnchorManager,
+    group_id: u64,
+    control_id: u32,
+    host_id: u32,
+    rel_x: i32,
+    rel_y: i32,
+) {
+    let control = m.controls.get_cloned(control_id) ?? return
+    let g = m.groups.get_cloned(group_id) ?? return
+    let host_pos = g.control_coordinates(host_id) ?? return
+    let target_x = host_pos.0 + rel_x
+    let target_y = host_pos.1 + rel_y
+    if !g.is_empty_direction(target_x, target_y) {
+        return
+    }
+    if target_x < 0 {
+        anchor_group_resize(mut g, g.matrix_w + control.width_multiplier, g.matrix_h, control.width_multiplier, 0)
+    } else if target_x > g.matrix_w - control.width_multiplier {
+        anchor_group_resize(mut g, g.matrix_w + control.width_multiplier, g.matrix_h, 0, 0)
+    }
+    if target_y < 0 {
+        anchor_group_resize(mut g, g.matrix_w, g.matrix_h + control.height_multiplier, 0, control.height_multiplier)
+    } else if target_y > g.matrix_h - 1 {
+        anchor_group_resize(mut g, g.matrix_w, g.matrix_h + control.height_multiplier, 0, 0)
+    }
+    if g.control_coordinates(host_id) is .Some(pos) {
+        let final_x = pos.0 + rel_x
+        let final_y = pos.1 + rel_y
+        anchor_group_add_control(mut g, final_x, final_y, control_id, control.width_multiplier, control.height_multiplier)
+    }
+    let _ = m.groups.insert(group_id, g)
+}
+
+/// Mirrors `AnchorManager.DropControl`.
+pub fn AnchorManager.drop_control(mut m: AnchorManager, dragged_id: u32, host_id: u32) -> bool {
+    let dragged = m.controls.get_cloned(dragged_id) ?? return false
+    let host = m.controls.get_cloned(host_id) ?? return false
+    if host.anchor_type != dragged.anchor_type || m.reverse_map.contains(dragged_id) {
+        return false
+    }
+    let dir = m.get_anchor_direction(dragged_id, host_id)
+    if dir.0 is .Some(rel) {
+        let gid = match m.reverse_map.get_cloned(host_id) {
+            .Some(id) => id,
+            .None => match anchor_new_group_for(mut m, host_id) {
+                .Some(id) => id,
+                .None => return false,
+            },
+        }
+        if m.group_is_empty_direction(gid, dragged_id, host_id, rel.0, rel.1) {
+            anchor_anchor_control_at(mut m, gid, dragged_id, host_id, rel.0, rel.1)
+            let _ = m.reverse_map.insert(dragged_id, gid)
+            return true
+        }
+    }
+    false
+}
+
+/// Mirrors `AnchorManager.GetCandidateDropLocation`.
+pub fn AnchorManager.candidate_drop_location(m: AnchorManager, dragged_id: u32, host_id: u32) -> (i32, i32) {
+    let dragged = m.controls.get_cloned(dragged_id) ?? return (0, 0)
+    let host = m.controls.get_cloned(host_id) ?? return (dragged.x, dragged.y)
+    if host.anchor_type == dragged.anchor_type && !m.reverse_map.contains(dragged_id) {
+        let dir = m.get_anchor_direction(dragged_id, host_id)
+        if dir.0 is .Some(rel) {
+            let host_gid = m.reverse_map.get_cloned(host_id)
+            let can_place = match host_gid {
+                .None => true,
+                .Some(gid) => m.group_is_empty_direction(gid, dragged_id, host_id, rel.0, rel.1),
+            }
+            if can_place {
+                let owner = m.controls.get_cloned(dir.1) ?? dragged
+                let offset_x = rel.0 * owner.group_matrix_width
+                let offset_y = rel.1 * owner.group_matrix_height
+                return (host.x + offset_x, host.y + offset_y)
+            }
+        }
+    }
+    (dragged.x, dragged.y)
+}
+
+/// Mirrors `AnchorManager.ClosestOverlappingControl`.
+pub fn AnchorManager.closest_overlapping_control(m: AnchorManager, dragged_id: u32) -> Option<u32> {
+    let control = m.controls.get_cloned(dragged_id) ?? return .None
+    if control.is_disposed {
+        return .None
+    }
+    let closest: Option<u32> = .None
+    let closest_distance: i32 = 99999
+    let keys = m.controls.keys_view()
+    for i in 0..keys.len() {
+        let host = m.controls.get_cloned(keys[i]) ?? continue
+        if host.is_disposed || host.anchor_type != control.anchor_type {
+            continue
+        }
+        if host.id == control.id {
+            continue
+        }
+        if anchor_is_overlapping(control, host) {
+            let distance = (control.x - host.x).abs() + (control.y - host.y).abs()
+            if distance < closest_distance {
+                closest_distance = distance
+                closest = .Some(host.id)
+            }
+        }
+    }
+    closest
+}
+
+/// Mirrors `AnchorManager.DetachControl`.
+pub fn AnchorManager.detach_control(mut m: AnchorManager, control_id: u32) {
+    let gid = m.reverse_map.get_cloned(control_id) ?? return
+    let members: Vec<u32> = Vec.new()
+    let keys = m.reverse_map.keys_view()
+    for i in 0..keys.len() {
+        if m.reverse_map.get_cloned(keys[i]) is .Some(g) {
+            if g == gid {
+                members.push(keys[i])
+            }
+        }
+    }
+    if members.len() == 2 {
+        for ctrl in members {
+            if m.groups.get_cloned(gid) is .Some(g) {
+                anchor_group_detach(mut g, ctrl)
+                let _ = m.groups.insert(gid, g)
+            }
+            let _ = m.reverse_map.remove(ctrl)
+        }
+    } else {
+        if m.groups.get_cloned(gid) is .Some(g) {
+            anchor_group_detach(mut g, control_id)
+            let _ = m.groups.insert(gid, g)
+        }
+        let _ = m.reverse_map.remove(control_id)
+    }
+}
+
+/// Mirrors `AnchorManager.DisposeAllControls`.
+pub fn AnchorManager.dispose_all_controls(mut m: AnchorManager, control_id: u32) {
+    let gid = m.reverse_map.get_cloned(control_id) ?? return
+    let members: Vec<u32> = Vec.new()
+    let keys = m.reverse_map.keys_view()
+    for i in 0..keys.len() {
+        if m.reverse_map.get_cloned(keys[i]) is .Some(g) {
+            if g == gid {
+                members.push(keys[i])
+            }
+        }
+    }
+    for ctrl in members {
+        let _ = m.reverse_map.remove(ctrl)
+        if m.controls.get_cloned(ctrl) is .Some(c) {
+            c.is_disposed = true
+            let _ = m.controls.insert(ctrl, c)
+        }
+    }
+}
+
+/// Mirrors `AnchorGroup.UpdateLocation`: moves every other control once by the delta.
+pub fn AnchorManager.update_group_location(
+    mut m: AnchorManager,
+    group_id: u64,
+    moved_control_id: u32,
+    delta_x: i32,
+    delta_y: i32,
+) {
+    let g = m.groups.get_cloned(group_id) ?? return
+    let visited: Map<u32, bool> = Map.new()
+    for y in 0..g.matrix_h {
+        for x in 0..g.matrix_w {
+            let cid = g.cell(x, y)
+            if cid != 0 && cid != moved_control_id && !visited.contains(cid) {
+                let _ = visited.insert(cid, true)
+                if m.controls.get_cloned(cid) is .Some(c) {
+                    c.x += delta_x
+                    c.y += delta_y
+                    let _ = m.controls.insert(cid, c)
+                }
+            }
+        }
+    }
+}
+
+pub fn AnchorManager.group_members(m: AnchorManager, group_id: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let keys = m.reverse_map.keys_view()
+    for i in 0..keys.len() {
+        if m.reverse_map.get_cloned(keys[i]) == .Some(group_id) {
+            out.push(keys[i])
+        }
+    }
+    out
+}

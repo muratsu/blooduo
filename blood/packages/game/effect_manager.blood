@@ -1,0 +1,270 @@
+// Headless port of ClassicUO.Game.Managers.EffectManager plus GameEffect timing.
+//
+// FNA textures/anim data are replaced by a caller supplied `frame_interval` and the
+// returned `EffectInstance` model. Serial entity lookups are left to adapters; source
+// and target coordinates are already resolved in the request.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub struct EffectRequest {
+    pub effect_type: GraphicEffectType
+    pub source: u32
+    pub target: u32
+    pub graphic: u16
+    pub hue: u16
+    pub src_x: u16
+    pub src_y: u16
+    pub src_z: i8
+    pub target_x: u16
+    pub target_y: u16
+    pub target_z: i8
+    pub speed: u8
+    pub duration: i32
+    pub fixed_dir: bool
+    pub does_explode: bool
+    pub has_particles: bool
+    pub blend: GraphicEffectBlendMode
+}
+
+pub fn EffectRequest.new(effect_type: GraphicEffectType, graphic: u16, hue: u16, duration: i32) -> EffectRequest {
+    EffectRequest {
+        effect_type,
+        source: 0,
+        target: 0,
+        graphic,
+        hue,
+        src_x: 0,
+        src_y: 0,
+        src_z: 0,
+        target_x: 0,
+        target_y: 0,
+        target_z: 0,
+        speed: 0,
+        duration,
+        fixed_dir: false,
+        does_explode: false,
+        has_particles: false,
+        blend: .Normal,
+    }
+}
+
+@derive(Eq)
+pub struct EffectInstance {
+    pub serial: u64
+    pub kind: GraphicEffectType
+    pub source: u32
+    pub target: u32
+    pub graphic: u16
+    pub hue: u16
+    pub src_x: u16,
+    pub src_y: u16,
+    pub src_z: i8,
+    pub target_x: u16,
+    pub target_y: u16,
+    pub target_z: i8,
+    pub speed: u8,
+    pub duration_ms: i32,
+    pub expire_at: i64,
+    pub interval_ms: u32,
+    pub blend: GraphicEffectBlendMode,
+    pub fixed_dir: bool,
+    pub can_create_explosion: bool,
+    pub uses_source_entity: bool,
+    pub uses_target_entity: bool,
+    pub anim_graphic: u16,
+    pub anim_index: u8,
+    pub next_change_frame_time: i64,
+    pub is_enabled: bool,
+    pub is_destroyed: bool,
+}
+
+/// Mirrors `EffectManager.CreateEffect`'s validation and GameEffect timing setup.
+/// Returns `(instance, warned_particles)`; `None` means the C# switch returned early.
+pub fn create_effect_instance(
+    req: EffectRequest,
+    serial: u64,
+    tick: u64,
+    frame_interval: i32,
+) -> Option<EffectInstance> {
+    let hue = if req.hue != 0 { req.hue + 1 } else { 0 }
+    let duration = req.duration * ITEM_EFFECT_ANIMATION_DELAY
+    let instance = EffectInstance {
+        serial,
+        kind: req.effect_type,
+        source: req.source,
+        target: req.target,
+        graphic: req.graphic,
+        hue,
+        src_x: req.src_x,
+        src_y: req.src_y,
+        src_z: req.src_z,
+        target_x: req.target_x,
+        target_y: req.target_y,
+        target_z: req.target_z,
+        speed: req.speed,
+        duration_ms: 0,
+        expire_at: -1,
+        interval_ms: 50,
+        blend: req.blend,
+        fixed_dir: req.fixed_dir,
+        can_create_explosion: req.does_explode,
+        uses_source_entity: false,
+        uses_target_entity: false,
+        anim_graphic: 0xFFFF,
+        anim_index: 0,
+        next_change_frame_time: 0,
+        is_enabled: true,
+        is_destroyed: false,
+    }
+
+    match req.effect_type {
+        .Moving => {
+            if req.graphic == 0 {
+                return .None
+            }
+            let speed = if req.speed == 0 { 1 } else { req.speed }
+            instance.speed = speed
+            instance.graphic = req.graphic
+            instance.duration_ms = -1
+            instance.expire_at = -1
+            let d = ITEM_EFFECT_ANIMATION_DELAY * 2
+            instance.interval_ms = (d + speed.to_i32() * d).to_u32()
+            instance.uses_source_entity = true
+            instance.uses_target_entity = true
+        }
+        .DragEffect => {
+            if req.graphic == 0 {
+                return .None
+            }
+            let speed = if req.speed == 0 { 1 } else { req.speed }
+            instance.speed = speed
+            // GameEffect constructor: speed *= 10; if 0 -> 50; AnimDataFrame.FrameInterval switch.
+            let base_speed = speed.to_i32() * 10
+            let interval = if frame_interval == 0 { base_speed } else { frame_interval * base_speed }
+            instance.interval_ms = interval.to_u32()
+            instance.duration_ms = duration
+            instance.expire_at = if duration > 0 { tick.to_i64() + duration.to_i64() } else { -1 }
+            instance.uses_source_entity = true
+            instance.uses_target_entity = true
+        }
+        .Lightning => {
+            // LightningEffect ctor: base(0x4E20, hue, 400, 0), source serial or xyz.
+            instance.graphic = 0x4E20
+            instance.speed = 0
+            instance.duration_ms = 400
+            instance.expire_at = tick.to_i64() + 400
+            let base_speed = ITEM_EFFECT_ANIMATION_DELAY
+            let interval = if frame_interval == 0 { base_speed } else { frame_interval * base_speed }
+            instance.interval_ms = interval.to_u32()
+            instance.uses_source_entity = true
+        }
+        .FixedXyz | .FixedFrom => {
+            if req.graphic == 0 {
+                return .None
+            }
+            instance.speed = 0
+            instance.duration_ms = duration
+            instance.expire_at = if duration > 0 { tick.to_i64() + duration.to_i64() } else { -1 }
+            let base_speed = ITEM_EFFECT_ANIMATION_DELAY
+            let interval = if frame_interval == 0 { base_speed } else { frame_interval * base_speed }
+            instance.interval_ms = interval.to_u32()
+            instance.uses_source_entity = req.effect_type is .FixedFrom
+        }
+        .ScreenFade | .Nothing => return .None,
+    }
+    .Some(instance)
+}
+
+/// Mirrors one GameEffect animation tick.
+pub fn advance_effect_animation(
+    mut inst: EffectInstance,
+    tick: u64,
+    frame_count: u8,
+    frame_data: [i16],
+) {
+    if inst.is_destroyed {
+        return
+    }
+    if inst.expire_at >= 0 && inst.expire_at < tick.to_i64() {
+        inst.is_destroyed = true
+        return
+    }
+    if !inst.is_enabled {
+        inst.anim_graphic = inst.graphic
+        return
+    }
+    if inst.next_change_frame_time < tick.to_i64() {
+        if frame_count != 0 && frame_data.len() != 0 {
+            let idx = inst.anim_index.to_u64() % frame_data.len()
+            let g = inst.graphic.to_i32() + frame_data[idx].to_i32()
+            inst.anim_graphic = g.to_u16()
+            inst.anim_index = ((inst.anim_index.to_u64() + 1) % frame_count.to_u64()).to_u8()
+        } else {
+            inst.anim_graphic = inst.graphic
+        }
+        inst.next_change_frame_time = tick.to_i64() + inst.interval_ms.to_i64()
+    }
+}
+
+/// A minimal headless effect list mirroring `EffectManager`'s intrusive list ordering.
+pub struct EffectManager {
+    pub effects: Vec<EffectInstance>
+    next_serial: u64
+}
+
+pub fn EffectManager.new() -> EffectManager {
+    EffectManager { effects: Vec.new(), next_serial: 1 }
+}
+
+pub fn EffectManager.create(mut m: EffectManager, req: EffectRequest, tick: u64, frame_interval: i32) -> Option<u64> {
+    let serial = m.next_serial
+    match create_effect_instance(req, serial, tick, frame_interval) {
+        .Some(inst) => {
+            m.next_serial += 1
+            m.effects.push(inst)
+            .Some(serial)
+        }
+        .None => .None,
+    }
+}
+
+pub fn EffectManager.len(m: EffectManager) -> u64 {
+    m.effects.len()
+}
+
+pub fn EffectManager.get_view(m: EffectManager, serial: u64) -> Option<EffectInstance> {
+    for e in m.effects {
+        if e.serial == serial {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+pub fn EffectManager.clear(mut m: EffectManager) {
+    m.effects.clear()
+}
+
+/// Mirrors `EffectManager.Update`'s expiry plus distance cull; returns removed count.
+pub fn EffectManager.prune(mut m: EffectManager, tick: u64, client_view_range: i32, distances: Map<u64, i32>) -> u64 {
+    let kept: Vec<EffectInstance> = Vec.new()
+    let removed: u64 = 0
+    for i in 0..m.effects.len() {
+        let e = m.effects[i].clone()
+        let expired = e.is_destroyed || (e.expire_at >= 0 && e.expire_at < tick.to_i64())
+        let distance_bad = false
+        if distances.get_cloned(e.serial) is .Some(d) {
+            if d > client_view_range {
+                distance_bad = true
+            }
+        }
+        if expired || distance_bad {
+            removed += 1
+        } else {
+            kept.push(e)
+        }
+    }
+    m.effects = kept
+    removed
+}

@@ -1,0 +1,345 @@
+// Headless port of ClassicUO.Game.Managers.BoatMovingManager.
+//
+// World item/entity lookups and house tile updates are replaced by explicit
+// `BoatEntityState` values passed to `step_boat`. Step queues, velocity table,
+// item-inside lists, offset interpolation and arrival updates follow the C# code.
+
+namespace classicuo.game
+
+pub const BOAT_SLOW_INTERVAL: i32 = 1000
+pub const BOAT_NORMAL_INTERVAL: i32 = 500
+pub const BOAT_FAST_INTERVAL: i32 = 250
+pub const BOAT_MAX_QUEUED_STEPS: u64 = 6
+
+@derive(Copy, Eq)
+pub struct BoatStep {
+    pub serial: u32
+    pub time_diff: i32
+    pub x: u16
+    pub y: u16
+    pub z: i8
+    pub speed: u8
+    pub moving_dir: Direction
+    pub facing_dir: Direction
+}
+
+@derive(Copy, Eq)
+pub struct BoatItemInside {
+    pub serial: u32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq)
+pub struct BoatEntityState {
+    pub serial: u32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub offset_x: i8
+    pub offset_y: i8
+    pub offset_z: i8
+    pub last_step_time: u64
+}
+
+pub fn BoatEntityState.new(serial: u32, x: i32, y: i32, z: i32) -> BoatEntityState {
+    BoatEntityState {
+        serial,
+        x,
+        y,
+        z,
+        offset_x: 0,
+        offset_y: 0,
+        offset_z: 0,
+        last_step_time: 0,
+    }
+}
+
+/// Mirrors `BoatMovingManager.GetVelocity`.
+pub fn boat_velocity(speed: u8) -> i32 {
+    match speed {
+        0x02 => BOAT_SLOW_INTERVAL,
+        0x03 => BOAT_NORMAL_INTERVAL,
+        0x04 => BOAT_FAST_INTERVAL,
+        _ => {
+            if speed > 0x04 {
+                speed.to_i32() * 10
+            } else {
+                BOAT_NORMAL_INTERVAL
+            }
+        }
+    }
+}
+
+pub struct BoatMovingManager {
+    steps: Map<u32, Vec<BoatStep>>
+    items: Map<u32, Vec<BoatItemInside>>
+    pub time_packet: u64,
+}
+
+pub fn BoatMovingManager.new() -> BoatMovingManager {
+    BoatMovingManager { steps: Map.new(), items: Map.new(), time_packet: 0 }
+}
+
+pub fn BoatMovingManager.step_count(m: BoatMovingManager, serial: u32) -> u64 {
+    match m.steps.get_view(serial) {
+        .Some(v) => v.len(),
+        .None => 0,
+    }
+}
+
+pub fn BoatMovingManager.steps_view(m: BoatMovingManager, serial: u32) -> Option<Vec<BoatStep>> {
+    m.steps.get_cloned(serial)
+}
+
+pub fn BoatMovingManager.items_view(m: BoatMovingManager, serial: u32) -> Option<Vec<BoatItemInside>> {
+    m.items.get_cloned(serial)
+}
+
+/// Mirrors `BoatMovingManager.MoveRequest` packet timestamp.
+pub fn BoatMovingManager.move_request(mut m: BoatMovingManager, tick: u64) {
+    m.time_packet = tick
+}
+
+/// Mirrors `BoatMovingManager.AddStep`; `item_exists` stands for the `_world.Items.Get`
+/// null/destroyed guard and `is_empty` is `deque.Count == 0` before the trim.
+pub fn BoatMovingManager.add_step(
+    mut m: BoatMovingManager,
+    serial: u32,
+    speed: u8,
+    moving_dir: Direction,
+    facing_dir: Direction,
+    x: u16,
+    y: u16,
+    z: i8,
+    tick: u64,
+    item_exists: bool,
+) -> bool {
+    if !item_exists {
+        return false
+    }
+    if m.steps.get_view(serial) is .None {
+        let v: Vec<BoatStep> = Vec.new()
+        let _ = m.steps.insert(serial, v)
+    }
+    let empty = m.step_count(serial) == 0
+    while m.step_count(serial) > 5 {
+        if m.steps.get_cloned(serial) is .Some(dq) {
+            let _ = dq.try_remove(0)
+            let _ = m.steps.insert(serial, dq)
+        }
+    }
+    let time_diff = if m.time_packet == 0 || empty {
+        boat_velocity(speed)
+    } else {
+        (tick - m.time_packet).to_i32()
+    }
+    let step = BoatStep {
+        serial,
+        time_diff,
+        x,
+        y,
+        z,
+        speed,
+        moving_dir,
+        facing_dir,
+    }
+    if m.steps.get_cloned(serial) is .Some(dq) {
+        dq.push(step)
+        let _ = m.steps.insert(serial, dq)
+    }
+    m.clear_entities(serial)
+    m.time_packet = tick
+    true
+}
+
+/// Mirrors `BoatMovingManager.ClearSteps` (entity offsets are reset by the caller).
+pub fn BoatMovingManager.clear_steps(mut m: BoatMovingManager, serial: u32) -> bool {
+    if m.steps.get_view(serial) is .Some(v) {
+        if v.len() != 0 {
+            let dq = m.steps.get_cloned(serial) ?? Vec.new<BoatStep>()
+            dq.clear()
+            let _ = m.steps.insert(serial, dq)
+            let _ = m.items.remove(serial)
+            return true
+        }
+    }
+    false
+}
+
+pub fn BoatMovingManager.clear_entities(mut m: BoatMovingManager, serial: u32) {
+    let _ = m.items.remove(serial)
+}
+
+/// Mirrors `BoatMovingManager.PushItemToList` including the invalid-serial break.
+pub fn BoatMovingManager.push_item_to_list(
+    mut m: BoatMovingManager,
+    serial: u32,
+    obj_serial: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if m.items.get_view(serial) is .None {
+        let list: Vec<BoatItemInside> = Vec.new()
+        let _ = m.items.insert(serial, list)
+    }
+    let list = m.items.get_cloned(serial) ?? Vec.new<BoatItemInside>()
+    for i in 0..list.len() {
+        if !is_valid(list[i].serial) {
+            break
+        }
+        if list[i].serial == obj_serial {
+            list[i] = BoatItemInside { serial: obj_serial, x, y, z }
+            let _ = m.items.insert(serial, list)
+            return
+        }
+    }
+    list.push(BoatItemInside { serial: obj_serial, x, y, z })
+    let _ = m.items.insert(serial, list)
+}
+
+/// Computes the interpolated boat offset while a step is in flight.
+pub fn boat_interpolated_offset(
+    step: BoatStep,
+    boat_x: i32,
+    boat_y: i32,
+    boat_z: i32,
+    last_step_time: u64,
+    tick: u64,
+) -> (i8, i8, i8) {
+    let max_delay = step.time_diff
+    let delay = tick.to_i64().to_i32() - last_step_time.to_i64().to_i32()
+    if boat_x == step.x.to_i32() && boat_y == step.y.to_i32() {
+        return (0, 0, 0)
+    }
+    if max_delay == 0 {
+        return (0, 0, 0)
+    }
+    let steps = max_delay.to_f32() / CHARACTER_ANIMATION_DELAY.to_f32()
+    let x = delay.to_f32() / CHARACTER_ANIMATION_DELAY.to_f32()
+    let y = x
+    let oz = ((step.z.to_i32() - boat_z).to_f32() * x * (4.0_f32 / steps)).to_i8()
+    let moved = pixel_offset(step.moving_dir.code(), x, y, steps)
+    (moved.0.to_i8(), moved.1.to_i8(), oz)
+}
+
+priv fn boat_update_entities_inside(
+    m: BoatMovingManager,
+    serial: u32,
+    mut entities: Vec<BoatEntityState>,
+    remove_step: bool,
+    x: i32,
+    y: i32,
+    z: i32,
+    boat_off_x: i8,
+    boat_off_y: i8,
+    boat_off_z: i8,
+) {
+    match m.items.get_view(serial) {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let it = list[i]
+                for j in 0..entities.len() {
+                    if entities[j].serial != it.serial {
+                        continue
+                    }
+                    if remove_step {
+                        entities[j].x = x - it.x
+                        entities[j].y = y - it.y
+                        entities[j].z = z - it.z
+                        entities[j].offset_x = 0
+                        entities[j].offset_y = 0
+                        entities[j].offset_z = 0
+                    } else {
+                        entities[j].offset_x = boat_off_x
+                        entities[j].offset_y = boat_off_y
+                        entities[j].offset_z = boat_off_z
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Mirrors the per-boat body of `BoatMovingManager.Update`. Returns the number of
+/// steps consumed/removed (also used to know whether assets should re-tile).
+pub fn BoatMovingManager.step_boat(
+    mut m: BoatMovingManager,
+    serial: u32,
+    mut boat: BoatEntityState,
+    mut entities: Vec<BoatEntityState>,
+    tick: u64,
+    house_components_note: bool,
+) -> u64 {
+    let _ = house_components_note
+    let removed: u64 = 0
+    loop {
+        let dq = m.steps.get_cloned(serial) ?? Vec.new<BoatStep>()
+        if dq.len() == 0 {
+            break
+        }
+        let step = dq[0]
+        let max_delay = step.time_diff
+        let delay = tick.to_i64().to_i32() - boat.last_step_time.to_i64().to_i32()
+        let remove_step = delay >= max_delay
+        let direction_change = false
+
+        if boat.x.to_u16() != step.x || boat.y.to_u16() != step.y {
+            if max_delay != 0 {
+                let off = boat_interpolated_offset(step, boat.x, boat.y, boat.z, boat.last_step_time, tick)
+                boat.offset_x = off.0
+                boat.offset_y = off.1
+                boat.offset_z = off.2
+            }
+        } else {
+            direction_change = true
+            remove_step = true
+        }
+
+        if remove_step {
+            boat.x = step.x.to_i32()
+            boat.y = step.y.to_i32()
+            boat.z = step.z.to_i32()
+            boat.offset_x = 0
+            boat.offset_y = 0
+            boat.offset_z = 0
+            let _ = dq.try_remove(0)
+            let _ = m.steps.insert(serial, dq)
+            boat_update_entities_inside(
+                m,
+                serial,
+                mut entities,
+                true,
+                step.x.to_i32(),
+                step.y.to_i32(),
+                step.z.to_i32(),
+                0,
+                0,
+                0,
+            )
+            boat.last_step_time = tick
+            removed += 1
+        } else {
+            boat_update_entities_inside(
+                m,
+                serial,
+                mut entities,
+                false,
+                boat.x,
+                boat.y,
+                boat.z,
+                boat.offset_x,
+                boat.offset_y,
+                boat.offset_z,
+            )
+        }
+
+        if !direction_change {
+            break
+        }
+    }
+    removed
+}

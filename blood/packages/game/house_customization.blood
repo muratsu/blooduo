@@ -1,0 +1,877 @@
+// Headless port of ClassicUO.Game.Managers.HouseCustomizationManager pure logic.
+//
+// The UI gump, network packets, world/house containers and tile renderer are removed.
+// Ported: plot geometry (`GetPlot`, `InsidePlot`), story/level rules (`DesignLevel`,
+// `OccupiesStory`), perimeter edge rules, `ValidateDesignGrid`, `CanEraseHere`,
+// `GetSupportWarning`, layout metrics, and the floor/vision state enums.
+
+namespace classicuo.game
+
+pub const HOUSE_FLAG_GENERIC_INTERNAL: u32 = 0x01
+pub const HOUSE_FLAG_FLOOR: u32 = 0x02
+pub const HOUSE_FLAG_STAIR: u32 = 0x04
+pub const HOUSE_FLAG_ROOF: u32 = 0x08
+pub const HOUSE_FLAG_FIXTURE: u32 = 0x10
+pub const HOUSE_FLAG_TRANSPARENT: u32 = 0x20
+pub const HOUSE_FLAG_IGNORE_IN_RENDER: u32 = 0x40
+pub const HOUSE_FLAG_VALIDATED_PLACE: u32 = 0x80
+pub const HOUSE_FLAG_INCORRECT_PLACE: u32 = 0x100
+pub const HOUSE_FLAG_DONT_REMOVE: u32 = 0x200
+pub const HOUSE_FLAG_PREVIEW: u32 = 0x400
+pub const HOUSE_FLAG_PERIMETER: u32 = 0x800
+
+@derive(Copy, Eq)
+pub enum HouseGumpState {
+    Wall
+    Door
+    Floor
+    Stair
+    Roof
+    Misc
+    Menu
+    Fixture
+}
+
+pub fn HouseGumpState.code(s: HouseGumpState) -> u8 {
+    match s {
+        .Wall => 0,
+        .Door => 1,
+        .Floor => 2,
+        .Stair => 3,
+        .Roof => 4,
+        .Misc => 5,
+        .Menu => 6,
+        .Fixture => 7,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HouseFloorVisionState {
+    Normal
+    TransparentContent
+    HideContent
+    TransparentFloor
+    HideFloor
+    TranslucentFloor
+    HideAll
+}
+
+pub fn HouseFloorVisionState.code(s: HouseFloorVisionState) -> u8 {
+    match s {
+        .Normal => 0,
+        .TransparentContent => 1,
+        .HideContent => 2,
+        .TransparentFloor => 3,
+        .HideFloor => 4,
+        .TranslucentFloor => 5,
+        .HideAll => 6,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HouseBuildType {
+    Normal
+    Roof
+    Floor
+    Stair
+}
+
+@derive(Copy, Eq)
+pub struct HouseRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub fn HouseRect.new(x: i32, y: i32, width: i32, height: i32) -> HouseRect {
+    HouseRect { x, y, width, height }
+}
+
+/// Mirrors `Rectangle.Contains`.
+pub fn HouseRect.contains(r: HouseRect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+pub fn HouseRect.right(r: HouseRect) -> i32 {
+    r.x + r.width
+}
+
+pub fn HouseRect.bottom(r: HouseRect) -> i32 {
+    r.y + r.height
+}
+
+@derive(Copy, Eq)
+pub struct HousePiece {
+    pub graphic: u16
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state: u32
+    pub is_custom: bool
+    pub is_destroyed: bool
+}
+
+pub fn HousePiece.new(graphic: u16, x: i32, y: i32, z: i32, state: u32) -> HousePiece {
+    HousePiece { graphic, x, y, z, state, is_custom: true, is_destroyed: false }
+}
+
+@derive(Copy, Eq)
+pub struct HouseTileInfo {
+    pub height: i32
+    pub surface: bool
+    pub roof: bool
+}
+
+pub fn HouseTileInfo.new(height: i32) -> HouseTileInfo {
+    HouseTileInfo { height, surface: false, roof: false }
+}
+
+@derive(Copy, Eq)
+pub struct HousePlaceInfo {
+    pub graphic: i32
+    pub top: i32
+    pub bottom: i32
+    pub adj_un: i32
+    pub adj_ln: i32
+    pub adj_ue: i32
+    pub adj_le: i32
+    pub adj_us: i32
+    pub adj_ls: i32
+    pub adj_uw: i32
+    pub adj_lw: i32
+    pub direct_supports: i32
+    pub can_go_w: i32
+    pub can_go_n: i32
+    pub can_go_nws: i32
+}
+
+pub fn HousePlaceInfo.empty() -> HousePlaceInfo {
+    HousePlaceInfo {
+        graphic: 0,
+        top: 0,
+        bottom: 0,
+        adj_un: 0,
+        adj_ln: 0,
+        adj_ue: 0,
+        adj_le: 0,
+        adj_us: 0,
+        adj_ls: 0,
+        adj_uw: 0,
+        adj_lw: 0,
+        direct_supports: 0,
+        can_go_w: 0,
+        can_go_n: 0,
+        can_go_nws: 0,
+    }
+}
+
+priv fn house_parse_i32_at(tokens: [str], idx: u64) -> Option<i32> {
+    if idx >= tokens.len() {
+        return .None
+    }
+    let value = std.num.parse_i64(tokens[idx]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(value.to_i32())
+}
+
+/// Mirrors `CustomHousePlaceInfo.Parse` for `suppinfo.txt` lines.
+pub fn parse_house_place_info(text: str) -> Option<HousePlaceInfo> {
+    let tokens = text.split(" ")
+    let flat: Vec<str> = Vec.new()
+    for part in tokens {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            flat.push(trimmed.clone())
+        }
+    }
+    if flat.len() < 16 {
+        return .None
+    }
+    let info = HousePlaceInfo.empty()
+    info.graphic = house_parse_i32_at(flat.view_of(), 1) ?? return .None
+    info.top = house_parse_i32_at(flat.view_of(), 2) ?? return .None
+    info.bottom = house_parse_i32_at(flat.view_of(), 3) ?? return .None
+    info.adj_un = house_parse_i32_at(flat.view_of(), 4) ?? return .None
+    info.adj_ln = house_parse_i32_at(flat.view_of(), 5) ?? return .None
+    info.adj_ue = house_parse_i32_at(flat.view_of(), 6) ?? return .None
+    info.adj_le = house_parse_i32_at(flat.view_of(), 7) ?? return .None
+    info.adj_us = house_parse_i32_at(flat.view_of(), 8) ?? return .None
+    info.adj_ls = house_parse_i32_at(flat.view_of(), 9) ?? return .None
+    info.adj_uw = house_parse_i32_at(flat.view_of(), 10) ?? return .None
+    info.adj_lw = house_parse_i32_at(flat.view_of(), 11) ?? return .None
+    info.direct_supports = house_parse_i32_at(flat.view_of(), 12) ?? return .None
+    info.can_go_w = house_parse_i32_at(flat.view_of(), 13) ?? return .None
+    info.can_go_n = house_parse_i32_at(flat.view_of(), 14) ?? return .None
+    info.can_go_nws = house_parse_i32_at(flat.view_of(), 15) ?? return .None
+    .Some(info)
+}
+
+/// Mirrors `HouseCustomizationManager.GetPlot`.
+pub fn get_plot(bounds: HouseRect) -> HouseRect {
+    HouseRect { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height - 1 }
+}
+
+/// Mirrors `HouseCustomizationManager.InsidePlot`.
+pub fn inside_plot(plot: HouseRect, x: i32, y: i32, interior_only: bool) -> bool {
+    plot.contains(x, y) && (!interior_only || (x > plot.x && y > plot.y))
+}
+
+/// Mirrors `HouseCustomizationManager.DesignLevel`.
+pub fn design_level(relative_z: i32, roof: bool) -> i32 {
+    let adjusted = relative_z + if roof { 3 } else { 0 }
+    let level = adjusted / 20
+    if level < 0 { 0 } else { level }
+}
+
+/// Mirrors `HouseCustomizationManager.OccupiesStory`.
+pub fn occupies_story(piece: HousePiece, base_z: i32, story: i32, include_above: bool) -> bool {
+    if !piece.is_custom || piece.is_destroyed
+        || (piece.state & (HOUSE_FLAG_GENERIC_INTERNAL | HOUSE_FLAG_PREVIEW)) != 0 {
+        return false
+    }
+    let roof = (piece.state & HOUSE_FLAG_ROOF) != 0
+    let piece_story = 1 + design_level(piece.z - base_z, roof)
+    piece_story == story || (include_above && piece_story == story + 1)
+}
+
+@derive(Copy, Eq)
+pub struct HouseEdge {
+    pub west: bool
+    pub north: bool
+}
+
+/// Mirrors `HouseCustomizationManager.AllowsEdge` (null info allows every edge).
+pub fn allows_edge(info: Option<HousePlaceInfo>, edge: HouseEdge) -> bool {
+    match info {
+        .None => true,
+        .Some(i) => (!edge.west || i.can_go_w != 0)
+            && (!edge.north || i.can_go_n != 0)
+            && (!edge.west || !edge.north || i.can_go_nws != 0),
+    }
+}
+
+/// Mirrors `HouseCustomizationManager.ShouldGroupStairs`.
+pub fn should_group_stairs(kind: HouseBuildType, ctrl: bool) -> bool {
+    kind is .Stair && !ctrl
+}
+
+/// Mirrors `HouseCustomizationManager.CanEraseHere`.
+pub fn can_erase_here(piece: HousePiece, bounds: HouseRect, min_house_z: i32) -> Option<HouseBuildType> {
+    if !piece.is_custom || (piece.state & HOUSE_FLAG_GENERIC_INTERNAL) != 0 {
+        return .None
+    }
+    if (piece.state & HOUSE_FLAG_FLOOR) != 0 {
+        return .Some(.Floor)
+    }
+    if (piece.state & HOUSE_FLAG_STAIR) != 0 {
+        return .Some(.Stair)
+    }
+    if (piece.state & HOUSE_FLAG_ROOF) != 0 {
+        return .Some(.Roof)
+    }
+    if bounds.contains(piece.x, piece.y) && piece.z >= min_house_z {
+        return .Some(.Normal)
+    }
+    .None
+}
+
+/// Mirrors `HouseCustomizationManager.ShowPerimeterGuide` for supplied state fields.
+pub fn show_perimeter_guide(
+    selected_graphic: u16,
+    state: HouseGumpState,
+    piece_z: i32,
+    min_house_z: i32,
+    current_floor: i32,
+    piece_x: i32,
+    piece_y: i32,
+    bounds: HouseRect,
+    selected_info: Option<HousePlaceInfo>,
+) -> bool {
+    selected_graphic != 0 && state is .Wall
+        && piece_z == min_house_z + (current_floor - 1) * 20
+        && allows_edge(selected_info, HouseEdge { west: piece_x == bounds.x, north: piece_y == bounds.y })
+}
+
+/// Mirrors `InitializeHouse` metric formulas with explicit positions.
+@derive(Copy, Eq)
+pub struct HouseLayout {
+    pub bounds: HouseRect
+    pub floor_count: i32
+    pub max_components: i32
+    pub max_fixtures: i32
+}
+
+pub fn compute_house_layout(start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> HouseLayout {
+    let width = (end_x - start_x).abs()
+    let height = (end_y - start_y).abs()
+    let bounds = HouseRect.new(start_x - 1, start_y - 1, width + 1, height + 2)
+    let floor_count = if width >= 13 || height >= 13 { 4 } else { 3 }
+    let plot_width = width + 1
+    let plot_height = height + 1
+    let components_on_floor = (plot_width - 1) * (plot_height - 1)
+    let quarter = (floor_count.to_f32() * components_on_floor.to_f32() * -0.25_f32).to_i32()
+    let max_components = floor_count
+        * (components_on_floor + 2 * (plot_width + plot_height) - 4)
+        - quarter
+        + 2 * plot_width
+        + 3 * plot_height
+        - 5
+    let max_fixtures = max_components / 20
+    HouseLayout { bounds, floor_count, max_components, max_fixtures }
+}
+
+priv fn house_plural_adjusted_string(text: str, plural: bool) -> str {
+    if !text.contains("%") {
+        return text.clone()
+    }
+    let raw = text.split("%")
+    let parts: Vec<str> = Vec.new()
+    for p in raw {
+        if !p.is_empty() {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() < 2 {
+        return text.clone()
+    }
+    let out = parts[0].clone()
+    if parts[1].contains("/") {
+        let forms = parts[1].split("/")
+        if plural {
+            if forms.len() > 0 {
+                out.push(forms[0].clone())
+            }
+        } else if forms.len() > 1 {
+            out.push(forms[1].clone())
+        }
+    } else if plural {
+        out.push(parts[1].clone())
+    }
+    if parts.len() == 3 {
+        out.push(parts[2].clone())
+    }
+    out
+}
+
+/// Mirrors `HouseCustomizationManager.GetSupportWarning`; returns the first warning.
+pub fn get_support_warning(
+    pieces: [HousePiece],
+    plot: HouseRect,
+    foundation_z: i32,
+    get_tile_name: (HousePiece) -> str,
+) -> Option<str> {
+    for item in pieces {
+        if !item.is_custom || item.is_destroyed
+            || (item.state & (HOUSE_FLAG_GENERIC_INTERNAL | HOUSE_FLAG_PREVIEW)) != 0
+            || (item.state & HOUSE_FLAG_INCORRECT_PLACE) == 0 {
+            continue
+        }
+        let story = 1 + design_level(item.z - foundation_z - 7, (item.state & HOUSE_FLAG_ROOF) != 0)
+        let name = get_tile_name(item)
+        let tile = if name.trim().is_empty() {
+            "0x${std.text.fmt_hex_u64_upper(item.graphic.to_u64(), 4)}"
+        } else {
+            "${house_plural_adjusted_string(name.trim(), false)} (0x${std.text.fmt_hex_u64_upper(item.graphic.to_u64(), 4)})"
+        }
+        let tx = item.x - plot.x + 1
+        let ty = item.y - plot.y + 1
+        return .Some("Check support for $tile on story $story, tile ($tx, $ty)")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// ValidateDesignGrid
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct HouseDesignCell {
+    floor: u16
+    object: u16
+    roof: u16
+    floor_legal: bool
+    roof_legal: bool
+    object_legal: u8
+    visited: bool
+    support: bool
+    floor_support: bool
+    roof_support: bool
+}
+
+priv fn house_empty_cell() -> HouseDesignCell {
+    HouseDesignCell {
+        floor: 0,
+        object: 0,
+        roof: 0,
+        floor_legal: false,
+        roof_legal: false,
+        object_legal: 0,
+        visited: false,
+        support: false,
+        floor_support: false,
+        roof_support: false,
+    }
+}
+
+struct HouseDesignGrid {
+    w: i32
+    h: i32
+    levels: i32
+    cells: Vec<HouseDesignCell>
+}
+
+priv fn house_grid_index(w: i32, h: i32, x: i32, y: i32, l: i32) -> u64 {
+    (l.to_i64() * h.to_i64() + y.to_i64()).to_u64() * w.to_u64() + x.to_u64()
+}
+
+priv fn house_grid_get(grid: HouseDesignGrid, x: i32, y: i32, l: i32) -> HouseDesignCell {
+    grid.cells[house_grid_index(grid.w, grid.h, x, y, l)]
+}
+
+priv fn house_grid_set(mut grid: HouseDesignGrid, x: i32, y: i32, l: i32, cell: HouseDesignCell) {
+    let idx = house_grid_index(grid.w, grid.h, x, y, l)
+    grid.cells[idx] = cell
+}
+
+priv fn house_in_grid(x: i32, y: i32, w: i32, h: i32) -> bool {
+    x >= 0 && y >= 0 && x < w && y < h
+}
+
+priv fn house_tile(tiles: [HouseTileInfo], graphic: u16) -> HouseTileInfo {
+    if graphic.to_u64() >= tiles.len() {
+        return HouseTileInfo.new(0)
+    }
+    tiles[graphic.to_u64()]
+}
+
+priv fn house_place_lookup(places: Map<u16, HousePlaceInfo>, graphic: u16) -> Option<HousePlaceInfo> {
+    if graphic == 0 {
+        return .None
+    }
+    places.get_cloned(graphic)
+}
+
+priv fn house_place_or_empty(places: Map<u16, HousePlaceInfo>, graphic: u16) -> HousePlaceInfo {
+    places.get_cloned(graphic) ?? HousePlaceInfo.empty()
+}
+
+priv fn house_slot_of(piece: HousePiece, tiles: [HouseTileInfo]) -> i32 {
+    if (piece.state & HOUSE_FLAG_ROOF) != 0 {
+        return 2
+    }
+    let td = house_tile(tiles, piece.graphic)
+    if td.height < 2 || td.surface {
+        return 0
+    }
+    if td.roof { 2 } else { 1 }
+}
+
+priv fn house_adj_pair(me: u16, other: u16, dx: i32, dy: i32, places: Map<u16, HousePlaceInfo>) -> bool {
+    if me == 0 || other == 0 {
+        return false
+    }
+    let m = house_place_lookup(places, me) ?? return false
+    let o = house_place_lookup(places, other) ?? return false
+    if dx < 0 {
+        return (m.adj_uw != 0 && o.adj_ue != 0) || (m.adj_lw != 0 && o.adj_le != 0)
+    }
+    if dx > 0 {
+        return (m.adj_ue != 0 && o.adj_uw != 0) || (m.adj_le != 0 && o.adj_lw != 0)
+    }
+    if dy < 0 {
+        return (m.adj_un != 0 && o.adj_us != 0) || (m.adj_ln != 0 && o.adj_ls != 0)
+    }
+    (m.adj_us != 0 && o.adj_un != 0) || (m.adj_ls != 0 && o.adj_ln != 0)
+}
+
+priv fn house_edge_guard(grid: HouseDesignGrid, places: Map<u16, HousePlaceInfo>, x: i32, y: i32, l: i32) -> bool {
+    let c00 = house_grid_get(grid, 0, 0, l)
+    let c0y = house_grid_get(grid, 0, y, l)
+    let cx0 = house_grid_get(grid, x, 0, l)
+    let left_ok = x != 0
+        || ((y != 0 || house_place_or_empty(places, c00.object).can_go_nws != 0)
+            && house_place_or_empty(places, c0y.object).can_go_w != 0)
+    let top_ok = y != 0 || house_place_or_empty(places, cx0.object).can_go_n != 0
+    left_ok && top_ok
+}
+
+priv fn house_run(mut grid: HouseDesignGrid, x: i32, y: i32, l: i32, sx: i32, sy: i32, roof: bool) -> bool {
+    let run_limit: i32 = 0x13
+    for step in 1..run_limit {
+        let cx = x + sx * step
+        let cy = y + sy * step
+        if !house_in_grid(cx, cy, grid.w, grid.h) {
+            return false
+        }
+        let c = house_grid_get(grid, cx, cy, l)
+        let piece = if roof { c.roof } else { c.floor }
+        if piece == 0 {
+            return false
+        }
+        if c.support || (if roof { c.roof_support } else { c.floor_support }) {
+            for k in 1..=step {
+                let rx = x + sx * k
+                let ry = y + sy * k
+                let run = house_grid_get(grid, rx, ry, l)
+                if roof {
+                    run.roof_support = true
+                } else {
+                    run.floor_support = true
+                }
+                house_grid_set(mut grid, rx, ry, l, run)
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn house_floor_run(mut grid: HouseDesignGrid, x: i32, y: i32, l: i32) -> bool {
+    let changed = false
+    if house_run(mut grid, x, y, l, 0, 1, false) {
+        changed = true
+    }
+    if house_run(mut grid, x, y, l, 1, 0, false) {
+        changed = true
+    }
+    if house_run(mut grid, x, y, l, -1, 0, false) {
+        changed = true
+    }
+    if house_run(mut grid, x, y, l, 0, -1, false) {
+        changed = true
+    }
+    changed
+}
+
+priv fn house_roof_run(mut grid: HouseDesignGrid, x: i32, y: i32, l: i32) -> bool {
+    let changed = false
+    if house_run(mut grid, x, y, l, 0, 1, true) {
+        changed = true
+    }
+    if house_run(mut grid, x, y, l, 1, 0, true) {
+        changed = true
+    }
+    if house_run(mut grid, x, y, l, -1, 0, true) {
+        changed = true
+    }
+    if house_run(mut grid, x, y, l, 0, -1, true) {
+        changed = true
+    }
+    changed
+}
+
+priv fn house_spread(mut grid: HouseDesignGrid, places: Map<u16, HousePlaceInfo>, x: i32, y: i32, l: i32) {
+    let w = grid.w
+    let h = grid.h
+    let c = house_grid_get(grid, x, y, l)
+    c.support = true
+    house_grid_set(mut grid, x, y, l, c)
+
+    let below = if l >= 1 { house_grid_get(grid, x, y, l - 1).object } else { 0 }
+    let handled = false
+    if house_in_grid(x + 1, y, w, h) && house_place_or_empty(places, below).can_go_w != 0 {
+        let n = house_grid_get(grid, x + 1, y, l)
+        n.floor_support = true
+        n.roof_support = true
+        house_grid_set(mut grid, x + 1, y, l, n)
+        handled = true
+    }
+    if !handled && house_in_grid(x, y + 1, w, h) && house_place_or_empty(places, below).can_go_n != 0 {
+        let n = house_grid_get(grid, x, y + 1, l)
+        n.floor_support = true
+        n.roof_support = true
+        house_grid_set(mut grid, x, y + 1, l, n)
+    }
+
+    if c.floor != 0 {
+        if house_in_grid(x + 1, y, w, h) {
+            let n = house_grid_get(grid, x + 1, y, l)
+            n.floor_support = true
+            house_grid_set(mut grid, x + 1, y, l, n)
+        }
+        if house_in_grid(x - 1, y, w, h) {
+            let n = house_grid_get(grid, x - 1, y, l)
+            n.floor_support = true
+            house_grid_set(mut grid, x - 1, y, l, n)
+        }
+        if house_in_grid(x, y + 1, w, h) {
+            let n = house_grid_get(grid, x, y + 1, l)
+            n.floor_support = true
+            house_grid_set(mut grid, x, y + 1, l, n)
+        }
+        if house_in_grid(x, y - 1, w, h) {
+            let n = house_grid_get(grid, x, y - 1, l)
+            n.floor_support = true
+            house_grid_set(mut grid, x, y - 1, l, n)
+        }
+    }
+
+    if c.roof != 0 {
+        for ny in y - 1..=y + 1 {
+            for nx in x - 1..=x + 1 {
+                if (nx != x || ny != y) && house_in_grid(nx, ny, w, h) {
+                    let n = house_grid_get(grid, nx, ny, l)
+                    n.roof_support = true
+                    house_grid_set(mut grid, nx, ny, l, n)
+                }
+            }
+        }
+    }
+}
+
+/// Mirrors `HouseCustomizationManager.ValidateDesignGrid`.
+pub fn validate_design_grid(
+    mut pieces: Vec<HousePiece>,
+    plot: HouseRect,
+    base_z: i32,
+    levels: i32,
+    tiles: [HouseTileInfo],
+    places: Map<u16, HousePlaceInfo>,
+) {
+    let ox = plot.x
+    let oy = plot.y
+    let w = plot.width.to_i64()
+    let h = plot.height.to_i64()
+    if w < 1 || w > 32 || h < 1 || h > 32 || levels < 1 || levels > 4 {
+        return
+    }
+    let grid = HouseDesignGrid {
+        w: plot.width,
+        h: plot.height,
+        levels,
+        cells: Vec.with_capacity((w * h * levels.to_i64()).to_u64()),
+    }
+    for _ in 0..(w * h * levels.to_i64()) {
+        grid.cells.push(house_empty_cell())
+    }
+
+    // Fill grid graphics from placed components.
+    for i in 0..pieces.len() {
+        let mm = pieces[i]
+        if !mm.is_custom || mm.is_destroyed || (mm.state & HOUSE_FLAG_PREVIEW) != 0 {
+            continue
+        }
+        if (mm.state & HOUSE_FLAG_GENERIC_INTERNAL) != 0 {
+            continue
+        }
+        let gx = mm.x - ox
+        let gy = mm.y - oy
+        if !house_in_grid(gx, gy, plot.width, plot.height) {
+            continue
+        }
+        let l = design_level(mm.z - base_z, (mm.state & HOUSE_FLAG_ROOF) != 0)
+        if l >= levels {
+            continue
+        }
+        let c = house_grid_get(grid, gx, gy, l)
+        match house_slot_of(mm, tiles) {
+            0 => c.floor = mm.graphic,
+            2 => c.roof = mm.graphic,
+            _ => c.object = mm.graphic,
+        }
+        house_grid_set(mut grid, gx, gy, l, c)
+    }
+
+    let dx: [i32; 4] = [-1, 1, 0, 0]
+    let dy: [i32; 4] = [0, 0, -1, 1]
+
+    for l in 0..levels {
+        for x in 0..plot.width {
+            for y in 0..plot.height {
+                let c = house_grid_get(grid, x, y, l)
+                c.visited = false
+                c.support = false
+                c.floor_support = false
+                c.roof_support = false
+                c.floor_legal = false
+                c.roof_legal = false
+                c.object_legal = 0
+                if l == 0 {
+                    c.support = true
+                    c.floor_support = true
+                    c.roof_support = true
+                }
+                house_grid_set(mut grid, x, y, l, c)
+            }
+        }
+
+        // Push support up from a legal supporting wall on the floor below.
+        for x in 0..plot.width {
+            for y in 0..plot.height {
+                if l == 0 {
+                    let c = house_grid_get(grid, x, y, l)
+                    c.visited = true
+                    c.support = true
+                    c.floor_support = true
+                    c.roof_support = true
+                    house_grid_set(mut grid, x, y, l, c)
+                } else {
+                    let below = house_grid_get(grid, x, y, l - 1)
+                    if house_place_or_empty(places, below.object).direct_supports != 0 && below.object_legal != 0 {
+                        house_spread(mut grid, places, x, y, l)
+                    }
+                }
+            }
+        }
+
+        // Flow floor/roof support along runs until nothing new is reached.
+        let changed = true
+        while changed {
+            changed = false
+            for x in 0..plot.width {
+                for y in 0..plot.height {
+                    let c = house_grid_get(grid, x, y, l)
+                    if l == 0 {
+                        c.visited = true
+                        c.support = true
+                        c.floor_support = true
+                        c.roof_support = true
+                        house_grid_set(mut grid, x, y, l, c)
+                    } else if !c.visited {
+                        if (!c.floor_support && !c.support) || c.floor == 0 {
+                            if c.roof_support && c.roof != 0 {
+                                if house_roof_run(mut grid, x, y, l) {
+                                    changed = true
+                                }
+                                c.visited = true
+                            }
+                        } else {
+                            if house_floor_run(mut grid, x, y, l) {
+                                changed = true
+                            }
+                            if c.roof != 0 {
+                                if house_roof_run(mut grid, x, y, l) {
+                                    changed = true
+                                }
+                            }
+                            c.visited = true
+                        }
+                        house_grid_set(mut grid, x, y, l, c)
+                    }
+                }
+            }
+        }
+
+        // Floor legal: a floor (not on the plot edge) backed by support.
+        for x in 1..plot.width {
+            for y in 1..plot.height {
+                let c = house_grid_get(grid, x, y, l)
+                if c.floor == 0 {
+                    continue
+                }
+                if l == levels - 1 {
+                    let td = house_tile(tiles, c.floor)
+                    if td.height >= 2 && td.surface {
+                        continue
+                    }
+                }
+                if l == 0 || c.support || c.floor_support {
+                    c.floor_legal = true
+                    house_grid_set(mut grid, x, y, l, c)
+                }
+            }
+        }
+
+        // Roof legal.
+        for x in 0..plot.width {
+            for y in 0..plot.height {
+                let c = house_grid_get(grid, x, y, l)
+                if c.roof != 0 && (l == 0 || c.support || c.roof_support || c.floor_legal) {
+                    c.roof_legal = true
+                    house_grid_set(mut grid, x, y, l, c)
+                }
+            }
+        }
+
+        // Object/wall legal: braced by support, an underlying floor, or a can-go neighbour floor.
+        for x in 0..plot.width {
+            for y in 0..plot.height {
+                if !house_edge_guard(grid, places, x, y, l) {
+                    continue
+                }
+                let c = house_grid_get(grid, x, y, l)
+                let info = house_place_or_empty(places, c.object)
+                if info.bottom == 0 {
+                    continue
+                }
+                let mut_ok = c.support || c.floor_legal
+                    || (info.can_go_n != 0 && house_in_grid(x, y + 1, plot.width, plot.height)
+                        && house_grid_get(grid, x, y + 1, l).floor_legal)
+                    || (info.can_go_w != 0 && house_in_grid(x + 1, y, plot.width, plot.height)
+                        && house_grid_get(grid, x + 1, y, l).floor_legal)
+                    || (info.can_go_nws != 0 && house_in_grid(x + 1, y + 1, plot.width, plot.height)
+                        && house_grid_get(grid, x + 1, y + 1, l).floor_legal)
+                if mut_ok {
+                    c.object_legal = 1
+                    house_grid_set(mut grid, x, y, l, c)
+                }
+            }
+        }
+
+        // Object/wall legal by adjacency to an already-legal lower-rank neighbour.
+        for x in 0..plot.width {
+            for y in 0..plot.height {
+                if !house_edge_guard(grid, places, x, y, l) {
+                    continue
+                }
+                let c = house_grid_get(grid, x, y, l)
+                if c.object == 0 || c.object_legal != 0 {
+                    continue
+                }
+                let rank: u8 = 2
+                for d in 0..4 {
+                    let nx = x + dx[d]
+                    let ny = y + dy[d]
+                    if !house_in_grid(nx, ny, plot.width, plot.height) {
+                        continue
+                    }
+                    let n = house_grid_get(grid, nx, ny, l)
+                    if n.object_legal != 0 && n.object_legal < rank
+                        && house_adj_pair(c.object, n.object, dx[d], dy[d], places) {
+                        c.object_legal = rank
+                        house_grid_set(mut grid, x, y, l, c)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Write the settled legality back onto each piece.
+    for i in 0..pieces.len() {
+        let mm = pieces[i]
+        if !mm.is_custom || mm.is_destroyed || (mm.state & HOUSE_FLAG_PREVIEW) != 0 {
+            continue
+        }
+        let var_state = (mm.state & ~(HOUSE_FLAG_VALIDATED_PLACE | HOUSE_FLAG_INCORRECT_PLACE))
+            | HOUSE_FLAG_VALIDATED_PLACE
+        if (mm.state & HOUSE_FLAG_GENERIC_INTERNAL) != 0 {
+            pieces[i].state = var_state
+            continue
+        }
+        let gx = mm.x - ox
+        let gy = mm.y - oy
+        if !house_in_grid(gx, gy, plot.width, plot.height) {
+            pieces[i].state = var_state
+            continue
+        }
+        let l = design_level(mm.z - base_z, (mm.state & HOUSE_FLAG_ROOF) != 0)
+        if l >= levels {
+            pieces[i].state = var_state
+            continue
+        }
+        let cell = house_grid_get(grid, gx, gy, l)
+        let legal = match house_slot_of(mm, tiles) {
+            0 => cell.floor_legal,
+            2 => cell.roof_legal,
+            _ => cell.object_legal != 0,
+        }
+        if !legal {
+            var_state |= HOUSE_FLAG_INCORRECT_PLACE
+        }
+        pieces[i].state = var_state
+    }
+}

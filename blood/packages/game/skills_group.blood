@@ -1,0 +1,300 @@
+// Headless port of ClassicUO.Game.Managers.SkillsGroupManager / SkillsGroup.
+//
+// The C# tree pointers (`Left`/`Right`), profile XML IO, message box and the skills
+// file manager are removed. `sort` takes the sorted-index table explicitly, and
+// `load_mul` parses the bytes of `skillgrp.mul` directly.
+
+namespace classicuo.game
+
+pub const SKILLS_GROUP_CAPACITY: u64 = 60
+pub const SKILLS_GROUP_EMPTY: u8 = 0xFF
+
+pub struct SkillsGroup {
+    pub name: str
+    pub skills: Vec<u8>
+    pub is_maximized: bool
+}
+
+pub fn SkillsGroup.new(name: str) -> SkillsGroup {
+    SkillsGroup { name: name.clone(), skills: Vec.with_capacity(SKILLS_GROUP_CAPACITY), is_maximized: false }
+}
+
+pub fn SkillsGroup.count(g: SkillsGroup) -> u64 {
+    g.skills.len()
+}
+
+pub fn SkillsGroup.get_skill(g: SkillsGroup, index: u64) -> u8 {
+    if index >= g.skills.len() {
+        return SKILLS_GROUP_EMPTY
+    }
+    g.skills[index]
+}
+
+pub fn SkillsGroup.contains(g: SkillsGroup, item: u8) -> bool {
+    for s in g.skills {
+        if s == item {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds an unseen skill. The C# list is capped at 60 entries; full lists ignore adds.
+pub fn SkillsGroup.add(mut g: SkillsGroup, item: u8) -> bool {
+    if item == SKILLS_GROUP_EMPTY || g.contains(item) || g.skills.len() >= SKILLS_GROUP_CAPACITY {
+        return false
+    }
+    g.skills.push(item)
+    true
+}
+
+pub fn SkillsGroup.remove(mut g: SkillsGroup, item: u8) -> bool {
+    for i in 0..g.skills.len() {
+        if g.skills[i] == item {
+            let _ = g.skills.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Mirrors `SkillsGroup.Sort`: reorders present skills by the caller supplied
+/// sorted-index table (`GetSortedIndex(i)` for `i < skills_count`).
+pub fn SkillsGroup.sort(mut g: SkillsGroup, sorted_order: [u8], skills_count: u64) {
+    let out: Vec<u8> = Vec.with_capacity(g.skills.len())
+    let limit = if skills_count < sorted_order.len() { skills_count } else { sorted_order.len() }
+    for i in 0..limit {
+        let wanted = sorted_order[i]
+        for j in 0..g.skills.len() {
+            if g.skills[j] == wanted {
+                out.push(wanted)
+                break
+            }
+        }
+    }
+    // C# overwrites only the first Count entries; either way it is the same set.
+    g.skills = out
+}
+
+/// Mirrors `SkillsGroup.TransferTo`: copies this group's skills into `target` and sorts.
+pub fn SkillsGroup.transfer_to(g: SkillsGroup, mut target: SkillsGroup, sorted_order: [u8], skills_count: u64) {
+    for s in g.skills {
+        let _ = target.add(s)
+    }
+    target.sort(sorted_order, skills_count)
+}
+
+/// Serialises the group into the C# XML shape (`<group name="..."><skillids>...`).
+pub fn SkillsGroup.to_xml(g: SkillsGroup) -> str {
+    let out = "<group name=\"${g.name}\"><skillids>"
+    for s in g.skills {
+        if s != SKILLS_GROUP_EMPTY {
+            out.push("<skill id=\"$s\"/>")
+        }
+    }
+    out.push("</skillids></group>")
+    out
+}
+
+pub struct SkillsGroupManager {
+    pub groups: Vec<SkillsGroup>
+    pub skill_count: u64
+}
+
+pub fn SkillsGroupManager.new(skill_count: u64) -> SkillsGroupManager {
+    SkillsGroupManager { groups: Vec.new(), skill_count }
+}
+
+pub fn SkillsGroupManager.add(mut m: SkillsGroupManager, move g: SkillsGroup) {
+    m.groups.push(move g)
+}
+
+/// Mirrors `SkillsGroupManager.Remove`: the first group cannot be deleted; deleting
+/// another group transfers its skills into the first group.
+pub fn SkillsGroupManager.remove_at(mut m: SkillsGroupManager, index: u64, sorted_order: [u8]) -> bool {
+    if index == 0 || index >= m.groups.len() {
+        return false
+    }
+    let removed = m.groups.remove(index) ?? SkillsGroup.new("")
+    let merged = m.groups[0].clone()
+    removed.transfer_to(mut merged, sorted_order, m.skill_count)
+    let _ = std.mem.replace(mut m.groups[0], merged)
+    true
+}
+
+priv fn skills_le_i32(data: [u8], off: u64) -> Option<i32> {
+    if off + 4 > data.len() {
+        return .None
+    }
+    let u: u64 = data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+    .Some(u.to_i32())
+}
+
+priv fn skills_read_name(data: [u8], start: u64, stride: u64, unicode: bool) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    if unicode {
+        let at = start
+        while at + 2 <= data.len() && at < start + stride {
+            let code = data[at].to_u64() | (data[at + 1].to_u64() << 8)
+            if code == 0 {
+                break
+            }
+            // Encode the BMP code point as UTF-8.
+            if code < 0x80 {
+                bytes.push(code.to_u8())
+            } else if code < 0x800 {
+                bytes.push((0xC0 | (code >> 6)).to_u8())
+                bytes.push((0x80 | (code & 0x3F)).to_u8())
+            } else {
+                bytes.push((0xE0 | (code >> 12)).to_u8())
+                bytes.push((0x80 | ((code >> 6) & 0x3F)).to_u8())
+                bytes.push((0x80 | (code & 0x3F)).to_u8())
+            }
+            at += 2
+        }
+    } else {
+        let at = start
+        while at < data.len() && at < start + stride {
+            let code = data[at]
+            if code == 0 {
+                break
+            }
+            bytes.push(code)
+            at += 1
+        }
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// Parses `skillgrp.mul`. Returns `None` when the header is missing/invalid.
+pub fn parse_skillgrp_mul(data: [u8], skill_count: u64) -> Option<Vec<SkillsGroup>> {
+    let count0 = skills_le_i32(data, 0) ?? return .None
+    let unicode = false
+    let count = count0
+    let start: u64 = 4
+    let stride: u64 = 17
+    if count == -1 {
+        unicode = true
+        count = skills_le_i32(data, 4) ?? return .None
+        start = 8
+        stride = 34
+    }
+    if count <= 0 || count > 1024 {
+        return .None
+    }
+    let total = count.to_u64()
+    let groups: Vec<SkillsGroup> = Vec.new()
+    let first = SkillsGroup.new("Miscellaneous")
+    groups.push(first)
+
+    for i in 0..total - 1 {
+        let name_start = start + i * stride
+        let name = skills_read_name(data, name_start, stride, unicode)
+        groups.push(SkillsGroup.new(name))
+    }
+
+    let cursor = start + (total - 1) * stride
+    let skillidx: u64 = 0
+    while cursor + 4 <= data.len() {
+        let grp = skills_le_i32(data, cursor) ?? return .None
+        cursor += 4
+        if grp >= 0 && grp.to_u64() < groups.len() && skillidx < skill_count {
+            let _ = groups[grp.to_u64()].add(skillidx.to_u8())
+            skillidx += 1
+        }
+    }
+    .Some(groups)
+}
+
+priv fn skills_default_group(name: str, ids: [u8]) -> SkillsGroup {
+    let g = SkillsGroup.new(name)
+    for id in ids {
+        let _ = g.add(id)
+    }
+    g
+}
+
+/// The built-in C# groups, applying the same `SkillsCount` guards as `MakeDefault`.
+pub fn default_skills_groups(skill_count: u64) -> Vec<SkillsGroup> {
+    let groups: Vec<SkillsGroup> = Vec.new()
+    groups.push(skills_default_group("Miscellaneous", [4u8, 6, 10, 12, 19, 3, 36]))
+
+    let combat = SkillsGroup.new("Combat")
+    for id in [1u8, 31, 42, 17, 41, 5, 40, 27] {
+        let _ = combat.add(id)
+    }
+    if skill_count > 57 {
+        let _ = combat.add(57)
+    }
+    let _ = combat.add(43)
+    if skill_count > 50 {
+        let _ = combat.add(50)
+    }
+    if skill_count > 51 {
+        let _ = combat.add(51)
+    }
+    if skill_count > 52 {
+        let _ = combat.add(52)
+    }
+    if skill_count > 53 {
+        let _ = combat.add(53)
+    }
+    groups.push(combat)
+
+    groups.push(skills_default_group("TradeSkills", [0u8, 7, 8, 11, 13, 23, 44, 45, 34, 37]))
+
+    let magic = SkillsGroup.new("Magic")
+    let _ = magic.add(16)
+    if skill_count > 56 {
+        let _ = magic.add(56)
+    }
+    let _ = magic.add(25)
+    let _ = magic.add(46)
+    if skill_count > 55 {
+        let _ = magic.add(55)
+    }
+    let _ = magic.add(26)
+    if skill_count > 54 {
+        let _ = magic.add(54)
+    }
+    let _ = magic.add(32)
+    if skill_count > 49 {
+        let _ = magic.add(49)
+    }
+    groups.push(magic)
+
+    groups.push(skills_default_group("Wilderness", [2u8, 35, 18, 20, 38, 39]))
+    groups.push(skills_default_group("Thieving", [14u8, 21, 24, 30, 48, 28, 33, 47]))
+    groups.push(skills_default_group("Bard", [15u8, 29, 9, 22]))
+    groups
+}
+
+/// Mirrors `MakeDefault` without profile IO: tries `skillgrp.mul` when supplied,
+/// otherwise falls back to the built-in groups, and sorts with the given order.
+pub fn build_default_skills_groups(
+    mul_data: Option<view [u8]>,
+    skill_count: u64,
+    sorted_order: [u8],
+) -> Vec<SkillsGroup> {
+    let groups: Vec<SkillsGroup> = Vec.new()
+    let loaded = false
+    match mul_data {
+        .Some(data) => {
+            if parse_skillgrp_mul(data, skill_count) is .Some(parsed) {
+                groups = parsed
+                loaded = true
+            }
+        }
+        .None => {}
+    }
+    if !loaded {
+        groups = default_skills_groups(skill_count)
+    }
+    for g in mut groups {
+        g.sort(sorted_order, skill_count)
+    }
+    groups
+}

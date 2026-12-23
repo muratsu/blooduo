@@ -1,0 +1,442 @@
+// Headless port of ClassicUO.Game.Managers.TargetManager / LastTargetInfo.
+//
+// World entity lookups, criminal-action confirmation gumps, ignore manager and socket
+// sends are replaced by explicit calls returning the 0x6C target packet bytes and
+// cancel metadata.
+
+namespace classicuo.game
+
+pub const TARGET_CURSOR_TYPE_TARGET: u32 = 6983686
+
+@derive(Copy, Eq)
+pub enum CursorTarget {
+    Invalid
+    Object
+    Position
+    MultiPlacement
+    SetTargetClientSide
+    Grab
+    SetGrabBag
+    HueCommandTarget
+    IgnorePlayerTarget
+    CallbackTarget
+}
+
+pub fn CursorTarget.code(t: CursorTarget) -> i32 {
+    match t {
+        .Invalid => -1,
+        .Object => 0,
+        .Position => 1,
+        .MultiPlacement => 2,
+        .SetTargetClientSide => 3,
+        .Grab => 4,
+        .SetGrabBag => 5,
+        .HueCommandTarget => 6,
+        .IgnorePlayerTarget => 7,
+        .CallbackTarget => 8,
+    }
+}
+
+pub fn CursorTarget.from_code(code: i32) -> Option<CursorTarget> {
+    match code {
+        -1 => .Some(.Invalid),
+        0 => .Some(.Object),
+        1 => .Some(.Position),
+        2 => .Some(.MultiPlacement),
+        3 => .Some(.SetTargetClientSide),
+        4 => .Some(.Grab),
+        5 => .Some(.SetGrabBag),
+        6 => .Some(.HueCommandTarget),
+        7 => .Some(.IgnorePlayerTarget),
+        8 => .Some(.CallbackTarget),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TargetType {
+    Neutral
+    Harmful
+    Beneficial
+    Cancel
+}
+
+pub fn TargetType.code(t: TargetType) -> u8 {
+    match t {
+        .Neutral => 0,
+        .Harmful => 1,
+        .Beneficial => 2,
+        .Cancel => 3,
+    }
+}
+
+pub fn TargetType.from_code(code: u8) -> Option<TargetType> {
+    match code {
+        0 => .Some(.Neutral),
+        1 => .Some(.Harmful),
+        2 => .Some(.Beneficial),
+        3 => .Some(.Cancel),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct MultiTargetInfo {
+    pub model: u16
+    pub x_off: u16
+    pub y_off: u16
+    pub z_off: u16
+    pub hue: u16,
+}
+
+pub fn MultiTargetInfo.new(model: u16, x: u16, y: u16, z: u16, hue: u16) -> MultiTargetInfo {
+    MultiTargetInfo { model, x_off: x, y_off: y, z_off: z, hue }
+}
+
+@derive(Copy, Eq)
+pub struct LastTargetInfo {
+    pub graphic: u16
+    pub serial: u64
+    pub x: u16
+    pub y: u16
+    pub z: i8
+}
+
+pub fn LastTargetInfo.new() -> LastTargetInfo {
+    LastTargetInfo { graphic: 0xFFFF, serial: 0, x: 0xFFFF, y: 0xFFFF, z: -128 }
+}
+
+pub fn LastTargetInfo.is_entity(i: LastTargetInfo) -> bool {
+    i.serial >= 0x4000_0000 && i.serial <= 0x7FFF_FFFF
+}
+
+pub fn LastTargetInfo.is_static(i: LastTargetInfo) -> bool {
+    !i.is_entity() && i.graphic != 0 && i.graphic != 0xFFFF
+}
+
+pub fn LastTargetInfo.is_land(i: LastTargetInfo) -> bool {
+    !i.is_static()
+}
+
+pub fn LastTargetInfo.set_entity(mut i: LastTargetInfo, serial: u64) {
+    i.serial = serial
+    i.graphic = 0xFFFF
+    i.x = 0xFFFF
+    i.y = 0xFFFF
+    i.z = -128
+}
+
+pub fn LastTargetInfo.set_static(mut i: LastTargetInfo, graphic: u16, x: u16, y: u16, z: i8) {
+    i.serial = 0
+    i.graphic = graphic
+    i.x = x
+    i.y = y
+    i.z = z
+}
+
+pub fn LastTargetInfo.set_land(mut i: LastTargetInfo, x: u16, y: u16, z: i8) {
+    i.serial = 0
+    i.graphic = 0xFFFF
+    i.x = x
+    i.y = y
+    i.z = z
+}
+
+pub fn LastTargetInfo.clear(mut i: LastTargetInfo) {
+    i.serial = 0
+    i.graphic = 0xFFFF
+    i.x = 0xFFFF
+    i.y = 0xFFFF
+    i.z = -128
+}
+
+@derive(Copy, Eq)
+pub struct TargetCancelPacket {
+    pub state: CursorTarget
+    pub cursor_id: u32
+    pub target_type: TargetType
+}
+
+@derive(Copy)
+pub struct TargetState {
+    pub last_attack: u64
+    pub selected_target: u64
+    pub new_target_system_serial: u64
+    pub last_target_info: LastTargetInfo
+    pub multi_target_info: Option<MultiTargetInfo>
+    pub targeting_state: CursorTarget
+    pub is_targeting: bool
+    pub targeting_type: TargetType
+    pub target_cursor_id: u32
+}
+
+pub fn TargetState.new() -> TargetState {
+    TargetState {
+        last_attack: 0,
+        selected_target: 0,
+        new_target_system_serial: 0,
+        last_target_info: LastTargetInfo.new(),
+        multi_target_info: .None,
+        targeting_state: .Invalid,
+        is_targeting: false,
+        targeting_type: .Neutral,
+        target_cursor_id: 0,
+    }
+}
+
+priv fn target_clear_without_cancel(mut s: TargetState) {
+    if s.targeting_state is .MultiPlacement {
+        s.multi_target_info = .None
+        s.targeting_state = .Object
+    }
+    s.is_targeting = false
+}
+
+pub fn TargetState.clear_targeting_without_cancel(mut s: TargetState) {
+    target_clear_without_cancel(mut s)
+}
+
+/// Mirrors `TargetManager.Reset`.
+pub fn TargetState.reset(mut s: TargetState) {
+    target_clear_without_cancel(mut s)
+    s.targeting_state = .Object
+    s.target_cursor_id = 0
+    s.multi_target_info = .None
+    s.targeting_type = .Neutral
+}
+
+/// Mirrors `TargetManager.SetTargeting`; returns the cancel packet to send (if any).
+pub fn TargetState.set_targeting(
+    mut s: TargetState,
+    targeting: CursorTarget,
+    cursor_id: u32,
+    cursor_type: TargetType,
+) -> Option<TargetCancelPacket> {
+    if targeting is .Invalid {
+        return .None
+    }
+    let was_targeting = s.is_targeting
+    s.is_targeting = cursor_type.code() < TargetType.code(.Cancel)
+    s.targeting_state = targeting
+    s.targeting_type = cursor_type
+    let cancel: Option<TargetCancelPacket> = .None
+    if !s.is_targeting && was_targeting {
+        cancel = s.cancel_target()
+    }
+    s.target_cursor_id = cursor_id
+    cancel
+}
+
+/// Mirrors `TargetManager.CancelTarget` packet decision and state reset.
+pub fn TargetState.cancel_target(mut s: TargetState) -> Option<TargetCancelPacket> {
+    if s.targeting_state is .MultiPlacement {
+        s.multi_target_info = .None
+    }
+    let packet: Option<TargetCancelPacket> = .None
+    if s.is_targeting || s.targeting_type is .Cancel {
+        packet = .Some(TargetCancelPacket {
+            state: s.targeting_state,
+            cursor_id: s.target_cursor_id,
+            target_type: s.targeting_type,
+        })
+        s.is_targeting = false
+    }
+    s.reset()
+    packet
+}
+
+/// Mirrors `TargetManager.SetTargetingMulti`.
+pub fn TargetState.set_targeting_multi(
+    mut s: TargetState,
+    deed_serial: u32,
+    model: u16,
+    x: u16,
+    y: u16,
+    z: u16,
+    hue: u16,
+) -> Option<TargetCancelPacket> {
+    let cancel = s.set_targeting(.MultiPlacement, deed_serial, .Neutral)
+    s.multi_target_info = .Some(MultiTargetInfo.new(model, x, y, z, hue))
+    cancel
+}
+
+priv fn target_push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push((value >> 24).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+priv fn target_push_u64_be(mut out: Vec<u8>, value: u64) {
+    out.push((value >> 56).to_u8())
+    out.push((value >> 48).to_u8())
+    out.push((value >> 40).to_u8())
+    out.push((value >> 32).to_u8())
+    out.push((value >> 24).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+priv fn target_push_u16_be(mut out: Vec<u8>, value: u16) {
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+/// Builds the 19-byte 0x6C object target packet used for entity targets.
+pub fn target_object_packet(
+    cursor_id: u32,
+    target_type: TargetType,
+    serial: u64,
+    x: u16,
+    y: u16,
+    z: i16,
+    graphic: u16,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(19)
+    out.push(0x6C)
+    out.push(0x00)
+    target_push_u32_be(mut out, cursor_id)
+    out.push(target_type.code())
+    target_push_u32_be(mut out, (serial & 0xFFFF_FFFF).to_u32())
+    target_push_u16_be(mut out, x)
+    target_push_u16_be(mut out, y)
+    target_push_u16_be(mut out, z.to_u16())
+    target_push_u16_be(mut out, graphic)
+    out
+}
+
+/// Builds the 19-byte 0x6C ground/static target packet (`TargetPacket`).
+pub fn target_xyz_packet(
+    cursor_id: u32,
+    target_type: TargetType,
+    graphic: u16,
+    x: u16,
+    y: u16,
+    z: i8,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(19)
+    out.push(0x6C)
+    out.push(0x01)
+    target_push_u32_be(mut out, cursor_id)
+    out.push(target_type.code())
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    target_push_u16_be(mut out, x)
+    target_push_u16_be(mut out, y)
+    target_push_u16_be(mut out, z.to_i16().to_u16())
+    target_push_u16_be(mut out, graphic)
+    out
+}
+
+/// Builds the 19-byte `TargetLast` buffer; only bytes 0..6 are set by C#.
+pub fn target_last_packet(
+    state: CursorTarget,
+    cursor_id: u32,
+    target_type: TargetType,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(19)
+    out.push(0x6C)
+    out.push(state.code().to_u8())
+    target_push_u32_be(mut out, cursor_id)
+    out.push(target_type.code())
+    for _ in 0..12 {
+        out.push(0)
+    }
+    out
+}
+
+/// Mirrors the entity branch of `TargetManager.Target(uint serial)`.
+pub fn TargetState.target_entity(
+    mut s: TargetState,
+    serial: u64,
+    is_player: bool,
+    x: u16,
+    y: u16,
+    z: i16,
+    graphic: u16,
+) -> Option<Vec<u8>> {
+    if !s.is_targeting {
+        return .None
+    }
+    let packet: Option<Vec<u8>> = .None
+    match s.targeting_state {
+        .Invalid => return .None,
+        .MultiPlacement | .Position | .Object | .HueCommandTarget | .SetTargetClientSide => {
+            if !is_player {
+                s.last_target_info.set_entity(serial)
+            }
+            if s.targeting_state is .SetTargetClientSide {
+                packet = .None
+            } else {
+                packet = .Some(target_object_packet(
+                    s.target_cursor_id,
+                    s.targeting_type,
+                    serial,
+                    x,
+                    y,
+                    z,
+                    graphic,
+                ))
+            }
+            target_clear_without_cancel(mut s)
+        }
+        .Grab | .SetGrabBag => {
+            target_clear_without_cancel(mut s)
+        }
+        .IgnorePlayerTarget => {
+            s.cancel_target()
+        }
+        .CallbackTarget => {
+            target_clear_without_cancel(mut s)
+        }
+    }
+    packet
+}
+
+/// Mirrors the ground/static branch of `TargetManager.Target(ushort graphic, ...)`.
+pub fn TargetState.target_ground(
+    mut s: TargetState,
+    graphic: u16,
+    x: u16,
+    y: u16,
+    z: i8,
+) -> Option<Vec<u8>> {
+    if !s.is_targeting {
+        return .None
+    }
+    if s.targeting_state is .CallbackTarget {
+        target_clear_without_cancel(mut s)
+        return .None
+    }
+    if graphic == 0 && s.targeting_state is .Object {
+        return .None
+    }
+    s.last_target_info.set_static(graphic, x, y, z)
+    let packet = target_xyz_packet(s.target_cursor_id, s.targeting_type, graphic, x, y, z)
+    target_clear_without_cancel(mut s)
+    .Some(packet)
+}
+
+/// Mirrors `TargetManager.SendMultiTarget`.
+pub fn TargetState.send_multi_target(mut s: TargetState, x: u16, y: u16, z: i8) -> Option<Vec<u8>> {
+    if !s.is_targeting {
+        return .None
+    }
+    let packet = target_xyz_packet(s.target_cursor_id, s.targeting_type, 0, x, y, z)
+    s.multi_target_info = .None
+    target_clear_without_cancel(mut s)
+    .Some(packet)
+}
+
+/// Mirrors `TargetManager.TargetLast`.
+pub fn TargetState.target_last(mut s: TargetState) -> Option<Vec<u8>> {
+    if !s.is_targeting {
+        return .None
+    }
+    let packet = target_last_packet(s.targeting_state, s.target_cursor_id, s.targeting_type)
+    target_clear_without_cancel(mut s)
+    .Some(packet)
+}

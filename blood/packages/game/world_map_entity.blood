@@ -1,0 +1,213 @@
+// Headless port of ClassicUO.Game.Managers.WorldMapEntityManager / WMapEntity.
+//
+// Socket sends, profile lookup, gump presence and serial/name resolution are explicit
+// parameters and return values.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub struct WorldMapEnvironment {
+    pub has_new_movement: bool
+    pub encrypted: bool
+    pub profile_show_party: bool
+    pub world_map_gump_open: bool
+}
+
+@derive(Copy, Eq)
+pub struct WorldMapEnableInput {
+    pub has_new_movement: bool
+    pub encrypted: bool
+    pub requested: bool
+}
+
+@derive(Copy, Eq)
+pub struct WorldMapUpdateOptions {
+    pub is_guild: bool
+    pub from_packet: bool
+    pub enabled: bool
+}
+
+@derive(Copy, Eq)
+pub struct WorldMapRequestOptions {
+    pub in_game: bool
+    pub enabled: bool
+    pub force: bool
+}
+
+pub struct WMapEntity {
+    pub serial: u64
+    pub is_guild: bool
+    pub last_update: u64
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub hp: i32
+    pub map: i32
+}
+
+pub fn WMapEntity.new(serial: u64) -> WMapEntity {
+    WMapEntity {
+        serial,
+        is_guild: false,
+        last_update: 0,
+        name: "",
+        x: 0,
+        y: 0,
+        hp: 0,
+        map: 0,
+    }
+}
+
+pub struct WorldMapEntityManager {
+    pub entities: Map<u64, WMapEntity>
+    ack_received: bool
+    last_update: u64
+    last_packet_send: u64
+    last_packet_recv: u64
+}
+
+pub fn WorldMapEntityManager.new() -> WorldMapEntityManager {
+    WorldMapEntityManager {
+        entities: Map.new(),
+        ack_received: false,
+        last_update: 0,
+        last_packet_send: 0,
+        last_packet_recv: 0,
+    }
+}
+
+pub fn WorldMapEntityManager.set_ack_received(mut m: WorldMapEntityManager) {
+    m.ack_received = true
+}
+
+pub fn WorldMapEntityManager.clear(mut m: WorldMapEntityManager) {
+    m.entities.clear()
+    m.ack_received = false
+}
+
+/// Mirrors `Enabled`: new-movement servers need the ACK, encryption must be absent,
+/// and the profile + world map gump must be open.
+pub fn WorldMapEntityManager.enabled(m: WorldMapEntityManager, env: WorldMapEnvironment) -> bool {
+    (!env.has_new_movement || m.ack_received)
+        && !env.encrypted
+        && env.profile_show_party
+        && env.world_map_gump_open
+}
+
+/// Mirrors `SetEnable`'s guard rails; returns whether `RequestServerPartyGuildInfo(true)`
+/// should be sent.
+pub fn WorldMapEntityManager.set_enable(m: WorldMapEntityManager, input: WorldMapEnableInput) -> bool {
+    let v = input.requested
+    if input.has_new_movement && !m.ack_received {
+        v = false
+    } else if input.encrypted && !m.ack_received {
+        v = false
+    }
+    v
+}
+
+/// Mirrors `AddOrUpdate`. `name` is the already-resolved optional entity name.
+pub fn WorldMapEntityManager.add_or_update(
+    mut m: WorldMapEntityManager,
+    serial: u64,
+    x: i32,
+    y: i32,
+    hp: i32,
+    map: i32,
+    name: Option<str>,
+    tick: u64,
+    options: WorldMapUpdateOptions,
+) -> bool {
+    if options.from_packet {
+        m.last_packet_recv = tick + 10_000
+    } else if m.last_packet_recv < tick {
+        return false
+    }
+    if !options.enabled {
+        return false
+    }
+    let resolved: Option<str> = match name {
+        .Some(n) => {
+            if n.is_empty() { .None } else { .Some(n.clone()) }
+        }
+        .None => .None,
+    }
+    if m.entities.get_cloned(serial) is .Some(found) {
+        let e = found
+        e.x = x
+        e.y = y
+        e.hp = hp
+        e.map = map
+        e.is_guild = options.is_guild
+        e.last_update = tick + 1000
+        if e.name.is_empty() {
+            if resolved is .Some(n) {
+                e.name = n
+            }
+        }
+        let _ = m.entities.insert(serial, e)
+    } else {
+        let e = WMapEntity.new(serial)
+        e.x = x
+        e.y = y
+        e.hp = hp
+        e.map = map
+        e.last_update = tick + 1000
+        e.is_guild = options.is_guild
+        if resolved is .Some(n) {
+            e.name = n
+        }
+        let _ = m.entities.insert(serial, e)
+    }
+    true
+}
+
+pub fn WorldMapEntityManager.remove(mut m: WorldMapEntityManager, serial: u64) -> bool {
+    m.entities.remove(serial).is_some()
+}
+
+pub fn WorldMapEntityManager.get_entity(m: WorldMapEntityManager, serial: u64) -> Option<WMapEntity> {
+    m.entities.get_cloned(serial)
+}
+
+/// Mirrors `RemoveUnupdatedWEntity`; returns the number of entities removed.
+pub fn WorldMapEntityManager.remove_unupdated(mut m: WorldMapEntityManager, tick: u64) -> u64 {
+    if m.last_update > tick {
+        return 0
+    }
+    m.last_update = tick + 1000
+    let cutoff = if tick >= 1000 { tick - 1000 } else { 0 }
+    let to_remove: Vec<u64> = Vec.new()
+    let entries = m.entities.keys_view()
+    for i in 0..entries.len() {
+        let serial = entries[i]
+        if m.entities.get_view(serial) is .Some(e) {
+            if e.last_update < cutoff {
+                to_remove.push(serial)
+            }
+        }
+    }
+    let removed: u64 = 0
+    for serial in to_remove {
+        if m.entities.remove(serial).is_some() {
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Mirrors `RequestServerPartyGuildInfo`'s throttle/in-game gate.
+pub fn WorldMapEntityManager.request_party_guild_info(
+    mut m: WorldMapEntityManager,
+    tick: u64,
+    options: WorldMapRequestOptions,
+) -> bool {
+    if !options.force && !options.enabled {
+        return false
+    }
+    if options.in_game && m.last_packet_send < tick {
+        m.last_packet_send = tick + 250
+        return true
+    }
+    false
+}
