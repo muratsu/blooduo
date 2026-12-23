@@ -1,0 +1,957 @@
+// Port of the first half (methods #1..#61, Send_ACKTalk through
+// Send_BulletinBoardRequestMessageSummary) of ClassicUO.Client/Network/OutgoingPackets.cs.
+//
+// The C# extension methods on NetClient do three things: look up the length through
+// `socket.PacketsTable.GetPacketLength(ID)`, build the packet in a StackDataWriter
+// (prepending the two-byte big-endian length placeholder when the table entry is
+// variable), and hand the bytes to `socket.Send`. These ports are pure builders that
+// return the exact bytes the socket would have sent. The caller supplies
+// `packet_length` explicitly, normally `PacketsTable.new(version).get_packet_length(ID)`
+// (for `Send_CreateCharacter` the C# code looks up ID 0x00 even when it emits 0xF8;
+// for `Send_CastSpell` it looks up ID 0xBF even when it emits 0x12).
+//
+// Parameters that came from World/Client state are explicit values or slices:
+//   * `version` is `Client.Game.UO.Version` (packed `ClientVersion` constant).
+//   * `protocol` is `(uint) Client.Game.UO.Protocol`.
+//   * `prompt_data` is `world.MessageManager.PromptData.Data`.
+//   * `message_type` is `classicuo.game.MessageType`.
+//   * `layer` is `classicuo.game.Layer`.
+//   * `race` is `classicuo.game.RaceType`.
+//   * `speech keyword_ids` is the sorted `KeywordID` list returned by
+//     `FileManager.Speeches.GetKeywords(text)`; a non-empty slice sets the Encoded flag,
+//     matching `entries != null && entries.Count != 0`.
+//   * `TargetCancel`'s `type` is the raw byte of `(byte) CursorTarget`
+//     (`Invalid = 0xFF`, `Object = 0`, `Position = 1`, ...).
+//   * `CharacterItem` describes a `FindItemByLayer` hit (`graphic`, `hue`), and
+//     `CharacterSkill` is a `Skill` (`Index`, `ValueFixed`).
+
+namespace classicuo.network
+
+@derive(Copy)
+pub struct CharacterSkill {
+    pub index: u8
+    pub value_fixed: u16
+}
+
+@derive(Copy)
+pub struct CharacterItem {
+    pub graphic: u16
+    pub hue: u16
+}
+
+pub struct GumpEntry {
+    pub id: u16
+    pub text: str
+}
+
+priv const ACK_TALK_PAYLOAD: [u8; 37] = [
+    0x20, 0x00, 0x34, 0x00, 0x03, 0xdb, 0x13, 0x14, 0x3f, 0x45,
+    0x2c, 0x58, 0x0f, 0x5d, 0x44, 0x2e, 0x50, 0x11, 0xdf, 0x75,
+    0x5c, 0xe0, 0x3e, 0x71, 0x4f, 0x31, 0x34, 0x05, 0x4e, 0x18,
+    0x1e, 0x72, 0x0f, 0x59, 0xad, 0xf5, 0x00,
+]
+
+priv fn a_utf16_len(s: str) -> i64 {
+    std.utf16.utf8_to_utf16(s).len().to_i64()
+}
+
+priv fn a_open_writer(packet_length: i64, id: u8) -> classicuo.io.StackDataWriter {
+    let capacity: u64 = if packet_length < 0 { 64 } else { packet_length.to_u64() }
+    let w = classicuo.io.StackDataWriter.new(capacity)
+    w.write_u8(id)
+    if packet_length < 0 {
+        w.write_zero(2)
+    }
+    w
+}
+
+priv fn a_finish(mut w: classicuo.io.StackDataWriter, packet_length: i64) -> Vec<u8> {
+    if packet_length < 0 {
+        let total = w.bytes_written().to_u16()
+        w.seek(1, .Begin)
+        w.write_u16_be(total)
+    } else {
+        w.write_zero(packet_length - w.bytes_written())
+    }
+    let out = w.buffer_written().to_vec()
+    w.dispose()
+    out
+}
+
+/// Original: `Send_ACKTalk` (ID 0x03).
+pub fn build_ack_talk(packet_length: i64) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x03)
+    for b in ACK_TALK_PAYLOAD {
+        w.write_u8(b)
+    }
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_Ping` (ID 0x73).
+pub fn build_ping(packet_length: i64, idx: u8) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x73)
+    w.write_u8(idx)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_DoubleClick` (ID 0x06).
+pub fn build_double_click(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x06)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_Seed` (ID 0xEF). C# sends the bytes with the extra `encrypt` flags set;
+/// the byte layout is unchanged.
+pub fn build_seed(packet_length: i64, v: u32, major: u8, minor: u8, build: u8, extra: u8) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xEF)
+    w.write_u32_be(v)
+    w.write_u32_be(major.to_u32())
+    w.write_u32_be(minor.to_u32())
+    w.write_u32_be(build.to_u32())
+    w.write_u32_be(extra.to_u32())
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_Seed_Old`. This packet is just the 4-byte big-endian seed.
+pub fn build_seed_old(v: u32) -> Vec<u8> {
+    let w = classicuo.io.StackDataWriter.new(4)
+    w.write_u32_be(v)
+    let out = w.buffer_written().to_vec()
+    w.dispose()
+    out
+}
+
+/// Original: `Send_FirstLogin` (ID 0x80).
+pub fn build_first_login(packet_length: i64, user: str, psw: str) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x80)
+    w.write_ascii_len(user, 30)
+    w.write_ascii_len(psw, 30)
+    w.write_u8(0xFF)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_SelectServer` (ID 0xA0).
+pub fn build_select_server(packet_length: i64, index: u8) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xA0)
+    w.write_u8(0x00)
+    w.write_u8(index)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_SecondLogin` (ID 0x91).
+pub fn build_second_login(packet_length: i64, user: str, psw: str, seed: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x91)
+    w.write_u32_be(seed)
+    w.write_ascii_len(user, 30)
+    w.write_ascii_len(psw, 30)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_CreateCharacter` (ID 0x00, or 0xF8 for version >= CV_70160).
+///
+/// `packet_length` is the lookup for ID 0x00 (the C# method always uses ID 0x00).
+/// `server_index` is accepted by the C# method but never written and is omitted here.
+/// `skills` is the character's skill list in its original order; the builder selects the
+/// top `3` (or `4` at CV_70160) by `value_fixed`, descending, preserving earlier entries
+/// on ties to match stable `OrderByDescending`.
+pub fn build_create_character(
+    packet_length: i64,
+    version: u32,
+    protocol: u32,
+    name: str,
+    race: classicuo.game.RaceType,
+    female: bool,
+    strength: u16,
+    dexterity: u16,
+    intelligence: u16,
+    hue: u16,
+    skills: [CharacterSkill],
+    hair: Option<CharacterItem>,
+    beard: Option<CharacterItem>,
+    shirt_hue: Option<u16>,
+    pants_hue: Option<u16>,
+    city_index: i32,
+    client_ip: u32,
+    slot: u32,
+    profession: u8,
+) -> Vec<u8> {
+    let modern = version >= classicuo.utility.CV_70160
+    let id: u8 = if modern { 0xF8 } else { 0x00 }
+    let w = a_open_writer(packet_length, id)
+
+    w.write_u32_be(0xEDED_EDED)
+    w.write_u32_be(0xFFFF_FFFF)
+    w.write_u8(0x00)
+    w.write_ascii_len(name, 30)
+    w.write_zero(2)
+
+    w.write_u32_be(protocol)
+    w.write_u32_be(0x01)
+    w.write_u32_be(0x00)
+    w.write_u8(profession)
+    w.write_zero(15)
+
+    let val: u8 = if version < classicuo.utility.CV_4011D {
+        if female { 0x01 } else { 0x00 }
+    } else {
+        let raw = race.code()
+        let adjusted: u8 = if version < classicuo.utility.CV_7000 { raw - 1 } else { raw }
+        let doubled = adjusted * 2
+        if female { doubled + 1 } else { doubled }
+    }
+    w.write_u8(val)
+    w.write_u8(strength.to_u8())
+    w.write_u8(dexterity.to_u8())
+    w.write_u8(intelligence.to_u8())
+
+    let used: Vec<bool> = []
+    for i in 0..skills.len() {
+        used.push(false)
+    }
+    let limit: u64 = if modern { 4 } else { 3 }
+    let pick: u64 = 0
+    while pick < limit {
+        let best_idx: i64 = -1
+        let best_value: i64 = -1
+        for i in 0..skills.len() {
+            if !used[i] {
+                let v = skills[i].value_fixed.to_i64()
+                if v > best_value {
+                    best_value = v
+                    best_idx = i.to_i64()
+                }
+            }
+        }
+        if best_idx < 0 {
+            break
+        }
+        let at = best_idx.to_u64()
+        used[at] = true
+        w.write_u8(skills[at].index)
+        w.write_u8(skills[at].value_fixed.to_u8())
+        pick += 1
+    }
+
+    w.write_u16_be(hue)
+
+    match hair {
+        .Some(item) => {
+            w.write_u16_be(item.graphic)
+            w.write_u16_be(item.hue)
+        },
+        .None => w.write_zero(4),
+    }
+
+    match beard {
+        .Some(item) => {
+            w.write_u16_be(item.graphic)
+            w.write_u16_be(item.hue)
+        },
+        .None => w.write_zero(4),
+    }
+
+    w.write_u16_be(city_index.to_u16())
+    w.write_zero(2)
+    w.write_u16_be(slot.to_u16())
+    w.write_u32_be(client_ip)
+
+    match shirt_hue {
+        .Some(h) => w.write_u16_be(h),
+        .None => w.write_zero(2),
+    }
+
+    match pants_hue {
+        .Some(h) => w.write_u16_be(h),
+        .None => w.write_zero(2),
+    }
+
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_DeleteCharacter` (ID 0x83).
+pub fn build_delete_character(packet_length: i64, index: u8, ipclient: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x83)
+    w.write_zero(30)
+    w.write_u32_be(index.to_u32())
+    w.write_u32_be(ipclient)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_SelectCharacter` (ID 0x5D).
+pub fn build_select_character(
+    packet_length: i64,
+    protocol: u32,
+    index: u32,
+    name: str,
+    ipclient: u32,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x5D)
+    w.write_u32_be(0xEDED_EDED)
+    w.write_ascii_len(name, 30)
+    w.write_zero(2)
+    w.write_u32_be(protocol)
+    w.write_zero(24)
+    w.write_u32_be(index)
+    w.write_u32_be(ipclient)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_PickUpRequest` (ID 0x07).
+pub fn build_pick_up_request(packet_length: i64, serial: u32, count: u16) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x07)
+    w.write_u32_be(serial)
+    w.write_u16_be(count)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_DropRequest_Old` (ID 0x08).
+pub fn build_drop_request_old(
+    packet_length: i64,
+    serial: u32,
+    x: u16,
+    y: u16,
+    z: i8,
+    container: u32,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x08)
+    w.write_u32_be(serial)
+    w.write_u16_be(x)
+    w.write_u16_be(y)
+    w.write_i8(z)
+    w.write_u32_be(container)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_DropRequest` (ID 0x08).
+pub fn build_drop_request(
+    packet_length: i64,
+    serial: u32,
+    x: u16,
+    y: u16,
+    z: i8,
+    slot: u8,
+    container: u32,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x08)
+    w.write_u32_be(serial)
+    w.write_u16_be(x)
+    w.write_u16_be(y)
+    w.write_i8(z)
+    w.write_u8(slot)
+    w.write_u32_be(container)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_EquipRequest` (ID 0x13).
+pub fn build_equip_request(
+    packet_length: i64,
+    serial: u32,
+    layer: classicuo.game.Layer,
+    container: u32,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x13)
+    w.write_u32_be(serial)
+    w.write_u8(layer.code())
+    w.write_u32_be(container)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_ChangeWarMode` (ID 0x72).
+pub fn build_change_war_mode(packet_length: i64, state: bool) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x72)
+    w.write_bool(state)
+    w.write_u8(0x32)
+    w.write_u8(0x00)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_HelpRequest` (ID 0x9B).
+pub fn build_help_request(packet_length: i64) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x9B)
+    w.write_zero(257)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_StatusRequest` (ID 0x34).
+pub fn build_status_request(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x34)
+    w.write_u32_be(0xEDED_EDED)
+    w.write_u8(0x04)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_SkillsRequest` (ID 0x34).
+pub fn build_skills_request(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x34)
+    w.write_u32_be(0xEDED_EDED)
+    w.write_u8(0x05)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_SkillsStatusRequest` (ID 0x3A).
+pub fn build_skills_status_request(packet_length: i64, skill_index: u16, lock_state: u8) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x3A)
+    w.write_u16_be(skill_index)
+    w.write_u8(lock_state)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_ClickRequest` (ID 0x09).
+pub fn build_click_request(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x09)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_AttackRequest` (ID 0x05).
+pub fn build_attack_request(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x05)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_ClientVersion` (ID 0xBD).
+pub fn build_client_version(packet_length: i64, version: str) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBD)
+    w.write_ascii(version)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_ASCIISpeechRequest` (ID 0x03).
+pub fn build_ascii_speech_request(
+    packet_length: i64,
+    text: str,
+    message_type: classicuo.game.MessageType,
+    font: u8,
+    hue: u16,
+    encoded: bool,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x03)
+    let type_code = if encoded {
+        message_type.code() | 0xC0
+    } else {
+        message_type.code()
+    }
+    w.write_u8(type_code)
+    w.write_u16_be(hue)
+    w.write_u16_be(font.to_u16())
+    w.write_ascii(text)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_UnicodeSpeechRequest` (ID 0xAD).
+///
+/// `keyword_ids` maps the sorted `SpeechEntry.KeywordID` list; a non-empty slice takes
+/// the Encoded branch and ORs 0xC0 into the message type.
+pub fn build_unicode_speech_request(
+    packet_length: i64,
+    text: str,
+    message_type: classicuo.game.MessageType,
+    font: u8,
+    hue: u16,
+    lang: str,
+    keyword_ids: [i16],
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xAD)
+    let encoded = keyword_ids.len() > 0
+    let type_code = if encoded {
+        message_type.code() | 0xC0
+    } else {
+        message_type.code()
+    }
+    w.write_u8(type_code)
+    w.write_u16_be(hue)
+    w.write_u16_be(font.to_u16())
+    w.write_ascii_len(lang, 4)
+
+    if encoded {
+        let count = keyword_ids.len().to_i32()
+        w.write_u8((count >> 4).to_u8())
+        let num3: i32 = count & 15
+        let flag = false
+        let index: u64 = 0
+        while index < keyword_ids.len() {
+            let keyword_id: i32 = keyword_ids[index].to_i32()
+            if flag {
+                w.write_u8((keyword_id >> 4).to_u8())
+                num3 = keyword_id & 15
+            } else {
+                let b = (num3 << 4) | ((keyword_id >> 8) & 15)
+                w.write_u8(b.to_u8())
+                w.write_u8(keyword_id.to_u8())
+            }
+            index += 1
+            flag = !flag
+        }
+        if !flag {
+            w.write_u8((num3 << 4).to_u8())
+        }
+        let utf8 = std.bytes.of_str(text)
+        w.write(utf8)
+        w.write_u8(0x00)
+    } else {
+        w.write_unicode_be(text)
+    }
+
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_CastSpell` (ID 0xBF, or 0x12 before CV_60142).
+/// `packet_length` is the lookup for ID 0xBF (the C# method always uses ID 0xBF).
+pub fn build_cast_spell(packet_length: i64, version: u32, idx: i32) -> Vec<u8> {
+    let modern = version >= classicuo.utility.CV_60142
+    let id: u8 = if modern { 0xBF } else { 0x12 }
+    let w = a_open_writer(packet_length, id)
+    if modern {
+        w.write_u16_be(0x1C)
+        w.write_u16_be(0x02)
+        w.write_u16_be(idx.to_u16())
+    } else {
+        w.write_u8(0x56)
+        let idx_text = "${idx}"
+        w.write_ascii(idx_text)
+    }
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_CastSpellFromBook` (ID 0x12).
+pub fn build_cast_spell_from_book(packet_length: i64, idx: i32, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x12)
+    w.write_u8(0x27)
+    let text = "${idx} ${serial}"
+    w.write_ascii(text)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_UseSkill` (ID 0x12).
+pub fn build_use_skill(packet_length: i64, idx: i32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x12)
+    w.write_u8(0x24)
+    let text = "${idx} 0"
+    w.write_ascii(text)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_OpenDoor` (ID 0x12).
+pub fn build_open_door(packet_length: i64) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x12)
+    w.write_u8(0x58)
+    w.write_u8(0x00)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_OpenSpellBook` (ID 0x12).
+pub fn build_open_spell_book(packet_length: i64, spell_type: u8) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x12)
+    w.write_u8(0x43)
+    w.write_u8(spell_type)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_EmoteAction` (ID 0x12).
+pub fn build_emote_action(packet_length: i64, action: str) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x12)
+    w.write_u8(0xC7)
+    w.write_ascii(action)
+    a_finish(mut w, packet_length)
+}
+
+// Original: `WriteGumpEntries` helper used by `Send_GumpResponse`.
+priv fn a_write_gump_entries(mut w: classicuo.io.StackDataWriter, entries: [GumpEntry]) {
+    w.write_u32_be(entries.len().to_u32())
+    for entry in entries {
+        let len = a_utf16_len(entry.text)
+        w.write_u16_be(entry.id)
+        w.write_u16_be(len.to_u16())
+        w.write_unicode_be_len(entry.text, len)
+    }
+}
+
+/// Original: `Send_GumpResponse` (ID 0xB1).
+pub fn build_gump_response(
+    packet_length: i64,
+    local: u32,
+    server: u32,
+    button: i32,
+    switches: [u32],
+    entries: [GumpEntry],
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xB1)
+    w.write_u32_be(local)
+    w.write_u32_be(server)
+    w.write_u32_be(button.to_u32())
+    w.write_u32_be(switches.len().to_u32())
+    for sw in switches {
+        w.write_u32_be(sw)
+    }
+    a_write_gump_entries(mut w, entries)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_VirtueGumpResponse` (ID 0xB1).
+pub fn build_virtue_gump_response(packet_length: i64, serial: u32, code: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xB1)
+    w.write_u32_be(serial)
+    w.write_u32_be(0x0000_01CD)
+    w.write_u32_be(code)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_MenuResponse` (ID 0x7D).
+pub fn build_menu_response(
+    packet_length: i64,
+    serial: u32,
+    graphic: u16,
+    code: i32,
+    item_graphic: u16,
+    item_hue: u16,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x7D)
+    w.write_u32_be(serial)
+    w.write_u16_be(graphic)
+    if code != 0 {
+        w.write_u16_be(code.to_u16())
+        w.write_u16_be(item_graphic)
+        w.write_u16_be(item_hue)
+    }
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_GrayMenuResponse` (ID 0x7D).
+pub fn build_gray_menu_response(
+    packet_length: i64,
+    serial: u32,
+    graphic: u16,
+    code: u16,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x7D)
+    w.write_u32_be(serial)
+    w.write_u16_be(graphic)
+    w.write_u16_be(code)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_TradeResponse` (ID 0x6F).
+/// For codes other than 1 and 2 the C# method disposes the writer without sending;
+/// this builder returns an empty vector in that case.
+pub fn build_trade_response(packet_length: i64, serial: u32, code: i32, state: bool) -> Vec<u8> {
+    if code == 1 {
+        let w = a_open_writer(packet_length, 0x6F)
+        w.write_u8(0x01)
+        w.write_u32_be(serial)
+        return a_finish(mut w, packet_length)
+    }
+    if code == 2 {
+        let w = a_open_writer(packet_length, 0x6F)
+        w.write_u8(0x02)
+        w.write_u32_be(serial)
+        w.write_u32_be(if state { 1 } else { 0 })
+        return a_finish(mut w, packet_length)
+    }
+    []
+}
+
+/// Original: `Send_TradeUpdateGold` (ID 0x6F).
+pub fn build_trade_update_gold(
+    packet_length: i64,
+    serial: u32,
+    gold: u32,
+    platinum: u32,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x6F)
+    w.write_u8(0x03)
+    w.write_u32_be(serial)
+    w.write_u32_be(gold)
+    w.write_u32_be(platinum)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_LogoutNotification` (ID 0xD1).
+pub fn build_logout_notification(packet_length: i64) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xD1)
+    w.write_u8(0x00)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_TextEntryDialogResponse` (ID 0xAC).
+pub fn build_text_entry_dialog_response(
+    packet_length: i64,
+    serial: u32,
+    parent_id: u8,
+    button: u8,
+    text: str,
+    code: bool,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xAC)
+    w.write_u32_be(serial)
+    w.write_u8(parent_id)
+    w.write_u8(button)
+    w.write_bool(code)
+    let len = a_utf16_len(text) + 1
+    w.write_u16_be(len.to_u16())
+    w.write_ascii_len(text, len)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_RenameRequest` (ID 0x75).
+pub fn build_rename_request(packet_length: i64, serial: u32, name: str) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x75)
+    w.write_u32_be(serial)
+    w.write_ascii_len(name, 30)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_NameRequest` (ID 0x98).
+pub fn build_name_request(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x98)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_TipRequest` (ID 0xA7).
+pub fn build_tip_request(packet_length: i64, id: u16, flag: u8) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xA7)
+    w.write_u16_be(id)
+    w.write_u8(flag)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_TargetObject` (ID 0x6C).
+pub fn build_target_object(
+    packet_length: i64,
+    entity: u32,
+    graphic: u16,
+    x: u16,
+    y: u16,
+    z: i8,
+    cursor_id: u32,
+    cursor_type: u8,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x6C)
+    w.write_u8(0x00)
+    w.write_u32_be(cursor_id)
+    w.write_u8(cursor_type)
+    w.write_u32_be(entity)
+    w.write_u16_be(x)
+    w.write_u16_be(y)
+    w.write_u16_be(z.to_i16().to_u16())
+    w.write_u16_be(graphic)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_TargetXYZ` (ID 0x6C).
+pub fn build_target_xyz(
+    packet_length: i64,
+    graphic: u16,
+    x: u16,
+    y: u16,
+    z: i8,
+    cursor_id: u32,
+    cursor_type: u8,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x6C)
+    w.write_u8(0x01)
+    w.write_u32_be(cursor_id)
+    w.write_u8(cursor_type)
+    w.write_u32_be(0x00)
+    w.write_u16_be(x)
+    w.write_u16_be(y)
+    w.write_u16_be(z.to_i16().to_u16())
+    w.write_u16_be(graphic)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_TargetCancel` (ID 0x6C).
+/// `target_type` is `(byte) CursorTarget` (`Invalid` is 0xFF).
+pub fn build_target_cancel(
+    packet_length: i64,
+    target_type: u8,
+    cursor_id: u32,
+    cursor_type: u8,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x6C)
+    w.write_u8(target_type)
+    w.write_u32_be(cursor_id)
+    w.write_u8(cursor_type)
+    w.write_u32_be(0x00)
+    w.write_u32_be(0xFFFF_FFFF)
+    w.write_u32_be(0x0000_0000)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_ASCIIPromptResponse` (ID 0x9A).
+/// `prompt_data` is `world.MessageManager.PromptData.Data`.
+pub fn build_ascii_prompt_response(
+    packet_length: i64,
+    prompt_data: u64,
+    text: str,
+    cancel: bool,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x9A)
+    w.write_u64_be(prompt_data)
+    w.write_u32_be(if cancel { 0 } else { 1 })
+    w.write_ascii(text)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_UnicodePromptResponse` (ID 0xC2).
+/// `prompt_data` is `world.MessageManager.PromptData.Data`.
+pub fn build_unicode_prompt_response(
+    packet_length: i64,
+    prompt_data: u64,
+    text: str,
+    lang: str,
+    cancel: bool,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xC2)
+    w.write_u64_be(prompt_data)
+    w.write_u32_be(if cancel { 0 } else { 1 })
+    w.write_ascii_len(lang, 3)
+    w.write_u8(0x00)
+    let len = a_utf16_len(text)
+    w.write_unicode_le_len(text, len)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_DyeDataResponse` (ID 0x95).
+/// The C# `graphic` parameter is unused in the packet layout and is omitted here.
+pub fn build_dye_data_response(packet_length: i64, serial: u32, hue: u16) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x95)
+    w.write_u32_be(serial)
+    w.write_u16_be(0)
+    w.write_u16_be(hue)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_ProfileRequest` (ID 0xB8).
+pub fn build_profile_request(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xB8)
+    w.write_u8(0x00)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_ProfileUpdate` (ID 0xB8).
+pub fn build_profile_update(packet_length: i64, serial: u32, text: str) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xB8)
+    w.write_u8(0x01)
+    w.write_u32_be(serial)
+    w.write_u16_be(0x01)
+    let len = a_utf16_len(text)
+    w.write_u16_be(len.to_u16())
+    w.write_unicode_be_len(text, len)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_ClickQuestArrow` (ID 0xBF).
+pub fn build_click_quest_arrow(packet_length: i64, righ_click: bool) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBF)
+    w.write_u16_be(0x07)
+    w.write_bool(righ_click)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_CloseStatusBarGump` (ID 0xBF).
+pub fn build_close_status_bar_gump(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBF)
+    w.write_u16_be(0x0C)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_PartyInviteRequest` (ID 0xBF).
+pub fn build_party_invite_request(packet_length: i64) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBF)
+    w.write_u16_be(0x06)
+    w.write_u8(1)
+    w.write_u32_be(0)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_PartyRemoveRequest` (ID 0xBF).
+pub fn build_party_remove_request(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBF)
+    w.write_u16_be(0x06)
+    w.write_u8(2)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_PartyChangeLootTypeRequest` (ID 0xBF).
+pub fn build_party_change_loot_type_request(packet_length: i64, loot_type: bool) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBF)
+    w.write_u16_be(0x06)
+    w.write_u8(0x06)
+    w.write_bool(loot_type)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_PartyAccept` (ID 0xBF).
+pub fn build_party_accept(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBF)
+    w.write_u16_be(0x06)
+    w.write_u8(0x08)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_PartyDecline` (ID 0xBF).
+pub fn build_party_decline(packet_length: i64, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBF)
+    w.write_u16_be(0x06)
+    w.write_u8(0x09)
+    w.write_u32_be(serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_PartyMessage` (ID 0xBF).
+pub fn build_party_message(packet_length: i64, text: str, serial: u32) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0xBF)
+    w.write_u16_be(0x06)
+    if classicuo.game.is_valid(serial) {
+        w.write_u8(0x03)
+        w.write_u32_be(serial)
+    } else {
+        w.write_u8(0x04)
+    }
+    w.write_unicode_be(text)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_GameWindowSize` (ID 0xBF).
+pub fn build_game_window_size(packet_length: i64, w: u32, h: u32) -> Vec<u8> {
+    let writer = a_open_writer(packet_length, 0xBF)
+    writer.write_u16_be(0x05)
+    writer.write_u32_be(w)
+    writer.write_u32_be(h)
+    a_finish(mut writer, packet_length)
+}
+
+/// Original: `Send_BulletinBoardRequestMessage` (ID 0x71).
+pub fn build_bulletin_board_request_message(
+    packet_length: i64,
+    serial: u32,
+    msg_serial: u32,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x71)
+    w.write_u8(0x03)
+    w.write_u32_be(serial)
+    w.write_u32_be(msg_serial)
+    a_finish(mut w, packet_length)
+}
+
+/// Original: `Send_BulletinBoardRequestMessageSummary` (ID 0x71).
+pub fn build_bulletin_board_request_message_summary(
+    packet_length: i64,
+    serial: u32,
+    msg_serial: u32,
+) -> Vec<u8> {
+    let w = a_open_writer(packet_length, 0x71)
+    w.write_u8(0x04)
+    w.write_u32_be(serial)
+    w.write_u32_be(msg_serial)
+    a_finish(mut w, packet_length)
+}
