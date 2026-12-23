@@ -1,0 +1,748 @@
+// Port of ClassicUO.Bootstrap/src/Plugin.cs (IPluginHandler, Plugin, PluginHeader).
+//
+// Headless model:
+// - `PluginHeader`/`HostExports` mirror the C# struct layout as presence flags; raw
+//   function pointers and SDL/Windows handles become opaque `u64` values (`0` = null).
+// - `PluginCallbacks` holds optional callback functions populated by a plugin install.
+// - `PluginLoader` replaces `Assembly.LoadFile`/reflection (`Assistant.Engine.Install`);
+//   `MemoryPluginLoader` is the deterministic test adapter.
+// - `PluginServer` replaces the `IPluginHandler` callbacks the plugin invokes on the host.
+// - `ProcessRecvPacket`/`ProcessSendPacket` return a rewritten buffer plus keep flag
+//   instead of mutating `ref byte[]`/`ref int length` in place.
+// - Windows Zone.Identifier unblocking, `Marshal.GetFunctionPointerForDelegate` and the
+//   static `Plugins` list are omitted; `ClassicUOHost` owns the plugin registry.
+
+namespace classicuo.bootstrap
+
+@derive(Copy, Eq, Hash)
+pub struct Guid {
+    pub high: u64
+    pub low: u64
+}
+
+pub fn Guid.empty() -> Guid {
+    Guid { high: 0, low: 0 }
+}
+
+/// Packet hook result: whether the packet is kept and its final bytes.
+pub struct PluginPacketResult {
+    pub keep: bool
+    pub data: Vec<u8>
+}
+
+pub fn PluginPacketResult.new(keep: bool, move data: Vec<u8>) -> PluginPacketResult {
+    PluginPacketResult { keep, data }
+}
+
+/// Player position result (`out int x, out int y, out int z` plus bool return).
+@derive(Copy)
+pub struct PlayerPosition {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub ok: bool
+}
+
+pub fn PlayerPosition.zero() -> PlayerPosition {
+    PlayerPosition { x: 0, y: 0, z: 0, ok: true }
+}
+
+/// Headless replacement for `OnDrawCmdList(out IntPtr list, ref int size)`.
+pub struct CommandList {
+    pub data: Vec<u8>
+    pub status: i32
+}
+
+pub fn CommandList.empty() -> CommandList {
+    CommandList { data: [], status: 0 }
+}
+
+/// Presence flags for the host functions exported to a plugin header.
+@derive(Copy, Eq)
+pub struct HostExports {
+    pub recv: bool
+    pub send: bool
+    pub recv_new: bool
+    pub send_new: bool
+    pub get_packet_length: bool
+    pub get_player_position: bool
+    pub cast_spell: bool
+    pub get_static_image: bool
+    pub get_uo_file_path: bool
+    pub request_move: bool
+    pub set_title: bool
+    pub get_static_data: bool
+    pub get_tile_data: bool
+    pub get_cliloc: bool
+}
+
+pub fn HostExports.new() -> HostExports {
+    HostExports {
+        recv: false,
+        send: false,
+        recv_new: false,
+        send_new: false,
+        get_packet_length: false,
+        get_player_position: false,
+        cast_spell: false,
+        get_static_image: false,
+        get_uo_file_path: false,
+        request_move: false,
+        set_title: false,
+        get_static_data: false,
+        get_tile_data: false,
+        get_cliloc: false,
+    }
+}
+
+pub fn HostExports.all() -> HostExports {
+    HostExports {
+        recv: true,
+        send: true,
+        recv_new: true,
+        send_new: true,
+        get_packet_length: true,
+        get_player_position: true,
+        cast_spell: true,
+        get_static_image: true,
+        get_uo_file_path: true,
+        request_move: true,
+        set_title: true,
+        get_static_data: true,
+        get_tile_data: true,
+        get_cliloc: true,
+    }
+}
+
+pub fn HostExports.count(e: HostExports) -> u64 {
+    let count: u64 = 0
+    if e.recv { count += 1 }
+    if e.send { count += 1 }
+    if e.recv_new { count += 1 }
+    if e.send_new { count += 1 }
+    if e.get_packet_length { count += 1 }
+    if e.get_player_position { count += 1 }
+    if e.cast_spell { count += 1 }
+    if e.get_static_image { count += 1 }
+    if e.get_uo_file_path { count += 1 }
+    if e.request_move { count += 1 }
+    if e.set_title { count += 1 }
+    if e.get_static_data { count += 1 }
+    if e.get_tile_data { count += 1 }
+    if e.get_cliloc { count += 1 }
+    count
+}
+
+/// Header passed to plugin `Install` (`PluginHeader` in Plugin.cs).
+@derive(Copy)
+pub struct PluginHeader {
+    pub client_version: i32
+    pub hwnd: u64
+    pub sdl_window: u64
+    pub exports: HostExports
+}
+
+/// Optional plugin callbacks populated by `Install` (header `On*` fields).
+pub struct PluginCallbacks {
+    priv on_recv: Option<fn(Vec<u8>) -> PluginPacketResult>
+    priv on_send: Option<fn(Vec<u8>) -> PluginPacketResult>
+    priv on_recv_new: Option<fn(Vec<u8>) -> PluginPacketResult>
+    priv on_send_new: Option<fn(Vec<u8>) -> PluginPacketResult>
+    priv on_hotkey_pressed: Option<fn(i32, i32, bool) -> bool>
+    priv on_mouse: Option<fn(i32, i32)>
+    priv on_player_position_changed: Option<fn(i32, i32, i32)>
+    priv on_client_closing: Option<fn()>
+    priv on_initialize: Option<fn()>
+    priv on_connected: Option<fn()>
+    priv on_disconnected: Option<fn()>
+    priv on_focus_gained: Option<fn()>
+    priv on_focus_lost: Option<fn()>
+    priv tick: Option<fn()>
+    priv on_draw_cmd_list: Option<fn() -> CommandList>
+    priv on_wnd_proc: Option<fn(i64) -> i32>
+}
+
+pub fn PluginCallbacks.new() -> PluginCallbacks {
+    PluginCallbacks {
+        on_recv: .None,
+        on_send: .None,
+        on_recv_new: .None,
+        on_send_new: .None,
+        on_hotkey_pressed: .None,
+        on_mouse: .None,
+        on_player_position_changed: .None,
+        on_client_closing: .None,
+        on_initialize: .None,
+        on_connected: .None,
+        on_disconnected: .None,
+        on_focus_gained: .None,
+        on_focus_lost: .None,
+        tick: .None,
+        on_draw_cmd_list: .None,
+        on_wnd_proc: .None,
+    }
+}
+
+pub fn PluginCallbacks.with_initialize(move c: PluginCallbacks, f: fn()) -> PluginCallbacks {
+    c.on_initialize = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_client_closing(
+    move c: PluginCallbacks,
+    f: fn(),
+) -> PluginCallbacks {
+    c.on_client_closing = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_connected(move c: PluginCallbacks, f: fn()) -> PluginCallbacks {
+    c.on_connected = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_disconnected(move c: PluginCallbacks, f: fn()) -> PluginCallbacks {
+    c.on_disconnected = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_focus_gained(move c: PluginCallbacks, f: fn()) -> PluginCallbacks {
+    c.on_focus_gained = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_focus_lost(move c: PluginCallbacks, f: fn()) -> PluginCallbacks {
+    c.on_focus_lost = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_tick(move c: PluginCallbacks, f: fn()) -> PluginCallbacks {
+    c.tick = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_recv(
+    move c: PluginCallbacks,
+    f: fn(Vec<u8>) -> PluginPacketResult,
+) -> PluginCallbacks {
+    c.on_recv = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_send(
+    move c: PluginCallbacks,
+    f: fn(Vec<u8>) -> PluginPacketResult,
+) -> PluginCallbacks {
+    c.on_send = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_recv_new(
+    move c: PluginCallbacks,
+    f: fn(Vec<u8>) -> PluginPacketResult,
+) -> PluginCallbacks {
+    c.on_recv_new = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_send_new(
+    move c: PluginCallbacks,
+    f: fn(Vec<u8>) -> PluginPacketResult,
+) -> PluginCallbacks {
+    c.on_send_new = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_hotkey(
+    move c: PluginCallbacks,
+    f: fn(i32, i32, bool) -> bool,
+) -> PluginCallbacks {
+    c.on_hotkey_pressed = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_mouse(
+    move c: PluginCallbacks,
+    f: fn(i32, i32),
+) -> PluginCallbacks {
+    c.on_mouse = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_update_player_position(
+    move c: PluginCallbacks,
+    f: fn(i32, i32, i32),
+) -> PluginCallbacks {
+    c.on_player_position_changed = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_draw_cmd_list(
+    move c: PluginCallbacks,
+    f: fn() -> CommandList,
+) -> PluginCallbacks {
+    c.on_draw_cmd_list = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.with_wnd_proc(
+    move c: PluginCallbacks,
+    f: fn(i64) -> i32,
+) -> PluginCallbacks {
+    c.on_wnd_proc = .Some(f)
+    c
+}
+
+pub fn PluginCallbacks.active_count(c: PluginCallbacks) -> u64 {
+    let count: u64 = 0
+    if c.on_recv is .Some(_) { count += 1 }
+    if c.on_send is .Some(_) { count += 1 }
+    if c.on_recv_new is .Some(_) { count += 1 }
+    if c.on_send_new is .Some(_) { count += 1 }
+    if c.on_hotkey_pressed is .Some(_) { count += 1 }
+    if c.on_mouse is .Some(_) { count += 1 }
+    if c.on_player_position_changed is .Some(_) { count += 1 }
+    if c.on_client_closing is .Some(_) { count += 1 }
+    if c.on_initialize is .Some(_) { count += 1 }
+    if c.on_connected is .Some(_) { count += 1 }
+    if c.on_disconnected is .Some(_) { count += 1 }
+    if c.on_focus_gained is .Some(_) { count += 1 }
+    if c.on_focus_lost is .Some(_) { count += 1 }
+    if c.tick is .Some(_) { count += 1 }
+    if c.on_draw_cmd_list is .Some(_) { count += 1 }
+    if c.on_wnd_proc is .Some(_) { count += 1 }
+    count
+}
+
+/// Result of a plugin install attempt (instead of `Option<PluginCallbacks>`).
+pub struct PluginInstall {
+    pub ok: bool
+    pub callbacks: PluginCallbacks
+}
+
+pub fn PluginInstall.ok(callbacks: PluginCallbacks) -> PluginInstall {
+    PluginInstall { ok: true, callbacks }
+}
+
+pub fn PluginInstall.failed() -> PluginInstall {
+    PluginInstall { ok: false, callbacks: PluginCallbacks.new() }
+}
+
+/// Adapter replacing `Assembly.LoadFile("Assistant.Engine").Install(header)`.
+pub trait PluginLoader {
+    fn file_exists(self_: Self, path: str) -> bool
+    fn install(self_: Self, path: str, header: PluginHeader) -> PluginInstall
+}
+
+/// Deterministic adapter: only configured paths exist and one callback set is returned.
+pub struct MemoryPluginLoader {
+    priv existing: Vec<str>
+    priv callbacks: PluginCallbacks
+}
+
+pub fn MemoryPluginLoader.new() -> MemoryPluginLoader {
+    MemoryPluginLoader {
+        existing: [],
+        callbacks: PluginCallbacks.new(),
+    }
+}
+
+pub fn MemoryPluginLoader.with_existing(
+    move l: MemoryPluginLoader,
+    path: str,
+) -> MemoryPluginLoader {
+    l.existing.push(path.clone())
+    l
+}
+
+pub fn MemoryPluginLoader.with_callbacks(
+    move l: MemoryPluginLoader,
+    callbacks: PluginCallbacks,
+) -> MemoryPluginLoader {
+    l.callbacks = callbacks
+    l
+}
+
+priv fn br7_memory_has_path(l: MemoryPluginLoader, path: str) -> bool {
+    for existing in l.existing {
+        if existing == path {
+            return true
+        }
+    }
+    false
+}
+
+impl PluginLoader for MemoryPluginLoader {
+    fn file_exists(l: MemoryPluginLoader, path: str) -> bool {
+        br7_memory_has_path(l, path)
+    }
+
+    fn install(
+        l: MemoryPluginLoader,
+        path: str,
+        header: PluginHeader,
+    ) -> PluginInstall {
+        if br7_memory_has_path(l, path) {
+            PluginInstall.ok(l.callbacks.clone())
+        } else {
+            PluginInstall.failed()
+        }
+    }
+}
+
+/// Adapter for the host callbacks a loaded plugin invokes (`IPluginHandler`).
+pub trait PluginServer {
+    fn get_packet_len(mut s: Self, id: Guid, packet_id: u8) -> i16
+    fn cast_spell(mut s: Self, id: Guid, index: i32)
+    fn send_to_client(mut s: Self, id: Guid, move data: Vec<u8>) -> PluginPacketResult
+    fn send_to_server(mut s: Self, id: Guid, move data: Vec<u8>) -> PluginPacketResult
+    fn set_window_title(mut s: Self, id: Guid, title: str)
+    fn get_cliloc(mut s: Self, id: Guid, cliloc: i32, args: str, capitalize: bool) -> str
+    fn request_move(mut s: Self, id: Guid, dir: i32, run: bool) -> bool
+    fn get_player_position(mut s: Self, id: Guid) -> PlayerPosition
+}
+
+/// Headless plugin model (`Plugin` in Plugin.cs).
+pub struct Plugin {
+    pub client_id: Guid
+    pub assets_path: str
+    pub plugin_path: str
+    pub loaded: bool
+    priv callbacks: PluginCallbacks
+    priv packet_length_cache: Map<i32, i16>
+}
+
+pub fn Plugin.new(client_id: Guid) -> Plugin {
+    Plugin {
+        client_id,
+        assets_path: "",
+        plugin_path: "",
+        loaded: false,
+        callbacks: PluginCallbacks.new(),
+        packet_length_cache: Map.new(),
+    }
+}
+
+pub fn Plugin.callbacks(p: Plugin) -> PluginCallbacks {
+    p.callbacks.clone()
+}
+
+pub fn Plugin.is_loaded(p: Plugin) -> bool {
+    p.loaded
+}
+
+pub fn Plugin.packet_length_cache_len(p: Plugin) -> u64 {
+    p.packet_length_cache.len()
+}
+
+/// Installs callbacks directly (headless shortcut equivalent to a successful Load).
+pub fn Plugin.install_callbacks(mut p: Plugin, move callbacks: PluginCallbacks) {
+    p.callbacks = callbacks
+    p.loaded = true
+}
+
+/// Mirrors `Plugin.Load`: absent files leave the plugin unloaded and do not set
+/// `AssetsPath`; a successful adapter install sets paths, invokes `OnInitialize` and
+/// marks the plugin loaded. Windows Zone.Identifier unblocking is skipped headlessly.
+pub fn Plugin.load<L: PluginLoader>(
+    mut p: Plugin,
+    loader: L,
+    sdl_window: u64,
+    plugin_path: str,
+    client_version: u32,
+    assets_path: str,
+) -> bool {
+    if !loader.file_exists(plugin_path) {
+        return false
+    }
+    p.assets_path = assets_path.clone()
+    p.plugin_path = plugin_path.clone()
+    let header = PluginHeader {
+        client_version: client_version.to_i32(),
+        hwnd: 0,
+        sdl_window,
+        exports: HostExports.all(),
+    }
+    let installed = loader.install(plugin_path, header)
+    if !installed.ok {
+        return false
+    }
+    installed.callbacks.initialize()
+    p.callbacks = installed.callbacks.clone()
+    p.loaded = true
+    true
+}
+
+pub fn PluginCallbacks.initialize(c: PluginCallbacks) {
+    if c.on_initialize is .Some(hook) {
+        hook()
+    }
+}
+
+pub fn PluginCallbacks.close(c: PluginCallbacks) {
+    if c.on_client_closing is .Some(hook) {
+        hook()
+    }
+}
+
+pub fn PluginCallbacks.tick(c: PluginCallbacks) {
+    if c.tick is .Some(hook) {
+        hook()
+    }
+}
+
+pub fn PluginCallbacks.connected(c: PluginCallbacks) {
+    if c.on_connected is .Some(hook) {
+        hook()
+    }
+}
+
+pub fn PluginCallbacks.disconnected(c: PluginCallbacks) {
+    if c.on_disconnected is .Some(hook) {
+        hook()
+    }
+}
+
+pub fn PluginCallbacks.focus_gained(c: PluginCallbacks) {
+    if c.on_focus_gained is .Some(hook) {
+        hook()
+    }
+}
+
+pub fn PluginCallbacks.focus_lost(c: PluginCallbacks) {
+    if c.on_focus_lost is .Some(hook) {
+        hook()
+    }
+}
+
+pub fn PluginCallbacks.hotkey(
+    c: PluginCallbacks,
+    key: i32,
+    modifiers: i32,
+    pressed: bool,
+) -> bool {
+    if c.on_hotkey_pressed is .Some(hook) {
+        return hook(key, modifiers, pressed)
+    }
+    true
+}
+
+pub fn PluginCallbacks.mouse(c: PluginCallbacks, button: i32, wheel: i32) {
+    if c.on_mouse is .Some(hook) {
+        hook(button, wheel)
+    }
+}
+
+pub fn PluginCallbacks.update_player_position(c: PluginCallbacks, x: i32, y: i32, z: i32) {
+    if c.on_player_position_changed is .Some(hook) {
+        hook(x, y, z)
+    }
+}
+
+pub fn PluginCallbacks.wnd_proc(c: PluginCallbacks, event: i64) -> i32 {
+    if c.on_wnd_proc is .Some(hook) {
+        return hook(event)
+    }
+    0
+}
+
+pub fn PluginCallbacks.command_list(c: PluginCallbacks) -> CommandList {
+    if c.on_draw_cmd_list is .Some(hook) {
+        return hook()
+    }
+    CommandList.empty()
+}
+
+pub fn PluginCallbacks.process_recv(
+    c: PluginCallbacks,
+    move data: Vec<u8>,
+) -> PluginPacketResult {
+    if c.on_recv_new is .Some(hook) {
+        let result = hook(data)
+        return PluginPacketResult.new(result.keep, move result.data)
+    }
+    if c.on_recv is .Some(hook) {
+        let result = hook(data)
+        return PluginPacketResult.new(result.keep, move result.data)
+    }
+    PluginPacketResult.new(true, data)
+}
+
+pub fn PluginCallbacks.process_send(
+    c: PluginCallbacks,
+    move data: Vec<u8>,
+) -> PluginPacketResult {
+    if c.on_send_new is .Some(hook) {
+        let result = hook(data)
+        return PluginPacketResult.new(result.keep, move result.data)
+    }
+    if c.on_send is .Some(hook) {
+        let result = hook(data)
+        return PluginPacketResult.new(result.keep, move result.data)
+    }
+    PluginPacketResult.new(true, data)
+}
+
+/// `Plugin.Close` -> `OnClientClosing`.
+pub fn Plugin.close(p: Plugin) {
+    p.callbacks.close()
+}
+
+pub fn Plugin.tick(p: Plugin) {
+    p.callbacks.tick()
+}
+
+pub fn Plugin.focus_gained(p: Plugin) {
+    p.callbacks.focus_gained()
+}
+
+pub fn Plugin.focus_lost(p: Plugin) {
+    p.callbacks.focus_lost()
+}
+
+pub fn Plugin.connected(p: Plugin) {
+    p.callbacks.connected()
+}
+
+pub fn Plugin.disconnected(p: Plugin) {
+    p.callbacks.disconnected()
+}
+
+/// Runs `OnHotkeyPressed`; absent hooks return true (C# `?? true`).
+pub fn Plugin.process_hotkeys(p: Plugin, key: i32, modifiers: i32, pressed: bool) -> bool {
+    p.callbacks.hotkey(key, modifiers, pressed)
+}
+
+pub fn Plugin.process_mouse(p: Plugin, button: i32, wheel: i32) {
+    p.callbacks.mouse(button, wheel)
+}
+
+/// `ProcessWndProc`; absent hooks return 0 (C# `?? 0`).
+pub fn Plugin.process_wnd_proc(p: Plugin, event: i64) -> i32 {
+    p.callbacks.wnd_proc(event)
+}
+
+pub fn Plugin.update_player_position(p: Plugin, x: i32, y: i32, z: i32) {
+    p.callbacks.update_player_position(x, y, z)
+}
+
+pub fn Plugin.get_command_list(p: Plugin) -> CommandList {
+    p.callbacks.command_list()
+}
+
+/// Legacy `_onRecv` and new `_onRecv_new` share this buffer contract; new wins.
+pub fn Plugin.process_recv_packet(p: Plugin, move data: Vec<u8>) -> PluginPacketResult {
+    p.callbacks.process_recv(data)
+}
+
+/// Legacy `_onSend` and new `_onSend_new` share this buffer contract; new wins.
+pub fn Plugin.process_send_packet(p: Plugin, move data: Vec<u8>) -> PluginPacketResult {
+    p.callbacks.process_send(data)
+}
+
+/// C# `Plugin.GetPacketLength`: cache miss calls server with `(byte)packetId` and caches.
+pub fn Plugin.get_packet_length<S: PluginServer>(
+    mut p: Plugin,
+    mut server: S,
+    packet_id: i32,
+) -> i16 {
+    if p.packet_length_cache.lookup(packet_id) is .Some(len) {
+        return len
+    }
+    let len = server.get_packet_len(p.client_id, (packet_id & 0xFF).to_u8())
+    p.packet_length_cache.insert(packet_id, len)
+    len
+}
+
+pub fn Plugin.cast_spell<S: PluginServer>(p: Plugin, mut server: S, index: i32) {
+    server.cast_spell(p.client_id, index)
+}
+
+/// Legacy `OnPluginRecv`: forwards bytes to the host's client-bound packet callback.
+pub fn Plugin.forward_recv<S: PluginServer>(
+    p: Plugin,
+    mut server: S,
+    move data: Vec<u8>,
+) -> PluginPacketResult {
+    server.send_to_client(p.client_id, move data)
+}
+
+/// Legacy `OnPluginSend`: forwards bytes to the host's server-bound packet callback.
+pub fn Plugin.forward_send<S: PluginServer>(
+    p: Plugin,
+    mut server: S,
+    move data: Vec<u8>,
+) -> PluginPacketResult {
+    server.send_to_server(p.client_id, move data)
+}
+
+/// `OnPluginRecv_new`/`OnPluginSend_new` use the same adapter contract as legacy.
+pub fn Plugin.forward_recv_new<S: PluginServer>(
+    p: Plugin,
+    mut server: S,
+    move data: Vec<u8>,
+) -> PluginPacketResult {
+    server.send_to_client(p.client_id, move data)
+}
+
+pub fn Plugin.forward_send_new<S: PluginServer>(
+    p: Plugin,
+    mut server: S,
+    move data: Vec<u8>,
+) -> PluginPacketResult {
+    server.send_to_server(p.client_id, move data)
+}
+
+/// `OnGetUOFilePath` returns the assets path captured during `Load`.
+pub fn Plugin.get_uo_file_path(p: Plugin) -> str {
+    p.assets_path.clone()
+}
+
+pub fn Plugin.set_window_title<S: PluginServer>(p: Plugin, mut server: S, title: str) {
+    server.set_window_title(p.client_id, title)
+}
+
+/// `OnGetCliloc`: returns `.None` for an empty buffer, matching `IsNullOrEmpty`.
+pub fn Plugin.get_cliloc<S: PluginServer>(
+    p: Plugin,
+    mut server: S,
+    cliloc: i32,
+    args: str,
+    capitalize: bool,
+) -> Option<str> {
+    let buffer = server.get_cliloc(p.client_id, cliloc, args, capitalize)
+    if buffer.is_empty() {
+        .None
+    } else {
+        .Some(buffer)
+    }
+}
+
+pub fn Plugin.request_move<S: PluginServer>(
+    p: Plugin,
+    mut server: S,
+    dir: i32,
+    run: bool,
+) -> bool {
+    server.request_move(p.client_id, dir, run)
+}
+
+pub fn Plugin.get_player_position<S: PluginServer>(
+    p: Plugin,
+    mut server: S,
+) -> PlayerPosition {
+    server.get_player_position(p.client_id)
+}
+
+/// C# `GetStaticData` is a stub returning true without touching its out parameters.
+pub fn Plugin.get_static_data_stub(p: Plugin) -> bool {
+    true
+}
+
+/// C# `GetTileData` is a stub returning true without touching its out parameters.
+pub fn Plugin.get_tile_data_stub(p: Plugin) -> bool {
+    true
+}
+
+/// C# `GetStaticImage` is an empty method.
+pub fn Plugin.get_static_image_stub(p: Plugin) {}

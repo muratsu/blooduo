@@ -1,0 +1,160 @@
+// Port of ClassicUO.Bootstrap/src/Program.cs startup flow and crash report builder.
+//
+// Headless port:
+// - `ClassicUOHost.Run(args)` native loading/marshalling is split into `run_startup`:
+//   platform extension selection, library load, `Initialize` symbol check, argv copy,
+//   `HostBindings.all()` and an entry adapter call. Console output is returned as
+//   ordered event strings instead of writing to stdout.
+// - The `#if !DEBUG` unhandled exception logger is preserved as a pure
+//   `build_crash_report` formatter; writing Logs/*_crash.txt is left to the host's Fs.
+
+namespace classicuo.bootstrap
+
+/// Failures raised by `ClassicUOHost.Run` before the client starts.
+pub enum StartupError {
+    UnsupportedOs { }
+    LoadFailed { library: str }
+    MissingInitialize { }
+}
+
+/// C# exception message / console text for a startup failure.
+pub fn StartupError.message(e: StartupError) -> str {
+    match e {
+        .UnsupportedOs { .. } => "OS not suported",
+        .LoadFailed { library } => "Failed to load ${library}. Maybe it doesn't exists.",
+        .MissingInitialize { .. } => "'Initialize' entry point not found",
+    }
+}
+
+/// Adapter for the loaded client's `Initialize(argv, argc, hostSetup)` entry point.
+pub trait ClientEntry {
+    fn initialize(self_: Self, args: [str], bindings: HostBindings) -> bool
+}
+
+/// Successful startup plan produced by `run_startup`.
+pub struct StartupOutcome {
+    pub library_name: str
+    pub module_handle: u64
+    pub initialize_address: u64
+    pub argv: Vec<str>
+    pub host_bindings: HostBindings
+    pub initialized: bool
+    pub events: Vec<str>
+}
+
+/// Failure plus the console events that happened before it.
+pub struct StartupFailure {
+    pub error: StartupError
+    pub events: Vec<str>
+}
+
+pub fn StartupFailure.message(f: StartupFailure) -> str {
+    f.error.message()
+}
+
+/// Headless `ClassicUOHost.Run(args)`:
+/// 1. choose `./cuo.{dylib,so,dll}` or fail unsupported OS
+/// 2. log `ClassicUO lib loaded: <name>` and load through `LibraryLoader`
+/// 3. resolve `Initialize` and fail when absent
+/// 4. build `HostBindings.all()`, call the `ClientEntry` adapter, log `finished`.
+pub fn run_startup<L: LibraryLoader, E: ClientEntry>(
+    loader: L,
+    entry: E,
+    os: OsKind,
+    move args: Vec<str>,
+) -> Result<StartupOutcome, StartupFailure> {
+    let events: Vec<str> = []
+    let library_name = match default_library_name(os) {
+        .Some(name) => name,
+        .None => {
+            events.push("OS not supported")
+            return Result.Err(StartupFailure {
+                error: StartupError.UnsupportedOs {},
+                events,
+            })
+        }
+    }
+    events.push("ClassicUO lib loaded: ${library_name}")
+    let module_handle = loader.load_library(library_name)
+    if module_handle == 0 {
+        let message = "Failed to load ${library_name}. Maybe it doesn't exists."
+        events.push(message.clone())
+        return Result.Err(StartupFailure {
+            error: StartupError.LoadFailed { library: library_name },
+            events,
+        })
+    }
+    let initialize_address = loader.get_process_address(module_handle, INITIALIZE_ENTRY)
+    if initialize_address == 0 {
+        events.push("'Initialize' entry point not found")
+        return Result.Err(StartupFailure {
+            error: StartupError.MissingInitialize {},
+            events,
+        })
+    }
+    let bindings = HostBindings.all()
+    let initialized = entry.initialize(args, bindings)
+    events.push("finished")
+    Result.Ok(StartupOutcome {
+        library_name,
+        module_handle,
+        initialize_address,
+        argv: args,
+        host_bindings: bindings,
+        initialized,
+        events,
+    })
+}
+
+/// Build kind selected by the C# `#if DEV_BUILD` branch.
+@derive(Copy, Eq)
+pub enum BuildKind {
+    Dev
+    Standard
+}
+
+/// Architecture suffix selected by `Environment.Is64BitOperatingSystem`.
+@derive(Copy, Eq)
+pub enum CpuArch {
+    X64
+    X86
+}
+
+/// Inputs to the `UnhandledException` crash log formatter.
+pub struct CrashReport {
+    pub version: str
+    pub build: BuildKind
+    pub date_time: str
+    pub platform: str
+    pub arch: CpuArch
+    pub thread_name: str
+    pub exception_text: str
+}
+
+/// Pure formatter for the crash log in Program.cs.
+pub fn CrashReport.render(r: CrashReport) -> str {
+    let out: str = ""
+    out.push("######################## [START LOG] ########################\n")
+    let build_kind = match r.build {
+        .Dev => "DEV_BUILD",
+        .Standard => "STANDARD_BUILD",
+    }
+    out.push("ClassicUO [${build_kind}] - ${r.version} - ${r.date_time}\n")
+    let arch = match r.arch {
+        .X64 => "x64",
+        .X86 => "x86",
+    }
+    out.push("OS: ${r.platform} ${arch}\n")
+    out.push("Thread: ${r.thread_name}\n")
+    out.push("\n")
+    out.push("Exception:\n${r.exception_text}\n")
+    out.push("######################## [END LOG] ########################\n")
+    out.push("\n")
+    out.push("\n")
+    out
+}
+
+/// Path used by the crash logger under `AppContext.BaseDirectory`.
+pub fn crash_log_path(timestamp: str) -> str {
+    "Logs/${timestamp}_crash.txt"
+}

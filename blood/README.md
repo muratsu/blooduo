@@ -27,6 +27,8 @@ blood lint          # finish gate
 | `packages/client` | `src/ClassicUO.Client` (root) | Started: Client/GameController lifecycle models, PluginHost, CuoEnvironment, DllMap parsing, boot/argument planning |
 | `packages/scenes` | `src/ClassicUO.Client/Game/Scenes` | Started: Scene lifecycle, LoginScene, GameScene, RenderLists, drawing sort, input routing |
 | `packages/packets` | `src/ClassicUO.Client/Network/PacketHandlers.cs` | Started: headless packet handlers (part 4: UnicodePrompt..BoatMoving) |
+| `packages/resources` | `src/ClassicUO.Client/Resources` | Started: all 680 resource strings, culture table lookup, formatting, embedded asset names |
+| `packages/bootstrap` | `src/ClassicUO.Bootstrap` | Started: bootstrap plugin host, library loader adapters, internal plugin/reflection model, startup/crash flow |
 | `packages/app` | runnable integration | Headless CLI app (`blood run classicuo.app.main -- --self-check`) wiring config, assets, network, world, scenes, UI/gumps |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |

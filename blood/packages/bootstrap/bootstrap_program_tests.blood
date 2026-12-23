@@ -1,0 +1,162 @@
+// Tests for classicuo.bootstrap startup flow, status messages and crash report.
+
+namespace classicuo.bootstrap
+
+@derive(Copy)
+priv struct br7_entry {
+    priv expected_args: u64
+    priv result: bool
+}
+
+fn br7_entry.new(expected_args: u64, result: bool) -> br7_entry {
+    br7_entry { expected_args, result }
+}
+
+impl ClientEntry for br7_entry {
+    fn initialize(e: br7_entry, args: [str], bindings: HostBindings) -> bool {
+        e.result && args.len() == e.expected_args && bindings.count() == 15
+    }
+}
+
+test "startup success resolves library initialize and invokes entry" {
+    let loader = MemoryLibraryLoader.new()
+        .with_library("./cuo.so", 0x100)
+        .with_symbol(0x100, "Initialize", 0x200)
+    let args: Vec<str> = ["-client", "uo"]
+    let result = run_startup(loader, br7_entry.new(2, true), .Linux, move args)
+    assert result.is_ok()
+    match result {
+        .Ok(outcome) => {
+            assert outcome.library_name == "./cuo.so"
+            assert outcome.module_handle == 0x100
+            assert outcome.initialize_address == 0x200
+            assert outcome.argv.len() == 2
+            assert outcome.argv[0] == "-client" && outcome.argv[1] == "uo"
+            assert outcome.host_bindings.count() == 15
+            assert outcome.initialized
+            assert outcome.events.len() == 2
+            assert outcome.events[0] == "ClassicUO lib loaded: ./cuo.so"
+            assert outcome.events[1] == "finished"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "startup picks macOS and Windows library names" {
+    let args: Vec<str> = []
+    let loader_mac = MemoryLibraryLoader.new()
+        .with_library("./cuo.dylib", 1)
+        .with_symbol(1, "Initialize", 2)
+    let mac = run_startup(loader_mac, br7_entry.new(0, true), .MacOs, move args)
+    assert mac.is_ok()
+    match mac {
+        .Ok(outcome) => assert outcome.library_name == "./cuo.dylib",
+        .Err(_) => assert false,
+    }
+    let args_win: Vec<str> = []
+    let loader_win = MemoryLibraryLoader.new()
+        .with_library("./cuo.dll", 3)
+        .with_symbol(3, "Initialize", 4)
+    let win = run_startup(loader_win, br7_entry.new(0, true), .Windows, move args_win)
+    assert win.is_ok()
+    match win {
+        .Ok(outcome) => assert outcome.library_name == "./cuo.dll",
+        .Err(_) => assert false,
+    }
+}
+
+test "startup failure paths preserve console events and messages" {
+    let args: Vec<str> = []
+    let unsupported = run_startup(
+        MemoryLibraryLoader.new(),
+        br7_entry.new(0, true),
+        .Unsupported,
+        move args,
+    )
+    assert unsupported.is_err()
+    match unsupported {
+        .Err(failure) => {
+            assert failure.message() == "OS not suported"
+            assert failure.events.len() == 1
+            assert failure.events[0] == "OS not supported"
+        }
+        .Ok(_) => assert false,
+    }
+
+    let args2: Vec<str> = ["x"]
+    let missing_lib = run_startup(
+        MemoryLibraryLoader.new(),
+        br7_entry.new(1, true),
+        .Linux,
+        move args2,
+    )
+    assert missing_lib.is_err()
+    match missing_lib {
+        .Err(failure) => {
+            let text = failure.message()
+            assert text == "Failed to load ./cuo.so. Maybe it doesn't exists."
+            assert failure.events.len() == 2
+            assert failure.events[0] == "ClassicUO lib loaded: ./cuo.so"
+            assert failure.events[1] == text
+        }
+        .Ok(_) => assert false,
+    }
+
+    let args3: Vec<str> = []
+    let loader = MemoryLibraryLoader.new()
+        .with_library("./cuo.so", 7)
+        .with_symbol(7, "Other", 8)
+    let missing_init = run_startup(loader, br7_entry.new(0, true), .Linux, move args3)
+    assert missing_init.is_err()
+    match missing_init {
+        .Err(failure) => {
+            assert failure.message() == "'Initialize' entry point not found"
+            assert failure.events.len() == 2
+            assert failure.events[1] == "'Initialize' entry point not found"
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "startup entry result is exposed and events include finished" {
+    let args: Vec<str> = ["only"]
+    let loader = MemoryLibraryLoader.new()
+        .with_library("./cuo.so", 1)
+        .with_symbol(1, "Initialize", 2)
+    let result = run_startup(loader, br7_entry.new(99, true), .Linux, move args)
+    assert result.is_ok()
+    match result {
+        .Ok(outcome) => {
+            assert !outcome.initialized
+            assert outcome.events.len() == 2 && outcome.events[1] == "finished"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "crash report matches Program.cs log formatting" {
+    let expected = "######################## [START LOG] ########################\nClassicUO [DEV_BUILD] - 1.2.3 - 2026-12-23\nOS: Linux x64\nThread: main\n\nException:\nboom\n######################## [END LOG] ########################\n\n\n"
+    assert CrashReport {
+        version: "1.2.3",
+        build: .Dev,
+        date_time: "2026-12-23",
+        platform: "Linux",
+        arch: .X64,
+        thread_name: "main",
+        exception_text: "boom",
+    }.render() == expected
+    let standard = CrashReport {
+        version: "0.0.0.0",
+        build: .Standard,
+        date_time: "now",
+        platform: "MacOS",
+        arch: .X86,
+        thread_name: "worker",
+        exception_text: "bad",
+    }.render()
+    assert standard.contains("ClassicUO [STANDARD_BUILD] - 0.0.0.0 - now\n")
+    assert standard.contains("OS: MacOS x86\n")
+    assert standard.contains("Thread: worker\n")
+    assert standard.contains("Exception:\nbad\n")
+    assert crash_log_path("2026-12-23_10-00-00") == "Logs/2026-12-23_10-00-00_crash.txt"
+}

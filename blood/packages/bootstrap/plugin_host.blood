@@ -1,0 +1,644 @@
+// Port of ClassicUOHost from ClassicUO.Bootstrap/src/Program.cs.
+//
+// Headless port:
+// - `HostBindings` and `ClientBindings` mirror the two sequential C# FFI structs as
+//   boolean presence flags (no IntPtr/function pointers/UnmanagedFunctionPointer).
+// - `ClientCallbacks` is the adapter for the client-exported function table
+//   (`ClientBindings`); each field is an optional stable function pointer.
+// - `ClassicUOHost` owns the plugin list and implements `PluginServer` and
+//   `ReflectionHost`; packet buffers are copied to owned `Vec<u8>` values instead of
+//   renting `ArrayPool<byte>` and using `fixed`/`MemoryCopy`.
+// - `SdlEvent` receives an opaque numeric event id; command lists carry bytes plus the
+//   callback status instead of an `IntPtr` draw list.
+
+namespace classicuo.bootstrap
+
+/// Presence flags matching `Program.cs` `HostBindings` in declaration order.
+@derive(Copy, Eq)
+pub struct HostBindings {
+    pub initialize: bool
+    pub load_plugin: bool
+    pub tick: bool
+    pub closing: bool
+    pub focus_gained: bool
+    pub focus_lost: bool
+    pub connected: bool
+    pub disconnected: bool
+    pub hotkey: bool
+    pub mouse: bool
+    pub command_list: bool
+    pub sdl_event: bool
+    pub update_player_pos: bool
+    pub packet_in: bool
+    pub packet_out: bool
+}
+
+pub fn HostBindings.none() -> HostBindings {
+    HostBindings {
+        initialize: false,
+        load_plugin: false,
+        tick: false,
+        closing: false,
+        focus_gained: false,
+        focus_lost: false,
+        connected: false,
+        disconnected: false,
+        hotkey: false,
+        mouse: false,
+        command_list: false,
+        sdl_event: false,
+        update_player_pos: false,
+        packet_in: false,
+        packet_out: false,
+    }
+}
+
+pub fn HostBindings.all() -> HostBindings {
+    HostBindings {
+        initialize: true,
+        load_plugin: true,
+        tick: true,
+        closing: true,
+        focus_gained: true,
+        focus_lost: true,
+        connected: true,
+        disconnected: true,
+        hotkey: true,
+        mouse: true,
+        command_list: true,
+        sdl_event: true,
+        update_player_pos: true,
+        packet_in: true,
+        packet_out: true,
+    }
+}
+
+pub fn HostBindings.count(b: HostBindings) -> u64 {
+    let count: u64 = 0
+    if b.initialize { count += 1 }
+    if b.load_plugin { count += 1 }
+    if b.tick { count += 1 }
+    if b.closing { count += 1 }
+    if b.focus_gained { count += 1 }
+    if b.focus_lost { count += 1 }
+    if b.connected { count += 1 }
+    if b.disconnected { count += 1 }
+    if b.hotkey { count += 1 }
+    if b.mouse { count += 1 }
+    if b.command_list { count += 1 }
+    if b.sdl_event { count += 1 }
+    if b.update_player_pos { count += 1 }
+    if b.packet_in { count += 1 }
+    if b.packet_out { count += 1 }
+    count
+}
+
+/// Presence flags matching `Program.cs` `ClientBindings` in declaration order.
+@derive(Copy, Eq)
+pub struct ClientBindings {
+    pub plugin_recv: bool
+    pub plugin_send: bool
+    pub packet_length: bool
+    pub cast_spell: bool
+    pub set_window_title: bool
+    pub get_cliloc: bool
+    pub request_move: bool
+    pub get_player_position: bool
+    pub reflection_cmd: bool
+}
+
+pub fn ClientBindings.none() -> ClientBindings {
+    ClientBindings {
+        plugin_recv: false,
+        plugin_send: false,
+        packet_length: false,
+        cast_spell: false,
+        set_window_title: false,
+        get_cliloc: false,
+        request_move: false,
+        get_player_position: false,
+        reflection_cmd: false,
+    }
+}
+
+pub fn ClientBindings.all() -> ClientBindings {
+    ClientBindings {
+        plugin_recv: true,
+        plugin_send: true,
+        packet_length: true,
+        cast_spell: true,
+        set_window_title: true,
+        get_cliloc: true,
+        request_move: true,
+        get_player_position: true,
+        reflection_cmd: true,
+    }
+}
+
+pub fn ClientBindings.count(b: ClientBindings) -> u64 {
+    let count: u64 = 0
+    if b.plugin_recv { count += 1 }
+    if b.plugin_send { count += 1 }
+    if b.packet_length { count += 1 }
+    if b.cast_spell { count += 1 }
+    if b.set_window_title { count += 1 }
+    if b.get_cliloc { count += 1 }
+    if b.request_move { count += 1 }
+    if b.get_player_position { count += 1 }
+    if b.reflection_cmd { count += 1 }
+    count
+}
+
+/// Reflection command payloads sent through `ClientBindings.ReflectionCmdFn`.
+@derive(Copy, Eq)
+pub enum ReflectionCommand {
+    UsePrimaryAbility
+    UseSecondaryAbility
+    AutoWalking { walking: i8 }
+    WalkTo { x: i32, y: i32, z: i32, distance: i32 }
+}
+
+/// First int written at the command pointer in the C# helper (`f = 1`, `2`, `3`, `4`).
+pub fn ReflectionCommand.code(c: ReflectionCommand) -> i32 {
+    match c {
+        .UsePrimaryAbility => 1,
+        .UseSecondaryAbility => 2,
+        .AutoWalking { .. } => 3,
+        .WalkTo { .. } => 4,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReflectionResult {
+    None
+    Bool(bool)
+}
+
+/// Adapter replacing the client function table (`ClientBindings`).
+pub struct ClientCallbacks {
+    priv cast_spell: Option<fn(i32)>
+    priv set_window_title: Option<fn(str)>
+    priv packet_length: Option<fn(i32) -> i16>
+    priv get_cliloc: Option<fn(i32, str, bool) -> str>
+    priv request_move: Option<fn(i32, bool) -> bool>
+    priv get_player_position: Option<fn() -> PlayerPosition>
+    priv plugin_recv: Option<fn(Vec<u8>) -> PluginPacketResult>
+    priv plugin_send: Option<fn(Vec<u8>) -> PluginPacketResult>
+    priv reflection_cmd: Option<fn(ReflectionCommand) -> ReflectionResult>
+}
+
+pub fn ClientCallbacks.new() -> ClientCallbacks {
+    ClientCallbacks {
+        cast_spell: .None,
+        set_window_title: .None,
+        packet_length: .None,
+        get_cliloc: .None,
+        request_move: .None,
+        get_player_position: .None,
+        plugin_recv: .None,
+        plugin_send: .None,
+        reflection_cmd: .None,
+    }
+}
+
+pub fn ClientCallbacks.with_cast_spell(
+    move c: ClientCallbacks,
+    f: fn(i32),
+) -> ClientCallbacks {
+    c.cast_spell = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.with_set_window_title(
+    move c: ClientCallbacks,
+    f: fn(str),
+) -> ClientCallbacks {
+    c.set_window_title = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.with_packet_length(
+    move c: ClientCallbacks,
+    f: fn(i32) -> i16,
+) -> ClientCallbacks {
+    c.packet_length = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.with_get_cliloc(
+    move c: ClientCallbacks,
+    f: fn(i32, str, bool) -> str,
+) -> ClientCallbacks {
+    c.get_cliloc = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.with_request_move(
+    move c: ClientCallbacks,
+    f: fn(i32, bool) -> bool,
+) -> ClientCallbacks {
+    c.request_move = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.with_get_player_position(
+    move c: ClientCallbacks,
+    f: fn() -> PlayerPosition,
+) -> ClientCallbacks {
+    c.get_player_position = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.with_plugin_recv(
+    move c: ClientCallbacks,
+    f: fn(Vec<u8>) -> PluginPacketResult,
+) -> ClientCallbacks {
+    c.plugin_recv = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.with_plugin_send(
+    move c: ClientCallbacks,
+    f: fn(Vec<u8>) -> PluginPacketResult,
+) -> ClientCallbacks {
+    c.plugin_send = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.with_reflection_cmd(
+    move c: ClientCallbacks,
+    f: fn(ReflectionCommand) -> ReflectionResult,
+) -> ClientCallbacks {
+    c.reflection_cmd = .Some(f)
+    c
+}
+
+pub fn ClientCallbacks.bindings(c: ClientCallbacks) -> ClientBindings {
+    ClientBindings {
+        plugin_recv: c.plugin_recv is .Some(_),
+        plugin_send: c.plugin_send is .Some(_),
+        packet_length: c.packet_length is .Some(_),
+        cast_spell: c.cast_spell is .Some(_),
+        set_window_title: c.set_window_title is .Some(_),
+        get_cliloc: c.get_cliloc is .Some(_),
+        request_move: c.request_move is .Some(_),
+        get_player_position: c.get_player_position is .Some(_),
+        reflection_cmd: c.reflection_cmd is .Some(_),
+    }
+}
+
+pub fn ClientCallbacks.is_initialized(c: ClientCallbacks) -> bool {
+    c.cast_spell is .Some(_) || c.set_window_title is .Some(_)
+}
+
+/// Headless `ClassicUOHost`: plugin registry, client callback dispatch and reflection.
+pub struct ClassicUOHost {
+    priv plugins: Vec<Plugin>
+    priv client: ClientCallbacks
+    priv events: Vec<str>
+}
+
+pub fn ClassicUOHost.new() -> ClassicUOHost {
+    ClassicUOHost {
+        plugins: Vec.new(),
+        client: ClientCallbacks.new(),
+        events: Vec.new(),
+    }
+}
+
+pub fn ClassicUOHost.with_client(move h: ClassicUOHost, client: ClientCallbacks) -> ClassicUOHost {
+    h.client = client.clone()
+    h
+}
+
+/// `ClassicUOHost.Initialize(exportedFuncs)` sets the client callback table.
+pub fn ClassicUOHost.initialize(mut h: ClassicUOHost, client: ClientCallbacks) {
+    h.client = client.clone()
+}
+
+pub fn ClassicUOHost.client_callbacks(h: ClassicUOHost) -> ClientCallbacks {
+    h.client.clone()
+}
+
+pub fn ClassicUOHost.client_bindings(h: ClassicUOHost) -> ClientBindings {
+    h.client.bindings()
+}
+
+/// Presence flags for every host function exposed to a native client.
+pub fn ClassicUOHost.host_bindings(h: ClassicUOHost) -> HostBindings {
+    HostBindings.all()
+}
+
+pub fn ClassicUOHost.plugin_count(h: ClassicUOHost) -> u64 {
+    h.plugins.len()
+}
+
+pub fn ClassicUOHost.plugins_view(h: ClassicUOHost) -> [Plugin] {
+    h.plugins.view_of()
+}
+
+pub fn ClassicUOHost.record_event(mut h: ClassicUOHost, event: str) {
+    h.events.push(event.clone())
+}
+
+pub fn ClassicUOHost.events_view(h: ClassicUOHost) -> [str] {
+    h.events.view_of()
+}
+
+pub fn ClassicUOHost.take_events(mut h: ClassicUOHost) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in h.events {
+        out.push(event.clone())
+    }
+    h.events.clear()
+    out
+}
+
+priv fn br7_vec_from_slice(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+/// Loads one plugin through the adapter; the plugin is registered even when loading
+/// fails, matching C# `LoadPlugin` adding to `_plugins` before calling `Plugin.Load`.
+pub fn ClassicUOHost.load_plugin<L: PluginLoader>(
+    mut h: ClassicUOHost,
+    loader: L,
+    sdl_window: u64,
+    plugin_path: str,
+    client_version: u32,
+    assets_path: str,
+) -> bool {
+    let plugin = Plugin.new(Guid.empty())
+    let ok = plugin.load(loader, sdl_window, plugin_path, client_version, assets_path)
+    h.plugins.push(plugin)
+    ok
+}
+
+/// Registers an already-built plugin model (headless tests/adapters).
+pub fn ClassicUOHost.add_plugin(mut h: ClassicUOHost, move plugin: Plugin) {
+    h.plugins.push(plugin)
+}
+
+pub fn ClassicUOHost.tick_plugins(h: ClassicUOHost) {
+    for plugin in h.plugins {
+        plugin.tick()
+    }
+}
+
+pub fn ClassicUOHost.closing_plugins(h: ClassicUOHost) {
+    for plugin in h.plugins {
+        plugin.close()
+    }
+}
+
+pub fn ClassicUOHost.connected_plugins(h: ClassicUOHost) {
+    for plugin in h.plugins {
+        plugin.connected()
+    }
+}
+
+pub fn ClassicUOHost.disconnected_plugins(h: ClassicUOHost) {
+    for plugin in h.plugins {
+        plugin.disconnected()
+    }
+}
+
+pub fn ClassicUOHost.focus_gained_plugins(h: ClassicUOHost) {
+    for plugin in h.plugins {
+        plugin.focus_gained()
+    }
+}
+
+pub fn ClassicUOHost.focus_lost_plugins(h: ClassicUOHost) {
+    for plugin in h.plugins {
+        plugin.focus_lost()
+    }
+}
+
+/// ANDs every plugin's hotkey result; absent hooks allow the hotkey.
+pub fn ClassicUOHost.hotkey_plugins(
+    h: ClassicUOHost,
+    key: i32,
+    modifiers: i32,
+    pressed: bool,
+) -> bool {
+    let ok = true
+    for plugin in h.plugins {
+        if !plugin.process_hotkeys(key, modifiers, pressed) {
+            ok = false
+        }
+    }
+    ok
+}
+
+pub fn ClassicUOHost.mouse_plugins(h: ClassicUOHost, button: i32, wheel: i32) {
+    for plugin in h.plugins {
+        plugin.process_mouse(button, wheel)
+    }
+}
+
+pub fn ClassicUOHost.update_player_position_plugins(
+    h: ClassicUOHost,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    for plugin in h.plugins {
+        plugin.update_player_position(x, y, z)
+    }
+}
+
+/// ORs every plugin's SDL event result; absent hooks return 0.
+pub fn ClassicUOHost.sdl_event(h: ClassicUOHost, event: i64) -> i32 {
+    let result: i32 = 0
+    for plugin in h.plugins {
+        result |= plugin.process_wnd_proc(event)
+    }
+    result
+}
+
+/// Runs every plugin's receive hook in order, ANDing keep flags (C# `ok &=`).
+pub fn ClassicUOHost.packet_in(h: ClassicUOHost, data: [u8]) -> PluginPacketResult {
+    let ok = true
+    let current = br7_vec_from_slice(data)
+    for plugin in h.plugins {
+        let result = plugin.process_recv_packet(move current)
+        if !result.keep {
+            ok = false
+        }
+        current = result.data
+    }
+    PluginPacketResult.new(ok, move current)
+}
+
+/// Runs every plugin's send hook in order, ANDing keep flags (C# `ok &=`).
+pub fn ClassicUOHost.packet_out(h: ClassicUOHost, data: [u8]) -> PluginPacketResult {
+    let ok = true
+    let current = br7_vec_from_slice(data)
+    for plugin in h.plugins {
+        let result = plugin.process_send_packet(move current)
+        if !result.keep {
+            ok = false
+        }
+        current = result.data
+    }
+    PluginPacketResult.new(ok, move current)
+}
+
+/// C# host quirk: each plugin call resets the out values, so the last plugin's result
+/// (possibly empty when it has no hook) is returned.
+pub fn ClassicUOHost.command_list(h: ClassicUOHost) -> CommandList {
+    let result = CommandList.empty()
+    for plugin in h.plugins {
+        result = plugin.get_command_list()
+    }
+    result
+}
+
+pub fn ClassicUOHost.reflection_command(
+    h: ClassicUOHost,
+    command: ReflectionCommand,
+) -> ReflectionResult {
+    if h.client.reflection_cmd is .Some(hook) {
+        return hook(command)
+    }
+    .None
+}
+
+pub fn ClassicUOHost.reflection_use_primary_ability(h: ClassicUOHost) {
+    let _ = h.reflection_command(.UsePrimaryAbility)
+}
+
+pub fn ClassicUOHost.reflection_use_secondary_ability(h: ClassicUOHost) {
+    let _ = h.reflection_command(.UseSecondaryAbility)
+}
+
+pub fn ClassicUOHost.reflection_autowalking(h: ClassicUOHost, walking: i8) -> bool {
+    match h.reflection_command(.AutoWalking { walking }) {
+        .Bool(value) => value,
+        .None => false,
+    }
+}
+
+pub fn ClassicUOHost.reflection_walk_to(
+    h: ClassicUOHost,
+    x: i32,
+    y: i32,
+    z: i32,
+    distance: i32,
+) -> bool {
+    match h.reflection_command(.WalkTo { x, y, z, distance }) {
+        .Bool(value) => value,
+        .None => false,
+    }
+}
+
+impl ReflectionHost for ClassicUOHost {
+    fn reflection_use_primary_ability(mut h: ClassicUOHost) {
+        h.reflection_use_primary_ability()
+    }
+
+    fn reflection_use_secondary_ability(mut h: ClassicUOHost) {
+        h.reflection_use_secondary_ability()
+    }
+
+    fn reflection_autowalking(mut h: ClassicUOHost, walking: i8) -> bool {
+        h.reflection_autowalking(walking)
+    }
+
+    fn reflection_walk_to(
+        mut h: ClassicUOHost,
+        x: i32,
+        y: i32,
+        z: i32,
+        distance: i32,
+    ) -> bool {
+        h.reflection_walk_to(x, y, z, distance)
+    }
+}
+
+priv fn br7_send_via(
+    hook: fn(Vec<u8>) -> PluginPacketResult,
+    move data: Vec<u8>,
+) -> PluginPacketResult {
+    let result = hook(data)
+    PluginPacketResult.new(result.keep, move result.data)
+}
+
+impl PluginServer for ClassicUOHost {
+    fn get_packet_len(mut s: ClassicUOHost, id: Guid, packet_id: u8) -> i16 {
+        if s.client.packet_length is .Some(hook) {
+            return hook(packet_id.to_i32())
+        }
+        -1
+    }
+
+    fn cast_spell(mut s: ClassicUOHost, id: Guid, index: i32) {
+        if s.client.cast_spell is .Some(hook) {
+            hook(index)
+        }
+    }
+
+    fn send_to_client(
+        mut s: ClassicUOHost,
+        id: Guid,
+        move data: Vec<u8>,
+    ) -> PluginPacketResult {
+        if s.client.plugin_recv is .Some(hook) {
+            return br7_send_via(hook, move data)
+        }
+        PluginPacketResult.new(true, move data)
+    }
+
+    fn send_to_server(
+        mut s: ClassicUOHost,
+        id: Guid,
+        move data: Vec<u8>,
+    ) -> PluginPacketResult {
+        if s.client.plugin_send is .Some(hook) {
+            return br7_send_via(hook, move data)
+        }
+        PluginPacketResult.new(true, move data)
+    }
+
+    fn set_window_title(mut s: ClassicUOHost, id: Guid, title: str) {
+        if title.is_empty() {
+            return
+        }
+        if s.client.set_window_title is .Some(hook) {
+            hook(title)
+        }
+    }
+
+    fn get_cliloc(
+        mut s: ClassicUOHost,
+        id: Guid,
+        cliloc: i32,
+        args: str,
+        capitalize: bool,
+    ) -> str {
+        if s.client.get_cliloc is .Some(hook) {
+            let result = hook(cliloc, args, capitalize)
+            return result.clone()
+        }
+        ""
+    }
+
+    fn request_move(mut s: ClassicUOHost, id: Guid, dir: i32, run: bool) -> bool {
+        if s.client.request_move is .Some(hook) {
+            return hook(dir, run)
+        }
+        true
+    }
+
+    fn get_player_position(mut s: ClassicUOHost, id: Guid) -> PlayerPosition {
+        if s.client.get_player_position is .Some(hook) {
+            return hook()
+        }
+        PlayerPosition.zero()
+    }
+}
