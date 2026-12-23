@@ -1,0 +1,878 @@
+// Headless control tree: geometry, parenting, hit testing, layout updates, focus,
+// capture and tooltip state. ClassicUO stores parent/child object references and
+// FNA rectangles; here nodes live in a `Ui` arena and are addressed by u64 ids.
+
+namespace classicuo.ui
+
+pub struct Control {
+    pub kind: ControlKind = .Base
+    pub parent: Option<u64> = .None
+    pub children: Vec<u64> = Vec.new()
+
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub offset_x: i32 = 0
+    pub offset_y: i32 = 0
+
+    pub page: i32 = 0
+    pub active_page: i32 = 0
+
+    pub priority: ClickPriority = .Default
+    pub layer_order: UILayer = .Default
+
+    pub is_disposed: bool = false
+    pub is_visible: bool = true
+    pub is_enabled: bool = true
+    pub accept_mouse_input: bool = true
+    pub accept_keyboard_input: bool = false
+    pub handles_keyboard_focus: bool = false
+    pub is_focused: bool = false
+    pub can_move: bool = false
+    pub can_close_with_right_click: bool = true
+    pub can_close_with_esc: bool = false
+    pub is_editable: bool = false
+    pub is_modal: bool = false
+    pub modal_click_outside_area_closes: bool = false
+    pub allowed_to_draw: bool = true
+    pub alpha: f32 = 1.0
+    pub want_update_size: bool = true
+    pub entered: bool = false
+
+    pub server_serial: u32 = 0
+    pub local_serial: u32 = 0
+    pub is_from_server: bool = false
+    pub tag: i64 = -1
+    /// For labels inside a Combobox dropdown: the owning combobox control id.
+    pub combobox_source: Option<u64> = .None
+
+    pub tooltip: Option<TooltipData> = .None
+
+    pub gump_type: GumpType = .None
+    pub invalidate_contents: bool = false
+    pub master_gump_serial: u32 = 0
+
+    pub button: ButtonState = ButtonState {}
+    pub label: LabelState = LabelState {}
+    pub hovered: HoveredLabelState = HoveredLabelState {}
+    pub checkbox: CheckboxState = CheckboxState {}
+    pub radio: RadioButtonState = RadioButtonState {}
+    pub data_box: DataBoxState = DataBoxState {}
+    pub static_pic: StaticPicState = StaticPicState {}
+    pub scissor: ScissorState = ScissorState {}
+    pub color_box: ColorBoxState = ColorBoxState {}
+    pub cropped_text: CroppedTextState = CroppedTextState {}
+    pub gump_pic: GumpPicState = GumpPicState {}
+    pub gump_pic_tiled: GumpPicTiledState = GumpPicTiledState {}
+    pub gump_pic_with_width: GumpPicWithWidthState = GumpPicWithWidthState {}
+    pub resize_pic: ResizePicState = ResizePicState {}
+    pub scroll: ScrollState = ScrollState {}
+    pub scroll_area: ScrollAreaState = ScrollAreaState {}
+    pub combobox: ComboboxState = ComboboxState {}
+    pub line_color: u32 = 0xFFFF_FFFF
+}
+
+/// The headless UI world: control arena, event queue, focus and capture state.
+pub struct Ui {
+    pub controls: Vec<Control>
+    pub root: u64
+    pub events: Vec<UiEvent>
+    pub mouse_position: classicuo.renderer.Point
+    pub mouse_over: Option<u64>
+    pub mouse_down: Option<u64>
+    pub capture: Option<u64>
+    pub dragging: Option<u64>
+    pub keyboard_focus: Option<u64>
+    pub left_pressed: bool
+    pub right_pressed: bool
+    pub middle_pressed: bool
+    pub client_width: i32
+    pub client_height: i32
+    pub now: u64
+    pub cancel_double_click: bool
+    pub last_left_click_time: u32
+    pub alt_down: bool
+    pub shift_down: bool
+    pub ctrl_down: bool
+}
+
+pub fn Ui.new(width: i32, height: i32) -> Ui {
+    let controls = Vec.new<Control>()
+    controls.push(Control {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        accept_mouse_input: false,
+        want_update_size: false,
+    })
+    Ui {
+        controls,
+        root: 0,
+        events: Vec.new<UiEvent>(),
+        mouse_position: classicuo.renderer.Point.zero(),
+        mouse_over: .None,
+        mouse_down: .None,
+        capture: .None,
+        dragging: .None,
+        keyboard_focus: .None,
+        left_pressed: false,
+        right_pressed: false,
+        middle_pressed: false,
+        client_width: width,
+        client_height: height,
+        now: 0,
+        cancel_double_click: false,
+        last_left_click_time: 0,
+        alt_down: false,
+        shift_down: false,
+        ctrl_down: false,
+    }
+}
+
+/// Adds an unparented `Base` control.
+pub fn Ui.new_control(mut ui: Ui) -> u64 {
+    let id = ui.controls.len()
+    ui.controls.push(Control {})
+    id
+}
+
+pub fn Ui.new_kind(mut ui: Ui, kind: ControlKind) -> u64 {
+    let id = ui.controls.len()
+    ui.controls.push(Control { kind })
+    id
+}
+
+/// Adds `child` under `parent` on `page` (`Control.Add`). Reparents if needed.
+pub fn Ui.add(mut ui: Ui, parent: u64, child: u64, page: i32) -> u64 {
+    ui.controls[child].page = page
+    ui.set_parent(child, .Some(parent))
+    child
+}
+
+/// `Control.Insert`: note ClassicUO forces `Page = 0` here regardless of the page argument.
+pub fn Ui.insert(mut ui: Ui, parent: u64, index: i32, child: u64) -> u64 {
+    ui.controls[child].page = 0
+    ui.detach(child)
+    ui.controls[child].parent = .Some(parent)
+    let len = ui.controls[parent].children.len()
+    let at = index
+    if at < 0 {
+        at = 0
+    }
+    if at.to_u64() > len {
+        at = len.to_i32()
+    }
+    ui.controls[parent].children.insert(at.to_u64(), child) ?? ()
+    child
+}
+
+priv fn Ui.detach(mut ui: Ui, child: u64) {
+    let .Some(old) = ui.controls[child].parent else { return }
+    let len = ui.controls[old].children.len()
+    for i in 0..len {
+        let found = ui.controls[old].children[i] == child
+        if found {
+            let _ = ui.controls[old].children.remove(i) ?? 0
+            break
+        }
+    }
+}
+
+pub fn Ui.set_parent(mut ui: Ui, child: u64, parent: Option<u64>) {
+    ui.detach(child)
+    ui.controls[child].parent = parent
+    if parent is .Some(p) {
+        ui.controls[p].children.push(child)
+    }
+}
+
+/// `Control.Remove`: detaches from the parent and removes from its list.
+pub fn Ui.remove(mut ui: Ui, parent: u64, child: u64) {
+    ui.detach(child)
+    ui.controls[child].parent = .None
+    let len = ui.controls[parent].children.len()
+    for i in 0..len {
+        let found = ui.controls[parent].children[i] == child
+        if found {
+            let _ = ui.controls[parent].children.remove(i) ?? 0
+            break
+        }
+    }
+}
+
+/// `Control.Clear`: disposes children but leaves their ids in `children` until `update` prunes them.
+pub fn Ui.clear(mut ui: Ui, parent: u64) {
+    // ScrollArea.Clear keeps Children[0] (the scrollbar) and disposes content from index 1.
+    let start: u64 = if ui.controls[parent].kind == .ScrollArea { 1 } else { 0 }
+    let len = ui.controls[parent].children.len()
+    for i in start..len {
+        let cid = ui.controls[parent].children[i]
+        if !ui.controls[cid].is_disposed {
+            ui.dispose(cid)
+        }
+    }
+}
+
+pub fn Ui.dispose(mut ui: Ui, id: u64) {
+    if ui.controls[id].is_disposed {
+        return
+    }
+    let len = ui.controls[id].children.len()
+    for i in 0..len {
+        let cid = ui.controls[id].children[i]
+        if !ui.controls[cid].is_disposed {
+            ui.dispose(cid)
+        }
+    }
+    ui.controls[id].children.clear()
+    ui.controls[id].is_disposed = true
+    if ui.keyboard_focus == .Some(id) {
+        ui.keyboard_focus = .None
+        ui.controls[id].is_focused = false
+    }
+    if ui.mouse_over == .Some(id) {
+        ui.mouse_over = .None
+    }
+    if ui.mouse_down == .Some(id) {
+        ui.mouse_down = .None
+    }
+    if ui.capture == .Some(id) {
+        ui.capture = .None
+    }
+}
+
+/// Moves a control to the end of its parent's children (topmost among same-priority siblings).
+pub fn Ui.bring_on_top(mut ui: Ui, id: u64) {
+    let .Some(p) = ui.controls[id].parent else { return }
+    let len = ui.controls[p].children.len()
+    for i in 0..len {
+        let found = ui.controls[p].children[i] == id
+        if found {
+            let _ = ui.controls[p].children.remove(i) ?? 0
+            ui.controls[p].children.push(id)
+            break
+        }
+    }
+}
+
+pub fn Ui.parent_x(ui: Ui, id: u64) -> i32 {
+    let total = 0
+    let cur = ui.controls[id].parent
+    while cur is .Some(p) {
+        total += ui.controls[p].x
+        cur = ui.controls[p].parent
+    }
+    total
+}
+
+pub fn Ui.parent_y(ui: Ui, id: u64) -> i32 {
+    let total = 0
+    let cur = ui.controls[id].parent
+    while cur is .Some(p) {
+        total += ui.controls[p].y
+        cur = ui.controls[p].parent
+    }
+    total
+}
+
+pub fn Ui.screen_x(ui: Ui, id: u64) -> i32 {
+    ui.parent_x(id) + ui.controls[id].x
+}
+
+pub fn Ui.screen_y(ui: Ui, id: u64) -> i32 {
+    ui.parent_y(id) + ui.controls[id].y
+}
+
+pub fn Ui.location(ui: Ui, id: u64) -> classicuo.renderer.Point {
+    classicuo.renderer.Point.new(ui.controls[id].x, ui.controls[id].y)
+}
+
+pub fn Ui.bounds(ui: Ui, id: u64) -> classicuo.renderer.Rect {
+    classicuo.renderer.Rect.new(
+        ui.controls[id].x,
+        ui.controls[id].y,
+        ui.controls[id].width,
+        ui.controls[id].height,
+    )
+}
+
+pub fn Ui.screen_bounds(ui: Ui, id: u64) -> classicuo.renderer.Rect {
+    classicuo.renderer.Rect.new(
+        ui.screen_x(id),
+        ui.screen_y(id),
+        ui.controls[id].width,
+        ui.controls[id].height,
+    )
+}
+
+pub fn Ui.set_location(mut ui: Ui, id: u64, x: i32, y: i32) {
+    ui.controls[id].x = x
+    ui.controls[id].y = y
+}
+
+pub fn Ui.set_bounds(mut ui: Ui, id: u64, x: i32, y: i32, width: i32, height: i32) {
+    ui.controls[id].x = x
+    ui.controls[id].y = y
+    ui.controls[id].width = width
+    ui.controls[id].height = height
+}
+
+pub fn Ui.root_parent(ui: Ui, id: u64) -> Option<u64> {
+    let .Some(first) = ui.controls[id].parent else { return .None }
+    if first == ui.root {
+        return .None
+    }
+    let p = first
+    while ui.controls[p].parent is .Some(up) {
+        if up == ui.root {
+            break
+        }
+        p = up
+    }
+    .Some(p)
+}
+
+/// `Control.UpdateOffset`: updates this node and all descendants only when changed.
+pub fn Ui.update_offset(mut ui: Ui, id: u64, x: i32, y: i32) {
+    if ui.controls[id].offset_x != x || ui.controls[id].offset_y != y {
+        ui.controls[id].offset_x = x
+        ui.controls[id].offset_y = y
+        let len = ui.controls[id].children.len()
+        for i in 0..len {
+            let cid = ui.controls[id].children[i]
+            ui.update_offset(cid, x, y)
+        }
+    }
+}
+
+pub fn Ui.accepts_mouse_input(ui: Ui, id: u64) -> bool {
+    let c = ui.controls[id]
+    c.is_enabled && !c.is_disposed && c.accept_mouse_input && c.is_visible
+}
+
+pub fn Ui.accepts_keyboard_input(ui: Ui, id: u64) -> bool {
+    let c = ui.controls[id]
+    c.is_enabled && !c.is_disposed && c.is_visible && c.accept_keyboard_input
+}
+
+pub fn Ui.handles_keyboard_focus(ui: Ui, id: u64) -> bool {
+    let c = ui.controls[id]
+    if !c.is_enabled || c.is_disposed || !c.is_visible {
+        return false
+    }
+    if c.handles_keyboard_focus {
+        return true
+    }
+    for i in 0..c.children.len() {
+        if ui.handles_keyboard_focus(c.children[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Ui.get_first_control_accept_keyboard_input(ui: Ui, id: u64) -> Option<u64> {
+    if ui.controls[id].accept_keyboard_input {
+        return .Some(id)
+    }
+    for i in 0..ui.controls[id].children.len() {
+        let cid = ui.controls[id].children[i]
+        if ui.get_first_control_accept_keyboard_input(cid) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+pub fn Ui.keyboard_tab_next(mut ui: Ui, parent: u64, current: u64) {
+    let len = ui.controls[parent].children.len()
+    let start: i64 = -1
+    for i in 0..len {
+        if ui.controls[parent].children[i] == current {
+            start = i.to_i64()
+        }
+    }
+    let i = start + 1
+    while i < len.to_i64() {
+        let cid = ui.controls[parent].children[i.to_u64()]
+        if ui.accepts_keyboard_input(cid) {
+            ui.set_keyboard_focus(cid)
+            return
+        }
+        i += 1
+    }
+    let j: i64 = 0
+    while j < start {
+        let cid = ui.controls[parent].children[j.to_u64()]
+        if ui.accepts_keyboard_input(cid) {
+            ui.set_keyboard_focus(cid)
+            return
+        }
+        j += 1
+    }
+}
+
+pub fn Ui.set_keyboard_focus(mut ui: Ui, id: u64) {
+    if !ui.accepts_keyboard_input(id) || ui.keyboard_focus == .Some(id) {
+        return
+    }
+    if ui.keyboard_focus is .Some(old) {
+        if !ui.controls[old].is_disposed {
+            ui.controls[old].is_focused = false
+            ui.push_event(UiEvent { kind: .FocusLost, target: old })
+        }
+    }
+    ui.keyboard_focus = .Some(id)
+    ui.controls[id].is_focused = true
+    ui.push_event(UiEvent { kind: .FocusEnter, target: id })
+}
+
+pub fn Ui.clear_keyboard_focus(mut ui: Ui) {
+    if ui.keyboard_focus is .Some(old) {
+        if !ui.controls[old].is_disposed {
+            ui.controls[old].is_focused = false
+            ui.push_event(UiEvent { kind: .FocusLost, target: old })
+        }
+        ui.keyboard_focus = .None
+    }
+}
+
+pub fn Ui.capture_mouse(mut ui: Ui, id: u64) {
+    ui.capture = .Some(id)
+}
+
+pub fn Ui.release_mouse(mut ui: Ui) {
+    ui.capture = .None
+    ui.mouse_down = .None
+}
+
+pub fn Ui.push_event(mut ui: Ui, event: UiEvent) {
+    ui.events.push(event)
+}
+
+pub fn Ui.take_events(mut ui: Ui) -> Vec<UiEvent> {
+    std.mem.take(mut ui.events)
+}
+
+pub fn Ui.events_of_kind(ui: Ui, kind: UiEventKind) -> Vec<UiEvent> {
+    let out = Vec.new<UiEvent>()
+    for i in 0..ui.events.len() {
+        if ui.events[i].kind == kind {
+            out.push(ui.events[i])
+        }
+    }
+    out
+}
+
+pub fn Ui.mouse_is_over(ui: Ui, id: u64) -> bool {
+    ui.mouse_over == .Some(id)
+}
+
+pub fn Ui.has_tooltip(ui: Ui, id: u64) -> bool {
+    ui.controls[id].tooltip is .Some(_)
+}
+
+pub fn Ui.set_tooltip_text(mut ui: Ui, id: u64, text: str, max_width: i32) {
+    ui.controls[id].tooltip = .None
+    if !text.is_empty() {
+        ui.controls[id].tooltip = .Some(TooltipData.text(text, max_width))
+    }
+}
+
+pub fn Ui.set_tooltip_entity(mut ui: Ui, id: u64, entity: u32) {
+    ui.controls[id].tooltip = .Some(TooltipData.entity(entity))
+}
+
+pub fn Ui.clear_tooltip(mut ui: Ui, id: u64) {
+    ui.controls[id].tooltip = .None
+}
+
+pub fn Ui.children_of_kind(ui: Ui, parent: u64, kind: ControlKind) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..ui.controls[parent].children.len() {
+        let cid = ui.controls[parent].children[i]
+        if !ui.controls[cid].is_disposed && ui.controls[cid].kind == kind {
+            out.push(cid)
+        }
+    }
+    out
+}
+
+pub fn Ui.get_controls(ui: Ui, parent: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..ui.controls[parent].children.len() {
+        let cid = ui.controls[parent].children[i]
+        if !ui.controls[cid].is_disposed {
+            out.push(cid)
+        }
+    }
+    out
+}
+
+pub fn Ui.set_active_page(mut ui: Ui, id: u64, page: i32) {
+    let old = ui.controls[id].active_page
+    ui.controls[id].active_page = page
+    if ui.controls[id].server_serial != 0 {
+        ui.controls[id].want_update_size = true
+    }
+    if old != page {
+        ui.push_event(UiEvent { kind: .PageChanged, target: id, code: page.to_i64() })
+    }
+}
+
+/// `Control.ChangePage`: a Gump sets its ActivePage; other controls bubble to the parent.
+pub fn Ui.change_page(mut ui: Ui, id: u64, page: i32) {
+    if ui.controls[id].kind == .Gump {
+        ui.set_active_page(id, page)
+        return
+    }
+    if ui.controls[id].parent is .Some(p) {
+        if p != ui.root {
+            ui.change_page(p, page)
+        }
+    }
+}
+
+/// `Control.CloseWithRightClick` plus the `Gump` override.
+pub fn Ui.close_with_right_click(mut ui: Ui, id: u64) {
+    if !ui.controls[id].can_close_with_right_click {
+        return
+    }
+    if ui.controls[id].kind == .Gump && ui.controls[id].server_serial != 0 {
+        ui.gump_on_button_click(id, 0)
+        if ui.controls[id].is_disposed {
+            return
+        }
+    }
+    let .Some(parent) = ui.controls[id].parent else {
+        ui.dispose(id)
+        return
+    }
+    if parent == ui.root {
+        ui.dispose(id)
+        return
+    }
+    // Every ancestor up to the root must also allow right-click close.
+    let cur = parent
+    while cur != ui.root {
+        if !ui.controls[cur].can_close_with_right_click {
+            return
+        }
+        if ui.controls[cur].parent is .Some(up) {
+            cur = up
+        } else {
+            break
+        }
+    }
+    ui.close_with_right_click(parent)
+}
+
+pub fn Ui.invoke_mouse_close_gump_with_right_click(mut ui: Ui, id: u64) {
+    if ui.controls[id].can_close_with_right_click {
+        ui.close_with_right_click(id)
+    }
+}
+
+priv fn priority_rank(p: ClickPriority) -> u8 {
+    match p {
+        .High => 0
+        .Default => 1
+        .Low => 2
+    }
+}
+
+/// `Control.HitTest`: returns the topmost eligible control at screen `(x, y)`.
+pub fn Ui.hit_test(ui: Ui, x: i32, y: i32) -> Option<u64> {
+    // UIManager.GetMouseOverControl + Control.HitTest: walk top-level gumps from
+    // topmost (end of root.children) to bottom and return the first gump that hits.
+    // While any top-level gump is modal, non-modal gumps are skipped.
+    let modal = ui.has_modal_open()
+    let len = ui.controls[ui.root].children.len()
+    let i = len
+    while i > 0 {
+        i -= 1
+        let cid = ui.controls[ui.root].children[i]
+        if modal && !ui.controls[cid].is_modal {
+            continue
+        }
+        let res = ui.hit_test_node(cid, 0, 0, x, y, .None)
+        if res is .Some(_) {
+            return res
+        }
+    }
+    .None
+}
+
+priv fn Ui.hit_test_node(
+    ui: Ui,
+    id: u64,
+    px: i32,
+    py: i32,
+    x: i32,
+    y: i32,
+    current: Option<u64>,
+) -> Option<u64> {
+    let c = ui.controls[id]
+    if !c.is_visible || !c.is_enabled || c.is_disposed {
+        return current
+    }
+    let left = px + c.x + c.offset_x
+    let top = py + c.y + c.offset_y
+    if !(x >= left && x < left + c.width && y >= top && y < top + c.height) {
+        return current
+    }
+    let local_x = x - px - c.x
+    let local_y = y - py - c.y
+    if !ui.contains_node(id, local_x, local_y) {
+        return current
+    }
+    let res = current
+    if ui.accepts_mouse_input(id) {
+        if res is .Some(rid) {
+            if priority_rank(ui.controls[rid].priority) >= priority_rank(c.priority) {
+                res = .Some(id)
+            }
+        } else {
+            res = .Some(id)
+        }
+    }
+    let child_px = px + c.x
+    let child_py = py + c.y
+    let active_page = c.active_page
+    let len = c.children.len()
+    for i in 0..len {
+        let cid = c.children[i]
+        let cc = ui.controls[cid]
+        if cc.page == 0 || cc.page == active_page {
+            res = ui.hit_test_node(cid, child_px, child_py, x, y, res)
+        }
+    }
+    res
+}
+
+priv fn Ui.has_modal_open(ui: Ui) -> bool {
+    for i in 0..ui.controls[ui.root].children.len() {
+        let cid = ui.controls[ui.root].children[i]
+        if !ui.controls[cid].is_disposed && ui.controls[cid].is_modal {
+            return true
+        }
+    }
+    false
+}
+
+/// `Control.Contains` dispatch. `(x, y)` are local to the control (`x - X - ParentX`).
+pub fn Ui.contains(ui: Ui, id: u64, x: i32, y: i32) -> bool {
+    ui.contains_node(id, x, y)
+}
+
+priv fn Ui.contains_node(ui: Ui, id: u64, x: i32, y: i32) -> bool {
+    let c = ui.controls[id]
+    if c.is_disposed {
+        return false
+    }
+    match c.kind {
+        .DataBox => {
+            if c.data_box.contains_by_bounds {
+                return true
+            }
+            let screen_x = ui.screen_x(id)
+            let screen_y = ui.screen_y(id)
+            let sx = x + screen_x
+            let sy = y + screen_y
+            for i in 0..c.children.len() {
+                let cid = c.children[i]
+                if ui.hit_test_node(cid, screen_x, screen_y, sx, sy, .None) is .Some(_) {
+                    return true
+                }
+            }
+            false
+        }
+        .GumpPicTiled => {
+            let sx = x - c.offset_x
+            let sy = y - c.offset_y
+            gump_pic_tiled_contains(c, sx, sy)
+        }
+        .ScrollBar => x >= 0 && x <= c.width && y >= 0 && y <= c.height,
+        .ScrollFlag => {
+            let fh = c.scroll.flag_height
+            let h = if fh > 0 { fh } else { c.height }
+            x >= 0 && x < c.width && y >= c.scroll.slider_position && y < c.scroll.slider_position + h
+        }
+        .StaticPic | .GumpPic | .GumpPicWithWidth | .ResizePic | .Button => true,
+        _ => true,
+    }
+}
+
+priv fn gump_pic_tiled_contains(c: Control, sx: i32, sy: i32) -> bool {
+    let g = c.gump_pic_tiled
+    if g.source_width <= 0 || g.source_height <= 0 {
+        return true
+    }
+    let x = sx
+    let y = sy
+    let width = c.width
+    let height = c.height
+    if width == 0 {
+        width = g.source_width
+    }
+    if height == 0 {
+        height = g.source_height
+    }
+    while x > g.source_width && width > g.source_width {
+        x -= g.source_width
+        width -= g.source_width
+    }
+    while y > g.source_height && height > g.source_height {
+        y -= g.source_height
+        height -= g.source_height
+    }
+    if x > width || y > height {
+        return false
+    }
+    x >= 0 && y >= 0 && x < g.source_width && y < g.source_height
+}
+
+/// `Control.Update` plus virtual overrides (Gump, HoveredLabel, scrollbars, ScrollArea).
+pub fn Ui.update(mut ui: Ui, now: u64) {
+    ui.now = now
+    ui.update_node(ui.root, now)
+}
+
+priv fn Ui.update_node(mut ui: Ui, id: u64, now: u64) {
+    if ui.controls[id].is_disposed {
+        return
+    }
+    ui.pre_update(id)
+    let had_children = ui.controls[id].children.len() != 0
+    let w = 0
+    let h = 0
+    let i = 0
+    while i < ui.controls[id].children.len() {
+        let cid = ui.controls[id].children[i]
+        if ui.controls[cid].is_disposed {
+            let _ = ui.controls[id].children.remove(i) ?? 0
+            continue
+        }
+        ui.update_node(cid, now)
+        if ui.controls[id].want_update_size {
+            let cp = ui.controls[cid].page
+            let ap = ui.controls[id].active_page
+            if (id == ui.root || cp == 0 || cp == ap) && ui.controls[cid].is_visible {
+                let right = ui.controls[cid].x + ui.controls[cid].width
+                let bottom = ui.controls[cid].y + ui.controls[cid].height
+                if w < right {
+                    w = right
+                }
+                if h < bottom {
+                    h = bottom
+                }
+            }
+        }
+        i += 1
+    }
+    if had_children && ui.controls[id].want_update_size && ui.controls[id].is_visible {
+        ui.controls[id].width = w
+        ui.controls[id].height = h
+        ui.controls[id].want_update_size = false
+    }
+    ui.post_update(id, now)
+}
+
+priv fn Ui.pre_update(mut ui: Ui, id: u64) {
+    let kind = ui.controls[id].kind
+    if kind == .Gump {
+        if ui.controls[id].invalidate_contents {
+            ui.controls[id].invalidate_contents = false
+            ui.push_event(UiEvent { kind: .UpdateContents, target: id })
+        }
+        if ui.controls[id].active_page == 0 {
+            ui.set_active_page(id, 1)
+        }
+    } else if kind == .HoveredLabel {
+        let selected = ui.controls[id].hovered.is_selected
+        let over = ui.mouse_over == .Some(id) || ui.controls[id].hovered.force_hover
+        let new_hue = ui.controls[id].hovered.normal_hue
+        if selected {
+            new_hue = ui.controls[id].hovered.selected_hue
+        } else if over {
+            new_hue = ui.controls[id].hovered.over_hue
+        }
+        if ui.controls[id].label.hue != new_hue {
+            ui.controls[id].label.hue = new_hue
+        }
+    }
+}
+
+priv fn Ui.post_update(mut ui: Ui, id: u64, now: u64) {
+    let kind = ui.controls[id].kind
+    if kind == .ScrollBar || kind == .ScrollFlag {
+        ui.scroll_bar_update(id, now)
+    } else if kind == .ScrollArea {
+        ui.scroll_area_update(id)
+    }
+}
+
+priv fn layer_rank(layer: UILayer) -> u8 {
+    match layer {
+        .Under => 0
+        .Default => 1
+        .Over => 2
+    }
+}
+
+/// Approximates UIManager.MakeTopMostGump + SortControlsByInfo: raises the clicked
+/// top-level gump to the top of its layer group (Under < Default < Over), preserving
+/// relative order within each layer.
+pub fn Ui.make_top_most_gump(mut ui: Ui, id: u64) {
+    let top = id
+    while ui.controls[top].parent is .Some(p) {
+        if p == ui.root {
+            break
+        }
+        top = p
+    }
+    if ui.controls[top].parent != .Some(ui.root) || ui.controls[top].kind != .Gump {
+        return
+    }
+    let selected_layer = ui.controls[top].layer_order
+    let under = Vec.new<u64>()
+    let default_layer = Vec.new<u64>()
+    let over = Vec.new<u64>()
+    let len = ui.controls[ui.root].children.len()
+    for i in 0..len {
+        let cid = ui.controls[ui.root].children[i]
+        let layer = ui.controls[cid].layer_order
+        if cid == top {
+            continue
+        }
+        if layer == .Under {
+            under.push(cid)
+        } else if layer == .Over {
+            over.push(cid)
+        } else {
+            default_layer.push(cid)
+        }
+    }
+    if selected_layer == .Under {
+        under.push(top)
+    } else if selected_layer == .Over {
+        over.push(top)
+    } else {
+        default_layer.push(top)
+    }
+    ui.controls[ui.root].children.clear()
+    for i in 0..under.len() {
+        let cid = under[i]
+        ui.controls[ui.root].children.push(cid)
+    }
+    for i in 0..default_layer.len() {
+        let cid = default_layer[i]
+        ui.controls[ui.root].children.push(cid)
+    }
+    for i in 0..over.len() {
+        let cid = over[i]
+        ui.controls[ui.root].children.push(cid)
+    }
+}

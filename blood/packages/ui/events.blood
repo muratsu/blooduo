@@ -1,0 +1,437 @@
+// Tagged-message event dispatch mirroring Control's virtual mouse/keyboard handlers.
+// Behaviours bubble through parents like ClassicUO's default `Parent?.On...` overrides;
+// each UiEvent is delivered to the hit/focus target (target-local coordinates).
+
+namespace classicuo.ui
+
+/// Recomputes `mouse_over`, emitting MouseExit / MouseEnter on crossings.
+priv fn Ui.update_hover(mut ui: Ui, x: i32, y: i32) {
+    ui.mouse_position = classicuo.renderer.Point.new(x, y)
+    let hit = ui.hit_test(x, y)
+    if ui.mouse_over != hit {
+        if ui.mouse_over is .Some(old) {
+            if !ui.controls[old].is_disposed {
+                ui.controls[old].entered = false
+                let ox = x - ui.screen_x(old)
+                let oy = y - ui.screen_y(old)
+                ui.push_event(UiEvent { kind: .MouseExit, target: old, x: ox, y: oy })
+            }
+        }
+        ui.mouse_over = hit
+        if hit is .Some(fresh) {
+            ui.controls[fresh].entered = true
+            let nx = x - ui.screen_x(fresh)
+            let ny = y - ui.screen_y(fresh)
+            ui.push_event(UiEvent { kind: .MouseEnter, target: fresh, x: nx, y: ny })
+        }
+    }
+}
+
+/// `UIManager` mouse move: exit/enter transitions plus a MouseOver on the hovered control.
+pub fn Ui.mouse_move(mut ui: Ui, x: i32, y: i32) {
+    ui.update_hover(x, y)
+    if ui.mouse_over is .Some(target) {
+        let lx = x - ui.screen_x(target)
+        let ly = y - ui.screen_y(target)
+        ui.push_event(UiEvent { kind: .MouseOver, target, x: lx, y: ly })
+    }
+}
+
+pub fn Ui.mouse_down(mut ui: Ui, x: i32, y: i32, button: classicuo.input.MouseButtonType) {
+    ui.update_hover(x, y)
+    let hit = ui.hit_test(x, y)
+    ui.mouse_down = hit
+    ui.capture = hit
+    match button {
+        .Left => {
+            ui.left_pressed = true
+        }
+        .Right => {
+            ui.right_pressed = true
+        }
+        .Middle => {
+            ui.middle_pressed = true
+        }
+        _ => {}
+    }
+    if hit is .Some(target) {
+        ui.make_top_most_gump(target)
+        if ui.accepts_keyboard_input(target) {
+            ui.set_keyboard_focus(target)
+        }
+        let lx = x - ui.screen_x(target)
+        let ly = y - ui.screen_y(target)
+        ui.dispatch_mouse_down(target, lx, ly, button)
+        ui.push_event(UiEvent { kind: .MouseDown, target, x: lx, y: ly, button })
+    } else {
+        // UIManager closes modal gumps with ModalClickOutsideAreaClosesThisControl on outside press.
+        let len = ui.controls[ui.root].children.len()
+        for i in 0..len {
+            let cid = ui.controls[ui.root].children[i]
+            if !ui.controls[cid].is_disposed
+                && ui.controls[cid].is_modal
+                && ui.controls[cid].modal_click_outside_area_closes
+            {
+                ui.dispose(cid)
+                ui.cancel_double_click = true
+            }
+        }
+    }
+}
+
+priv fn Ui.dispatch_mouse_down(mut ui: Ui, id: u64, x: i32, y: i32, button: classicuo.input.MouseButtonType) {
+    match ui.controls[id].kind {
+        .Button => {
+            if button == .Left {
+                ui.controls[id].button.is_clicked = true
+            }
+        }
+        .ScrollBar | .ScrollFlag => {
+            if button == .Left {
+                ui.scroll_mouse_down(id, x, y)
+            }
+        }
+        _ => {
+            if ui.controls[id].parent is .Some(p) {
+                if p != ui.root {
+                    let nx = x + ui.controls[id].x
+                    let ny = y + ui.controls[id].y
+                    ui.dispatch_mouse_down(p, nx, ny, button)
+                }
+            }
+        }
+    }
+}
+
+pub fn Ui.mouse_up(mut ui: Ui, x: i32, y: i32, button: classicuo.input.MouseButtonType) {
+    ui.update_hover(x, y)
+    // UIManager.OnMouseButtonUp only dispatches MouseUp when a control was pressed.
+    let target: Option<u64> = if ui.capture is .Some(_) {
+        ui.capture
+    } else if ui.mouse_down is .Some(_) {
+        ui.mouse_down
+    } else {
+        .None
+    }
+    match button {
+        .Left => {
+            ui.left_pressed = false
+        }
+        .Right => {
+            ui.right_pressed = false
+        }
+        .Middle => {
+            ui.middle_pressed = false
+        }
+        _ => {}
+    }
+    if target is .Some(tid) {
+        let lx = x - ui.screen_x(tid)
+        let ly = y - ui.screen_y(tid)
+        ui.dispatch_mouse_up(tid, lx, ly, button)
+        ui.push_event(UiEvent { kind: .MouseUp, target: tid, x: lx, y: ly, button })
+    }
+    // Right click closes the pressed control when released over the same control.
+    if button == .Right {
+        if ui.mouse_down is .Some(down) {
+            if ui.mouse_over == .Some(down) && !ui.controls[down].is_disposed {
+                ui.invoke_mouse_close_gump_with_right_click(down)
+            }
+        }
+    }
+    ui.mouse_down = .None
+    ui.capture = .None
+}
+
+priv fn Ui.dispatch_mouse_up(mut ui: Ui, id: u64, x: i32, y: i32, button: classicuo.input.MouseButtonType) {
+    let kind = ui.controls[id].kind
+    if kind == .Button {
+        ui.button_on_mouse_up(id, x, y, button)
+        return
+    }
+    if kind == .Checkbox || kind == .RadioButton {
+        if button == .Left && ui.mouse_over == .Some(id) {
+            let next = !ui.controls[id].checkbox.is_checked
+            ui.set_checked(id, next)
+        }
+        return
+    }
+    if kind == .ScrollBar || kind == .ScrollFlag {
+        if button == .Left {
+            ui.scroll_mouse_up(id)
+        }
+        return
+    }
+    if kind == .ClickableColorBox {
+        if button == .Left {
+            let hue = ui.controls[id].color_box.hue
+            ui.push_event(UiEvent { kind: .ColorPickRequested, target: id, code: hue.to_i64() })
+        }
+        return
+    }
+    if kind == .Combobox {
+        if button == .Left {
+            ui.combobox_request_dropdown(id)
+        }
+    }
+    // Base Control.OnMouseUp: bubble to parent, then show a context menu on right click.
+    if ui.controls[id].parent is .Some(p) {
+        if p != ui.root {
+            let nx = x + ui.controls[id].x
+            let ny = y + ui.controls[id].y
+            ui.dispatch_mouse_up(p, nx, ny, button)
+        }
+    }
+    if button == .Right
+        && !ui.controls[id].is_disposed
+        && !ui.controls[id].can_close_with_right_click
+        && !ui.alt_down
+        && !ui.shift_down
+        && !ui.ctrl_down
+    {
+        ui.push_event(UiEvent { kind: .ContextMenuRequested, target: id, x, y, button })
+    }
+    // ComboboxGump.LabelOnMouseUp: a left click on a dropdown row selects that item and
+    // disposes the modal dropdown gump.
+    if kind == .HoveredLabel && button == .Left && ui.controls[id].combobox_source is .Some(cb) {
+        let tag = ui.controls[id].tag
+        if tag >= 0 {
+            if ui.combobox_select(cb, tag.to_i32()) {
+                let top = id
+                while ui.controls[top].parent is .Some(p) {
+                    if p == ui.root {
+                        break
+                    }
+                    top = p
+                }
+                if ui.controls[top].kind == .Gump {
+                    ui.dispose(top)
+                }
+            }
+        }
+    }
+}
+
+priv fn Ui.button_on_mouse_up(
+    mut ui: Ui,
+    id: u64,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) {
+    if button != .Left {
+        return
+    }
+    ui.controls[id].button.is_clicked = false
+    if ui.mouse_over != .Some(id) {
+        return
+    }
+    if !ui.controls[id].entered {
+        return
+    }
+    let action = ui.controls[id].button.action
+    let to_page = ui.controls[id].button.to_page
+    let button_id = ui.controls[id].button.button_id
+    match action {
+        .SwitchPage => {
+            ui.change_page(id, to_page)
+        }
+        .Activate => {
+            ui.on_button_click(id, button_id)
+        }
+    }
+    ui.last_left_click_time = 0
+    ui.cancel_double_click = true
+}
+
+/// `Control.OnButtonClick`: bubbles to the nearest Gump (which replies and disposes).
+pub fn Ui.on_button_click(mut ui: Ui, start: u64, button_id: i32) {
+    let current = start
+    loop {
+        if ui.controls[current].kind == .Gump {
+            ui.gump_on_button_click(current, button_id)
+            return
+        }
+        if ui.controls[current].parent is .Some(p) {
+            if p == ui.root {
+                ui.push_event(UiEvent { kind: .ButtonClick, target: current, code: button_id.to_i64() })
+                return
+            }
+            current = p
+        } else {
+            ui.push_event(UiEvent { kind: .ButtonClick, target: current, code: button_id.to_i64() })
+            return
+        }
+    }
+}
+
+/// `Checkbox.IsChecked` setter plus `RadioButton` sibling exclusivity / ValueChanged events.
+pub fn Ui.set_checked(mut ui: Ui, id: u64, value: bool) {
+    if ui.controls[id].checkbox.is_checked == value {
+        return
+    }
+    ui.controls[id].checkbox.is_checked = value
+    if ui.controls[id].kind == .RadioButton {
+        if !value {
+            return
+        }
+        let .Some(parent) = ui.controls[id].parent else { return }
+        if parent == ui.root {
+            return
+        }
+        let group = ui.controls[id].radio.group_index
+        let siblings = ui.children_of_kind(parent, .RadioButton)
+        for i in 0..siblings.len() {
+            let sid = siblings[i]
+            if sid != id && ui.controls[sid].radio.group_index == group {
+                ui.controls[sid].checkbox.is_checked = false
+            }
+        }
+    }
+    let code: i64 = if ui.controls[id].checkbox.is_checked { 1 } else { 0 }
+    ui.push_event(UiEvent { kind: .ValueChanged, target: id, code })
+}
+
+pub fn Ui.mouse_wheel(mut ui: Ui, x: i32, y: i32, delta: classicuo.input.MouseEventType) {
+    ui.update_hover(x, y)
+    let hit = ui.hit_test(x, y)
+    if hit is .Some(target) {
+        let lx = x - ui.screen_x(target)
+        let ly = y - ui.screen_y(target)
+        ui.dispatch_mouse_wheel(target, delta)
+        ui.push_event(UiEvent { kind: .MouseWheel, target, x: lx, y: ly, wheel: delta })
+    }
+}
+
+priv fn Ui.dispatch_mouse_wheel(mut ui: Ui, id: u64, delta: classicuo.input.MouseEventType) {
+    let kind = ui.controls[id].kind
+    if kind == .ScrollBar || kind == .ScrollFlag {
+        ui.scroll_mouse_wheel(id, delta)
+        return
+    }
+    if kind == .ScrollArea {
+        ui.scroll_area_mouse_wheel(id, delta)
+        return
+    }
+    if ui.controls[id].parent is .Some(p) {
+        if p != ui.root {
+            ui.dispatch_mouse_wheel(p, delta)
+        }
+    }
+}
+
+pub fn Ui.mouse_double_click(mut ui: Ui, x: i32, y: i32, button: classicuo.input.MouseButtonType) -> bool {
+    ui.update_hover(x, y)
+    let hit = ui.hit_test(x, y)
+    if hit is .Some(target) {
+        let lx = x - ui.screen_x(target)
+        let ly = y - ui.screen_y(target)
+        let handled = ui.dispatch_double_click(target, lx, ly, button)
+        ui.push_event(UiEvent { kind: .MouseDoubleClick, target, x: lx, y: ly, button, handled })
+        return handled
+    }
+    false
+}
+
+priv fn Ui.dispatch_double_click(
+    mut ui: Ui,
+    id: u64,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if ui.controls[id].parent is .Some(p) {
+        if p != ui.root {
+            let nx = x + ui.controls[id].x
+            let ny = y + ui.controls[id].y
+            return ui.dispatch_double_click(p, nx, ny, button)
+        }
+    }
+    false
+}
+
+/// UIManager.AttemptDragControl: the pressed control and its topmost non-root ancestor must move.
+priv fn Ui.resolve_drag_target(ui: Ui, start: u64) -> Option<u64> {
+    if !ui.controls[start].can_move {
+        return .None
+    }
+    let top = start
+    while ui.controls[top].parent is .Some(p) {
+        if p == ui.root {
+            break
+        }
+        top = p
+    }
+    if ui.controls[top].can_move {
+        .Some(top)
+    } else {
+        .None
+    }
+}
+
+pub fn Ui.drag_begin(mut ui: Ui, x: i32, y: i32) {
+    ui.update_hover(x, y)
+    let picked = if ui.capture is .Some(_) {
+        ui.capture
+    } else if ui.mouse_down is .Some(_) {
+        ui.mouse_down
+    } else {
+        ui.hit_test(x, y)
+    }
+    if picked is .Some(start) {
+        if ui.resolve_drag_target(start) is .Some(target) {
+            ui.dragging = .Some(target)
+            let lx = x - ui.screen_x(target)
+            let ly = y - ui.screen_y(target)
+            ui.push_event(UiEvent { kind: .DragBegin, target, x: lx, y: ly, button: .Left })
+        }
+    }
+}
+
+pub fn Ui.drag_end(mut ui: Ui, x: i32, y: i32) {
+    ui.update_hover(x, y)
+    let target = if ui.dragging is .Some(_) {
+        ui.dragging
+    } else if ui.capture is .Some(_) {
+        ui.capture
+    } else if ui.mouse_down is .Some(_) {
+        ui.mouse_down
+    } else {
+        ui.hit_test(x, y)
+    }
+    if target is .Some(tid) {
+        if ui.controls[tid].kind == .Gump {
+            ui.gump_clamp_on_drag_end(tid)
+        }
+        let lx = x - ui.screen_x(tid)
+        let ly = y - ui.screen_y(tid)
+        ui.push_event(UiEvent { kind: .DragEnd, target: tid, x: lx, y: ly, button: .Left })
+    }
+    ui.dragging = .None
+    ui.capture = .None
+    ui.mouse_down = .None
+}
+
+pub fn Ui.key_down(mut ui: Ui, key: u32, mods: u32) {
+    if ui.keyboard_focus is .Some(f) {
+        if !ui.controls[f].is_disposed {
+            ui.push_event(UiEvent { kind: .KeyDown, target: f, key, mods })
+        }
+    }
+}
+
+pub fn Ui.key_up(mut ui: Ui, key: u32, mods: u32) {
+    if ui.keyboard_focus is .Some(f) {
+        if !ui.controls[f].is_disposed {
+            ui.push_event(UiEvent { kind: .KeyUp, target: f, key, mods })
+        }
+    }
+}
+
+pub fn Ui.text_input(mut ui: Ui, code_point: u32) {
+    if ui.keyboard_focus is .Some(f) {
+        if !ui.controls[f].is_disposed {
+            ui.push_event(UiEvent { kind: .TextInput, target: f, code: code_point.to_i64() })
+        }
+    }
+}
