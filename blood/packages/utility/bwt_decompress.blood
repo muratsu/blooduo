@@ -1,0 +1,180 @@
+// Port of ClassicUO.Utility.BwtDecompress.
+
+namespace classicuo.utility
+
+/// Decompresses a ClassicUO BWT block (used by cliloc, gump and animation payloads).
+///
+/// The first four bytes are an ignored header, followed by a rolling byte transform
+/// over a 256x256 table, then 1024 bytes of little-endian symbol frequencies and the
+/// BWT symbols. Malformed or truncated input yields an empty vector.
+pub fn bwt_decompress(buffer: [u8]) -> Vec<u8> {
+    let total = buffer.len()
+    if total < 5 {
+        return []
+    }
+    // C# BuildTable fills 256*256 consecutive u16 values modulo 65536 starting at
+    // `firstChar`, then sorts. That is always the identity permutation 0..65535.
+    let table = Vec.with_capacity(65536)
+    for i in 0..65536 {
+        table.push(i.to_u16())
+    }
+
+    let list = Vec.zeroed_u8(total - 4)
+    let first_byte = buffer[4]
+    let next_char = first_byte
+    let position: u64 = 5
+    let out_index: u64 = 0
+    while position < total {
+        let current_value = next_char
+        let value = table[current_value.to_u64()]
+        if current_value > 0 {
+            let c: u64 = current_value.to_u64()
+            loop (k: u64 = c) {
+                table[k] = table[k - 1]
+                if k == 1 {
+                    break
+                }
+                continue(k - 1)
+            }
+        }
+        table[0] = value
+        list[out_index] = (value & 0xFF).to_u8()
+        out_index += 1
+        next_char = buffer[position]
+        position += 1
+    }
+
+    internal_decompress(list, 0)
+}
+
+priv fn internal_decompress(input: [u8], initial_len: u64) -> Vec<u8> {
+    if input.len() < 1024 {
+        return []
+    }
+    let symbol_table: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        symbol_table[i] = i.to_u8()
+    }
+    let frequency: [u8; 256] = [0; 256]
+    let partial_input: [i32; 768] = [0; 768]
+    let tmp: [i32; 256] = [0; 256]
+
+    for i in 0..256 {
+        partial_input[i] = std.bytes.load_i32_le(input, i * 4)
+    }
+
+    let sum: i64 = 0
+    let positive_counts = true
+    for i in 0..256 {
+        let count = partial_input[i]
+        if count < 0 {
+            positive_counts = false
+        }
+        sum += count.to_i64()
+    }
+    if !positive_counts || sum < 0 {
+        return []
+    }
+
+    let len: u64 = if initial_len == 0 { sum.to_u64() } else { initial_len }
+    if initial_len != 0 && sum != initial_len.to_i64() {
+        return []
+    }
+
+    let nonzero_count: i32 = count_nonzero(partial_input)
+    fill_frequency(partial_input, mut frequency, mut tmp)
+
+    let count_index: u64 = 0
+    while count_index < nonzero_count.to_u64() {
+        let freq = frequency[count_index]
+        let symbol_at = count_index + 1024
+        if symbol_at >= input.len() {
+            return []
+        }
+        symbol_table[input[symbol_at].to_u64()] = freq
+        partial_input[freq.to_u64() + 256] = (count_index + 1).to_i32()
+        let freq_count = partial_input[freq.to_u64()]
+        if freq_count < 0 {
+            return []
+        }
+        count_index += freq_count.to_u64()
+        partial_input[freq.to_u64() + 512] = count_index.to_i32()
+    }
+
+    let output = Vec.zeroed_u8(len)
+    let val = symbol_table[0]
+    let current_val = val
+    let remaining_nonzero = nonzero_count
+    let out_count: u64 = 0
+    if len != 0 {
+        while out_count < len {
+            let first_val_ref = partial_input[current_val.to_u64() + 256]
+            output[out_count] = current_val
+            if first_val_ref >= partial_input[current_val.to_u64() + 512] {
+                let old = remaining_nonzero
+                remaining_nonzero -= 1
+                if old > 0 {
+                    shift_left(mut symbol_table, remaining_nonzero.to_u64())
+                    current_val = symbol_table[0]
+                }
+            } else {
+                if first_val_ref < 0 {
+                    return []
+                }
+                let at = first_val_ref.to_u64() + 1024
+                if at >= input.len() {
+                    return []
+                }
+                let idx = input[at]
+                partial_input[current_val.to_u64() + 256] = first_val_ref + 1
+                if idx != 0 {
+                    shift_left(mut symbol_table, idx.to_u64())
+                    symbol_table[idx.to_u64()] = current_val
+                    current_val = symbol_table[0]
+                }
+            }
+            out_count += 1
+        }
+    }
+    output
+}
+
+priv fn count_nonzero(partial_input: [i32; 768]) -> i32 {
+    let n: i32 = 0
+    for i in 0..256 {
+        if partial_input[i] != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn fill_frequency(partial_input: [i32; 768], mut frequency: [u8; 256], mut tmp: [i32; 256]) {
+    for i in 0..256 {
+        tmp[i] = partial_input[i]
+    }
+    for i in 0..256 {
+        let value: u32 = 0
+        let index: u8 = 0
+        for j in 0..256 {
+            let candidate = tmp[j]
+            if candidate > 0 && candidate.to_u32() > value {
+                index = j.to_u8()
+                value = candidate.to_u32()
+            }
+        }
+        if value == 0 {
+            break
+        }
+        frequency[i] = index
+        tmp[index.to_u64()] = 0
+    }
+}
+
+priv fn shift_left(mut symbols: [u8; 256], max: u64) {
+    let i: u64 = 0
+    while i < max {
+        symbols[i] = symbols[i + 1]
+        i += 1
+    }
+}
