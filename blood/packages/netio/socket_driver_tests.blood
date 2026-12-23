@@ -1,0 +1,125 @@
+// Loopback tests for TcpSocketDriver (TcpSocketWrapper + SocketStateModel) and the
+// pure StagedSocketAdapter bridge.
+
+namespace classicuo.netio
+
+test "tcp socket driver connects sends reads and disconnects over loopback" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let d = TcpSocketDriver.new()
+        defer d.dispose()
+
+        d.connect("127.0.0.1", server.port())
+        assert d.is_connected()
+        assert d.state.is_connected()
+        assert d.wrapper.state() is .Connected
+        assert d.local_ip() is .Some(ip) && ip == 0x0100_007F
+        let wrapper_events = d.wrapper.take_events()
+        assert wrapper_events.len() == 1 && wrapper_events[0] is .Connected
+        let state_events = d.state.take_events()
+        assert state_events.len() == 1 && state_events[0] is .Connected
+
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        assert d.send(b"hello") is .None
+        assert std.bytes.eq(loopback_read_exact(peer, 5)?, b"hello")
+
+        loopback_write_all(peer, b"world")?
+        assert d.transport.wait_readable(1_000_000_000)
+        let buf = Vec.zeroed_u8(8)
+        assert d.read(mut buf) == 5
+        assert buf[0] == 'w' && buf[4] == 'd'
+
+        d.disconnect()
+        assert !d.is_connected()
+        assert d.state.state is .Disconnected
+        let after = d.state.take_events()
+        assert after.len() == 1 && after[0] is .Disconnected
+    }
+}
+
+test "tcp socket driver reports peer close to wrapper and state model" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let d = TcpSocketDriver.new()
+        defer d.dispose()
+        d.connect("127.0.0.1", server.port())
+        let _ = d.wrapper.take_events()
+        let _ = d.state.take_events()
+        let peer = server.accept()?
+        std.sys.Net.close_quiet(move peer)
+        assert d.transport.wait_readable(1_000_000_000)
+        let buf = Vec.zeroed_u8(4)
+        assert d.read(mut buf) == 0
+        assert !d.wrapper.is_connected()
+        assert d.state.state is .Disconnected
+        let events = d.wrapper.take_events()
+        assert events.len() == 1 && events[0] is .Disconnected
+        let state_events = d.state.take_events()
+        assert state_events.len() == 1 && state_events[0] is .Disconnected
+    }
+}
+
+test "tcp socket driver reports refused connect" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live } {
+        let server = LoopbackServer.start()?
+        let port = server.port()
+        server.stop()
+        let d = TcpSocketDriver.new()
+        defer d.dispose()
+        d.connect("127.0.0.1", port)
+        assert !d.is_connected()
+        assert d.state.state is .Disconnected
+        let wrapper_events = d.wrapper.take_events()
+        assert wrapper_events.len() == 1
+        assert wrapper_events[0] is .Error(code) && code is .ConnectionReset
+        let state_events = d.state.take_events()
+        assert state_events.len() == 1
+        assert state_events[0] is .Error(code) && code is .ConnectionReset
+    }
+}
+
+test "staged socket adapter chunks reads and stages writes purely" {
+    let adapter = StagedSocketAdapter.new()
+    adapter.prepare_connect(Option.None, Option.Some(0x0100_007F))
+    assert adapter.connect("host", 1) is .None
+    assert adapter.is_connected()
+    assert adapter.connect_count() == 1
+    assert adapter.local_ip() is .Some(ip) && ip == 0x0100_007F
+
+    assert adapter.send(b"abc") is .None
+    assert adapter.sent_len() == 3
+    let sent = adapter.take_sent()
+    assert std.bytes.eq(sent, b"abc")
+    assert adapter.sent_len() == 0
+
+    adapter.feed(b"hello")
+    let small = Vec.zeroed_u8(2)
+    let first = adapter.read(mut small)
+    assert first is .Data(n) && n == 2
+    assert small[0] == 'h' && small[1] == 'e'
+    let big = Vec.zeroed_u8(8)
+    let rest = adapter.read(mut big)
+    assert rest is .Data(n) && n == 3
+    assert big[0] == 'l' && big[2] == 'o'
+    assert adapter.read(mut big) is .Empty
+
+    adapter.feed_eof()
+    assert adapter.read(mut big) is .Disconnected
+    assert !adapter.is_connected()
+
+    adapter.prepare_connect(Option.Some(.ConnectionReset), Option.None)
+    assert adapter.connect("host", 2) is .Some(.ConnectionReset)
+    assert !adapter.is_connected()
+    let not_connected = adapter.send(b"x")
+    assert not_connected is .Some(.NotConnected)
+
+    adapter.prepare_connect(Option.None, Option.None)
+    assert adapter.connect("host", 3) is .None
+    adapter.feed_error(.SocketError)
+    assert adapter.read(mut big) is .Error(.SocketError)
+    assert !adapter.is_connected()
+}

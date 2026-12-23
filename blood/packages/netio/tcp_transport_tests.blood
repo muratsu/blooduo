@@ -1,0 +1,101 @@
+// Tests for classicuo.netio.TcpTransport over a real 127.0.0.1 loopback socket.
+
+namespace classicuo.netio
+
+test "tcp transport connects over loopback and exchanges bytes" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let client = TcpTransport.new()
+        defer client.dispose()
+
+        assert client.connect("127.0.0.1", server.port()) is .None
+        assert client.is_connected()
+        assert client.peer_port() == server.port()
+        assert client.local_ip() is .Some(ip) && ip == 0x0100_007F
+
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        assert client.send(b"PING") is .None
+        assert client.pending_write_len() == 0
+        let got = loopback_read_exact(peer, 4)?
+        assert std.bytes.eq(got, b"PING")
+
+        let empty = Vec.zeroed_u8(8)
+        assert client.read(mut empty) is .Empty
+
+        loopback_write_all(peer, b"PONG")?
+        assert client.wait_readable(1_000_000_000)
+        let buf = Vec.zeroed_u8(8)
+        let read_result = client.read(mut buf)
+        assert read_result is .Data(n) && n == 4
+        assert buf[0] == 'P' && buf[3] == 'G'
+        assert client.read(mut buf) is .Empty
+    }
+}
+
+test "tcp transport reports not connected and refused connects" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live } {
+        let client = TcpTransport.new()
+        let empty_buf = Vec.zeroed_u8(4)
+        assert client.read(mut empty_buf) is .Disconnected
+        assert client.send(b"X") is .Some(.NotConnected)
+        assert client.flush_writes() is .Some(.NotConnected)
+
+        let server = LoopbackServer.start()?
+        let port = server.port()
+        server.stop()
+        let failed = client.connect("127.0.0.1", port)
+        assert failed is .Some(code) && code is .ConnectionReset
+        assert !client.is_connected()
+        client.dispose()
+    }
+}
+
+test "tcp transport disconnect signals loopback eof" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let client = TcpTransport.new()
+        assert client.connect("127.0.0.1", server.port()) is .None
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        assert client.send(b"bye") is .None
+        assert std.bytes.eq(loopback_read_exact(peer, 3)?, b"bye")
+        client.disconnect()
+        assert !client.is_connected()
+        // A read after the peer sees EOF: loopback_read_exact returns short/empty.
+        let rest = loopback_read_exact(peer, 1)?
+        assert rest.len() == 0
+        client.dispose()
+    }
+}
+
+test "tcp transport resolves dns localhost" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let client = TcpTransport.new()
+        defer client.dispose()
+        assert client.connect("localhost", server.port()) is .None
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        assert client.send(b"hi") is .None
+        assert std.bytes.eq(loopback_read_exact(peer, 2)?, b"hi")
+    }
+}
+
+test "tcp transport error mapping covers errno and io kinds" {
+    assert map_errno(std.os.ECONNRESET) is .ConnectionReset
+    assert map_errno(std.os.EPIPE) is .ConnectionReset
+    assert map_errno(std.os.ENOTCONN) is .NotConnected
+    assert map_errno(std.os.EBADF) is .NotConnected
+    assert map_errno(std.os.EINVAL) is .SocketError
+    assert map_io_error(std.sys.io(std.sys.IoKind.BrokenPipe, "")) is .ConnectionReset
+    assert map_io_error(std.sys.io(std.sys.IoKind.Invalid, "")) is .NotConnected
+    assert map_io_error(std.sys.io(std.sys.IoKind.WouldBlock, "")) is .SocketError
+    assert map_io_error(std.sys.io(std.sys.IoKind.Other { code: std.os.ECONNABORTED }, "")) is .ConnectionReset
+    assert map_io_error(std.sys.io(std.sys.IoKind.Other { code: std.os.EINVAL }, "")) is .SocketError
+}

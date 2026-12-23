@@ -1,0 +1,132 @@
+// Drives the classicuo.network.NetClient state machine (send queue, game/login
+// encryption, Huffman compression, statistics and events) over a real TcpTransport.
+//
+// `NetClient` methods are generic over the pure `SocketAdapter` trait; TcpNetClient
+// supplies `StagedSocketAdapter` and moves bytes between that staging adapter and the
+// real non-blocking socket in its capability-bearing methods.
+
+namespace classicuo.netio
+
+pub struct TcpNetClient {
+    pub client: classicuo.network.NetClient
+    pub transport: TcpTransport
+    priv adapter: StagedSocketAdapter
+}
+
+pub fn TcpNetClient.new() -> TcpNetClient {
+    TcpNetClient {
+        client: classicuo.network.NetClient.new(),
+        transport: TcpTransport.new(),
+        adapter: StagedSocketAdapter.new(),
+    }
+}
+
+/// Loads the packet table and optional encryption scheme into the NetClient.
+pub fn TcpNetClient.load(
+    mut c: TcpNetClient,
+    client_version: u32,
+    encryption: classicuo.network.EncryptionType,
+) -> classicuo.network.EncryptionType {
+    c.client.load(client_version, encryption)
+}
+
+pub fn TcpNetClient.initialize_encryption(mut c: TcpNetClient, is_login: bool, seed: u32) {
+    c.client.initialize_encryption(is_login, seed)
+}
+
+pub fn TcpNetClient.enable_compression(mut c: TcpNetClient) {
+    c.client.enable_compression()
+}
+
+/// Parses the endpoint, dials the real TCP transport, then runs `NetClient.connect`
+/// through the staged adapter so NetClient events/state mirror the transport outcome.
+pub fn TcpNetClient.connect(
+    mut c: TcpNetClient,
+    host: str,
+    port: u16,
+) -> classicuo.network.ParsedEndpoint needs { std.sys.Net, std.sys.Dns } fails { classicuo.network.NetClientError } {
+    let endpoint = classicuo.network.parse_endpoint(host, port)?
+    let connect_error = c.transport.connect(endpoint.host, endpoint.port)
+    c.adapter.prepare_connect(connect_error, c.transport.local_ip())
+    let _ = c.client.connect(mut c.adapter, endpoint.host, port)?
+    endpoint
+}
+
+pub fn TcpNetClient.is_connected(c: TcpNetClient) -> bool {
+    c.client.is_connected() && c.transport.is_connected()
+}
+
+pub fn TcpNetClient.local_ip(mut c: TcpNetClient) -> u32 {
+    c.client.local_ip(c.adapter)
+}
+
+/// Enqueues a packet through NetClient (login/game encryption and statistics).
+pub fn TcpNetClient.send(mut c: TcpNetClient, message: [u8], skip_encryption: bool) -> bool {
+    c.client.try_send(message, skip_encryption)
+}
+
+/// Dequeues NetClient's encrypted send queue into the staging adapter, then writes the
+/// staged bytes to the real socket. Any transport failure is fed back into NetClient
+/// via an adapter read error so its `Disconnected(code)` event and state stay in sync.
+pub fn TcpNetClient.flush(
+    mut c: TcpNetClient,
+    tick: u32,
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+    c.client.flush(mut c.adapter, tick)
+    let staged = c.adapter.take_sent()
+    if staged.is_empty() {
+        return Option.None
+    }
+    let failure = c.transport.send(staged.view_of())
+    if failure is .Some(code) {
+        c.transport.dispose()
+        c.adapter.feed_error(code)
+        let _ = c.client.collect_available_data(mut c.adapter)
+    }
+    failure
+}
+
+/// Reads once from the real non-blocking socket, stages the bytes into the adapter,
+/// then returns the plaintext produced by `NetClient.collect_available_data` (including
+/// Twofish-MD5 decryption and Huffman decompression when compression is enabled).
+pub fn TcpNetClient.collect_available_data(
+    mut c: TcpNetClient,
+) -> Vec<u8> needs { std.sys.Net } {
+    if !c.client.is_connected() {
+        return Vec.new()
+    }
+    let scratch = Vec.zeroed_u8(4096)
+    let read_result = c.transport.read(mut scratch)
+    match read_result {
+        .Data(n) => {
+            if n > 0 {
+                c.adapter.feed(scratch[0..n])
+            }
+        }
+        .Empty => return Vec.new(),
+        .Disconnected => {
+            c.transport.dispose()
+            c.adapter.feed_eof()
+        }
+        .Error(code) => {
+            c.transport.dispose()
+            c.adapter.feed_error(code)
+        }
+    }
+    c.client.collect_available_data(mut c.adapter)
+}
+
+/// Waits for socket readability and then performs one `collect_available_data` pump.
+pub fn TcpNetClient.wait_readable(c: TcpNetClient, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    c.transport.wait_readable(timeout_ns)
+}
+
+pub fn TcpNetClient.disconnect(mut c: TcpNetClient) needs { std.sys.Net } {
+    c.client.disconnect(mut c.adapter)
+    c.transport.disconnect()
+}
+
+pub fn TcpNetClient.dispose(mut c: TcpNetClient) needs { std.sys.Net } {
+    c.client.disconnect(mut c.adapter)
+    c.transport.dispose()
+}

@@ -1,0 +1,119 @@
+// Drives classicuo.network.TcpSocketWrapper and SocketStateModel over a real
+// TcpTransport through the pure StagedSocketAdapter bridge.
+
+namespace classicuo.netio
+
+pub struct TcpSocketDriver {
+    pub wrapper: classicuo.network.TcpSocketWrapper
+    pub state: classicuo.network.SocketStateModel
+    pub transport: TcpTransport
+    priv adapter: StagedSocketAdapter
+}
+
+pub fn TcpSocketDriver.new() -> TcpSocketDriver {
+    TcpSocketDriver {
+        wrapper: classicuo.network.TcpSocketWrapper.new(),
+        state: classicuo.network.SocketStateModel.new(),
+        transport: TcpTransport.new(),
+        adapter: StagedSocketAdapter.new(),
+    }
+}
+
+pub fn TcpSocketDriver.connect(
+    mut d: TcpSocketDriver,
+    host: str,
+    port: u16,
+) needs { std.sys.Net, std.sys.Dns } {
+    d.state.begin_connect()
+    let connect_error = d.transport.connect(host, port)
+    d.adapter.prepare_connect(connect_error, d.transport.local_ip())
+    d.wrapper.connect(mut d.adapter, host, port)
+    match connect_error {
+        .Some(code) => d.state.fail(code),
+        .None => {
+            if d.wrapper.is_connected() {
+                d.state.connected()
+            } else {
+                d.state.fail(.NotConnected)
+            }
+        }
+    }
+}
+
+pub fn TcpSocketDriver.is_connected(d: TcpSocketDriver) -> bool {
+    d.wrapper.is_connected() && d.transport.is_connected()
+}
+
+pub fn TcpSocketDriver.local_ip(d: TcpSocketDriver) -> Option<u32> {
+    d.wrapper.local_ip(d.adapter)
+}
+
+/// Staged wrapper send then real socket write; returns the transport error (if any)
+/// after reflecting it in the wrapper/state events.
+pub fn TcpSocketDriver.send(
+    mut d: TcpSocketDriver,
+    data: [u8],
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+    let staged_error = d.wrapper.send(mut d.adapter, data)
+    if staged_error is .Some(code) {
+        return Option.Some(code)
+    }
+    let staged = d.adapter.take_sent()
+    if staged.is_empty() {
+        return Option.None
+    }
+    let failure = d.transport.send(staged.view_of())
+    if failure is .Some(code) {
+        d.transport.dispose()
+        d.adapter.feed_error(code)
+        let scratch = Vec.zeroed_u8(1)
+        let _ = d.wrapper.read(mut d.adapter, mut scratch)
+        d.wrapper.disconnect(mut d.adapter)
+        d.state.fail(code)
+    }
+    failure
+}
+
+/// One real non-blocking read pumped through TcpSocketWrapper's adapter contract.
+pub fn TcpSocketDriver.read(mut d: TcpSocketDriver, mut buffer: [u8]) -> u64 needs { std.sys.Net } {
+    let scratch = Vec.zeroed_u8(4096)
+    let ready = d.transport.read(mut scratch)
+    match ready {
+        .Data(n) => {
+            if n > 0 {
+                d.adapter.feed(scratch[0..n])
+            }
+            d.wrapper.read(mut d.adapter, mut buffer)
+        }
+        .Empty => d.wrapper.read(mut d.adapter, mut buffer),
+        .Disconnected => {
+            d.transport.dispose()
+            d.adapter.feed_eof()
+            let got = d.wrapper.read(mut d.adapter, mut buffer)
+            d.state.disconnected()
+            got
+        }
+        .Error(code) => {
+            d.transport.dispose()
+            d.adapter.feed_error(code)
+            let _ = d.wrapper.read(mut d.adapter, mut buffer)
+            d.wrapper.disconnect(mut d.adapter)
+            d.state.fail(code)
+            0
+        }
+    }
+}
+
+pub fn TcpSocketDriver.disconnect(mut d: TcpSocketDriver) needs { std.sys.Net } {
+    if d.wrapper.is_connected() {
+        d.wrapper.disconnect(mut d.adapter)
+    }
+    d.state.disconnected()
+    d.transport.disconnect()
+}
+
+pub fn TcpSocketDriver.dispose(mut d: TcpSocketDriver) needs { std.sys.Net } {
+    d.wrapper.dispose(mut d.adapter)
+    d.state.dispose()
+    d.transport.dispose()
+}

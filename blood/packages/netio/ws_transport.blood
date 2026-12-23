@@ -1,0 +1,542 @@
+// Real RFC 6455 WebSocket client transport layered over TcpTransport.
+//
+// Handshake: HTTP/1.1 Upgrade with a 16-byte random Sec-WebSocket-Key, verified
+// Sec-WebSocket-Accept = base64(SHA-1(key + GUID)). Text frames are ignored, binary
+// frames are delivered to `read`, fragmented binary messages are reassembled, and
+// ping/close control frames are answered automatically. Client frames are masked;
+// mask keys come from a splitmix64 stream seeded from the random handshake nonce.
+
+namespace classicuo.netio
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_MAX_MESSAGE_SIZE: u64 = 1024 * 1024
+pub const WS_HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
+
+pub struct WebSocketTransport {
+    pub tcp: TcpTransport
+    priv open: bool
+    priv handshake_pending: bool
+    priv handshake_expected: str
+    priv raw_in: std.bytes.Bytes
+    priv plain_in: std.bytes.Bytes
+    priv message: std.bytes.Bytes
+    priv message_active: bool
+    priv peer_closed: bool
+    priv mask_state: u64
+}
+
+pub fn WebSocketTransport.new() -> WebSocketTransport {
+    WebSocketTransport {
+        tcp: TcpTransport.new(),
+        open: false,
+        handshake_pending: false,
+        handshake_expected: "",
+        raw_in: std.bytes.Bytes.new(),
+        plain_in: std.bytes.Bytes.new(),
+        message: std.bytes.Bytes.new(),
+        message_active: false,
+        peer_closed: false,
+        mask_state: 0x9E37_79B9_7F4A_7C15,
+    }
+}
+
+pub fn WebSocketTransport.is_open(w: WebSocketTransport) -> bool {
+    w.open
+}
+
+pub fn WebSocketTransport.is_handshake_pending(w: WebSocketTransport) -> bool {
+    w.handshake_pending
+}
+
+pub fn WebSocketTransport.local_ip(w: WebSocketTransport) -> Option<u32> {
+    w.tcp.local_ip()
+}
+
+pub fn WebSocketTransport.pending_write_len(w: WebSocketTransport) -> u64 {
+    w.tcp.pending_write_len()
+}
+
+pub fn WebSocketTransport.wait_readable(w: WebSocketTransport, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    w.tcp.wait_readable(timeout_ns)
+}
+
+pub fn WebSocketTransport.wait_writable(w: WebSocketTransport, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    w.tcp.wait_writable(timeout_ns)
+}
+
+/// Encodes one masked client frame (FIN=1) with `opcode` and a 32-bit mask key.
+pub fn encode_websocket_frame(payload: [u8], opcode: u8, mask: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b0: u8 = 0x80 | (opcode & 0x0F)
+    out.push(b0)
+    let len = payload.len()
+    if len <= 125 {
+        out.push(0x80 | len.to_u8())
+    } else if len <= 65535 {
+        out.push(0xFE)
+        out.push((len >> 8).to_u8())
+        out.push((len & 0xFF).to_u8())
+    } else {
+        out.push(0xFF)
+        for i in 0..8 {
+            let shift: u64 = 56 - i * 8
+            out.push(((len >> shift) & 0xFF).to_u8())
+        }
+    }
+    let m0: u8 = ((mask >> 24) & 0xFF).to_u8()
+    let m1: u8 = ((mask >> 16) & 0xFF).to_u8()
+    let m2: u8 = ((mask >> 8) & 0xFF).to_u8()
+    let m3: u8 = (mask & 0xFF).to_u8()
+    out.push(m0)
+    out.push(m1)
+    out.push(m2)
+    out.push(m3)
+    for i in 0..len {
+        let mb: u8 = match i % 4 {
+            0 => m0,
+            1 => m1,
+            2 => m2,
+            _ => m3,
+        }
+        out.push(payload[i] ^ mb)
+    }
+    out
+}
+
+priv fn find_header_end(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    if n < 4 {
+        return Option.None
+    }
+    let last = n - 3
+    for i in 0..last {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+            return Option.Some(i + 4)
+        }
+    }
+    Option.None
+}
+
+priv fn validate_handshake(text: str, expected: str) -> bool {
+    let lines = std.text.split(text, "\r\n")
+    if lines.is_empty() {
+        return false
+    }
+    let first = lines[0]
+    if !(first.starts_with("HTTP/1.1 101") || first.starts_with("HTTP/1.0 101")) {
+        return false
+    }
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = try {
+            std.text.find(line, ":")?
+        } catch {
+            std.NotFound { .. } => line.len()
+        }
+        if colon < line.len() {
+            let name = line[0..colon].trim()
+            let value = line[colon + 1..].trim()
+            if std.text.lower(name) == "sec-websocket-accept" && value == expected {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn seed_from_nonce(nonce: [u8]) -> u64 {
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15
+    let limit = if nonce.len() < 8 { nonce.len() } else { 8 }
+    for i in 0..limit {
+        let word = seed
+            .rotate_left(7)
+            ^ nonce[i].to_u64().wrapping_mul(0x0000_0100_0000_01B3)
+        seed = word
+    }
+    if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
+}
+
+/// Connects the TCP socket and sends the WebSocket HTTP Upgrade request. Pair with
+/// `finish_connect` after the server writes its 101 response (useful in single-threaded
+/// loopback tests).
+pub fn WebSocketTransport.connect_start(
+    mut w: WebSocketTransport,
+    host: str,
+    port: u16,
+    path: str,
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+    if w.open {
+        return Option.None
+    }
+    if w.handshake_pending {
+        return Option.Some(.SocketError)
+    }
+    let nonce = try {
+        std.sys.Random.bytes(16)?
+    } catch { std.os.Errno { .. } => return Option.Some(.SocketError) }
+    let key = std.enc.base64_str(nonce.view_of(), std.enc.Base64.Standard)
+    let material = std.bytes.Bytes.new()
+    material.push_str(key)
+    material.push_str(WS_GUID)
+    let digest = std.crypto.sha1(material.view_of())
+    let expected = std.enc.base64_str(digest, std.enc.Base64.Standard)
+
+    let safe_path: str = if path.is_empty() {
+        "/"
+    } else if path.starts_with("/") {
+        path.clone()
+    } else {
+        let p = "/"
+        p.push(path)
+        p
+    }
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET ")
+    request.push_str(safe_path)
+    request.push_str(" HTTP/1.1\r\nHost: ")
+    request.push_str(host)
+    request.push_str(":")
+    request.push_u64(port.to_u64())
+    request.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    request.push_str(key)
+    request.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+
+    let dial_error = w.tcp.connect(host, port)
+    if dial_error is .Some(code) {
+        return Option.Some(code)
+    }
+
+    w.raw_in.clear()
+    w.plain_in.clear()
+    w.message.clear()
+    w.message_active = false
+    w.peer_closed = false
+    w.open = false
+    w.handshake_pending = true
+    w.handshake_expected = expected
+    w.mask_state = seed_from_nonce(nonce.view_of())
+
+    let send_error = w.tcp.send(request.view_of())
+    if send_error is .Some(code) {
+        w.handshake_pending = false
+        w.tcp.dispose()
+        return Option.Some(code)
+    }
+    while w.tcp.pending_write_len() > 0 {
+        if !w.tcp.wait_writable(WS_HANDSHAKE_TIMEOUT_NS) {
+            w.handshake_pending = false
+            w.tcp.dispose()
+            return Option.Some(.SocketError)
+        }
+        let flushed = w.tcp.flush_writes()
+        if flushed is .Some(code) {
+            w.handshake_pending = false
+            w.tcp.dispose()
+            return Option.Some(code)
+        }
+    }
+    Option.None
+}
+
+/// Reads and validates the HTTP 101 handshake response, preserving any bytes that
+/// arrived after the header as the start of the WebSocket frame stream.
+pub fn WebSocketTransport.finish_connect(
+    mut w: WebSocketTransport,
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net, std.sys.Poll } {
+    if w.open {
+        return Option.None
+    }
+    if !w.handshake_pending {
+        return Option.Some(.NotConnected)
+    }
+    let header_end = loop {
+        match find_header_end(w.raw_in.view_of()) {
+            .Some(end) => break end,
+            .None => {}
+        }
+        if w.raw_in.len() > 32768 {
+            w.handshake_pending = false
+            w.tcp.dispose()
+            return Option.Some(.SocketError)
+        }
+        if !w.tcp.wait_readable(WS_HANDSHAKE_TIMEOUT_NS) {
+            w.handshake_pending = false
+            w.tcp.dispose()
+            return Option.Some(.SocketError)
+        }
+        let scratch = Vec.zeroed_u8(4096)
+        let rr = w.tcp.read(mut scratch)
+        match rr {
+            .Data(n) => {
+                if n > 0 {
+                    w.raw_in.push_bytes(scratch[0..n])
+                }
+            }
+            .Empty => {}
+            .Disconnected => {
+                w.handshake_pending = false
+                w.tcp.dispose()
+                return Option.Some(.ConnectionReset)
+            }
+            .Error(code) => {
+                w.handshake_pending = false
+                w.tcp.dispose()
+                return Option.Some(code)
+            }
+        }
+    }
+    let header_bytes = w.raw_in.view_of()[0..header_end]
+    let header_text = try {
+        std.text.from_utf8_slice(header_bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            w.handshake_pending = false
+            w.tcp.dispose()
+            return Option.Some(.SocketError)
+        }
+    }
+    w.raw_in.consume(header_end)
+    if !validate_handshake(header_text, w.handshake_expected) {
+        w.handshake_pending = false
+        w.tcp.dispose()
+        return Option.Some(.SocketError)
+    }
+    w.handshake_pending = false
+    w.open = true
+    Option.None
+}
+
+/// Combined handshake: `connect_start` followed by `finish_connect`. The caller drives
+/// the server side separately (or concurrently) while this waits for the 101 response.
+pub fn WebSocketTransport.connect(
+    mut w: WebSocketTransport,
+    host: str,
+    port: u16,
+    path: str,
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+    let started = w.connect_start(host, port, path)
+    if started is .Some(code) {
+        return Option.Some(code)
+    }
+    w.finish_connect()
+}
+
+priv fn WebSocketTransport.send_frame(
+    mut w: WebSocketTransport,
+    opcode: u8,
+    payload: [u8],
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+    w.mask_state = std.rand.splitmix_mix(w.mask_state.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    let mask: u32 = (w.mask_state & 0xFFFF_FFFF).to_u32()
+    let frame = encode_websocket_frame(payload, opcode, mask)
+    w.tcp.send(frame.view_of())
+}
+
+/// Sends a binary WebSocket message (masked client frame).
+pub fn WebSocketTransport.send(
+    mut w: WebSocketTransport,
+    data: [u8],
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+    if !w.open {
+        return Option.Some(.NotConnected)
+    }
+    w.send_frame(2, data)
+}
+
+pub fn WebSocketTransport.flush_writes(
+    mut w: WebSocketTransport,
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+    w.tcp.flush_writes()
+}
+
+priv fn WebSocketTransport.process_frames(
+    mut w: WebSocketTransport,
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+    loop {
+        if w.raw_in.len() < 2 {
+            return Option.None
+        }
+        let b0 = w.raw_in.byte(0)
+        let b1 = w.raw_in.byte(1)
+        let fin = (b0 & 0x80) != 0
+        let opcode = b0 & 0x0F
+        let masked = (b1 & 0x80) != 0
+        let len7 = b1 & 0x7F
+        let header: u64 = 2
+        let payload_len: u64 = len7.to_u64()
+        if len7 == 126 {
+            if w.raw_in.len() < 4 {
+                return Option.None
+            }
+            payload_len = (w.raw_in.byte(2).to_u64() << 8) | w.raw_in.byte(3).to_u64()
+            header = 4
+        } else if len7 == 127 {
+            if w.raw_in.len() < 10 {
+                return Option.None
+            }
+            if (w.raw_in.byte(2) & 0x80) != 0 {
+                return Option.Some(.SocketError)
+            }
+            payload_len = 0
+            for i in 0..8 {
+                payload_len = (payload_len << 8) | w.raw_in.byte(2 + i).to_u64()
+            }
+            header = 10
+        }
+        if payload_len > WS_MAX_MESSAGE_SIZE {
+            return Option.Some(.MessageSize)
+        }
+        if masked {
+            header += 4
+            if w.raw_in.len() < header {
+                return Option.None
+            }
+        }
+        if w.raw_in.len() < header + payload_len {
+            return Option.None
+        }
+        let payload: Vec<u8> = Vec.with_capacity(payload_len)
+        for i in 0..payload_len {
+            let b = w.raw_in.byte(header + i)
+            if masked {
+                let m = w.raw_in.byte(header - 4 + (i % 4))
+                b = b ^ m
+            }
+            payload.push(b)
+        }
+        w.raw_in.consume(header + payload_len)
+
+        if opcode == 0 {
+            // Continuation frame: finish the in-progress binary message.
+            if w.message_active {
+                w.message.push_bytes(payload.view_of())
+                if fin {
+                    w.plain_in.push_bytes(w.message.view_of())
+                    w.message.clear()
+                    w.message_active = false
+                }
+            }
+        } else if opcode == 1 {
+            // Text frames are ignored by ClassicUO's WebSocket wrapper.
+            if fin {
+                w.message.clear()
+                w.message_active = false
+            }
+        } else if opcode == 2 {
+            if fin {
+                w.plain_in.push_bytes(payload.view_of())
+            } else {
+                w.message.clear()
+                w.message.push_bytes(payload.view_of())
+                w.message_active = true
+            }
+        } else if opcode == 8 {
+            // Close: echo the close frame, then report EOF/disconnect to the caller.
+            let close_error = w.send_frame(8, payload.view_of())
+            match close_error {
+                .Some(_) => {}
+                .None => {}
+            }
+            w.open = false
+            w.peer_closed = true
+            return Option.None
+        } else if opcode == 9 {
+            // Ping: answer with Pong carrying the same payload.
+            let pong_error = w.send_frame(10, payload.view_of())
+            if pong_error is .Some(code) {
+                return Option.Some(code)
+            }
+        } else if opcode == 10 {
+            // Pong: ignored.
+        } else {
+            return Option.Some(.SocketError)
+        }
+    }
+}
+
+/// Non-blocking read of the next decoded binary WebSocket message bytes.
+pub fn WebSocketTransport.read(
+    mut w: WebSocketTransport,
+    mut buffer: [u8],
+) -> classicuo.network.SocketRead needs { std.sys.Net } {
+    if buffer.len() == 0 {
+        return .Empty
+    }
+    loop {
+        if w.plain_in.len() > 0 {
+            let avail = w.plain_in.len()
+            let room = buffer.len()
+            let count = if avail < room { avail } else { room }
+            for i in 0..count {
+                buffer[i] = w.plain_in.byte(i)
+            }
+            w.plain_in.consume(count)
+            return .Data(count)
+        }
+        if w.peer_closed {
+            return .Disconnected
+        }
+        if !w.open {
+            return .Disconnected
+        }
+        let frame_error = w.process_frames()
+        if frame_error is .Some(code) {
+            w.open = false
+            w.peer_closed = true
+            w.tcp.dispose()
+            return .Error(code)
+        }
+        if w.plain_in.len() > 0 {
+            let avail = w.plain_in.len()
+            let room = buffer.len()
+            let count = if avail < room { avail } else { room }
+            for i in 0..count {
+                buffer[i] = w.plain_in.byte(i)
+            }
+            w.plain_in.consume(count)
+            return .Data(count)
+        }
+        if w.peer_closed {
+            return .Disconnected
+        }
+        let scratch = Vec.zeroed_u8(4096)
+        let rr = w.tcp.read(mut scratch)
+        match rr {
+            .Data(n) => {
+                if n > 0 {
+                    w.raw_in.push_bytes(scratch[0..n])
+                }
+            }
+            .Empty => return .Empty,
+            .Disconnected => {
+                w.open = false
+                w.peer_closed = true
+                return .Disconnected
+            }
+            .Error(code) => {
+                w.open = false
+                w.peer_closed = true
+                w.tcp.dispose()
+                return .Error(code)
+            }
+        }
+    }
+}
+
+pub fn WebSocketTransport.disconnect(mut w: WebSocketTransport) needs { std.sys.Net } {
+    if w.open {
+        let ignored = w.send_frame(8, b"\x03\xE8")
+        match ignored {
+            .Some(_) => {}
+            .None => {}
+        }
+        w.open = false
+    }
+    w.tcp.disconnect()
+}
+
+pub fn WebSocketTransport.dispose(mut w: WebSocketTransport) needs { std.sys.Net } {
+    w.open = false
+    w.handshake_pending = false
+    w.tcp.dispose()
+}

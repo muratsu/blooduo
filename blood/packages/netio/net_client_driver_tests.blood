@@ -1,0 +1,158 @@
+// End-to-end loopback tests for classicuo.netio.TcpNetClient: framed UO packets,
+// NetClient events/queue/statistics, login crypt and game Twofish-MD5 + Huffman flow.
+
+namespace classicuo.netio
+
+test "tcp net client exchanges a framed ping packet over loopback" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let c = TcpNetClient.new()
+        defer c.dispose()
+
+        let endpoint = c.connect("127.0.0.1", server.port())?
+        assert endpoint.host == "127.0.0.1" && endpoint.port == server.port()
+        assert c.is_connected()
+        assert c.local_ip() == 0x0100_007F
+
+        let events = c.client.take_events()
+        assert events.len() == 2
+        assert events[0] is .SocketSetup(classicuo.network.SocketWrapperType.TcpSocket)
+        assert events[1] is .Connected
+
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let ping = classicuo.network.build_ping(-1, 0x2A)
+        assert std.bytes.eq(ping, [0x73, 0x00, 0x04, 0x2A])
+        assert c.send(ping, true)
+        assert c.client.send_queue_len() == 4
+        assert c.flush(100) is .None
+        assert c.client.send_queue_len() == 0
+        assert c.client.statistics.total_bytes_sent == 4
+        assert c.client.statistics.total_packets_sent == 1
+        assert c.client.statistics.delta_bytes_sent == 4
+        assert c.client.statistics.delta_packets_sent == 1
+
+        let wire = loopback_read_exact(peer, 4)?
+        assert std.bytes.eq(wire, ping)
+
+        // Server answers with a real framed UO packet; the non-blocking pump reads it.
+        let response = classicuo.network.build_ping(-1, 0x2B)
+        loopback_write_all(peer, response.view_of())?
+        assert c.wait_readable(1_000_000_000)
+        let decoded = c.collect_available_data()
+        assert std.bytes.eq(decoded, response)
+        assert c.client.statistics.total_bytes_received == 4
+        assert c.collect_available_data().len() == 0
+    }
+}
+
+test "tcp net client encrypts login stream packets" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let c = TcpNetClient.new()
+        defer c.dispose()
+
+        let scheme = c.load(classicuo.network.version_old, classicuo.network.EncryptionType.Blowfish)
+        assert scheme is .OldBfish
+        c.initialize_encryption(true, 0x1234_5678)
+        let _ = c.connect("127.0.0.1", server.port())?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let plain: [u8; 8] = [0x00, 0x01, 0x41, 0xFF, 0x7F, 0x80, 0x10, 0x20]
+        let reference = classicuo.network.EncryptionHelper.new(classicuo.network.version_old)
+        reference.initialize(true, 0x1234_5678)
+        let expected = Vec.zeroed_u8(8)
+        reference.encrypt(true, plain, mut expected, 8)
+
+        assert c.send(plain, false)
+        assert c.flush(0) is .None
+        let wire = loopback_read_exact(peer, 8)?
+        assert std.bytes.eq(wire, expected)
+    }
+}
+
+test "tcp net client game stream decrypts twofish and huffman packets" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let c = TcpNetClient.new()
+        defer c.dispose()
+
+        let scheme = c.load(0x0700_6800, classicuo.network.EncryptionType.TwofishMd5)
+        assert scheme is .TwofishMd5
+        c.initialize_encryption(false, 0x1234_5678)
+        let _ = c.connect("127.0.0.1", server.port())?
+        c.enable_compression()
+        assert c.client.compression_enabled()
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        // Outgoing game packet: Twofish-MD5 encrypt_in_place stream.
+        let plain: [u8; 4] = [0x73, 0x00, 0x04, 0x2A]
+        let reference = classicuo.network.EncryptionHelper.new(0x0700_6800)
+        reference.initialize(false, 0x1234_5678)
+        let expected = Vec.zeroed_u8(4)
+        for i in 0..4 {
+            expected[i] = plain[i]
+        }
+        reference.encrypt_in_place(false, mut expected, 4)
+        assert c.send(plain, false)
+        assert c.flush(0) is .None
+        let wire = loopback_read_exact(peer, 4)?
+        assert std.bytes.eq(wire, expected)
+
+        // Server response: Huffman-compress then mask with the Twofish-MD5 decrypt
+        // stream (XOR, so decrypt is also the inverse encoder).
+        let server_plain: [u8; 5] = [0x11, 0x22, 0x33, 0x44, 0x55]
+        let compressed = classicuo.network.Huffman.compress(server_plain)
+        let server_helper = classicuo.network.EncryptionHelper.new(0x0700_6800)
+        server_helper.initialize(false, 0x1234_5678)
+        let cipher = Vec.zeroed_u8(compressed.len())
+        server_helper.decrypt(compressed.view_of(), mut cipher, compressed.len())
+        loopback_write_all(peer, cipher.view_of())?
+        assert c.wait_readable(1_000_000_000)
+        let decoded = c.collect_available_data()
+        assert std.bytes.eq(decoded, server_plain)
+    }
+}
+
+test "tcp net client reports refused connect through events" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live } {
+        let server = LoopbackServer.start()?
+        let port = server.port()
+        server.stop()
+        let c = TcpNetClient.new()
+        defer c.dispose()
+        let endpoint = c.connect("127.0.0.1", port)?
+        assert endpoint.port == port
+        assert !c.is_connected()
+        let events = c.client.take_events()
+        assert events.len() == 2
+        assert events[0] is .SocketSetup(classicuo.network.SocketWrapperType.TcpSocket)
+        assert events[1] is .Disconnected(code) && code is .ConnectionReset
+    }
+}
+
+test "tcp net client reports peer eof as disconnected event" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let c = TcpNetClient.new()
+        defer c.dispose()
+        let _ = c.connect("127.0.0.1", server.port())?
+        let _ = c.client.take_events()
+        let peer = server.accept()?
+        std.sys.Net.close_quiet(move peer)
+        assert c.wait_readable(1_000_000_000)
+        let got = c.collect_available_data()
+        assert got.len() == 0
+        assert !c.client.is_connected()
+        let events = c.client.take_events()
+        assert events.len() == 1
+        assert events[0] is .Disconnected(.Success)
+    }
+}

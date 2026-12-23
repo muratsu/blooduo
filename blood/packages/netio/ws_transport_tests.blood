@@ -1,0 +1,270 @@
+// Loopback RFC 6455 WebSocket tests for classicuo.netio.WebSocketTransport.
+
+namespace classicuo.netio
+
+priv struct WsTestFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub payload: Vec<u8>
+}
+
+priv fn ws_test_find_header_end(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    if n < 4 {
+        return Option.None
+    }
+    let last = n - 3
+    for i in 0..last {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+            return Option.Some(i + 4)
+        }
+    }
+    Option.None
+}
+
+priv fn ws_test_read_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let header_end: u64 = loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if n == 0 {
+            break buf.len()
+        }
+        match ws_test_find_header_end(buf.view_of()) {
+            .Some(end) => break end,
+            .None => {}
+        }
+        if buf.len() >= 32768 {
+            break buf.len()
+        }
+    }
+    let header = buf.view_of()[0..header_end]
+    std.text.from_utf8_lossy(header)
+}
+
+priv fn ws_test_header_value(req: str, wanted: str) -> str {
+    let lines = std.text.split(req, "\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = try {
+            std.text.find(line, ":")?
+        } catch {
+            std.NotFound { .. } => line.len()
+        }
+        if colon < line.len() {
+            let name = line[0..colon].trim()
+            if std.text.lower(name) == wanted {
+                return line[colon + 1..].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn ws_test_send_accept(
+    fd: std.os.Fd,
+    key: str,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let material = std.bytes.Bytes.new()
+    material.push_str(key)
+    material.push_str(WS_GUID)
+    let accept = std.enc.base64_str(std.crypto.sha1(material.view_of()), std.enc.Base64.Standard)
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    resp.push_str(accept)
+    resp.push_str("\r\n\r\n")
+    std.sys.Net.send(fd, resp.view_of())?
+}
+
+priv fn ws_test_send_frame(
+    fd: std.os.Fd,
+    fin: bool,
+    opcode: u8,
+    payload: [u8],
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    let fin_bit: u8 = if fin { 0x80 } else { 0 }
+    out.push(fin_bit | (opcode & 0x0F))
+    let len = payload.len()
+    if len <= 125 {
+        out.push(len.to_u8())
+    } else if len <= 65535 {
+        out.push(126)
+        out.push((len >> 8).to_u8())
+        out.push((len & 0xFF).to_u8())
+    } else {
+        out.push(127)
+        for i in 0..8 {
+            let shift: u64 = 56 - i * 8
+            out.push(((len >> shift) & 0xFF).to_u8())
+        }
+    }
+    for b in payload {
+        out.push(b)
+    }
+    std.sys.Net.send(fd, out.view_of())?
+}
+
+priv fn ws_test_read_frame(
+    fd: std.os.Fd,
+) -> WsTestFrame needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = loopback_read_exact(fd, 2)?
+    if head.len() < 2 {
+        fail std.sys.io(std.sys.IoKind.UnexpectedEof, "ws test frame")
+    }
+    let b0 = head[0]
+    let b1 = head[1]
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0F
+    let masked = (b1 & 0x80) != 0
+    let len7 = b1 & 0x7F
+    let payload_len: u64 = len7.to_u64()
+    if len7 == 126 {
+        let ext = loopback_read_exact(fd, 2)?
+        payload_len = (ext[0].to_u64() << 8) | ext[1].to_u64()
+    } else if len7 == 127 {
+        let ext = loopback_read_exact(fd, 8)?
+        payload_len = 0
+        for i in 0..8 {
+            payload_len = (payload_len << 8) | ext[i].to_u64()
+        }
+    }
+    let mask_key: Vec<u8> = if masked { loopback_read_exact(fd, 4)? } else { Vec.new() }
+    let payload = loopback_read_exact(fd, payload_len)?
+    if masked {
+        for i in 0..payload.len() {
+            payload[i] = payload[i] ^ mask_key[i % 4]
+        }
+    }
+    WsTestFrame { fin, opcode, payload }
+}
+
+test "websocket frame encoding matches rfc6455 masked example" {
+    let encoded = encode_websocket_frame(b"Hello", 2, 0x37FA_213D)
+    assert std.bytes.eq(encoded, [
+        0x82, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58,
+    ])
+    let empty = encode_websocket_frame(b"", 8, 0)
+    assert std.bytes.eq(empty, [0x88, 0x80, 0x00, 0x00, 0x00, 0x00])
+    let medium = Vec.filled(130, 0x41)
+    let framed = encode_websocket_frame(medium.view_of(), 2, 0)
+    assert framed.len() == 8 + 130
+    assert framed[0] == 0x82 && framed[1] == 0xFE && framed[2] == 0 && framed[3] == 130
+}
+
+test "websocket transport completes handshake and exchanges binary frames" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WebSocketTransport.new()
+        defer ws.dispose()
+
+        assert ws.connect_start("127.0.0.1", server.port(), "/uo") is .None
+        assert ws.is_handshake_pending()
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = ws_test_read_request(peer)?
+        assert request.starts_with("GET /uo HTTP/1.1\r\n")
+        let key = ws_test_header_value(request, "sec-websocket-key")
+        assert key.len() > 0
+        ws_test_send_accept(peer, key)?
+        assert ws.finish_connect() is .None
+        assert ws.is_open() && !ws.is_handshake_pending()
+        assert ws.local_ip() is .Some(ip) && ip == 0x0100_007F
+
+        assert ws.send(b"PING") is .None
+        let frame = ws_test_read_frame(peer)?
+        assert frame.fin && frame.opcode == 2
+        assert std.bytes.eq(frame.payload, b"PING")
+
+        ws_test_send_frame(peer, true, 2, b"PONG")?
+        assert ws.wait_readable(1_000_000_000)
+        let buf = Vec.zeroed_u8(8)
+        let rr = ws.read(mut buf)
+        assert rr is .Data(n) && n == 4
+        assert buf[0] == 'P' && buf[3] == 'G'
+        assert ws.read(mut buf) is .Empty
+
+        ws.disconnect()
+        assert !ws.is_open()
+    }
+}
+
+test "websocket transport reassembles fragments answers ping ignores text and closes" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WebSocketTransport.new()
+        defer ws.dispose()
+        assert ws.connect_start("127.0.0.1", server.port(), "ws") is .None
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = ws_test_read_request(peer)?
+        assert request.starts_with("GET /ws HTTP/1.1\r\n")
+        ws_test_send_accept(peer, ws_test_header_value(request, "sec-websocket-key"))?
+        assert ws.finish_connect() is .None
+
+        ws_test_send_frame(peer, true, 1, b"ignored text")?
+        ws_test_send_frame(peer, false, 2, b"he")?
+        ws_test_send_frame(peer, true, 0, b"llo")?
+        assert ws.wait_readable(1_000_000_000)
+        let buf = Vec.zeroed_u8(16)
+        let rr = ws.read(mut buf)
+        assert rr is .Data(n) && n == 5
+        assert buf[0] == 'h' && buf[4] == 'o'
+
+        ws_test_send_frame(peer, true, 9, b"hi")?
+        assert ws.wait_readable(1_000_000_000)
+        assert ws.read(mut buf) is .Empty
+        let pong = ws_test_read_frame(peer)?
+        assert pong.fin && pong.opcode == 10
+        assert std.bytes.eq(pong.payload, b"hi")
+
+        ws_test_send_frame(peer, true, 8, b"\x03\xE8")?
+        assert ws.wait_readable(1_000_000_000)
+        assert ws.read(mut buf) is .Disconnected
+        let echo = ws_test_read_frame(peer)?
+        assert echo.fin && echo.opcode == 8
+        assert !ws.is_open()
+    }
+}
+
+test "websocket transport rejects a bad accept handshake" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WebSocketTransport.new()
+        defer ws.dispose()
+        assert ws.connect_start("127.0.0.1", server.port(), "/") is .None
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let _ = ws_test_read_request(peer)?
+        let resp = std.bytes.Bytes.new()
+        resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: bogus\r\n\r\n")
+        std.sys.Net.send(peer, resp.view_of())?
+        assert ws.finish_connect() is .Some(.SocketError)
+        assert !ws.is_open() && !ws.is_handshake_pending()
+    }
+}
+
+test "websocket transport rejects oversized message headers" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WebSocketTransport.new()
+        defer ws.dispose()
+        assert ws.connect_start("127.0.0.1", server.port(), "/") is .None
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = ws_test_read_request(peer)?
+        ws_test_send_accept(peer, ws_test_header_value(request, "sec-websocket-key"))?
+        assert ws.finish_connect() is .None
+        // Binary frame, 64-bit length = 2 MiB, no payload bytes needed to reject it.
+        let header: [u8; 10] = [0x82, 127, 0, 0, 0, 0, 0, 0x20, 0, 0]
+        std.sys.Net.send(peer, header)?
+        assert ws.wait_readable(1_000_000_000)
+        let buf = Vec.zeroed_u8(8)
+        let rr = ws.read(mut buf)
+        assert rr is .Error(code) && code is .MessageSize
+        assert !ws.is_open()
+    }
+}
