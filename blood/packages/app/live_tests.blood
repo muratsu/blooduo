@@ -1,0 +1,475 @@
+// Tests for the live client runtime: CLI flags, dataset diagnostics, loopback TCP
+// login/server-list/relay/character-list handshake, Gpu-pipeline rendering, PNG
+// recording, paced headless run loop and graceful shutdown.
+
+namespace classicuo.app
+
+priv fn app8_test_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn app8_test_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn app8_test_read_packet(peer: std.os.Fd, version: u32) -> Vec<u8>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let table = classicuo.network.PacketsTable.new(version)
+    let out: Vec<u8> = []
+    let first = classicuo.netio.loopback_read_exact(peer, 1u64)?
+    if first.len() == 0u64 {
+        return out
+    }
+    let id = first[0u64]
+    out.push(id)
+    let len = table.get_packet_length(id.to_u64())
+    if len < 0 {
+        let header = classicuo.netio.loopback_read_exact(peer, 2u64)?
+        if header.len() < 2u64 {
+            return out
+        }
+        out.push(header[0u64])
+        out.push(header[1u64])
+        let total = (header[0u64].to_u64() << 8u64) | header[1u64].to_u64()
+        if total > 3u64 {
+            let rest = classicuo.netio.loopback_read_exact(peer, total - 3u64)?
+            out.push_bytes(rest.view_of())
+        }
+    } else {
+        let n = len.to_u64()
+        if n > 1u64 {
+            let rest = classicuo.netio.loopback_read_exact(peer, n - 1u64)?
+            out.push_bytes(rest.view_of())
+        }
+    }
+    out
+}
+
+priv fn app8_test_png_size(bytes: [u8]) -> (u32, u32) {
+    let width = (bytes[16u64].to_u32() << 24u32)
+        | (bytes[17u64].to_u32() << 16u32)
+        | (bytes[18u64].to_u32() << 8u32)
+        | bytes[19u64].to_u32()
+    let height = (bytes[20u64].to_u32() << 24u32)
+        | (bytes[21u64].to_u32() << 16u32)
+        | (bytes[22u64].to_u32() << 8u32)
+        | bytes[23u64].to_u32()
+    (width, height)
+}
+
+test "live flags parse connect timeout record and reject bad endpoints" {
+    let opts = try {
+        parse_args([
+            "--live",
+            "--connect",
+            "127.0.0.1:7777",
+            "--timeout",
+            "3",
+            "--record",
+            "/tmp/live.png",
+            "--frames",
+            "4",
+            "--headless",
+        ])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert opts.live
+    assert opts.connect is .Some(endpoint) && endpoint == "127.0.0.1:7777"
+    assert opts.timeout_secs == 3u64
+    assert opts.record is .Some(path) && path == "/tmp/live.png"
+    assert opts.frames == 4u64 && opts.frames_set
+    assert opts.headless
+
+    let implied = try {
+        parse_args(["--connect", "localhost:2593"])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert implied.live
+    assert app8_parse_connect("localhost:2593") is .Some(pair)
+        && pair.0 == "localhost" && pair.1 == 2593u16
+    assert app8_parse_connect("[::1]:2593") is .Some(pair6)
+        && pair6.0 == "::1" && pair6.1 == 2593u16
+
+    let bad_endpoint = try {
+        let _ = parse_args(["--live", "--connect", "missing-port"])?
+        false
+    } catch {
+        CliError { flag, .. } => flag == "--connect",
+    }
+    assert bad_endpoint
+
+    let bad_timeout = try {
+        let _ = parse_args(["--live", "--timeout", "0"])?
+        false
+    } catch {
+        CliError { flag, .. } => flag == "--timeout",
+    }
+    assert bad_timeout
+
+    let missing_record = try {
+        let _ = parse_args(["--live", "--record"])?
+        false
+    } catch {
+        CliError { flag, .. } => flag == "--record",
+    }
+    assert missing_record
+}
+
+test "live dataset loading reports missing directories and empty data dirs gracefully" {
+    provide { std.sys.MemFs } {
+        let missing_settings = classicuo.configuration.Settings.new()
+        missing_settings.ultima_online_directory = "/no_such_uo"
+        let missing = app8_load_dataset(missing_settings)
+        assert !missing.loaded
+        assert missing.messages.len() >= 1u64
+        let text = missing.messages[0u64]
+        assert text.contains("data directory not found")
+
+        let absent_settings = classicuo.configuration.Settings.new()
+        let absent = app8_load_dataset(absent_settings)
+        assert !absent.loaded && absent.messages.len() == 0u64
+
+        std.sys.Fs.make_dir_all("/empty_uo")?
+        let empty_settings = classicuo.configuration.Settings.new()
+        empty_settings.ultima_online_directory = "/empty_uo"
+        empty_settings.client_version = "7.0.60.0"
+        let empty = app8_load_dataset(empty_settings)
+        assert empty.loaded
+        assert empty.files_loaded == 0u64
+        assert empty.diagnostics > 0u64
+        assert !empty.art && !empty.tiledata && !empty.maps
+    }
+}
+
+test "live audio adapter records noop sound and music hooks" {
+    let audio = NoopAudio.new()
+    assert audio.play_sound(0x0015)
+    assert audio.play_music(7)
+    audio.stop_all()
+    assert audio.sound_calls == 1u64
+    assert audio.music_calls == 1u64
+    assert audio.stop_calls == 1u64
+    assert audio.last_sound == .Some(0x0015u16)
+    assert audio.last_music == .Some(7u16)
+    assert audio.played_sounds.len() == 1u64 && audio.played_sounds[0u64] == 0x0015u16
+}
+
+test "loopback live runtime handshake renders frames records png and shuts down" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.fps = 60
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app8_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            APP8_FRAME_WIDTH,
+            APP8_FRAME_HEIGHT,
+            5u64,
+            .Some("/live_record.png"),
+        )?
+        assert rt.connected
+        assert rt.session.snapshot().phase == .Login
+        assert rt.frames_rendered == 0u64
+
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        // Frame 1: runtime flushes the login seed (0xEF) and first login (0x80).
+        let f1 = app8_live_frame(mut rt)?
+        assert f1 is .Some(_)
+        assert rt.frames_rendered == 1u64
+        assert rt.bytes_out > 0u64
+        assert rt.packets_out == 2u64
+
+        let p_ef = app8_test_read_packet(peer, version)?
+        let p_80 = app8_test_read_packet(peer, version)?
+        assert p_ef.len() >= 1u64 && p_ef[0u64] == 0xEFu8
+        assert p_80.len() >= 4u64 && p_80[0u64] == 0x80u8
+        assert p_80[1u64] == 'a'
+        assert rt.session.snapshot().login_step == .VerifyingAccount
+
+        // Synthetic server list (0xA8) -> runtime auto-selects server (0xA0).
+        let list: Vec<u8> = []
+        list.push_byte(0)
+        list.push_u16_be(1)
+        list.push_u16_be(0)
+        app8_test_pad_ascii(mut list, "Atlantic", 32u64)
+        list.push_byte(50)
+        list.push_byte(1)
+        list.push_u32_be(0x0102_0304)
+        let list_packet = app8_test_packet(version, 0xA8, list)
+        classicuo.netio.loopback_write_all(peer, list_packet.view_of())?
+
+        let f2 = app8_live_frame(mut rt)?
+        assert f2 is .Some(_)
+        assert rt.bytes_in > 0u64
+        assert rt.session.snapshot().servers == 1u64
+        assert rt.session.snapshot().login_step == .LoginInToServer
+        let p_a0 = app8_test_read_packet(peer, version)?
+        assert p_a0.len() >= 3u64 && p_a0[0u64] == 0xA0u8
+        assert p_a0[2u64] == 0u8
+
+        // Relay (0x8C) -> SendRelaySeed (0xEF) and SendSecondLogin (0x91).
+        let relay: Vec<u8> = []
+        relay.push_u32_le(0x0102_0304)
+        relay.push_u16_be(2593)
+        relay.push_u32_be(0xDEAD_BEEF)
+        let relay_packet = app8_test_packet(version, 0x8C, relay)
+        classicuo.netio.loopback_write_all(peer, relay_packet.view_of())?
+
+        let f3 = app8_live_frame(mut rt)?
+        assert f3 is .Some(_)
+        // SendRelaySeed is the legacy 4-byte raw seed followed by framed 0x91.
+        let relay_seed = classicuo.netio.loopback_read_exact(peer, 4u64)?
+        assert relay_seed.len() == 4u64
+        assert relay_seed[0u64] == 0xDEu8 && relay_seed[1u64] == 0xADu8
+        assert relay_seed[2u64] == 0xBEu8 && relay_seed[3u64] == 0xEFu8
+        let p_91 = app8_test_read_packet(peer, version)?
+        assert p_91.len() >= 1u64 && p_91[0u64] == 0x91u8
+
+        // Character list (0xA9) -> runtime auto-selects character (0x5D).
+        let chars: Vec<u8> = []
+        chars.push_byte(1)
+        app8_test_pad_ascii(mut chars, "Hero", 30u64)
+        for _ in 0..30 {
+            chars.push_byte(0)
+        }
+        chars.push_byte(0)
+        chars.push_u32_be(0)
+        let chars_packet = app8_test_packet(version, 0xA9, chars)
+        classicuo.netio.loopback_write_all(peer, chars_packet.view_of())?
+
+        let f4 = app8_live_frame(mut rt)?
+        assert f4 is .Some(_)
+        assert rt.session.snapshot().characters == 1u64
+        assert rt.session.snapshot().login_step == .EnteringBritania
+        let p_5d = app8_test_read_packet(peer, version)?
+        assert p_5d.len() >= 1u64 && p_5d[0u64] == 0x5Du8
+
+        // Enter world (0x1B) + login complete (0x55) -> in-game scene.
+        let enter: Vec<u8> = []
+        enter.push_u32_be(0x1122_3344)
+        enter.push_u32_be(0)
+        enter.push_u16_be(0x0190)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(0)
+        enter.push_byte(0)
+        let enter_packet = app8_test_packet(version, 0x1B, enter)
+        let complete_packet = app8_test_packet(version, 0x55, Vec.new())
+        classicuo.netio.loopback_write_all(peer, enter_packet.view_of())?
+        classicuo.netio.loopback_write_all(peer, complete_packet.view_of())?
+
+        let f5 = app8_live_frame(mut rt)?
+        assert f5 is .Some(_)
+        let snap = rt.session.snapshot()
+        assert snap.in_game && snap.phase == .InGame && snap.scene == .Game
+        assert snap.player_serial == .Some(0x1122_3344u64)
+        assert snap.player_x == 1000 && snap.player_y == 1000
+        assert snap.packets_handled >= 5u64
+        assert rt.packets_out > 2u64
+
+        // A couple more in-game frames; renderer Gpu pipeline produces real pixels.
+        let f6 = app8_live_frame(mut rt)?
+        let f7 = app8_live_frame(mut rt)?
+        assert f6 is .Some(_) && f7 is .Some(_)
+        assert rt.frames_rendered == 7u64
+        assert rt.session.snapshot().tick_count == 7u64
+        assert rt.session.snapshot().items + rt.session.snapshot().mobiles > 0u64
+        let last_opt = rt.last_frame.clone()
+        if last_opt is .Some(frame) {
+            assert frame.width == APP8_FRAME_WIDTH && frame.height == APP8_FRAME_HEIGHT
+            assert frame.pixels.len()
+                == APP8_FRAME_WIDTH.to_u64() * APP8_FRAME_HEIGHT.to_u64() * 4u64
+            assert frame.pixel(8u32, 8u32) is .Some(_)
+            assert frame.pixel((APP8_FRAME_WIDTH / 2u32), 48u32) is .Some(_)
+        } else {
+            assert false
+        }
+        let stats = rt.render.renderer.software_stats()
+        assert stats.frames == 7u64 && stats.presents == 7u64
+        assert stats.draw_calls > 7u64
+        assert stats.quads > 7u64 && stats.triangles > 7u64
+
+        let finished = app8_live_finish(mut rt)
+        assert finished.recorded
+        assert finished.png_bytes > 1000u64
+        assert finished.write_error.is_empty()
+        assert !rt.connected
+        assert rt.audio.stop_calls == 1u64
+
+        let report = app8_live_report(rt, finished)
+        assert report.frames == 7u64
+        assert report.in_game
+        assert report.recorded && report.png_bytes == finished.png_bytes
+        assert report.hash != 0u64
+        assert report.draws > 7u64 && report.quads > 7u64 && report.triangles > 7u64
+        assert report.packets_handled >= 5u64
+        assert report.entities >= 1u64
+        assert report.audio_calls == 0u64
+        assert !report.timed_out && !report.render_failed
+
+        let png = std.sys.Fs.read("/live_record.png")?
+        assert png.len() == finished.png_bytes
+        assert png[0u64] == 137u8 && png[1u64] == 80u8
+        assert png[2u64] == 78u8 && png[3u64] == 71u8
+        let (width, height) = app8_test_png_size(png.view_of())
+        assert width == APP8_FRAME_WIDTH && height == APP8_FRAME_HEIGHT
+    }
+}
+
+test "live headless run loop finishes bounded frames writes png and shuts down" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let options = default_options()
+        options.live = true
+        options.headless = true
+        options.frames = 2u64
+        options.frames_set = true
+        options.timeout_secs = 5u64
+        options.record = .Some("/loop_run.png")
+
+        let code = app8_live_run_headless(
+            options,
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+        )
+        assert code == 0u8
+        let png = std.sys.Fs.read("/loop_run.png")?
+        assert png.len() > 1000u64
+        assert png[0u64] == 137u8 && png[1u64] == 80u8
+        let (width, height) = app8_test_png_size(png.view_of())
+        assert width == APP8_FRAME_WIDTH && height == APP8_FRAME_HEIGHT
+
+        // The kernel accepted the connection into the listener backlog; accepting it
+        // here verifies the runtime really dialed the loopback server and closed.
+        let peer = server.accept()?
+        std.sys.Net.close_quiet(move peer)
+    }
+}
+
+test "live window events map into session input scene handlers and resize" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app8_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            APP8_FRAME_WIDTH,
+            APP8_FRAME_HEIGHT,
+            5u64,
+            .None,
+        )?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        app8_live_apply_event(mut rt, App5InputEvent.MouseMove { x: 40, y: 50 })
+        app8_live_apply_event(mut rt, App5InputEvent.MouseDown { x: 40, y: 50, button: .Left })
+        app8_live_apply_event(mut rt, App5InputEvent.MouseUp { x: 40, y: 50, button: .Left })
+        app8_live_apply_event(mut rt, App5InputEvent.KeyDown { key: classicuo.input.KEY_A, mods: 0u32 })
+        app8_live_apply_event(mut rt, App5InputEvent.KeyUp { key: classicuo.input.KEY_A, mods: 0u32 })
+        app8_live_apply_event(mut rt, App5InputEvent.Text { scalar: 65u32 })
+        app8_live_apply_event(mut rt, App5InputEvent.MouseWheel { dx: 0, dy: 1, up: true })
+        app8_live_apply_event(mut rt, App5InputEvent.Resize { width: 360u32, height: 260u32 })
+        assert rt.events_applied == 8u64
+        assert rt.width == 360u32 && rt.height == 260u32
+        let frame = app8_live_frame(mut rt)?
+        assert frame is .Some(_)
+        let last_opt = rt.last_frame.clone()
+        if last_opt is .Some(rendered) {
+            assert rendered.width == 360u32 && rendered.height == 260u32
+        } else {
+            assert false
+        }
+        app8_live_apply_event(mut rt, App5InputEvent.Close)
+        assert rt.should_close
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        assert report.events_applied == 9u64
+        assert report.frames == 1u64
+    }
+}

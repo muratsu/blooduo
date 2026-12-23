@@ -1,0 +1,1062 @@
+// Live client runtime for classicuo.app.
+//
+// Wires a real `classicuo.netio.TcpNetClient` socket to `classicuo.session.Session`,
+// advances the session on a paced ~fps frame loop using `std.sys.Clock`, and renders
+// every frame through the ported `classicuo.renderer.Renderer` Gpu pipeline
+// (`GpuBatcher2D` -> `CommandEncoder` -> `SoftwareBackend`) with sprites, shapes,
+// `GpuSpriteFont` text and session-derived UI controls. Headless runs keep the last
+// software frame for optional PNG recording; windowed runs also poll
+// `UiWindowBackend` events and map them into session input and scene handlers.
+
+namespace classicuo.app
+
+priv const APP8_FRAME_WIDTH: u32 = APP5_FRAME_WIDTH
+priv const APP8_FRAME_HEIGHT: u32 = APP5_FRAME_HEIGHT
+priv const APP8_MAX_ENTITIES_DRAWN: u64 = 12
+
+priv struct App8DatasetReport {
+    loaded: bool
+    files_loaded: u64
+    files_missing: u64
+    diagnostics: u64
+    errors: u64
+    art: bool
+    tiledata: bool
+    maps: bool
+    hues: bool
+    messages: Vec<str>
+}
+
+priv struct App8RenderCore {
+    renderer: classicuo.renderer.Renderer
+    font: classicuo.renderer.GpuSpriteFont
+    tex_tile: classicuo.graphics.TextureId
+    tex_white: classicuo.graphics.TextureId
+    tex_panel: classicuo.graphics.TextureId
+    tex_border: classicuo.graphics.TextureId
+    tex_accent: classicuo.graphics.TextureId
+    tex_entity: classicuo.graphics.TextureId
+}
+
+priv struct App8FinishResult {
+    recorded: bool
+    png_bytes: u64
+    write_error: str
+}
+
+priv struct App8LiveRuntime {
+    width: u32
+    height: u32
+    version: u32
+    protocol: u32
+    fps: i64
+    timeout_ns: u64
+    record_path: Option<str>
+    connected: bool
+    peer_closed: bool
+    should_close: bool
+    timed_out: bool
+    render_failed: bool
+    session: classicuo.session.Session
+    net: classicuo.netio.TcpNetClient
+    render: App8RenderCore
+    main_scene: classicuo.scenes.MainScene
+    game_scene: classicuo.scenes.GameScene
+    audio: NoopAudio
+    frames_rendered: u64
+    tick_count: u64
+    bytes_in: u64
+    bytes_out: u64
+    packets_in: u64
+    packets_out: u64
+    session_events: u64
+    events_applied: u64
+    login_actions: u64
+    last_frame: Option<classicuo.graphics.SoftwareFrame>
+}
+
+@derive(Eq)
+priv struct App8LiveReport {
+    frames: u64
+    width: u32
+    height: u32
+    draws: u64
+    quads: u64
+    triangles: u64
+    hash: u64
+    bytes_in: u64
+    bytes_out: u64
+    packets_in: u64
+    packets_out: u64
+    packets_handled: u64
+    session_events: u64
+    events_applied: u64
+    login_actions: u64
+    audio_calls: u64
+    phase: classicuo.session.SessionPhase
+    login_step: classicuo.scenes.LoginSteps
+    in_game: bool
+    connected: bool
+    entities: u64
+    ui_controls: u64
+    timed_out: bool
+    render_failed: bool
+    recorded: bool
+    png_bytes: u64
+}
+
+/// Parses `HOST:PORT` (IPv6 literals may be bracketed as `[addr]:port`).
+priv fn app8_parse_connect(text: str) -> Option<(str, u16)> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let chars = trimmed.chars()
+    let colon_byte: Option<u64> = .None
+    let count: u64 = 0
+    let byte_at: u64 = 0
+    for c in chars {
+        if c == ':' {
+            colon_byte = .Some(byte_at)
+        }
+        if c > 127u32 {
+            return .None
+        }
+        byte_at += 1
+        count += 1
+    }
+    if colon_byte is .None {
+        return .None
+    }
+    let split_at = colon_byte ?? 0
+    if split_at == 0 || split_at + 1 >= count {
+        return .None
+    }
+    let host_part = trimmed[0..split_at]
+    let port_part = trimmed[split_at + 1..count]
+    let host = if host_part.len() >= 2u64
+        && host_part.starts_with("[")
+        && host_part.ends_with("]") {
+        host_part[1..host_part.len() - 1]
+    } else {
+        host_part
+    }
+    if host.is_empty() {
+        return .None
+    }
+    if parse_port(port_part) is .Some(port) {
+        .Some((host.clone(), port))
+    } else {
+        .None
+    }
+}
+
+priv fn app8_connect_target(options: AppOptions, settings: classicuo.configuration.Settings) -> (str, u16) {
+    if options.connect is .Some(text) {
+        if app8_parse_connect(text) is .Some(pair) {
+            return pair
+        }
+    }
+    let host = if settings.ip.trim().is_empty() {
+        DEFAULT_IP.clone()
+    } else {
+        settings.ip.trim().clone()
+    }
+    (host, settings.port)
+}
+
+priv fn app8_load_dataset(settings: classicuo.configuration.Settings) -> App8DatasetReport
+    needs { std.sys.Fs } {
+    let report = App8DatasetReport {
+        loaded: false,
+        files_loaded: 0,
+        files_missing: 0,
+        diagnostics: 0,
+        errors: 0,
+        art: false,
+        tiledata: false,
+        maps: false,
+        hues: false,
+        messages: Vec.new(),
+    }
+    let data_dir = settings.ultima_online_directory.trim()
+    if data_dir.is_empty() {
+        return report
+    }
+    if !fs_is_dir(data_dir) {
+        report.messages.push("data directory not found: $data_dir")
+        return report
+    }
+    let opts = classicuo.asset_set.AssetSetOptions.from_settings(settings)
+    let dataset = classicuo.asset_set.UODataSet.load(opts)
+    report.loaded = true
+    report.files_loaded = dataset.loaded_files().len()
+    report.files_missing = dataset.missing_files().len()
+    report.diagnostics = dataset.diagnostics_count()
+    report.art = dataset.art_loaded()
+    report.tiledata = dataset.tiledata_loaded()
+    report.maps = dataset.maps_loaded()
+    report.hues = dataset.hues_count() > 0u64
+    let diagnostics = dataset.diagnostics()
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].severity is .Error {
+            report.errors += 1
+        }
+        if report.messages.len() < 5u64 {
+            let d = diagnostics[i]
+            report.messages.push("${d.file}: ${d.message}")
+        }
+    }
+    report
+}
+
+priv fn app8_print_dataset(report: App8DatasetReport) needs { std.sys.Stdio } {
+    if !report.loaded {
+        if report.messages.len() > 0u64 {
+            for message in report.messages {
+                let _ = write_line("dataset: $message")
+            }
+            let _ = write_line("dataset: loaded=false files=0 missing=0 diagnostics=1 errors=0")
+        } else {
+            let _ = write_line("dataset: loaded=false (no --data-dir supplied)")
+        }
+        return
+    }
+    let line = "dataset: loaded=true files=${report.files_loaded} missing=${report.files_missing}, "
+    line.push("diagnostics=${report.diagnostics} errors=${report.errors}, ")
+    line.push("art=${report.art} tiledata=${report.tiledata} maps=${report.maps} hues=${report.hues}")
+    let _ = write_line(line)
+    for message in report.messages {
+        let _ = write_line("dataset diagnostic: $message")
+    }
+}
+
+priv fn app8_render_core_new(width: u32, height: u32) -> App8RenderCore
+    fails { classicuo.graphics.GraphicsError } {
+    let renderer = classicuo.renderer.Renderer.new(width, height)
+    let fa = app5_build_font()
+    let font_pixels = fa.1
+    let atlas_w = fa.2
+    let atlas_h = fa.3
+    let tile_pixels = app5_make_tile_pixels()
+    let tex_atlas = renderer.create_texture(atlas_w, atlas_h, font_pixels)?
+    let tex_tile = renderer.create_texture(16u32, 16u32, tile_pixels)?
+    let tex_white = renderer.create_texture_solid(1u32, 1u32, color.Rgba.new(1.0f32, 1.0f32, 1.0f32, 1.0f32))?
+    let tex_panel = renderer.create_texture_solid(1u32, 1u32, color.Rgba.new(0.07f32, 0.09f32, 0.14f32, 1.0f32))?
+    let tex_border = renderer.create_texture_solid(1u32, 1u32, color.Rgba.new(0.30f32, 0.56f32, 0.86f32, 1.0f32))?
+    let tex_accent = renderer.create_texture_solid(1u32, 1u32, color.Rgba.new(0.95f32, 0.74f32, 0.25f32, 1.0f32))?
+    let tex_entity = renderer.create_texture_solid(1u32, 1u32, color.Rgba.new(0.62f32, 0.24f32, 0.42f32, 1.0f32))?
+    let font = classicuo.renderer.GpuSpriteFont.new(fa.0, tex_atlas, atlas_w.to_i32(), atlas_h.to_i32())
+    App8RenderCore {
+        renderer,
+        font,
+        tex_tile,
+        tex_white,
+        tex_panel,
+        tex_border,
+        tex_accent,
+        tex_entity,
+    }
+}
+
+priv fn app8_live_start(
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+    width: u32,
+    height: u32,
+    timeout_secs: u64,
+    record: Option<str>,
+) -> App8LiveRuntime needs { std.sys.Net, std.sys.Dns } fails {
+    classicuo.network.NetClientError,
+    classicuo.graphics.GraphicsError,
+} {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let net = classicuo.netio.TcpNetClient.new()
+    let _ = net.load(version, .None)
+    let _ = net.connect(host, port)?
+    let connected = net.is_connected()
+    let session = classicuo.session.Session.with_version(settings, version)
+    session.set_profile(profile)
+    if connected {
+        let _ = session.connect(settings.username, settings.password)
+    }
+    let core = app8_render_core_new(w, h)?
+    let main_scene = classicuo.scenes.MainScene.new()
+    main_scene.load()
+    let game_scene = classicuo.scenes.GameScene.new(0)
+    App8LiveRuntime {
+        width: w,
+        height: h,
+        version,
+        protocol,
+        fps: settings.fps,
+        timeout_ns: timeout_secs * 1_000_000_000u64,
+        record_path: record.clone(),
+        connected,
+        peer_closed: false,
+        should_close: !connected,
+        timed_out: false,
+        render_failed: false,
+        session,
+        net,
+        render: core,
+        main_scene,
+        game_scene,
+        audio: NoopAudio.new(),
+        frames_rendered: 0,
+        tick_count: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        packets_in: 0,
+        packets_out: 0,
+        session_events: 0,
+        events_applied: 0,
+        login_actions: 0,
+        last_frame: .None,
+    }
+}
+
+priv fn app8_live_start_safe(
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+    width: u32,
+    height: u32,
+    timeout_secs: u64,
+    record: Option<str>,
+) -> Result<App8LiveRuntime, str> needs { std.sys.Net, std.sys.Dns } {
+    let result: Result<App8LiveRuntime, str> = try {
+        .Ok(app8_live_start(
+            version,
+            protocol,
+            settings,
+            profile,
+            host,
+            port,
+            width,
+            height,
+            timeout_secs,
+            record,
+        )?)
+    } catch {
+        classicuo.network.NetClientError.EmptyAddress => .Err("empty server address"),
+        classicuo.network.NetClientError.InvalidUri => .Err("invalid server endpoint"),
+        classicuo.graphics.GraphicsError.ZeroSize
+        | classicuo.graphics.GraphicsError.InvalidPixels
+        | classicuo.graphics.GraphicsError.TextureExists
+        | classicuo.graphics.GraphicsError.InvalidTexture
+        | classicuo.graphics.GraphicsError.TextureMissing
+        | classicuo.graphics.GraphicsError.RenderTargetExists
+        | classicuo.graphics.GraphicsError.InvalidRenderTarget
+        | classicuo.graphics.GraphicsError.RenderTargetMissing
+        | classicuo.graphics.GraphicsError.NoActiveFrame
+        | classicuo.graphics.GraphicsError.FrameActive
+        | classicuo.graphics.GraphicsError.FrameNotEnded
+        | classicuo.graphics.GraphicsError.NoCompletedFrame
+        | classicuo.graphics.GraphicsError.ScissorUnderflow
+        | classicuo.graphics.GraphicsError.InvalidCommand => .Err("live renderer initialization failed"),
+    }
+    result
+}
+
+priv fn app8_live_advance_login(mut rt: App8LiveRuntime) {
+    let snap = rt.session.snapshot()
+    if snap.phase == .Login && snap.login_step == .ServerSelection && snap.servers > 0u64 {
+        if rt.session.request_action(.SelectServer(0)) {
+            rt.login_actions += 1
+        }
+    } else if snap.phase == .CharacterSelection && snap.login_step == .CharacterSelection && snap.characters > 0u64 {
+        if rt.session.request_action(.SelectCharacter(0)) {
+            rt.login_actions += 1
+        }
+    }
+}
+
+priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys.Poll } {
+    if !rt.connected {
+        return
+    }
+    let _ = rt.net.wait_readable(100_000u64)
+    let incoming = rt.net.collect_available_data()
+    if incoming.len() > 0u64 {
+        rt.bytes_in += incoming.len()
+        let fed = rt.session.feed_bytes(incoming.view_of())
+        rt.packets_in += fed
+    }
+    let events = rt.session.drain_events()
+    rt.session_events += events.len()
+    for ev in events {
+        match ev {
+            .Sound { sound } => {
+                let _ = rt.audio.play_sound(sound)
+            }
+            _ => {}
+        }
+    }
+    app8_live_advance_login(mut rt)
+    let outgoing = rt.session.drain_outgoing()
+    for packet in outgoing {
+        if rt.net.send(packet.bytes.view_of(), true) {
+            rt.packets_out += 1
+            rt.bytes_out += packet.bytes.len()
+        }
+    }
+    let _ = rt.net.flush(rt.tick_count.to_u32())
+    if !rt.net.is_connected() {
+        rt.connected = false
+        rt.peer_closed = true
+    }
+}
+
+priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
+    match ev {
+        .None => {}
+        .Quit | .Close => {
+            rt.should_close = true
+            rt.events_applied += 1
+        }
+        .Resize { width, height } => {
+            rt.width = if width == 0u32 { 1u32 } else { width }
+            rt.height = if height == 0u32 { 1u32 } else { height }
+            rt.events_applied += 1
+        }
+        .Focus { .. } => {
+            rt.events_applied += 1
+        }
+        .MouseMove { x, y } => {
+            let _ = rt.session.request_action(.Input(.MouseMove { x, y }))
+            rt.events_applied += 1
+        }
+        .MouseDown { x, y, button } => {
+            let _ = rt.session.request_action(.Input(.MouseDown { x, y, button }))
+            let _ = classicuo.scenes.Scene.on_mouse_down(rt.main_scene.scene, button)
+            let _ = classicuo.scenes.Scene.on_mouse_down(rt.game_scene.scene, button)
+            rt.events_applied += 1
+        }
+        .MouseUp { x, y, button } => {
+            let _ = rt.session.request_action(.Input(.MouseUp { x, y, button }))
+            let _ = classicuo.scenes.Scene.on_mouse_up(rt.main_scene.scene, button)
+            let _ = classicuo.scenes.Scene.on_mouse_up(rt.game_scene.scene, button)
+            rt.events_applied += 1
+        }
+        .MouseWheel { dx: _, dy: _, up } => {
+            let delta = if up {
+                classicuo.input.MouseEventType.WheelScrollUp
+            } else {
+                classicuo.input.MouseEventType.WheelScrollDown
+            }
+            let _ = rt.session.request_action(.Input(.MouseWheel {
+                x: 0,
+                y: 0,
+                delta,
+            }))
+            let _ = classicuo.scenes.Scene.on_mouse_wheel(rt.main_scene.scene, up)
+            let _ = classicuo.scenes.Scene.on_mouse_wheel(rt.game_scene.scene, up)
+            rt.events_applied += 1
+        }
+        .KeyDown { key, mods } => {
+            let _ = rt.session.request_action(.Input(.KeyDown { key, mods }))
+            let ke = classicuo.input.KeyEvent.new(key, mods)
+            classicuo.scenes.Scene.on_key_down(rt.main_scene.scene, ke)
+            classicuo.scenes.Scene.on_key_down(rt.game_scene.scene, ke)
+            rt.events_applied += 1
+        }
+        .KeyUp { key, mods } => {
+            let _ = rt.session.request_action(.Input(.KeyUp { key, mods }))
+            let ke = classicuo.input.KeyEvent.new(key, mods)
+            classicuo.scenes.Scene.on_key_up(rt.main_scene.scene, ke)
+            classicuo.scenes.Scene.on_key_up(rt.game_scene.scene, ke)
+            rt.events_applied += 1
+        }
+        .Text { scalar } => {
+            let _ = rt.session.request_action(.Input(.TextInput { code_point: scalar }))
+            let text = std.text.from_scalar(scalar)
+            classicuo.scenes.Scene.on_text_input(rt.main_scene.scene, text)
+            classicuo.scenes.Scene.on_text_input(rt.game_scene.scene, text)
+            rt.events_applied += 1
+        }
+    }
+}
+
+priv fn app8_live_render_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
+    fails { classicuo.graphics.GraphicsError } {
+    if rt.render.renderer.width != rt.width || rt.render.renderer.height != rt.height {
+        rt.render = app8_render_core_new(rt.width, rt.height)?
+    }
+    let snap = rt.session.snapshot()
+    let w = rt.width
+    let h = rt.height
+    let none = classicuo.graphics.HueParams.none()
+    rt.render.renderer.begin_frame(color.Rgba.new(0.03f32, 0.04f32, 0.07f32, 1.0f32))?
+
+    // Terrain grid: ported renderer vertex builder -> GpuBatcher sprite batch.
+    let terrain_quads: Vec<classicuo.graphics.SpriteQuad> = Vec.new()
+    let terrain_color = classicuo.renderer.Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let row: u64 = 0
+    while row < 4u64 {
+        let col: u64 = 0
+        while col < 8u64 {
+            let stagger = if row % 2u64 == 1u64 { 15.0f32 } else { 0.0f32 }
+            let x = 24.0f32 + stagger + col.to_f32() * 30.0f32
+            let y = 32.0f32 + row.to_f32() * 24.0f32
+            let pnv = classicuo.renderer.build_sprite_vertex(
+                0.0f32,
+                0.0f32,
+                16.0f32,
+                16.0f32,
+                x,
+                y,
+                30.0f32,
+                24.0f32,
+                terrain_color,
+                0.0f32,
+                0.0f32,
+                0.0f32,
+                1.0f32,
+                0.0f32,
+                classicuo.renderer.SPRITE_EFFECT_NONE,
+            )
+            terrain_quads.push(app5_quad_from_pnv(pnv))
+            col += 1u64
+        }
+        row += 1u64
+    }
+    if terrain_quads.len() > 0u64 {
+        let tile = rt.render.tex_tile
+        let _ = rt.render.renderer.batcher.draw_batch(tile, move terrain_quads, 0.0f32)?
+    }
+
+    // Live world entities derived from the session snapshot (shadows + sprites).
+    let entity_count = snap.mobiles + snap.items
+    let shadow_quads: Vec<classicuo.graphics.SpriteQuad> = Vec.new()
+    let entity_quads: Vec<classicuo.graphics.SpriteQuad> = Vec.new()
+    let e: u64 = 0
+    while e < entity_count && e < APP8_MAX_ENTITIES_DRAWN {
+        let sx = 48.0f32 + e.to_f32() * 52.0f32
+        let sy = 102.0f32 - (e % 2u64).to_f32() * 8.0f32
+        let shadow = classicuo.renderer.build_shadow_vertex(
+            classicuo.renderer.Vec2 { x: sx - 2.0f32, y: sy + 24.0f32 },
+            classicuo.renderer.Rect.new(0, 0, 16, 16),
+            16,
+            16,
+            false,
+            0.1f32,
+        )
+        shadow_quads.push(app5_quad_from_pnv(shadow))
+        let sprite = classicuo.renderer.build_sprite_vertex(
+            0.0f32,
+            0.0f32,
+            16.0f32,
+            16.0f32,
+            sx,
+            sy,
+            30.0f32,
+            36.0f32,
+            terrain_color,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            1.0f32,
+            0.2f32,
+            classicuo.renderer.SPRITE_EFFECT_NONE,
+        )
+        entity_quads.push(app5_quad_from_pnv(sprite))
+        e += 1u64
+    }
+    if shadow_quads.len() > 0u64 {
+        let white = rt.render.tex_white
+        let _ = rt.render.renderer.batcher.draw_batch(white, move shadow_quads, 0.1f32)?
+    }
+    if entity_quads.len() > 0u64 {
+        let entity_tex = rt.render.tex_entity
+        let _ = rt.render.renderer.batcher.draw_batch(entity_tex, move entity_quads, 0.2f32)?
+    }
+
+    // HUD shapes: filled bar, line, circle, rectangle outline.
+    rt.render.renderer.fill_rectangle(
+        classicuo.renderer.Rect.new(0, 0, w.to_i32(), 24),
+        classicuo.renderer.Color.new(20, 30, 55, 255),
+        1.0f32,
+    )?
+    rt.render.renderer.draw_line(
+        classicuo.renderer.Vec2.new(0.0f32, 23.0f32),
+        classicuo.renderer.Vec2.new(w.to_f32(), 23.0f32),
+        2.0f32,
+        classicuo.renderer.Color.new(76, 142, 220, 255),
+        1.0f32,
+    )?
+    rt.render.renderer.draw_circle(
+        classicuo.renderer.Vec2.new((w - 28u32).to_f32(), 36.0f32),
+        7.0f32,
+        classicuo.renderer.Color.new(240, 190, 60, 255),
+        0.5f32,
+        16,
+    )?
+    let hud_y = if h > 36u32 { (h - 30u32).to_i32() } else { 0 }
+    rt.render.renderer.draw_rectangle_outline(
+        classicuo.renderer.Rect.new(8, hud_y, 132, 22),
+        1.5f32,
+        classicuo.renderer.Color.new(120, 180, 240, 255),
+        0.5f32,
+    )?
+
+    // Session-derived UI controls (gumps / controls) into the Gpu pipeline.
+    let commands = rt.session.render_commands()
+    let panel = rt.render.tex_panel
+    let border = rt.render.tex_border
+    let accent = rt.render.tex_accent
+    for cmd in commands {
+        match cmd {
+            .Gump { x, y, width, height, .. } => {
+                rt.render.renderer.draw_sprite_full(
+                    panel,
+                    x.to_f32(),
+                    y.to_f32(),
+                    width.to_f32(),
+                    height.to_f32(),
+                    none,
+                    2.0f32,
+                )?
+                rt.render.renderer.draw_sprite_full(
+                    border,
+                    x.to_f32(),
+                    y.to_f32(),
+                    width.to_f32(),
+                    2.0f32,
+                    none,
+                    2.05f32,
+                )?
+                rt.render.renderer.draw_rectangle_outline(
+                    classicuo.renderer.Rect.new(x, y, width, height),
+                    1.0f32,
+                    classicuo.renderer.Color.new(76, 142, 220, 255),
+                    2.1f32,
+                )?
+            }
+            .Control { x, y, width, height, .. } => {
+                rt.render.renderer.draw_sprite_full(
+                    accent,
+                    x.to_f32(),
+                    y.to_f32(),
+                    width.to_f32(),
+                    height.to_f32(),
+                    none,
+                    2.2f32,
+                )?
+            }
+            _ => {}
+        }
+    }
+
+    // GpuSpriteFont text through Renderer.draw_text.
+    let status = if snap.in_game {
+        "INGAME"
+    } else if snap.connected {
+        "LOGIN"
+    } else {
+        "OFFLINE"
+    }
+    let _ = rt.render.renderer.draw_text(
+        rt.render.font,
+        "CLASSICUO LIVE",
+        classicuo.renderer.Vec2.new(8.0f32, 6.0f32),
+        0.0f32,
+        1.0f32,
+        3.0f32,
+    )?
+    let hud = "$status F ${snap.tick_count} E ${snap.items + snap.mobiles} P ${snap.packets_handled}"
+    let _ = rt.render.renderer.draw_text(
+        rt.render.font,
+        hud,
+        classicuo.renderer.Vec2.new(12.0f32, (hud_y + 7).to_f32()),
+        0.0f32,
+        1.0f32,
+        3.1f32,
+    )?
+
+    rt.render.renderer.present()?
+}
+
+priv fn app8_live_frame_safe(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
+    needs { std.sys.Net, std.sys.Poll } {
+    let result: Option<classicuo.graphics.SoftwareFrame> = try {
+        app8_live_frame(mut rt)?
+    } catch {
+        classicuo.graphics.GraphicsError.ZeroSize
+        | classicuo.graphics.GraphicsError.InvalidPixels
+        | classicuo.graphics.GraphicsError.TextureExists
+        | classicuo.graphics.GraphicsError.InvalidTexture
+        | classicuo.graphics.GraphicsError.TextureMissing
+        | classicuo.graphics.GraphicsError.RenderTargetExists
+        | classicuo.graphics.GraphicsError.InvalidRenderTarget
+        | classicuo.graphics.GraphicsError.RenderTargetMissing
+        | classicuo.graphics.GraphicsError.NoActiveFrame
+        | classicuo.graphics.GraphicsError.FrameActive
+        | classicuo.graphics.GraphicsError.FrameNotEnded
+        | classicuo.graphics.GraphicsError.NoCompletedFrame
+        | classicuo.graphics.GraphicsError.ScissorUnderflow
+        | classicuo.graphics.GraphicsError.InvalidCommand => {
+            rt.render_failed = true
+            .None
+        }
+    }
+    result
+}
+
+priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
+    needs { std.sys.Net, std.sys.Poll } fails { classicuo.graphics.GraphicsError } {
+    if rt.render_failed {
+        return .None
+    }
+    app8_live_pump_net(mut rt)
+    if rt.peer_closed {
+        rt.should_close = true
+    }
+    rt.tick_count += 1
+    let fps = if rt.fps < 1 { 1 } else { rt.fps }
+    let dt = 1000.0f32 / fps.to_f32()
+    let _ = rt.session.tick(dt)
+    let maybe = app8_live_render_frame(mut rt)?
+    if maybe is .Some(frame) {
+        rt.frames_rendered += 1
+        rt.last_frame = .Some(frame.clone())
+        return .Some(frame)
+    }
+    .None
+}
+
+priv fn app8_live_shutdown(mut rt: App8LiveRuntime) needs { std.sys.Net } {
+    rt.audio.stop_all()
+    rt.main_scene.unload()
+    classicuo.scenes.Scene.unload(mut rt.game_scene.scene)
+    rt.net.dispose()
+    rt.connected = false
+}
+
+priv fn app8_live_finish(mut rt: App8LiveRuntime) -> App8FinishResult
+    needs { std.sys.Net, std.sys.Fs } {
+    let result = App8FinishResult { recorded: false, png_bytes: 0, write_error: "" }
+    let record_opt = rt.record_path.clone()
+    let frame_opt = rt.last_frame.clone()
+    if record_opt is .Some(path) {
+        if frame_opt is .Some(frame) {
+            let written: Option<u64> = try {
+                .Some(app5_write_png(path, frame)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    result.write_error = "failed to write '$path' ($kind)"
+                    .None
+                }
+            }
+            if written is .Some(bytes) {
+                result.recorded = true
+                result.png_bytes = bytes
+            }
+        }
+    }
+    app8_live_shutdown(mut rt)
+    result
+}
+
+priv fn app8_live_report(rt: App8LiveRuntime, finished: App8FinishResult) -> App8LiveReport {
+    let snap = rt.session.snapshot()
+    let stats = rt.render.renderer.software_stats()
+    let hash = 0u64
+    let last = rt.last_frame.clone()
+    if last is .Some(frame) {
+        hash = app5_pixel_hash(frame)
+    }
+    App8LiveReport {
+        frames: rt.frames_rendered,
+        width: rt.width,
+        height: rt.height,
+        draws: stats.draw_calls,
+        quads: stats.quads,
+        triangles: stats.triangles,
+        hash,
+        bytes_in: rt.bytes_in,
+        bytes_out: rt.bytes_out,
+        packets_in: rt.packets_in,
+        packets_out: rt.packets_out,
+        packets_handled: snap.packets_handled,
+        session_events: rt.session_events,
+        events_applied: rt.events_applied,
+        login_actions: rt.login_actions,
+        audio_calls: rt.audio.sound_calls,
+        phase: snap.phase,
+        login_step: snap.login_step,
+        in_game: snap.in_game,
+        connected: snap.connected,
+        entities: snap.items + snap.mobiles,
+        ui_controls: snap.ui_controls,
+        timed_out: rt.timed_out,
+        render_failed: rt.render_failed,
+        recorded: finished.recorded,
+        png_bytes: finished.png_bytes,
+    }
+}
+
+priv fn app8_phase_name(phase: classicuo.session.SessionPhase) -> str {
+    match phase {
+        .Disconnected => "disconnected",
+        .Login => "login",
+        .CharacterSelection => "character_selection",
+        .InGame => "in_game",
+    }
+}
+
+priv fn app8_print_live_report(report: App8LiveReport, finished: App8FinishResult) needs { std.sys.Stdio } {
+    let line = "live: frames=${report.frames}, size=${report.width}x${report.height}, "
+    line.push("draws=${report.draws}, quads=${report.quads}, triangles=${report.triangles}, ")
+    line.push("hash=${report.hash}, bytes_in=${report.bytes_in}, bytes_out=${report.bytes_out}, ")
+    line.push("packets_in=${report.packets_in}, packets_out=${report.packets_out}, ")
+    line.push("packets_handled=${report.packets_handled}, session_events=${report.session_events}, ")
+    line.push("events=${report.events_applied}, login_actions=${report.login_actions}, ")
+    line.push("audio_calls=${report.audio_calls}, ")
+    line.push("phase=${app8_phase_name(report.phase)}, login_step=${classicuo.scenes.LoginSteps.code(report.login_step)}, ")
+    line.push("in_game=${report.in_game}, connected=${report.connected}, ")
+    line.push("entities=${report.entities}, ui_controls=${report.ui_controls}, ")
+    line.push("timed_out=${report.timed_out}, render_failed=${report.render_failed}, ")
+    line.push("recorded=${report.recorded}, png_bytes=${report.png_bytes}")
+    let _ = write_line(line)
+    if !finished.write_error.is_empty() {
+        let _ = write_line("error: ${finished.write_error}")
+    }
+    if app8_should_print_record(report) {
+        let _ = write_line("record: ok (${report.png_bytes} bytes)")
+    }
+}
+
+priv fn app8_should_print_record(report: App8LiveReport) -> bool {
+    report.recorded && report.png_bytes > 0u64 && !report.render_failed
+}
+
+priv fn app8_live_interval_ns(fps: i64) -> u64 {
+    if fps < 1 {
+        16_666_666u64
+    } else {
+        let f = fps.to_u64()
+        if f > 1000u64 {
+            1_000_000u64
+        } else {
+            1_000_000_000u64 / f
+        }
+    }
+}
+
+priv fn app8_live_pace(frame_start_ns: u64, interval_ns: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= frame_start_ns {
+        let elapsed = now - frame_start_ns
+        if elapsed < interval_ns {
+            std.time.sleep(std.time.nanos(interval_ns - elapsed))
+        }
+    }
+}
+
+priv fn app8_live_run_headless(
+    options: AppOptions,
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let started = app8_live_start_safe(
+        version,
+        protocol,
+        settings,
+        profile,
+        host,
+        port,
+        APP8_FRAME_WIDTH,
+        APP8_FRAME_HEIGHT,
+        options.timeout_secs,
+        options.record,
+    )
+    let rt = match started {
+        .Err(message) => {
+            let _ = write_line("error: $message")
+            return 1
+        }
+        .Ok(runtime) => runtime,
+    }
+    if !rt.connected {
+        let _ = write_line("error: could not connect to $host:$port")
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        app8_print_live_report(report, finished)
+        return 1
+    }
+    let interval = app8_live_interval_ns(rt.fps)
+    let start_ns = std.sys.Clock.now()
+    let frame_idx: u64 = 0
+    while !rt.should_close && !rt.render_failed {
+        if options.frames_set && frame_idx >= options.frames {
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= start_ns && now - start_ns >= rt.timeout_ns {
+            rt.timed_out = true
+            break
+        }
+        let frame_start = std.sys.Clock.now()
+        let _ = app8_live_frame_safe(mut rt)
+        if rt.render_failed {
+            break
+        }
+        frame_idx += 1
+        app8_live_pace(frame_start, interval)
+    }
+    let finished = app8_live_finish(mut rt)
+    let report = app8_live_report(rt, finished)
+    app8_print_live_report(report, finished)
+    if report.render_failed || !finished.write_error.is_empty() {
+        return 1
+    }
+    0
+}
+
+priv fn app8_live_run_window(
+    options: AppOptions,
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let started = app8_live_start_safe(
+        version,
+        protocol,
+        settings,
+        profile,
+        host,
+        port,
+        APP8_FRAME_WIDTH,
+        APP8_FRAME_HEIGHT,
+        options.timeout_secs,
+        options.record,
+    )
+    let rt = match started {
+        .Err(message) => {
+            let _ = write_line("error: $message")
+            return 1
+        }
+        .Ok(runtime) => runtime,
+    }
+    if !rt.connected {
+        let _ = write_line("error: could not connect to $host:$port")
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        app8_print_live_report(report, finished)
+        return 1
+    }
+    let win = classicuo.graphics.UiWindowBackend.open(classicuo.graphics.WindowDesc {
+        title: "classicuo.app live",
+        width: rt.width,
+        height: rt.height,
+    })
+    if !win.is_open() {
+        let _ = write_line("window: unavailable, falling back to headless live loop")
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        app8_print_live_report(report, finished)
+        return app8_live_run_headless(options, version, protocol, settings, profile, host, port)
+    }
+    let interval = app8_live_interval_ns(rt.fps)
+    let start_ns = std.sys.Clock.now()
+    let frame_idx: u64 = 0
+    let presented: u64 = 0
+    let polled_events: u64 = 0
+    while !rt.should_close && !rt.render_failed {
+        if options.frames_set && frame_idx >= options.frames {
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= start_ns && now - start_ns >= rt.timeout_ns {
+            rt.timed_out = true
+            break
+        }
+        let frame_start = std.sys.Clock.now()
+        let events: Vec<classicuo.graphics.WindowEvent> = Vec.new()
+        let _ = win.poll_events(0u64, mut events)
+        for raw in events {
+            polled_events += 1
+            let mapped = app5_map_window_event(raw)
+            app8_live_apply_event(mut rt, mapped)
+        }
+        if !rt.should_close {
+            if app8_live_frame_safe(mut rt) is .Some(frame) {
+                if win.present_frame(frame) {
+                    presented += 1
+                } else {
+                    rt.render_failed = true
+                }
+            }
+            frame_idx += 1
+            app8_live_pace(frame_start, interval)
+        }
+    }
+    win.close()
+    let finished = app8_live_finish(mut rt)
+    let report = app8_live_report(rt, finished)
+    app8_print_live_report(report, finished)
+    let _ = write_line("window: presented=$presented frames, mapped_events=$polled_events, closed=true")
+    if report.render_failed || !finished.write_error.is_empty() {
+        return 1
+    }
+    0
+}
+
+priv fn app8_run_live(
+    options: AppOptions,
+    version: u32,
+    protocol: u32,
+    sanitized: str,
+    config: ConfigState,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    ui.WindowHost,
+} {
+    let (host, port) = app8_connect_target(options, config.settings)
+    let dataset = app8_load_dataset(config.settings)
+    let mode = if app5_should_open_window(options) { "window" } else { "headless" }
+    let _ = write_line("$APP_NAME $APP_VERSION (live-$mode)")
+    let _ = write_line("client version: $sanitized (packed=$version, protocol=$protocol)")
+    let settings_line = "settings: loaded=${config.settings_loaded}, server=$host:$port, "
+    settings_line.push("fps=${config.settings.fps}, language=${config.settings.language}, user=${config.settings.username}")
+    let _ = write_line(settings_line)
+    let profile_line = "profile: source=${config.profile_source}, loaded=${config.profile_loaded}, "
+    profile_line.push("sound=${config.profile.enable_sound}, music=${config.profile.enable_music}, ")
+    profile_line.push("journal_tabs=${config.profile.journal_tabs.len()}")
+    let _ = write_line(profile_line)
+    let live_line = "live: endpoint=$host:$port, timeout_sec=${options.timeout_secs}, "
+    live_line.push("frames=${if options.frames_set { options.frames } else { 0u64 }} (0=until close/timeout), ")
+    live_line.push("record=${match options.record { .Some(path) => path.clone(), .None => "" }}")
+    let _ = write_line(live_line)
+    app8_print_dataset(dataset)
+    let code = if app5_should_open_window(options) {
+        app8_live_run_window(options, version, protocol, config.settings, config.profile, host, port)
+    } else {
+        app8_live_run_headless(options, version, protocol, config.settings, config.profile, host, port)
+    }
+    if code == 0u8 {
+        let _ = write_line("live: ok")
+    }
+    code
+}
