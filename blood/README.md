@@ -26,6 +26,7 @@ blood lint          # finish gate
 | `packages/world` | `src/ClassicUO.Client/Game` (root) | Started: World, GameActions, GameCursor, UltimaLive, UoAssist, ChunkMesh |
 | `packages/client` | `src/ClassicUO.Client` (root) | Started: Client/GameController lifecycle models, PluginHost, CuoEnvironment, DllMap parsing, boot/argument planning |
 | `packages/scenes` | `src/ClassicUO.Client/Game/Scenes` | Started: Scene lifecycle, LoginScene, GameScene, RenderLists, drawing sort, input routing |
+| `packages/app` | runnable integration | Headless CLI app (`blood run classicuo.app.main -- --self-check`) wiring config, assets, network, world, scenes, UI/gumps |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
 | `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core (geometry, camera, scissor stack, batching data, texture/font atlases, pixel picker, sprite/font layout, mesh layer) |

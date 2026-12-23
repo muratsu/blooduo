@@ -1,0 +1,534 @@
+// Headless end-to-end simulation wiring the ported ClassicUO layers together:
+// packet builders/parsers, world state and game actions, UI/gumps, and frame ticks.
+
+namespace classicuo.app
+
+priv struct PacketReport {
+    client_packets_built: u64
+    client_packets_parsed: u64
+    login_packets_parsed: u64
+    relay_packets_parsed: u64
+    bytes_parsed: u64
+    ping_index: u8
+    attack_serial: u32
+    double_click_serial: u32
+    walk_direction: u8
+    walk_sequence: u8
+    walk_fast_walk: u32
+    select_server_index: u8
+    login_characters: u64
+    login_cities: u64
+    relay_actions: u64
+    net_table_ready: bool
+}
+
+priv fn total_parsed_packets(report: PacketReport) -> u64 {
+    report.client_packets_parsed + report.login_packets_parsed + report.relay_packets_parsed
+}
+
+priv fn append_padded_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn run_packets(version: u32) -> PacketReport {
+    let report = PacketReport {
+        client_packets_built: 0,
+        client_packets_parsed: 0,
+        login_packets_parsed: 0,
+        relay_packets_parsed: 0,
+        bytes_parsed: 0,
+        ping_index: 0,
+        attack_serial: 0,
+        double_click_serial: 0,
+        walk_direction: 0,
+        walk_sequence: 0,
+        walk_fast_walk: 0,
+        select_server_index: 0,
+        login_characters: 0,
+        login_cities: 0,
+        relay_actions: 0,
+        net_table_ready: false,
+    }
+
+    // Initialize the network client's packet table for this client version.
+    let net = classicuo.network.NetClient.new()
+    let _ = net.load(version, .None)
+    report.net_table_ready = net.packets_table is .Some(_)
+
+    let table = classicuo.network.PacketsTable.new(version)
+    let stream = std.bytes.Bytes.new()
+
+    let ping = classicuo.network.build_ping(table.get_packet_length(0x73).to_i64(), 0x2A)
+    stream.push_bytes(ping)
+    report.client_packets_built += 1
+
+    let attack = classicuo.network.build_attack_request(
+        table.get_packet_length(0x05).to_i64(),
+        PLAYER_SERIAL.to_u32(),
+    )
+    stream.push_bytes(attack)
+    report.client_packets_built += 1
+
+    let double_click = classicuo.network.build_double_click(
+        table.get_packet_length(0x06).to_i64(),
+        BACKPACK_SERIAL.to_u32(),
+    )
+    stream.push_bytes(double_click)
+    report.client_packets_built += 1
+
+    let walk = classicuo.network.build_walk_request(
+        table.get_packet_length(0x02),
+        0x02,
+        0x03,
+        true,
+        9,
+    )
+    stream.push_bytes(walk)
+    report.client_packets_built += 1
+
+    let select_server = classicuo.network.build_select_server(
+        table.get_packet_length(0xA0).to_i64(),
+        0,
+    )
+    stream.push_bytes(select_server)
+    report.client_packets_built += 1
+
+    let stream_bytes = stream.view_of()
+    report.bytes_parsed = stream_bytes.len()
+    let reader = classicuo.io.StackDataReader.new(stream_bytes)
+    while reader.remaining() > 0 {
+        let id = reader.read_u8()
+        match id {
+            0x02 => {
+                report.walk_direction = reader.read_u8()
+                report.walk_sequence = reader.read_u8()
+                report.walk_fast_walk = reader.read_u32_be()
+                report.client_packets_parsed += 1
+            }
+            0x05 => {
+                report.attack_serial = reader.read_u32_be()
+                report.client_packets_parsed += 1
+            }
+            0x06 => {
+                report.double_click_serial = reader.read_u32_be()
+                report.client_packets_parsed += 1
+            }
+            0x73 => {
+                report.ping_index = reader.read_u8()
+                report.client_packets_parsed += 1
+            }
+            0xA0 => {
+                let _flags = reader.read_u8()
+                report.select_server_index = reader.read_u8()
+                report.client_packets_parsed += 1
+            }
+            _ => {
+                let length = table.get_packet_length(id.to_u64())
+                if length > 1 {
+                    reader.skip(length.to_i64() - 1)
+                }
+                report.client_packets_parsed += 1
+            }
+        }
+    }
+
+    // Server-side login packet: one character list entry followed by one city.
+    let login_bytes: Vec<u8> = []
+    login_bytes.push_byte(1)
+    append_padded_ascii(mut login_bytes, "Headless", 30)
+    for _ in 0..30 {
+        login_bytes.push_byte(0)
+    }
+    login_bytes.push_byte(1)
+    if version >= classicuo.utility.CV_70130 {
+        login_bytes.push_byte(0)
+        append_padded_ascii(mut login_bytes, "Britain", 32)
+        append_padded_ascii(mut login_bytes, "Castle", 32)
+        login_bytes.push_u32_be(1600)
+        login_bytes.push_u32_be(1100)
+        login_bytes.push_u32_be(0)
+        login_bytes.push_u32_be(0)
+        login_bytes.push_u32_be(0)
+        login_bytes.push_u32_be(0)
+    } else {
+        login_bytes.push_byte(0)
+        append_padded_ascii(mut login_bytes, "Britain", 31)
+        append_padded_ascii(mut login_bytes, "Castle", 31)
+    }
+    let login_scene = classicuo.scenes.LoginScene.new()
+    let login_reader = classicuo.io.StackDataReader.new(login_bytes)
+    let _ = login_scene.receive_character_list(mut login_reader, 0, version)
+    report.login_characters = login_scene.characters.len()
+    report.login_cities = login_scene.cities.len()
+    report.login_packets_parsed = 1
+
+    // Server-side relay packet parsed by LoginScene.
+    let relay_bytes: Vec<u8> = []
+    relay_bytes.push_u32_le(0x0102_0304)
+    relay_bytes.push_u16_be(2593)
+    relay_bytes.push_u32_be(0xDEAD_BEEF)
+    let relay_reader = classicuo.io.StackDataReader.new(relay_bytes)
+    let relay_actions = login_scene.handle_relay_server_packet(mut relay_reader, true)
+    report.relay_actions = relay_actions.len()
+    report.relay_packets_parsed = 1
+
+    report
+}
+
+@derive(Copy)
+priv struct WorldReport {
+    items: u64
+    mobiles: u64
+    entities: u64
+    in_game: bool
+    player_named: bool
+    ticks: u64
+    world_events: u64
+    action_events: u64
+    map_events: u64
+    gold_on_ground: bool
+    gold_in_backpack: bool
+}
+
+priv fn run_world(version: u32, language: str, profile: classicuo.configuration.Profile) -> WorldReport {
+    let world = classicuo.world.WorldState.new()
+    let _ = world.create_player(PLAYER_SERIAL)
+    let map_change = world.set_map_index(0, 6)
+
+    let player = world.ensure_mobile(PLAYER_SERIAL)
+    player.name = "Headless Hero"
+    player.graphic = 0x0190
+    player.x = 1000
+    player.y = 1000
+    player.z = 0
+    player.hits = 100
+    player.hits_max = 100
+    let _ = world.mobiles.insert(PLAYER_SERIAL, player)
+
+    let backpack = world.ensure_item(BACKPACK_SERIAL)
+    backpack.graphic = 0x0E75
+    backpack.layer = .Backpack
+    backpack.x = 1000
+    backpack.y = 1000
+    let _ = world.items.insert(BACKPACK_SERIAL, backpack)
+
+    let gold = world.ensure_item(GOLD_SERIAL)
+    gold.graphic = 0x0EED
+    gold.amount = 100
+    gold.x = 1000
+    gold.y = 1000
+    let _ = world.items.insert(GOLD_SERIAL, gold)
+    let _ = world.set_item_root_container(GOLD_SERIAL, BACKPACK_SERIAL)
+    let _ = world.attach_item_to_container(GOLD_SERIAL, BACKPACK_SERIAL)
+
+    let action_profile = classicuo.world.ActionProfile.default()
+    action_profile.enable_music = profile.enable_music
+    action_profile.speech_hue = profile.speech_hue
+    let action_ctx = classicuo.world.ActionContext.new(
+        action_profile,
+        classicuo.world.ActionUiState.none(),
+    )
+    action_ctx.version = version
+    action_ctx.language = language.clone()
+    let action_events = classicuo.world.double_click(mut world, GOLD_SERIAL, action_ctx)
+
+    let tick = 0
+    let total_events = 0
+    for i in 0..5 {
+        tick = 1000 + i.to_i64() * 50
+        let events = world.update(tick)
+        total_events += events.len()
+    }
+
+    let gold_after = world.get_item(GOLD_SERIAL)
+    let gold_on_ground = match gold_after {
+        .Some(item) => item.on_ground(),
+        .None => true,
+    }
+    let gold_in_backpack = match gold_after {
+        .Some(item) => item.container == (BACKPACK_SERIAL & 0xFFFF_FFFF).to_u32(),
+        .None => false,
+    }
+    let player_named = match world.entity_name(PLAYER_SERIAL) {
+        .Some(name) => name == "Headless Hero",
+        .None => false,
+    }
+
+    WorldReport {
+        items: world.items.len(),
+        mobiles: world.mobiles.len(),
+        entities: world.items.len() + world.mobiles.len(),
+        in_game: world.in_game(),
+        player_named,
+        ticks: 5,
+        world_events: total_events,
+        action_events: action_events.len(),
+        map_events: map_change.events.len(),
+        gold_on_ground,
+        gold_in_backpack,
+    }
+}
+
+@derive(Copy)
+priv struct UiReport {
+    controls: u64
+    events: u64
+    gump_reply_ok: bool
+    gump_switch_count: u64
+    gump_packet_parsed: bool
+    gump_packet_matches: bool
+    gump_packet_bytes: u64
+    hit_button: bool
+    button_disposed_gump: bool
+    location_text_ok: bool
+    location_x: i32
+    location_y: i32
+}
+
+priv fn run_ui(
+    version: u32,
+    profile: classicuo.configuration.Profile,
+    settings: classicuo.configuration.Settings,
+) -> UiReport {
+    let _ = version
+    let ui = classicuo.ui.Ui.new(1024, 768)
+    let gid = ui.new_gump(
+        ui.root,
+        100,
+        80,
+        320,
+        200,
+        .Container,
+        0x4000_0010,
+        0x4000_0020,
+    )
+    let _label = ui.new_label(gid, 16, 14, "ClassicUO headless UI", 0x0481, 240, 18)
+    let button = ui.new_button(gid, 16, 150, 96, 24, 1, .Activate, 0)
+    ui.set_button_graphics(button, 0x048E, 0x048F, 0x048D, 96, 24)
+    let checkbox = ui.new_checkbox(
+        gid,
+        16,
+        44,
+        16,
+        16,
+        "Enable sound",
+        140,
+        16,
+        0x0D2B,
+        0x0D2A,
+    )
+    ui.controls[checkbox].local_serial = 7
+    ui.controls[checkbox].checkbox.is_checked = profile.enable_sound
+    let _pic = ui.new_gump_pic(gid, 250, 16, 48, 48, 0x0C1A, 0)
+    ui.update(0)
+
+    let gump_reply_ok = false
+    let gump_switch_count = 0
+    let gump_packet_parsed = false
+    let gump_packet_matches = false
+    let gump_packet_bytes = 0
+    if ui.gump_reply(gid, 1) is .Some(reply) {
+        gump_reply_ok = true
+        gump_switch_count = reply.switches.len()
+        let no_entries: Vec<classicuo.network.GumpEntry> = []
+        let switches = reply.switches.view_of()
+        let packet = classicuo.network.build_gump_response(
+            -1,
+            reply.local_serial,
+            reply.server_serial,
+            reply.button_id,
+            switches,
+            no_entries,
+        )
+        let reader = classicuo.io.StackDataReader.new(packet)
+        let id = reader.read_u8()
+        let declared_length = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button_id = reader.read_u32_be().to_i32()
+        let count = reader.read_u32_be()
+        gump_packet_parsed = id == 0xB1
+        gump_packet_bytes = declared_length.to_u64()
+        gump_packet_matches = local == reply.local_serial
+            && server == reply.server_serial
+            && button_id == reply.button_id
+            && count == gump_switch_count.to_u32()
+    }
+
+    ui.mouse_move(150, 240)
+    let hit_button = ui.hit_test(150, 240) == .Some(button)
+    ui.mouse_down(150, 240, .Left)
+    ui.mouse_up(150, 240, .Left)
+    let button_disposed_gump = ui.controls[gid].is_disposed
+
+    // Exercise a ported gump model that builds its own UI tree and text box.
+    let location_gump = classicuo.gumps.LocationGoGump.new(mut ui, 0, 7168, 4096)
+    let location_text_ok = classicuo.gumps.LocationGoGump.set_text(
+        mut ui,
+        mut location_gump,
+        "1000, 1000",
+    )
+    let location_x = location_gump.location.x
+    let location_y = location_gump.location.y
+    ui.update(1)
+
+    let events = ui.take_events()
+    let _ = settings
+    UiReport {
+        controls: ui.controls.len(),
+        events: events.len(),
+        gump_reply_ok,
+        gump_switch_count,
+        gump_packet_parsed,
+        gump_packet_matches,
+        gump_packet_bytes,
+        hit_button,
+        button_disposed_gump,
+        location_text_ok,
+        location_x,
+        location_y,
+    }
+}
+
+priv struct FrameReport {
+    ticks: u64
+    draws: u64
+    last_suppressed: bool
+    refresh_rate: i64
+    frame_delay_ms: u32
+    queued_polled: bool
+    scene_loaded: bool
+    scene_name: str
+    main_scene_actions: u64
+    game_scene_actions: u64
+    cleanup_due: bool
+    key_code: u32
+    frame_queue_left: u64
+}
+
+priv fn run_frames(
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+) -> FrameReport {
+    let controller = classicuo.client.GameController.new(classicuo.client.GameControllerOptions {
+        plugin_host_attached: true,
+        initial_fps: settings.fps,
+        version: APP_VERSION.clone(),
+        dev_build: false,
+    })
+    controller.mark_initialized()
+    let _ = controller.set_scene(classicuo.client.SceneLifecycle.new("LoginScene"))
+    let _ = controller.set_window_title(Option<str>.Some("Headless"))
+    controller.mark_content_loaded()
+    let _ = controller.enqueue_action(0, 1)
+    let queued_polled = controller.poll_due_action(2) is .Some(_)
+
+    let frame_queue = classicuo.collections.Deque.new<u64>()
+    let ticks: u64 = 0
+    let draws: u64 = 0
+    let last_suppressed = false
+    for _ in 0..5 {
+        let outcome = controller.advance_frame(classicuo.client.FrameInput {
+            elapsed_ms: 20.0f64,
+            is_active: true,
+            reduce_fps_when_inactive: profile.reduce_fps_when_inactive,
+            running_slowly: false,
+        })
+        last_suppressed = outcome.suppressed_draw
+        if !outcome.suppressed_draw {
+            controller.record_draw()
+            draws += 1
+        }
+        frame_queue.add_to_back(20)
+        ticks += 1
+    }
+
+    let keyboard = classicuo.input.KeyboardState.new()
+    let key = keyboard.on_key_down(classicuo.input.KeyEvent.new(classicuo.input.KEY_A, 0))
+    let mouse = classicuo.input.MouseState.new()
+    mouse.button_press(.Left)
+    mouse.button_release(.Left)
+
+    let main_scene = classicuo.scenes.MainScene.new()
+    main_scene.load()
+    let main_action = main_scene.update(
+        classicuo.scenes.MainSceneInput { key_a_down: true, plugin_host_present: true },
+        settings.encryption,
+        settings.encryption,
+        settings.plugins.view_of(),
+        0.016f32,
+        classicuo.renderer.Point.zero(),
+    )
+    let main_scene_actions: u64 = if main_action is .Some(_) { 1 } else { 0 }
+    let game_scene = classicuo.scenes.GameScene.new(1000)
+    let game_scene_actions: u64 = if game_scene.update_ping(1500) is .Some(_) { 1 } else { 0 }
+    let cleanup_due = game_scene.needs_cleanup(6001)
+
+    let scene_name = controller.scene_name() ?? ""
+    let scene_loaded = controller.scene_loaded() && main_scene.scene.is_loaded
+    FrameReport {
+        ticks,
+        draws,
+        last_suppressed,
+        refresh_rate: controller.refresh_rate,
+        frame_delay_ms: controller.frame_delay[0],
+        queued_polled,
+        scene_loaded,
+        scene_name,
+        main_scene_actions,
+        game_scene_actions,
+        cleanup_due,
+        key_code: key.key,
+        frame_queue_left: frame_queue.len(),
+    }
+}
+
+priv fn simulation_checks_ok(
+    world: WorldReport,
+    packets: PacketReport,
+    ui: UiReport,
+    frames: FrameReport,
+) -> bool {
+    world.in_game
+        && world.entities >= 3
+        && world.items >= 2
+        && world.mobiles >= 1
+        && world.player_named
+        && world.gold_in_backpack
+        && !world.gold_on_ground
+        && world.action_events >= 1
+        && packets.client_packets_parsed == packets.client_packets_built
+        && packets.client_packets_parsed >= 5
+        && packets.login_characters >= 1
+        && packets.login_cities >= 1
+        && packets.relay_actions >= 1
+        && packets.net_table_ready
+        && ui.controls >= 7
+        && ui.events > 0
+        && ui.gump_reply_ok
+        && ui.gump_packet_parsed
+        && ui.gump_packet_matches
+        && ui.gump_switch_count == 1
+        && ui.hit_button
+        && ui.button_disposed_gump
+        && ui.location_text_ok
+        && ui.location_x == 1000
+        && ui.location_y == 1000
+        && frames.ticks == 5
+        && frames.draws >= 1
+        && frames.scene_loaded
+        && frames.queued_polled
+        && frames.key_code == classicuo.input.KEY_A
+        && frames.main_scene_actions == 1
+        && frames.game_scene_actions == 1
+}

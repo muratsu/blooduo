@@ -1,0 +1,248 @@
+// Tests for classicuo.app CLI/config, asset inspection and headless simulation.
+
+namespace classicuo.app
+
+test "parse args accepts self-check and classic overrides" {
+    let opts = try {
+        parse_args([
+            "--self-check",
+            "--data-dir",
+            "/uo",
+            "--client-version",
+            "7.0.60",
+            "--profile",
+            "/tmp/profile.json",
+            "--settings",
+            "/tmp/settings.json",
+            "--username",
+            "alice",
+            "--password",
+            "secret",
+            "--ip",
+            "10.0.0.2",
+            "--port",
+            "7777",
+            "--fps",
+            "30",
+        ])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert opts.command == .SelfCheck
+    assert opts.data_dir == "/uo"
+    assert opts.client_version == "7.0.60"
+    assert opts.profile_path == .Some("/tmp/profile.json")
+    assert opts.settings_path == .Some("/tmp/settings.json")
+    assert opts.username == "alice"
+    assert opts.password == "secret"
+    assert opts.ip == "10.0.0.2"
+    assert opts.port == 7777
+    assert opts.fps == 30
+
+    let help = try {
+        parse_args(["--help"])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert help.command == .Help
+    let version = try {
+        parse_args(["-v"])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert version.command == .Version
+}
+
+test "parse args rejects unknown flags and bad numbers" {
+    let unknown = try {
+        let _ = parse_args(["--bogus"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert unknown
+
+    let missing = try {
+        let _ = parse_args(["--data-dir"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert missing
+
+    let bad_port = try {
+        let _ = parse_args(["--port", "70000"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert bad_port
+
+    let bad_fps = try {
+        let _ = parse_args(["--fps", "5"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert bad_fps
+}
+
+test "build config loads settings json and applies CLI overrides" {
+    provide { std.sys.MemFs } {
+        let stored = classicuo.configuration.Settings.new()
+        stored.fps = 45
+        stored.username = "fromfile"
+        std.sys.write_text("/settings.json", std.json.encode(stored))?
+
+        let opts = default_options()
+        opts.settings_path = .Some("/settings.json")
+        opts.client_version = "6.0.14.4"
+        opts.port = 7777
+        let config = build_config(opts)?
+        assert config.settings_loaded
+        assert config.settings.fps == 45
+        assert config.settings.username == "fromfile"
+        assert config.settings.client_version == "6.0.14.4"
+        assert config.settings.port == 7777
+        assert config.settings.language == "ENU"
+        assert !config.profile_loaded
+        assert config.profile_source == "defaults"
+        assert config.profile.enable_sound
+    }
+}
+
+test "build config loads a profile json and rejects a missing profile" {
+    provide { std.sys.MemFs } {
+        let stored = classicuo.configuration.Profile.new()
+        stored.enable_sound = false
+        stored.music_volume = 42
+        stored.sound_volume = 73
+        std.sys.write_text("/profile.json", std.json.encode(stored))?
+
+        let opts = default_options()
+        opts.profile_path = .Some("/profile.json")
+        let config = build_config(opts)?
+        assert config.profile_loaded
+        assert config.profile_source == "/profile.json"
+        assert !config.profile.enable_sound
+        assert config.profile.music_volume == 42
+        assert config.profile.sound_volume == 73
+
+        let missing_opts = default_options()
+        missing_opts.profile_path = .Some("/missing.json")
+        let rejected = try {
+            let _ = build_config(missing_opts)?
+            false
+        } catch {
+            AppFailure { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+        assert rejected
+    }
+}
+
+test "inspect assets reports missing files and loads available metadata" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty")?
+        let empty = inspect_assets(classicuo.utility.CV_7000, "/empty", "")
+        assert empty.inspected
+        assert empty.loaded_files == 0
+        assert empty.files_missing.len() >= 15
+        assert !empty.map_loaded
+        assert !empty.art_loaded
+        assert empty.errors.len() == 0
+
+        let missing = inspect_assets(classicuo.utility.CV_7000, "/absent", "")
+        assert missing.inspected
+        assert missing.loaded_files == 0
+        assert missing.errors.len() == 1
+
+        std.sys.Fs.make_dir_all("/uo")?
+        std.sys.write_text("/uo/map0.mul", "map data")?
+        std.sys.write_text("/uo/statics0.mul", "statics")?
+        std.sys.write_text("/uo/tiledata.mul", "")?
+        std.sys.write_text("/uo/art.mul", "")?
+        std.sys.write_text("/uo/artidx.mul", "")?
+        let staidx: Vec<u8> = []
+        for _ in 0..32 {
+            staidx.push_u32_le(0)
+            staidx.push_u32_le(0)
+            staidx.push_u32_le(0)
+        }
+        std.sys.Fs.write("/uo/staidx0.mul", staidx)?
+
+        let report = inspect_assets(classicuo.utility.CV_7000, "/uo", "64,32")
+        assert report.inspected
+        assert report.loaded_files >= 5
+        assert report.files_missing.len() > 0
+        assert report.map_loaded
+        assert report.map_blocks == 32
+        assert report.map_width == 8 && report.map_height == 4
+        assert report.art_loaded
+        assert report.art_entries == 0
+        assert report.tiledata_loaded
+        assert report.land_tiles == 0 && report.static_tiles == 0
+        assert report.errors.len() == 0
+    }
+}
+
+test "headless simulation exercises every subsystem" {
+    let version = classicuo.utility.CV_706000
+    let settings = classicuo.configuration.Settings.new()
+    let profile = classicuo.configuration.Profile.new()
+
+    let packets = run_packets(version)
+    assert packets.client_packets_built == 5
+    assert packets.client_packets_parsed == 5
+    assert packets.ping_index == 0x2A
+    assert packets.attack_serial == PLAYER_SERIAL.to_u32()
+    assert packets.double_click_serial == BACKPACK_SERIAL.to_u32()
+    assert packets.walk_direction == 0x82
+    assert packets.walk_sequence == 0x03
+    assert packets.walk_fast_walk == 9
+    assert packets.select_server_index == 0
+    assert packets.login_characters == 1
+    assert packets.login_cities == 1
+    assert packets.login_packets_parsed == 1
+    assert packets.relay_packets_parsed == 1
+    assert packets.relay_actions >= 1
+    assert packets.net_table_ready
+
+    let world = run_world(version, "ENU", profile)
+    assert world.in_game
+    assert world.entities == 3
+    assert world.items == 2 && world.mobiles == 1
+    assert world.player_named
+    assert world.gold_in_backpack
+    assert !world.gold_on_ground
+    assert world.action_events >= 1
+    assert world.ticks == 5
+
+    let ui = run_ui(version, profile, settings)
+    assert ui.controls >= 7
+    assert ui.events > 0
+    assert ui.gump_reply_ok
+    assert ui.gump_switch_count == 1
+    assert ui.gump_packet_parsed
+    assert ui.gump_packet_matches
+    assert ui.hit_button
+    assert ui.button_disposed_gump
+    assert ui.location_text_ok
+    assert ui.location_x == 1000 && ui.location_y == 1000
+
+    let frames = run_frames(settings, profile)
+    assert frames.ticks == 5
+    assert frames.draws >= 1
+    assert frames.scene_loaded
+    assert frames.scene_name == "LoginScene"
+    assert frames.queued_polled
+    assert frames.key_code == classicuo.input.KEY_A
+    assert frames.main_scene_actions == 1
+    assert frames.game_scene_actions == 1
+    assert frames.cleanup_due
+    assert frames.refresh_rate == 60
+
+    assert simulation_checks_ok(world, packets, ui, frames)
+}

@@ -1,0 +1,158 @@
+// classicuo.app: first end-to-end headless executable for the ClassicUO Blood port.
+//
+// Self-check mode exercises every ported subsystem without requiring UO data files:
+// configuration/profile models, client version parsing, packet builders/parsers,
+// world/game state, UI/gump controls, and headless frame ticks.
+
+namespace classicuo.app
+
+priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
+    let out = ""
+    out.push(text)
+    out.push("\n")
+    let ok = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn print_asset_summary(assets: AssetReport, self_check: bool) needs { std.sys.Stdio } {
+    if !assets.inspected {
+        if self_check {
+            let _ = write_line("assets: loaded=0 files (skipped in self-check)")
+        } else if assets.data_dir.trim().is_empty() {
+            let _ = write_line("assets: loaded=0 files (no data directory provided)")
+        } else {
+            let _ = write_line("assets: loaded=0 files")
+        }
+    } else {
+        let line = "assets: loaded=${assets.loaded_files} files, missing=${assets.files_missing.len()}, "
+        line.push("uop=${assets.is_uop}, map=${assets.map_loaded}(${assets.map_blocks} blocks ${assets.map_width}x${assets.map_height}), ")
+        line.push("art=${assets.art_loaded}(${assets.art_entries} entries), ")
+        line.push("tiledata=${assets.tiledata_loaded}(${assets.land_tiles}/${assets.static_tiles}), ")
+        line.push("hues=${assets.hues_loaded}(${assets.hues_count}), gumps=${assets.gumps_entries}, ")
+        line.push("sounds=${assets.sound_entries}, verdata=${assets.verdata_patches}")
+        let _ = write_line(line)
+        if !assets.files_missing.is_empty() {
+            let missing = std.text.join(assets.files_missing, ", ")
+            let _ = write_line("assets missing: $missing")
+        }
+        for err in assets.errors {
+            let _ = write_line("assets warning: $err")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let options = try {
+        parse_args(args)?
+    } catch {
+        CliError { flag, detail } => {
+            let _ = write_line("error: $detail ($flag)")
+            let _ = write_line("Try 'classicuo.app --help' for usage.")
+            return 2
+        }
+    }
+
+    match options.command {
+        .Help => {
+            let _ = write_line(help_text())
+            return 0
+        }
+        .Version => {
+            let _ = write_line("$APP_NAME $APP_VERSION")
+            return 0
+        }
+        _ => {}
+    }
+
+    let self_check = options.command is .SelfCheck
+    let config = try {
+        build_config(options)?
+    } catch {
+        AppFailure { message } => {
+            let _ = write_line("error: $message")
+            return 1
+        },
+        std.sys.IoError { kind, path } => {
+            let _ = write_line("error: I/O failure on '$path' ($kind)")
+            return 1
+        },
+        std.Malformed { .. } => {
+            let _ = write_line("error: malformed configuration text")
+            return 1
+        },
+        std.json.Bad { .. } => {
+            let _ = write_line("error: invalid JSON in settings or profile")
+            return 1
+        },
+    }
+
+    let sanitized = classicuo.client.sanitize_client_version(config.settings.client_version)
+    let .Some(version) = classicuo.utility.is_client_version_valid(sanitized) else {
+        let _ = write_line("error: invalid client version '${config.settings.client_version}'")
+        return 2
+    }
+    let protocol = classicuo.client.compute_protocol_flags(version)
+
+    let layouts = if config.settings.maps_layouts is .Some(value) {
+        value.clone()
+    } else {
+        ""
+    }
+    let assets = if self_check {
+        empty_asset_report("")
+    } else {
+        inspect_assets(version, config.settings.ultima_online_directory, layouts)
+    }
+
+    let packets = run_packets(version)
+    let world = run_world(version, config.settings.language, config.profile)
+    let ui = run_ui(version, config.profile, config.settings)
+    let frames = run_frames(config.settings, config.profile)
+    let checks_ok = simulation_checks_ok(world, packets, ui, frames)
+
+    let mode = if self_check { "self-check" } else { "run" }
+    let _ = write_line("$APP_NAME $APP_VERSION ($mode)")
+    let _ = write_line("client version: $sanitized (packed=$version, protocol=$protocol)")
+    let settings_line = "settings: loaded=${config.settings_loaded}, server=${config.settings.ip}:${config.settings.port}, "
+    settings_line.push("fps=${config.settings.fps}, language=${config.settings.language}, user=${config.settings.username}")
+    let _ = write_line(settings_line)
+    let profile_line = "profile: source=${config.profile_source}, loaded=${config.profile_loaded}, "
+    profile_line.push("sound=${config.profile.enable_sound}, music=${config.profile.enable_music}, ")
+    profile_line.push("journal_tabs=${config.profile.journal_tabs.len()}")
+    let _ = write_line(profile_line)
+    print_asset_summary(assets, self_check)
+    let world_line = "world: entities=${world.entities} (items=${world.items}, mobiles=${world.mobiles}), "
+    world_line.push("in_game=${world.in_game}, ticks=${world.ticks}, events=${world.world_events}, ")
+    world_line.push("actions=${world.action_events}")
+    let _ = write_line(world_line)
+    let packets_line = "packets: built=${packets.client_packets_built}, parsed=${total_parsed_packets(packets)} "
+    packets_line.push("(client=${packets.client_packets_parsed}, login=${packets.login_packets_parsed}, ")
+    packets_line.push("relay=${packets.relay_packets_parsed}), bytes=${packets.bytes_parsed}, ")
+    packets_line.push("characters=${packets.login_characters}, cities=${packets.login_cities}")
+    let _ = write_line(packets_line)
+    let ui_line = "ui: controls=${ui.controls}, events=${ui.events}, gump_reply=${ui.gump_reply_ok}, "
+    ui_line.push("switches=${ui.gump_switch_count}, gump_packet=${ui.gump_packet_parsed}, ")
+    ui_line.push("location=${ui.location_x},${ui.location_y}")
+    let _ = write_line(ui_line)
+    let frame_line = "frame: ticks=${frames.ticks}, draws=${frames.draws}, refresh_rate=${frames.refresh_rate}, "
+    frame_line.push("delay_ms=${frames.frame_delay_ms}, scene=${frames.scene_name}, ")
+    frame_line.push("suppressed=${frames.last_suppressed}, key=${frames.key_code}")
+    let _ = write_line(frame_line)
+
+    if self_check {
+        if checks_ok {
+            let _ = write_line("self-check: ok")
+            return 0
+        }
+        let _ = write_line("self-check: failed")
+        return 1
+    }
+    let _ = write_line("run: ok")
+    0
+}
