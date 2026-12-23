@@ -1,0 +1,478 @@
+// Port of ClassicUO.Assets.ClilocLoader table parsing, lookup and translation.
+//
+// File lookup (`Cliloc.<lang>`, Cliloc.enu rollback, Clilocs.txt plain-text overlay) stays
+// outside this package. Callers feed one cliloc file's raw bytes to `ClilocLoader.from_bytes`;
+// payloads carrying the 0x8E BWT marker are decompressed first.
+
+namespace classicuo.assets
+
+pub const CLILOC_BWT_MARKER: u8 = 0x8E
+
+/// One record from a cliloc table: signed number, byte flag and decoded text.
+pub struct ClilocEntry {
+    number: i32
+    flag: u8
+    text: str
+}
+
+pub fn ClilocEntry.number(self_: ClilocEntry) -> i32 {
+    self_.number
+}
+
+pub fn ClilocEntry.flag(self_: ClilocEntry) -> u8 {
+    self_.flag
+}
+
+pub fn ClilocEntry.text(self_: ClilocEntry) -> str {
+    self_.text.clone()
+}
+
+/// Parsed cliloc table with last-write-wins lookups.
+pub struct ClilocLoader {
+    entries: Vec<ClilocEntry>
+    by_number: Map<i32, u64>
+}
+
+/// Parses a raw cliloc file, decompressing it first when byte 3 carries the BWT marker.
+pub fn ClilocLoader.from_bytes(data: [u8]) -> ClilocLoader {
+    if data.len() > 3 && data[3] == CLILOC_BWT_MARKER {
+        let payload = decompress_bwt(data)
+        return ClilocLoader.from_payload(payload)
+    }
+    ClilocLoader.from_payload(data)
+}
+
+/// Parses an already-decompressed cliloc payload.
+pub fn ClilocLoader.from_payload(data: [u8]) -> ClilocLoader {
+    let entries: Vec<ClilocEntry> = []
+    let by_number: Map<i32, u64> = Map.new()
+    let reader = classicuo.io.StackDataReader.new(data)
+    let _header0 = reader.read_i32_le()
+    let _header1 = reader.read_i16_le()
+    while reader.remaining() >= 7 {
+        let number = reader.read_i32_le()
+        let flag = reader.read_u8()
+        let length = reader.read_i16_le().to_i64()
+        if length < 0 || reader.remaining() < length {
+            break
+        }
+        let text = if length == 0 { "" } else { reader.read_utf8(length) }
+        if by_number.lookup(number) is .Some(index) {
+            entries[index] = ClilocEntry { number, flag, text }
+        } else {
+            by_number.insert(number, entries.len())
+            entries.push(ClilocEntry { number, flag, text })
+        }
+    }
+    ClilocLoader { entries, by_number }
+}
+
+/// Convenience alias for `ClilocLoader.from_bytes`.
+pub fn parse_cliloc(data: [u8]) -> ClilocLoader {
+    ClilocLoader.from_bytes(data)
+}
+
+pub fn ClilocLoader.len(self_: ClilocLoader) -> u64 {
+    self_.entries.len()
+}
+
+pub fn ClilocLoader.is_empty(self_: ClilocLoader) -> bool {
+    self_.entries.is_empty()
+}
+
+/// Unique records in first-seen order, matching the C# dictionary's keys.
+pub fn ClilocLoader.entries(self_: ClilocLoader) -> [ClilocEntry] {
+    self_.entries.view_of()
+}
+
+/// Copies the unique records sorted ascending by cliloc number.
+pub fn ClilocLoader.sorted_entries(self_: ClilocLoader) -> Vec<ClilocEntry> {
+    let out: Vec<ClilocEntry> = []
+    for entry in self_.entries {
+        out.push(entry.clone())
+    }
+    out.sort_by { a, b => a.number.cmp(b.number) }
+    out
+}
+
+/// Copies the cliloc numbers in ascending order.
+pub fn ClilocLoader.sorted_numbers(self_: ClilocLoader) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for entry in self_.entries {
+        out.push(entry.number)
+    }
+    out.sort()
+    out
+}
+
+pub fn ClilocLoader.lookup(self_: ClilocLoader, cliloc_num: i32) -> Option<str> {
+    if self_.by_number.lookup(cliloc_num) is .Some(index) {
+        return .Some(self_.entries[index].text.clone())
+    }
+    .None
+}
+
+pub fn ClilocLoader.lookup_entry(self_: ClilocLoader, cliloc_num: i32) -> Option<ClilocEntry> {
+    if self_.by_number.lookup(cliloc_num) is .Some(index) {
+        return .Some(self_.entries[index].clone())
+    }
+    .None
+}
+
+/// Formats the C# fallback string for an unknown cliloc number.
+pub fn missing_cliloc_text(cliloc_num: i32) -> str {
+    "MegaCliloc: missing $cliloc_num [~1_val~] [~2_val~]"
+}
+
+/// C# `GetString(clilocNum)`: table text, or the MegaCliloc missing template.
+pub fn ClilocLoader.get_string(self_: ClilocLoader, cliloc_num: i32) -> str {
+    if self_.lookup(cliloc_num) is .Some(text) {
+        return text
+    }
+    missing_cliloc_text(cliloc_num)
+}
+
+/// C# `GetString(clilocNum, fallback)` with an explicit non-null fallback.
+pub fn ClilocLoader.get_string_or(self_: ClilocLoader, cliloc_num: i32, fallback: str) -> str {
+    if self_.lookup(cliloc_num) is .Some(text) {
+        return text
+    }
+    fallback.clone()
+}
+
+/// C# `GetString(clilocNum, camelcase, fallback = "")`.
+pub fn ClilocLoader.get_string_cased(
+    self_: ClilocLoader,
+    cliloc_num: i32,
+    camelcase: bool,
+    fallback: str,
+) -> str {
+    let text = self_.get_string_or(cliloc_num, fallback)
+    if camelcase {
+        classicuo.utility.capitalize_all_words(text)
+    } else {
+        text
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn parse_i32(text: str) -> Option<i32> {
+    let s = text.trim()
+    if s.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let negative = false
+    if s.byte(0) == '-' {
+        negative = true
+        i = 1
+    } else if s.byte(0) == '+' {
+        i = 1
+    }
+    if i >= s.len() {
+        return .None
+    }
+    let value: i64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_i64()
+        if value > 2_147_483_648 {
+            return .None
+        }
+        i += 1
+    }
+    if negative {
+        return .Some((-value).to_i32())
+    }
+    if value > 2_147_483_647 {
+        return .None
+    }
+    .Some(value.to_i32())
+}
+
+priv fn find_byte_from(bytes: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let i = from
+    while i < to && i < bytes.len() {
+        if bytes[i] == needle {
+            return i
+        }
+        i += 1
+    }
+    to
+}
+
+/// C# `Translate`: substitutes `~n_val~` placeholders from tab-separated arguments.
+pub fn ClilocLoader.translate(
+    self_: ClilocLoader,
+    cliloc_num: i32,
+    arg: str = "",
+    capitalize: bool = false,
+) -> str {
+    let base = self_.get_string(cliloc_num)
+    let arg_len = arg.len()
+    let true_start: i64 = -1
+    let total_args: u64 = 0
+    let i: u64 = 0
+    while i < arg_len {
+        if arg.byte(i) != '\t' {
+            if true_start == -1 {
+                true_start = i.to_i64()
+            }
+        } else if true_start >= 0 {
+            total_args += 1
+        }
+        i += 1
+    }
+    let start_i: i64 = if true_start == -1 { 0 } else { true_start }
+    let arg_count = total_args + 1
+    let has_arguments = arg_count > 1
+    let locations: Vec<(u64, u64)> = Vec.with_capacity(arg_count)
+    let segment_start = start_i
+    let j = start_i.to_u64()
+    while j < arg_len {
+        if arg.byte(j) == '\t' {
+            locations.push((segment_start.to_u64(), j))
+            segment_start = (j + 1).to_i64()
+        }
+        j += 1
+    }
+    locations.push((segment_start.to_u64(), arg_len))
+
+    let buf: Vec<u8> = std.bytes.of_str(base)
+    let pos: u64 = 0
+    while pos < buf.len() {
+        let first = find_byte_from(buf, pos, buf.len(), '~')
+        if first == buf.len() {
+            break
+        }
+        pos = first
+        let second = find_byte_from(buf, pos + 1, buf.len(), '~')
+        if second == buf.len() {
+            break
+        }
+        let pos2 = second
+        let underscore = find_byte_from(buf, pos + 1, pos2, '_')
+        let index_pos = if underscore == pos2 { pos2 } else { underscore }
+        let start = pos + 1
+        let max = index_pos - start
+        let count: u64 = 0
+        while count < max && is_ascii_digit(buf[start + count]) {
+            count += 1
+        }
+        let digits = std.text.from_utf8_lossy(buf[start..start + count])
+        let parsed = parse_i32(digits) ?? {
+            return "MegaCliloc: error for $cliloc_num"
+        }
+        let arg_index = parsed.to_i64() - 1
+
+        let replacement: str = if arg_index < 0 || arg_index.to_u64() >= locations.len() {
+            ""
+        } else {
+            let at = locations[arg_index.to_u64()]
+            arg[at.0..at.1].clone()
+        }
+        let replacement = if replacement.len() > 1 {
+            if replacement.byte(0) == '#' {
+                if parse_i32(replacement[1..]) is .Some(id1) {
+                    let ss = self_.get_string(id1)
+                    if ss.len() == 0 { "" } else { ss }
+                } else {
+                    replacement
+                }
+            } else if has_arguments && parse_i32(replacement) is .Some(clil) {
+                if self_.lookup(clil) is .Some(value) && value.len() > 0 {
+                    value
+                } else {
+                    replacement
+                }
+            } else {
+                replacement
+            }
+        } else {
+            replacement
+        }
+
+        let next: Vec<u8> = []
+        for k in 0..pos {
+            next.push_byte(buf[k])
+        }
+        next.push_str(replacement)
+        for k in pos2 + 1..buf.len() {
+            next.push_byte(buf[k])
+        }
+        buf = next
+        if arg_index >= 0 && arg_index.to_u64() < locations.len() {
+            pos += replacement.len()
+        }
+    }
+
+    let result = std.text.from_utf8_lossy(buf)
+    if capitalize {
+        classicuo.utility.capitalize_all_words(result)
+    } else {
+        result
+    }
+}
+
+priv fn bwt_shift_left(mut symbols: [u8; 256], max: i64) {
+    if max <= 0 {
+        return
+    }
+    let i: u64 = 0
+    let limit = max.to_u64()
+    while i < limit {
+        symbols[i] = symbols[i + 1]
+        i += 1
+    }
+}
+
+/// Port of ClassicUO.Utility.BwtDecompress.Decompress.
+///
+/// The C# routine builds and sorts a 65536-entry table; that table is always the identity
+/// permutation, so this port starts from identity and performs the same move-to-front and
+/// frequency decoding passes.
+pub fn decompress_bwt(buffer: [u8]) -> Vec<u8> {
+    if buffer.len() < 5 {
+        return []
+    }
+    let list_len = buffer.len() - 4
+    let list = Vec.with_capacity(list_len)
+    for _ in 0..list_len {
+        list.push_byte(0)
+    }
+    let table = Vec.with_capacity(65536)
+    for i in 0..65536u64 {
+        table.push(i.to_u16())
+    }
+    let first_char = buffer[4]
+    let pos: u64 = 5
+    let out_at: u64 = 0
+    while pos < buffer.len() {
+        let current = first_char.to_u64()
+        let value = table[current]
+        if current > 0 {
+            let c: u64 = current
+            while c > 0 {
+                table[c] = table[c - 1]
+                c -= 1
+            }
+        }
+        table[0] = value
+        list[out_at] = value.to_u8()
+        out_at += 1
+        first_char = buffer[pos]
+        pos += 1
+    }
+    if list.len() < 1024 {
+        return []
+    }
+
+    let counts: [i32; 256] = [0; 256]
+    for i in 0..256 {
+        counts[i] = std.bytes.load_i32_le(list, i * 4)
+    }
+    let sum: i64 = 0
+    for i in 0..256 {
+        if counts[i] < 0 {
+            return []
+        }
+        sum += counts[i].to_i64()
+    }
+    if sum <= 0 {
+        return []
+    }
+    let len = sum.to_u64()
+    let output = Vec.with_capacity(len)
+    for _ in 0..len {
+        output.push_byte(0)
+    }
+
+    let partial: [i32; 768] = [0; 768]
+    for i in 0..256 {
+        partial[i] = counts[i]
+    }
+    let non_zero: i64 = 0
+    for i in 0..256 {
+        if partial[i] != 0 {
+            non_zero += 1
+        }
+    }
+
+    let frequency: [u8; 256] = [0; 256]
+    let tmp: [i32; 256] = [0; 256]
+    for i in 0..256 {
+        tmp[i] = partial[i]
+    }
+    for i in 0..256 {
+        let best_value: i64 = 0
+        let best_index: u8 = 0
+        for j in 0..256 {
+            let value = tmp[j].to_i64()
+            if value > best_value {
+                best_index = j.to_u8()
+                best_value = value
+            }
+        }
+        if best_value == 0 {
+            break
+        }
+        frequency[i] = best_index
+        tmp[best_index.to_u64()] = 0
+    }
+
+    let symbols: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        symbols[i] = i.to_u8()
+    }
+    let m: u64 = 0
+    let i: i64 = 0
+    while i < non_zero {
+        let freq = frequency[i.to_u64()].to_u64()
+        symbols[list[m + 1024].to_u64()] = freq.to_u8()
+        partial[freq + 256] = m.to_i32() + 1
+        let count = partial[freq]
+        if count < 0 {
+            return []
+        }
+        m += count.to_u64()
+        partial[freq + 512] = m.to_i32()
+        i += 1
+    }
+
+    let val: u8 = symbols[0]
+    let count: u64 = 0
+    let remaining = non_zero
+    while count < len {
+        let v = val.to_u64()
+        let first_ref = partial[v + 256].to_i64()
+        output[count] = val
+        if first_ref >= partial[v + 512].to_i64() {
+            let old = remaining
+            remaining -= 1
+            if old > 0 {
+                bwt_shift_left(mut symbols, remaining)
+                val = symbols[0]
+            }
+        } else {
+            let lookup_at = first_ref.to_u64() + 1024
+            if first_ref < 0 || lookup_at >= list.len() {
+                break
+            }
+            let idx = list[lookup_at]
+            partial[v + 256] = (first_ref + 1).to_i32()
+            if idx != 0 {
+                bwt_shift_left(mut symbols, idx.to_i64())
+                symbols[idx.to_u64()] = val
+                val = symbols[0]
+            }
+        }
+        count += 1
+    }
+    output
+}
