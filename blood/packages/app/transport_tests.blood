@@ -1,0 +1,385 @@
+// Tests for real UO transport encryption wiring: version-based selection,
+// plaintext legacy protocol 0, and an encrypted Twofish-MD5 + Huffman loopback
+// login/relay/character flow driven through the real TcpNetClient.
+
+namespace classicuo.app
+
+priv fn app9_test_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn app9_test_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn app9_test_read_packet(peer: std.os.Fd, version: u32) -> Vec<u8>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let table = classicuo.network.PacketsTable.new(version)
+    let out: Vec<u8> = []
+    let first = classicuo.netio.loopback_read_exact(peer, 1u64)?
+    if first.len() == 0u64 {
+        return out
+    }
+    let id = first[0u64]
+    out.push(id)
+    let len = table.get_packet_length(id.to_u64())
+    if len < 0 {
+        let header = classicuo.netio.loopback_read_exact(peer, 2u64)?
+        if header.len() < 2u64 {
+            return out
+        }
+        out.push(header[0u64])
+        out.push(header[1u64])
+        let total = (header[0u64].to_u64() << 8u64) | header[1u64].to_u64()
+        if total > 3u64 {
+            let rest = classicuo.netio.loopback_read_exact(peer, total - 3u64)?
+            out.push_bytes(rest.view_of())
+        }
+    } else {
+        let n = len.to_u64()
+        if n > 1u64 {
+            let rest = classicuo.netio.loopback_read_exact(peer, n - 1u64)?
+            out.push_bytes(rest.view_of())
+        }
+    }
+    out
+}
+
+priv fn app9_test_encrypt(
+    mut helper: classicuo.network.EncryptionHelper,
+    is_login: bool,
+    plain: [u8],
+) -> Vec<u8> {
+    let out = Vec.zeroed_u8(plain.len())
+    helper.encrypt(is_login, plain, mut out, plain.len())
+    out
+}
+
+priv fn app9_test_send_game(
+    mut helper: classicuo.network.EncryptionHelper,
+    peer: std.os.Fd,
+    plain: [u8],
+) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let compressed = classicuo.network.Huffman.compress(plain)
+    let cipher = Vec.zeroed_u8(compressed.len())
+    helper.decrypt(compressed.view_of(), mut cipher, compressed.len())
+    classicuo.netio.loopback_write_all(peer, cipher.view_of())?
+}
+
+test "transport encryption selection covers versions protocol zero and no-encryption flag" {
+    let version = classicuo.utility.CV_706000
+    let plain_settings = classicuo.configuration.Settings.new()
+    assert plain_settings.encryption == 0
+    assert app9_requested_encryption(version, plain_settings, false) is .None
+    assert app9_encryption_name(.None) == "none"
+
+    let encrypted = classicuo.configuration.Settings.new()
+    encrypted.encryption = 1
+    assert app9_requested_encryption(version, encrypted, false) is .TwofishMd5
+    assert app9_requested_encryption(version, encrypted, true) is .None
+    assert app9_encryption_name(.TwofishMd5) == "twofish_md5"
+    assert app9_requested_encryption(classicuo.network.version_old, encrypted, false) is .OldBfish
+    assert app9_requested_encryption(classicuo.network.version_1_25_36, encrypted, false) is .Blowfish12536
+    assert app9_requested_encryption(classicuo.network.version_200x, encrypted, false) is .Blowfish203
+    assert app9_encryption_name(.OldBfish) == "old_blowfish"
+    assert app9_encryption_name(.Blowfish12536) == "blowfish_1_25_36"
+    assert app9_encryption_name(.Blowfish203) == "blowfish_2_0_3"
+
+    let legacy = classicuo.network.version_1_25_35
+    assert classicuo.client.compute_protocol_flags(legacy) == 0u32
+    assert app9_protocol_is_zero(legacy)
+    assert !app9_protocol_is_zero(version)
+    assert app9_requested_encryption(legacy, plain_settings, true) is .None
+
+    provide { std.sys.MemFs } {
+        let opts = try {
+            parse_args([
+                "--live",
+                "--client-version",
+                "1.25.35.0",
+                "--no-encryption",
+                "--connect",
+                "127.0.0.1:2593",
+            ])?
+        } catch {
+            CliError { .. } => default_options(),
+        }
+        assert opts.live && opts.no_encryption
+        assert opts.client_version == "1.25.35.0"
+
+        let stored = classicuo.configuration.Settings.new()
+        stored.encryption = 1
+        std.sys.write_text("/enc_settings.json", std.json.encode(stored))?
+        let encrypted_opts = default_options()
+        encrypted_opts.settings_path = .Some("/enc_settings.json")
+        encrypted_opts.client_version = "1.25.35.0"
+        let config_enc = build_config(encrypted_opts)?
+        assert config_enc.settings.encryption == 1
+        let parsed = classicuo.utility.is_client_version_valid(config_enc.settings.client_version)
+        assert parsed is .Some(packed) && packed == classicuo.network.version_1_25_35
+        assert app9_protocol_is_zero(parsed ?? 0u32)
+
+        let plain_opts = default_options()
+        plain_opts.settings_path = .Some("/enc_settings.json")
+        plain_opts.client_version = "1.25.35.0"
+        plain_opts.no_encryption = true
+        let config_plain = build_config(plain_opts)?
+        assert config_plain.settings.encryption == 0
+        assert app9_requested_encryption(parsed ?? 0u32, config_plain.settings, false) is .None
+    }
+}
+
+test "live plaintext legacy protocol zero sends raw seed without encryption" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.network.version_1_25_35
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        assert protocol == 0u32
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.client_version = "1.25.35.0"
+        assert settings.encryption == 0
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app8_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            160u32,
+            120u32,
+            5u64,
+            .None,
+        )?
+        assert rt.connected
+        assert rt.encryption is .None
+        assert !rt.compression_enabled
+        assert rt.net.client.encryption is .None
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let f1 = app8_live_frame(mut rt)?
+        assert f1 is .Some(_)
+        assert rt.bytes_out > 0u64
+        // Old version (< CV_6040): raw 4-byte big-endian local IP seed, then plaintext 0x80.
+        let raw_seed = classicuo.netio.loopback_read_exact(peer, 4u64)?
+        assert raw_seed.len() == 4u64
+        assert raw_seed[0u64] == 0x01u8 && raw_seed[1u64] == 0x00u8
+        assert raw_seed[2u64] == 0x00u8 && raw_seed[3u64] == 0x7Fu8
+        let p80 = app9_test_read_packet(peer, version)?
+        assert p80.len() >= 4u64 && p80[0u64] == 0x80u8
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        assert report.frames == 1u64 && !report.world
+    }
+}
+
+test "live encrypted twofish loopback login relay character and game flow" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.encryption = 1
+        settings.client_version = "7.0.60"
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app8_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            160u32,
+            120u32,
+            5u64,
+            .None,
+        )?
+        assert rt.connected
+        assert rt.encryption is .TwofishMd5
+        if rt.net.client.encryption is .Some(helper) {
+            assert helper.encryption_type() is .TwofishMd5
+        } else {
+            assert false
+        }
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let table = classicuo.network.PacketsTable.new(version)
+        let seed_len = table.get_packet_length(0xEF).to_u64()
+        let login_len = table.get_packet_length(0x80).to_u64()
+        assert seed_len == 21u64 && login_len == 62u64
+
+        // Frame 1: encrypted login stream sends 0xEF seed + 0x80 first login.
+        let f1 = app8_live_frame(mut rt)?
+        assert f1 is .Some(_)
+        assert rt.packets_out == 2u64
+        let login_ref = classicuo.network.EncryptionHelper.new(version)
+        login_ref.initialize(true, APP9_SESSION_LOCAL_IP)
+        let seed_plain = classicuo.network.build_seed(
+            seed_len.to_i64(),
+            APP9_SESSION_LOCAL_IP,
+            7u8,
+            0u8,
+            60u8,
+            0u8,
+        )
+        let expected_seed = app9_test_encrypt(mut login_ref, true, seed_plain.view_of())
+        let wire_seed = classicuo.netio.loopback_read_exact(peer, seed_len)?
+        assert std.bytes.eq(wire_seed, expected_seed)
+        let login_plain = classicuo.network.build_first_login(login_len.to_i64(), "alice", "secret")
+        let expected_login = app9_test_encrypt(mut login_ref, true, login_plain.view_of())
+        let wire_login = classicuo.netio.loopback_read_exact(peer, login_len)?
+        assert std.bytes.eq(wire_login, expected_login)
+
+        // Server list is plaintext during the login phase; 0xA0 continues login crypt stream.
+        let list: Vec<u8> = []
+        list.push_byte(0)
+        list.push_u16_be(1)
+        list.push_u16_be(0)
+        app9_test_pad_ascii(mut list, "Atlantic", 32u64)
+        list.push_byte(50)
+        list.push_byte(1)
+        list.push_u32_be(0x0102_0304)
+        let list_packet = app9_test_packet(version, 0xA8, list)
+        classicuo.netio.loopback_write_all(peer, list_packet.view_of())?
+        let f2 = app8_live_frame(mut rt)?
+        assert f2 is .Some(_)
+        assert rt.session.snapshot().servers == 1u64
+        assert rt.session.snapshot().login_step == .LoginInToServer
+        let a0_len = table.get_packet_length(0xA0).to_u64()
+        let a0_plain = classicuo.network.build_select_server(a0_len.to_i64(), 0)
+        let expected_a0 = app9_test_encrypt(mut login_ref, true, a0_plain.view_of())
+        let wire_a0 = classicuo.netio.loopback_read_exact(peer, a0_len)?
+        assert std.bytes.eq(wire_a0, expected_a0)
+
+        // Relay switches to the game Twofish-MD5 stream + Huffman compression: raw
+        // 4-byte seed is sent unencrypted, then 0x91 is game-encrypted.
+        let relay: Vec<u8> = []
+        relay.push_u32_le(0x0102_0304)
+        relay.push_u16_be(2593)
+        relay.push_u32_be(0xDEAD_BEEF)
+        let relay_packet = app9_test_packet(version, 0x8C, relay)
+        classicuo.netio.loopback_write_all(peer, relay_packet.view_of())?
+        let f3 = app8_live_frame(mut rt)?
+        assert f3 is .Some(_)
+        assert rt.compression_enabled
+        let relay_seed = classicuo.netio.loopback_read_exact(peer, 4u64)?
+        assert relay_seed.len() == 4u64
+        assert relay_seed[0u64] == 0xDEu8 && relay_seed[1u64] == 0xADu8
+        assert relay_seed[2u64] == 0xBEu8 && relay_seed[3u64] == 0xEFu8
+        let game_out = classicuo.network.EncryptionHelper.new(version)
+        game_out.initialize(false, 0xDEAD_BEEF)
+        let l91 = table.get_packet_length(0x91).to_u64()
+        let p91_plain = classicuo.network.build_second_login(l91.to_i64(), "alice", "secret", 0xDEAD_BEEF)
+        let expected_91 = app9_test_encrypt(mut game_out, false, p91_plain.view_of())
+        let wire_91 = classicuo.netio.loopback_read_exact(peer, l91)?
+        assert std.bytes.eq(wire_91, expected_91)
+
+        // Character list arrives Huffman-compressed and Twofish-MD5 masked.
+        let game_in = classicuo.network.EncryptionHelper.new(version)
+        game_in.initialize(false, 0xDEAD_BEEF)
+        let chars: Vec<u8> = []
+        chars.push_byte(1)
+        app9_test_pad_ascii(mut chars, "Hero", 30u64)
+        for _ in 0..30 {
+            chars.push_byte(0)
+        }
+        chars.push_byte(0)
+        chars.push_u32_be(0)
+        let chars_packet = app9_test_packet(version, 0xA9, chars)
+        app9_test_send_game(mut game_in, peer, chars_packet.view_of())?
+        let f4 = app8_live_frame(mut rt)?
+        assert f4 is .Some(_)
+        assert rt.session.snapshot().characters == 1u64
+        assert rt.session.snapshot().login_step == .EnteringBritania
+        let l5d = table.get_packet_length(0x5D).to_u64()
+        let p5d_plain = classicuo.network.build_select_character(
+            l5d.to_i64(),
+            protocol,
+            0u32,
+            "Hero",
+            APP9_SESSION_LOCAL_IP,
+        )
+        let expected_5d = app9_test_encrypt(mut game_out, false, p5d_plain.view_of())
+        let wire_5d = classicuo.netio.loopback_read_exact(peer, l5d)?
+        assert std.bytes.eq(wire_5d, expected_5d)
+
+        // Enter world (0x1B) + login complete (0x55) in one compressed/encrypted chunk.
+        let enter: Vec<u8> = []
+        enter.push_u32_be(0x1122_3344)
+        enter.push_u32_be(0)
+        enter.push_u16_be(0x0190)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(0)
+        enter.push_byte(0)
+        let enter_packet = app9_test_packet(version, 0x1B, enter)
+        let complete_packet = app9_test_packet(version, 0x55, Vec.new())
+        let combined: Vec<u8> = []
+        combined.push_bytes(enter_packet)
+        combined.push_bytes(complete_packet)
+        app9_test_send_game(mut game_in, peer, combined.view_of())?
+        let f5 = app8_live_frame(mut rt)?
+        assert f5 is .Some(_)
+        let snap = rt.session.snapshot()
+        assert snap.in_game && snap.phase == .InGame && snap.scene == .Game
+        assert snap.player_serial == .Some(0x1122_3344u64)
+        assert rt.audio.process_frames(128u64) > 0u64
+        assert app9_audio_pcm_bytes(rt.audio).len() > 0u64
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        assert report.frames == 5u64 && report.in_game
+        assert report.packets_in >= 5u64 && report.packets_out >= 4u64
+        assert !report.render_failed
+    }
+}

@@ -62,7 +62,12 @@ priv struct App8LiveRuntime {
     render: App8RenderCore
     main_scene: classicuo.scenes.MainScene
     game_scene: classicuo.scenes.GameScene
-    audio: NoopAudio
+    audio: AudioEngineAdapter
+    encryption: classicuo.network.EncryptionType
+    compression_enabled: bool
+    seed_packets_sent: u64
+    world: Option<App9WorldStage>
+    world_frames: u64
     frames_rendered: u64
     tick_count: u64
     bytes_in: u64
@@ -103,6 +108,13 @@ priv struct App8LiveReport {
     render_failed: bool
     recorded: bool
     png_bytes: u64
+    world: bool
+    world_frames: u64
+    world_land: u64
+    world_statics: u64
+    world_sprites: u64
+    audio_backend: str
+    audio_voices: u64
 }
 
 /// Parses `HOST:PORT` (IPv6 literals may be bracketed as `[addr]:port`).
@@ -270,16 +282,20 @@ priv fn app8_live_start(
     height: u32,
     timeout_secs: u64,
     record: Option<str>,
-) -> App8LiveRuntime needs { std.sys.Net, std.sys.Dns } fails {
+) -> App8LiveRuntime needs { std.sys.Net, std.sys.Dns, std.sys.Fs } fails {
     classicuo.network.NetClientError,
     classicuo.graphics.GraphicsError,
 } {
     let w = if width == 0u32 { 1u32 } else { width }
     let h = if height == 0u32 { 1u32 } else { height }
     let net = classicuo.netio.TcpNetClient.new()
-    let _ = net.load(version, .None)
+    let requested = app9_requested_encryption(version, settings, false)
+    let encryption = net.load(version, requested)
     let _ = net.connect(host, port)?
     let connected = net.is_connected()
+    if connected {
+        net.initialize_encryption(true, APP9_SESSION_LOCAL_IP)
+    }
     let session = classicuo.session.Session.with_version(settings, version)
     session.set_profile(profile)
     if connected {
@@ -289,6 +305,16 @@ priv fn app8_live_start(
     let main_scene = classicuo.scenes.MainScene.new()
     main_scene.load()
     let game_scene = classicuo.scenes.GameScene.new(0)
+    let audio = AudioEngineAdapter.new()
+    if !(audio.backend_status() is .Ready) {
+        audio.available = false
+    }
+    audio.apply_profile(profile)
+    let world: Option<App9WorldStage> = if app9_load_dataset(settings) is .Some(set) {
+        .Some(App9WorldStage.new(move set, w, h))
+    } else {
+        .None
+    }
     App8LiveRuntime {
         width: w,
         height: h,
@@ -307,7 +333,12 @@ priv fn app8_live_start(
         render: core,
         main_scene,
         game_scene,
-        audio: NoopAudio.new(),
+        audio,
+        encryption,
+        compression_enabled: false,
+        seed_packets_sent: 0,
+        world,
+        world_frames: 0,
         frames_rendered: 0,
         tick_count: 0,
         bytes_in: 0,
@@ -332,7 +363,7 @@ priv fn app8_live_start_safe(
     height: u32,
     timeout_secs: u64,
     record: Option<str>,
-) -> Result<App8LiveRuntime, str> needs { std.sys.Net, std.sys.Dns } {
+) -> Result<App8LiveRuntime, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs } {
     let result: Result<App8LiveRuntime, str> = try {
         .Ok(app8_live_start(
             version,
@@ -398,15 +429,39 @@ priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys
             .Sound { sound } => {
                 let _ = rt.audio.play_sound(sound)
             }
+            .SoundPosition { sound, .. } => {
+                let _ = rt.audio.play_sound(sound)
+            }
+            .Music { index, looped } => {
+                if index == 0u16 {
+                    rt.audio.stop_music()
+                } else {
+                    let _ = rt.audio.play_music_looped(index, looped)
+                }
+            }
             _ => {}
         }
     }
     app8_live_advance_login(mut rt)
     let outgoing = rt.session.drain_outgoing()
     for packet in outgoing {
-        if rt.net.send(packet.bytes.view_of(), true) {
+        let is_raw_seed = app9_transport_outgoing_is_raw_seed(packet)
+        if is_raw_seed && rt.seed_packets_sent > 0u64 && !rt.compression_enabled {
+            // Relay seed: switch to the game stream cipher + Huffman compression.
+            if !(rt.encryption is .None) {
+                let seed = app9_read_u32_be(packet.bytes.view_of())
+                rt.net.initialize_encryption(false, seed)
+                rt.net.enable_compression()
+                rt.compression_enabled = true
+            }
+        }
+        let skip_encryption = is_raw_seed
+        if rt.net.send(packet.bytes.view_of(), skip_encryption) {
             rt.packets_out += 1
             rt.bytes_out += packet.bytes.len()
+        }
+        if packet.id == 0xEFu8 {
+            rt.seed_packets_sent += 1
         }
     }
     let _ = rt.net.flush(rt.tick_count.to_u32())
@@ -488,6 +543,35 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
 
 priv fn app8_live_render_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
     fails { classicuo.graphics.GraphicsError } {
+    if rt.world is .Some(_) {
+        let snap = rt.session.snapshot()
+        let stage_opt = std.mem.take(mut rt.world)
+        match move stage_opt {
+            .Some(stage) => {
+                stage.resize(rt.width, rt.height)
+                let outcome: Result<
+                    (classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats),
+                    classicuo.graphics.GraphicsError,
+                > = try {
+                    .Ok(stage.render_snapshot(snap)?)
+                } catch {
+                    err => .Err(err)
+                }
+                match outcome {
+                    .Ok(pair) => {
+                        rt.world_frames += 1u64
+                        rt.world = .Some(stage)
+                        return .Some(pair.0)
+                    }
+                    .Err(err) => {
+                        rt.world = .Some(stage)
+                        fail err
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
     if rt.render.renderer.width != rt.width || rt.render.renderer.height != rt.height {
         rt.render = app8_render_core_new(rt.width, rt.height)?
     }
@@ -724,6 +808,7 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
     let fps = if rt.fps < 1 { 1 } else { rt.fps }
     let dt = 1000.0f32 / fps.to_f32()
     let _ = rt.session.tick(dt)
+    let _ = rt.audio.process_frames(512u64)
     let maybe = app8_live_render_frame(mut rt)?
     if maybe is .Some(frame) {
         rt.frames_rendered += 1
@@ -774,13 +859,33 @@ priv fn app8_live_report(rt: App8LiveRuntime, finished: App8FinishResult) -> App
     if last is .Some(frame) {
         hash = app5_pixel_hash(frame)
     }
+    let world_used = rt.world_frames > 0u64
+    let mut_draws = stats.draw_calls
+    let mut_quads = stats.quads
+    let mut_triangles = stats.triangles
+    let world_land = 0u64
+    let world_statics = 0u64
+    let world_sprites = 0u64
+    if rt.world is .Some(stage) {
+        if rt.world_frames > 0u64 {
+            let ws = stage.last_stats
+            mut_draws = ws.land_drawn + ws.statics_drawn + ws.multi_parts_drawn
+                + ws.mobiles_drawn + ws.items_drawn + ws.effects_drawn
+                + ws.gumps_drawn + ws.texts_drawn + ws.lights_drawn
+            mut_quads = ws.sprites_total
+            mut_triangles = ws.sprites_total * 2u64
+        }
+        world_land = stage.last_stats.land_drawn
+        world_statics = stage.last_stats.statics_drawn
+        world_sprites = stage.last_stats.sprites_total
+    }
     App8LiveReport {
         frames: rt.frames_rendered,
         width: rt.width,
         height: rt.height,
-        draws: stats.draw_calls,
-        quads: stats.quads,
-        triangles: stats.triangles,
+        draws: mut_draws,
+        quads: mut_quads,
+        triangles: mut_triangles,
         hash,
         bytes_in: rt.bytes_in,
         bytes_out: rt.bytes_out,
@@ -801,6 +906,13 @@ priv fn app8_live_report(rt: App8LiveRuntime, finished: App8FinishResult) -> App
         render_failed: rt.render_failed,
         recorded: finished.recorded,
         png_bytes: finished.png_bytes,
+        world: world_used,
+        world_frames: rt.world_frames,
+        world_land,
+        world_statics,
+        world_sprites,
+        audio_backend: rt.audio.backend_name().clone(),
+        audio_voices: rt.audio.active_voices(),
     }
 }
 
@@ -820,10 +932,12 @@ priv fn app8_print_live_report(report: App8LiveReport, finished: App8FinishResul
     line.push("packets_in=${report.packets_in}, packets_out=${report.packets_out}, ")
     line.push("packets_handled=${report.packets_handled}, session_events=${report.session_events}, ")
     line.push("events=${report.events_applied}, login_actions=${report.login_actions}, ")
-    line.push("audio_calls=${report.audio_calls}, ")
+    line.push("audio_calls=${report.audio_calls}, audio_backend=${report.audio_backend}, audio_voices=${report.audio_voices}, ")
     line.push("phase=${app8_phase_name(report.phase)}, login_step=${classicuo.scenes.LoginSteps.code(report.login_step)}, ")
     line.push("in_game=${report.in_game}, connected=${report.connected}, ")
     line.push("entities=${report.entities}, ui_controls=${report.ui_controls}, ")
+    line.push("world=${report.world}, world_frames=${report.world_frames}, ")
+    line.push("world_land=${report.world_land}, world_statics=${report.world_statics}, ")
     line.push("timed_out=${report.timed_out}, render_failed=${report.render_failed}, ")
     line.push("recorded=${report.recorded}, png_bytes=${report.png_bytes}")
     let _ = write_line(line)
@@ -1039,7 +1153,8 @@ priv fn app8_run_live(
     let _ = write_line("$APP_NAME $APP_VERSION (live-$mode)")
     let _ = write_line("client version: $sanitized (packed=$version, protocol=$protocol)")
     let settings_line = "settings: loaded=${config.settings_loaded}, server=$host:$port, "
-    settings_line.push("fps=${config.settings.fps}, language=${config.settings.language}, user=${config.settings.username}")
+    settings_line.push("fps=${config.settings.fps}, language=${config.settings.language}, user=${config.settings.username}, ")
+    settings_line.push("encryption_setting=${config.settings.encryption}")
     let _ = write_line(settings_line)
     let profile_line = "profile: source=${config.profile_source}, loaded=${config.profile_loaded}, "
     profile_line.push("sound=${config.profile.enable_sound}, music=${config.profile.enable_music}, ")
@@ -1049,6 +1164,9 @@ priv fn app8_run_live(
     live_line.push("frames=${if options.frames_set { options.frames } else { 0u64 }} (0=until close/timeout), ")
     live_line.push("record=${match options.record { .Some(path) => path.clone(), .None => "" }}")
     let _ = write_line(live_line)
+    let transport_line = "transport: encryption=${app9_encryption_name(app9_requested_encryption(version, config.settings, false))}, "
+    transport_line.push("compression=on-after-relay, protocol=$protocol, protocol_zero=${app9_protocol_is_zero(version)}")
+    let _ = write_line(transport_line)
     app8_print_dataset(dataset)
     let code = if app5_should_open_window(options) {
         app8_live_run_window(options, version, protocol, config.settings, config.profile, host, port)

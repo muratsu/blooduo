@@ -1,0 +1,242 @@
+// Tests for the real `classicuo.audio_engine` adapter: deterministic software PCM
+// via MemoryAudioBackend, WAV encoding/file output, profile volume/mute rules, and
+// graceful no-op behavior without audio hardware.
+
+namespace classicuo.app
+
+priv fn app9_audio_near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        return -d <= eps
+    }
+    d <= eps
+}
+
+priv fn app9_audio_nonzero(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+test "audio engine adapter plays sound and music through memory backend and wav" {
+    provide { std.sys.MemFs } {
+        let audio = AudioEngineAdapter.new()
+        assert audio.available
+        assert audio.backend_name() == "memory"
+        assert audio.backend_status() is .Ready
+        assert audio.sound_calls == 0u64 && audio.music_calls == 0u64
+
+        let profile = classicuo.configuration.Profile.new()
+        audio.apply_profile(profile)
+        assert audio.sound_enabled && audio.music_enabled && !audio.muted
+        assert app9_audio_near(audio.effective_sound_volume(), 1.0f32, 0.0001f32)
+        assert app9_audio_near(audio.effective_music_volume(), 1.0f32, 0.0001f32)
+
+        assert audio.play_sound(0x0015)
+        assert audio.sound_calls == 1u64 && audio.sounds_started == 1u64
+        assert audio.last_sound == .Some(0x0015u16)
+        assert audio.played_sounds.len() == 1u64 && audio.played_sounds[0u64] == 0x0015u16
+
+        let accepted = audio.process_frames(512u64)
+        assert accepted == 512u64 * 2u64 * 2u64
+        assert app9_audio_pcm_bytes(audio).len() == accepted
+        assert app9_audio_nonzero(app9_audio_pcm_bytes(audio))
+
+        let wav = app9_audio_to_wav(audio)
+        assert wav.len() == 44u64 + accepted
+        assert wav[0u64] == 'R' && wav[1u64] == 'I' && wav[2u64] == 'F' && wav[3u64] == 'F'
+        assert wav[8u64] == 'W' && wav[9u64] == 'A' && wav[10u64] == 'V' && wav[11u64] == 'E'
+        app9_audio_write_wav(audio, "/audio_adapter.wav")?
+        let stored = std.sys.Fs.read("/audio_adapter.wav")?
+        assert stored.len() == wav.len()
+        assert stored[0u64] == 'R' && stored[11u64] == 'E'
+
+        audio.stop_all()
+        assert audio.stop_calls == 1u64
+        assert audio.active_voices() == 0u64
+
+        assert audio.play_music(7)
+        assert audio.music_calls == 1u64 && audio.music_started == 1u64
+        assert audio.last_music == .Some(7u16)
+        assert audio.active_voices() == 1u64
+        let _ = audio.process_frames(256u64)
+        assert audio.active_voices() == 1u64
+        audio.stop_music()
+        assert audio.active_voices() == 0u64
+
+        assert audio.play_music_looped(9, false)
+        assert audio.music_calls == 2u64
+        assert audio.active_voices() == 1u64
+        assert !audio.play_music_looped(0, false)
+        assert audio.music_calls == 3u64
+        assert audio.active_voices() == 0u64
+
+        audio.stop_all()
+        assert audio.stop_calls == 2u64
+        assert audio.active_voices() == 0u64
+    }
+}
+
+test "audio engine adapter applies profile mute and volume and degrades gracefully" {
+    let profile = classicuo.configuration.Profile.new()
+    profile.enable_sound = false
+    profile.enable_music = false
+    profile.sound_volume = 25
+    profile.music_volume = 40
+    let audio = AudioEngineAdapter.new()
+    audio.apply_profile(profile)
+    assert !audio.sound_enabled && !audio.music_enabled
+    assert app9_audio_near(audio.sound_volume, 0.25f32, 0.0001f32)
+    assert app9_audio_near(audio.music_volume, 0.40f32, 0.0001f32)
+    assert audio.effective_sound_volume() == 0.0f32
+    assert audio.effective_music_volume() == 0.0f32
+    assert !audio.play_sound(0x0016)
+    assert audio.sound_calls == 1u64 && audio.sounds_started == 0u64
+    assert !audio.play_music(3)
+    assert audio.music_calls == 1u64 && audio.music_started == 0u64
+    assert audio.active_voices() == 0u64
+
+    profile.enable_sound = true
+    profile.enable_music = true
+    profile.sound_volume = 50
+    profile.music_volume = 80
+    audio.apply_profile(profile)
+    assert app9_audio_near(audio.effective_sound_volume(), 0.5f32, 0.0001f32)
+    assert app9_audio_near(audio.effective_music_volume(), 0.8f32, 0.0001f32)
+    assert audio.play_sound(0x0017)
+    assert audio.sounds_started == 1u64
+
+    app9_audio_set_master_volume(mut audio, 0.5f32)
+    assert app9_audio_near(audio.effective_sound_volume(), 0.25f32, 0.0001f32)
+    app9_audio_set_master_volume(mut audio, 5.0f32)
+    assert app9_audio_near(audio.master_volume, 1.0f32, 0.0001f32)
+    app9_audio_set_muted(mut audio, true)
+    assert audio.muted && audio.effective_sound_volume() == 0.0f32
+    assert !audio.play_sound(0x0018)
+    assert audio.sounds_started == 1u64
+    app9_audio_set_muted(mut audio, false)
+    assert audio.master_volume == 1.0f32
+    assert audio.effective_sound_volume() > 0.0f32
+
+    let unavailable = AudioEngineAdapter.new()
+    unavailable.available = false
+    assert !unavailable.available
+    assert !unavailable.play_sound(0x0019)
+    assert !unavailable.play_music(4)
+    assert unavailable.sounds_started == 0u64 && unavailable.music_started == 0u64
+    assert unavailable.process_frames(256u64) == 0u64
+    unavailable.stop_all()
+    assert unavailable.stop_calls == 1u64
+}
+
+test "live runtime plays session sound and music events through audio adapter" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app8_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            160u32,
+            120u32,
+            5u64,
+            .None,
+        )?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let _ = app8_live_frame(mut rt)?
+        // Advance plaintext login -> in-game so the session's world has a player
+        // (0x54 PlaySoundEffect requires a player serial).
+        let list: Vec<u8> = []
+        list.push_byte(0)
+        list.push_u16_be(1)
+        list.push_u16_be(0)
+        app8_test_pad_ascii(mut list, "Atlantic", 32u64)
+        list.push_byte(50)
+        list.push_byte(1)
+        list.push_u32_be(0x0102_0304)
+        let list_packet = app8_test_packet(version, 0xA8, list)
+        classicuo.netio.loopback_write_all(peer, list_packet.view_of())?
+        let _ = app8_live_frame(mut rt)?
+        let relay: Vec<u8> = []
+        relay.push_u32_le(0x0102_0304)
+        relay.push_u16_be(2593)
+        relay.push_u32_be(0xDEAD_BEEF)
+        let relay_packet = app8_test_packet(version, 0x8C, relay)
+        classicuo.netio.loopback_write_all(peer, relay_packet.view_of())?
+        let _ = app8_live_frame(mut rt)?
+        let chars: Vec<u8> = []
+        chars.push_byte(1)
+        app8_test_pad_ascii(mut chars, "Hero", 30u64)
+        for _ in 0..30 {
+            chars.push_byte(0)
+        }
+        chars.push_byte(0)
+        chars.push_u32_be(0)
+        let chars_packet = app8_test_packet(version, 0xA9, chars)
+        classicuo.netio.loopback_write_all(peer, chars_packet.view_of())?
+        let _ = app8_live_frame(mut rt)?
+        let enter: Vec<u8> = []
+        enter.push_u32_be(0x1122_3344)
+        enter.push_u32_be(0)
+        enter.push_u16_be(0x0190)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(0)
+        enter.push_byte(0)
+        let enter_packet = app8_test_packet(version, 0x1B, enter)
+        let complete_packet = app8_test_packet(version, 0x55, Vec.new())
+        classicuo.netio.loopback_write_all(peer, enter_packet.view_of())?
+        classicuo.netio.loopback_write_all(peer, complete_packet.view_of())?
+        let _ = app8_live_frame(mut rt)?
+        assert rt.session.snapshot().in_game
+
+        // Sound 0x54 triggers Sound + SoundPosition events; legacy music 0x6D triggers Music.
+        let sound: Vec<u8> = []
+        sound.push_byte(0)
+        sound.push_u16_be(16)
+        sound.push_u16_be(32)
+        sound.push_u16_be(100)
+        sound.push_u16_be(200)
+        sound.push_u16_be(0xFFFE)
+        let sound_packet = app8_test_packet(version, 0x54, sound)
+        let music_packet = app8_test_packet(version, 0x6D, [0x10u8, 0x07u8])
+        classicuo.netio.loopback_write_all(peer, sound_packet.view_of())?
+        classicuo.netio.loopback_write_all(peer, music_packet.view_of())?
+
+        let _ = app8_live_frame(mut rt)?
+        assert rt.audio.sound_calls >= 1u64
+        assert rt.audio.last_sound == .Some(16u16)
+        assert rt.audio.sounds_started >= 1u64
+        assert rt.audio.music_calls == 1u64 && rt.audio.music_started == 1u64
+        assert rt.audio.last_music == .Some(7u16)
+        assert rt.audio.active_voices() >= 1u64
+        assert app9_audio_pcm_bytes(rt.audio).len() > 0u64
+        assert app9_audio_nonzero(app9_audio_pcm_bytes(rt.audio))
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        assert report.audio_calls >= 1u64
+        assert !report.render_failed
+    }
+}

@@ -1,0 +1,287 @@
+// Tests for wiring `classicuo.uo_renderer` into the app render-demo/window/live
+// pipelines using a synthetic preloaded UODataSet (no real UO files).
+
+namespace classicuo.app
+
+priv fn app9_test_land_raw(color: u16) -> Vec<u8> {
+    let out = Vec.with_capacity(classicuo.assets.ART_LAND_RAW_BYTES)
+    for _ in 0..1012u64 {
+        out.push_u16_le(color)
+    }
+    out
+}
+
+priv fn app9_test_static_runs(width: u64, height: u64, color: u16) -> Vec<u8> {
+    let row_bytes = 4u64 + width * 2u64 + 4u64
+    let table_bytes = height * 2u64
+    let out = Vec.zeroed_u8(table_bytes + height * row_bytes)
+    let y: u64 = 0
+    while y < height {
+        out.put_u16_le(y * 2u64, (y * (row_bytes / 2u64)).to_u16())
+        let row = table_bytes + y * row_bytes
+        out.put_u16_le(row, 0)
+        out.put_u16_le(row + 2u64, width.to_u16())
+        let x: u64 = 0
+        while x < width {
+            out.put_u16_le(row + 4u64 + x * 2u64, color)
+            x += 1u64
+        }
+        let end = row + 4u64 + width * 2u64
+        out.put_u16_le(end, 0)
+        out.put_u16_le(end + 2u64, 0)
+        y += 1u64
+    }
+    out
+}
+
+priv fn app9_test_static_full(width: u64, height: u64, color: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0)
+    out.push_u16_le(width.to_u16())
+    out.push_u16_le(height.to_u16())
+    out.push_bytes(app9_test_static_runs(width, height, color))
+    out
+}
+
+priv fn app9_test_tiledata() -> Vec<u8> {
+    let data = Vec.zeroed_u8(
+        512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE + classicuo.assets.OLD_STATIC_GROUP_SIZE,
+    )
+    data.put_u32_le(4 + 3 * 26, classicuo.assets.TILE_FLAG_SURFACE.to_u32())
+    let sbase = 512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE + 4 + 10 * 37
+    data[sbase + 16] = 9
+    data
+}
+
+priv fn app9_test_art_archive() -> (Vec<u8>, Vec<u8>) {
+    let land = app9_test_land_raw(0x03E0)
+    let blue_runs = app9_test_static_runs(8, 8, 0x001F)
+    let blue_full = app9_test_static_full(8, 8, 0x001F)
+    let mul: Vec<u8> = []
+    mul.push_bytes(land)
+    let blue_off = mul.len()
+    mul.push_bytes(blue_full)
+    let idx = Vec.zeroed_u8((0x4000u64 + 16u64) * 12u64)
+    idx.put_u32_le(3 * 12, 0)
+    idx.put_u32_le(3 * 12 + 4, land.len().to_u32())
+    let blue_base = (0x4000u64 + 10u64) * 12u64
+    idx.put_u32_le(blue_base, blue_off.to_u32())
+    idx.put_u32_le(blue_base + 4u64, blue_runs.len().to_u32())
+    (mul, idx)
+}
+
+priv fn app9_test_map_archive() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let map = Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE)
+    map.put_u16_le(4 + (3 * 8 + 3) * 3, 3)
+    let statics: Vec<u8> = []
+    statics.push_u16_le(10)
+    statics.push_byte(3)
+    statics.push_byte(3)
+    statics.push_byte(0)
+    statics.push_u16_le(0)
+    let staidx = Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE)
+    staidx.put_u32_le(0, 0)
+    staidx.put_u32_le(4, 7)
+    (map, staidx, statics)
+}
+
+priv fn app9_test_dataset() -> classicuo.asset_set.UODataSet needs { std.sys.Fs } {
+    let opts = classicuo.asset_set.AssetSetOptions.new()
+    opts.version = classicuo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    opts.add_preload("tiledata.mul", app9_test_tiledata())
+    let (art_mul, art_idx) = app9_test_art_archive()
+    opts.add_preload("art.mul", art_mul)
+    opts.add_preload("artidx.mul", art_idx)
+    let (map_mul, staidx, statics) = app9_test_map_archive()
+    opts.add_preload("map0.mul", map_mul)
+    opts.add_preload("staidx0.mul", staidx)
+    opts.add_preload("statics0.mul", statics)
+    classicuo.asset_set.UODataSet.load(opts)
+}
+
+priv fn app9_test_pixel_rgb(
+    frame: classicuo.graphics.SoftwareFrame,
+    x: u32,
+    y: u32,
+    rgb: [u8; 3],
+) -> bool {
+    if frame.pixel(x, y) is .Some(p) {
+        p[0] == rgb[0] && p[1] == rgb[1] && p[2] == rgb[2] && p[3] == 255
+    } else {
+        false
+    }
+}
+
+test "world renderer renders synthetic preloaded dataset frames deterministically" {
+    provide { std.sys.MemFs } {
+        let set = app9_test_dataset()
+        assert app9_dataset_usable(set)
+        assert set.maps_loaded() && set.art_loaded()
+        let cam = app9_default_camera(set)
+        assert cam.0 >= 0 && cam.1 >= 0
+
+        let first = app9_render_world_demo_frames(set, 160u32, 120u32, 3, 3, 0, 2u64)?
+        let frame = first.0
+        let report = first.1
+        assert report.frames == 2u64
+        assert report.width == 160u32 && report.height == 120u32
+        assert report.renderer_frames == 2u64
+        assert report.hash != 0u64
+        assert report.tiles_scanned > 0u64
+        assert report.land_drawn >= 2u64
+        assert report.statics_drawn == 2u64
+        assert report.sprites_total >= 2u64
+        assert report.textures_created >= 2u64
+        assert report.draws() >= 4u64
+        // Land tile 3 is green; map static 10 (blue 8x8) overlays the tile center.
+        assert app9_test_pixel_rgb(frame, 70u32, 60u32, [0, 255, 0])
+        assert app9_test_pixel_rgb(frame, 80u32, 78u32, [0, 0, 255])
+
+        let second = app9_render_world_demo_frames(set, 160u32, 120u32, 3, 3, 0, 2u64)?
+        assert second.1 == report
+        assert app9_test_pixel_rgb(second.0, 80u32, 78u32, [0, 0, 255])
+    }
+}
+
+test "headless world pipeline writes png through render-demo path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let set = app9_test_dataset()
+        let options = default_options()
+        options.command = .RenderDemo
+        options.world_demo = true
+        options.headless = true
+        options.frames = 2u64
+        options.output = .Some("/world_demo.png")
+        let profile = classicuo.configuration.Profile.new()
+        let code = app9_run_headless_world(
+            options,
+            set,
+            classicuo.utility.CV_706000,
+            "ENU",
+            profile,
+        )
+        assert code == 0u8
+        let png = std.sys.Fs.read("/world_demo.png")?
+        assert png.len() > 1000u64
+        assert png[0u64] == 137u8 && png[1u64] == 80u8
+        assert png[2u64] == 78u8 && png[3u64] == 71u8
+        let width = (png[16u64].to_u32() << 24u32)
+            | (png[17u64].to_u32() << 16u32)
+            | (png[18u64].to_u32() << 8u32)
+            | png[19u64].to_u32()
+        let height = (png[20u64].to_u32() << 24u32)
+            | (png[21u64].to_u32() << 16u32)
+            | (png[22u64].to_u32() << 8u32)
+            | png[23u64].to_u32()
+        assert width == APP5_FRAME_WIDTH && height == APP5_FRAME_HEIGHT
+    }
+}
+
+test "world stage renders metadata files loaded from a synthetic data dir" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let set = app9_test_dataset()
+        let files = set.loaded_files()
+        assert files.len() >= 6u64
+        std.sys.Fs.make_dir_all("/uo_world")?
+        let (art_mul, art_idx) = app9_test_art_archive()
+        let (map_mul, staidx, statics) = app9_test_map_archive()
+        std.sys.Fs.write("/uo_world/tiledata.mul", app9_test_tiledata())?
+        std.sys.Fs.write("/uo_world/art.mul", art_mul)?
+        std.sys.Fs.write("/uo_world/artidx.mul", art_idx)?
+        std.sys.Fs.write("/uo_world/map0.mul", map_mul)?
+        std.sys.Fs.write("/uo_world/staidx0.mul", staidx)?
+        std.sys.Fs.write("/uo_world/statics0.mul", statics)?
+        let settings = classicuo.configuration.Settings.new()
+        settings.ultima_online_directory = "/uo_world"
+        settings.client_version = "6.0.0.0"
+        settings.maps_layouts = .Some("64,32")
+        let loaded = app9_load_dataset(settings)
+        assert loaded is .Some(_)
+        if loaded is .Some(ds) {
+            assert app9_dataset_usable(ds)
+            let stage = App9WorldStage.new(ds, 160u32, 120u32)
+            app9_stage_set_camera(mut stage, 3, 3, 0)
+            let out = stage.render_default()?
+            assert out.1.statics_drawn == 1u64
+            assert app9_test_pixel_rgb(out.0, 80u32, 78u32, [0, 0, 255])
+            assert stage.frames == 1u64
+        }
+        let options = default_options()
+        options.command = .RenderDemo
+        options.world_demo = true
+        options.headless = true
+        options.frames = 1u64
+        options.output = .Some("/uo_world_auto.png")
+        let profile = classicuo.configuration.Profile.new()
+        let code = app5_run_headless_png(
+            options,
+            classicuo.utility.CV_6000,
+            "ENU",
+            settings,
+            profile,
+        )
+        assert code == 0u8
+        let png = std.sys.Fs.read("/uo_world_auto.png")?
+        assert png.len() > 1000u64
+        assert png[0u64] == 137u8 && png[1u64] == 80u8
+    }
+}
+
+test "live runtime renders through uor world renderer when dataset is attached" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app8_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            160u32,
+            120u32,
+            5u64,
+            .Some("/world_live.png"),
+        )?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let set = app9_test_dataset()
+        let stage = App9WorldStage.new(set, 160u32, 120u32)
+        app9_stage_set_camera(mut stage, 3, 3, 0)
+        rt.world = .Some(stage)
+
+        let frame = app8_live_frame(mut rt)?
+        assert frame is .Some(_)
+        assert rt.world_frames == 1u64
+        let last = rt.last_frame.clone()
+        if last is .Some(rendered) {
+            assert rendered.width == 160u32 && rendered.height == 120u32
+            assert app9_test_pixel_rgb(rendered, 80u32, 78u32, [0, 0, 255])
+        } else {
+            assert false
+        }
+        let finished = app8_live_finish(mut rt)
+        assert finished.recorded && finished.png_bytes > 1000u64
+        let report = app8_live_report(rt, finished)
+        assert report.world && report.world_frames == 1u64
+        assert report.world_land > 0u64 && report.world_statics >= 1u64
+        assert report.world_sprites >= 1u64
+        assert report.draws > 0u64 && report.hash != 0u64
+    }
+}

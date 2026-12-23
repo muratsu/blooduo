@@ -1,0 +1,500 @@
+// Real UO world rendering integration for classicuo.app.
+//
+// When a usable `classicuo.asset_set.UODataSet` is loaded (from --data-dir or a
+// preloaded synthetic data set in tests), render-demo/window/live frames go through
+// `classicuo.uo_renderer.UorWorldRenderer.render_frame` with a scene composed from
+// the loaded map/art/gumps/fonts. Without a data directory the existing deterministic
+// synthetic Gpu pipeline in pipeline.blood stays in charge.
+
+namespace classicuo.app
+
+/// Persistent `UorWorldRenderer` plus its loaded `UODataSet` and optional camera
+/// override (used by live runs with a snapshot camera or tests with explicit tiles).
+pub struct App9WorldStage {
+    pub renderer: classicuo.uo_renderer.UorWorldRenderer
+    pub dataset: classicuo.asset_set.UODataSet
+    pub width: u32
+    pub height: u32
+    pub frames: u64
+    pub last_stats: classicuo.uo_renderer.UorFrameStats
+    priv camera: Option<(i32, i32, i32)>
+}
+
+pub fn App9WorldStage.new(
+    move dataset: classicuo.asset_set.UODataSet,
+    width: u32,
+    height: u32,
+) -> App9WorldStage {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let renderer = classicuo.uo_renderer.UorWorldRenderer.new(w, h)
+    let stage = App9WorldStage {
+        renderer,
+        dataset,
+        width: w,
+        height: h,
+        frames: 0,
+        last_stats: classicuo.uo_renderer.UorFrameStats.zero(),
+        camera: .None,
+    }
+    if stage.dataset.hues_count() > 0u64 {
+        let _ = stage.renderer.set_hue_lut(stage.dataset)
+    }
+    stage
+}
+
+priv fn app9_stage_set_camera(mut s: App9WorldStage, x: i32, y: i32, z: i32) {
+    s.camera = .Some((x, y, z))
+}
+
+pub fn App9WorldStage.resize(mut s: App9WorldStage, width: u32, height: u32) {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    if w != s.width || h != s.height {
+        s.width = w
+        s.height = h
+        s.renderer = classicuo.uo_renderer.UorWorldRenderer.new(w, h)
+        if s.dataset.hues_count() > 0u64 {
+            let _ = s.renderer.set_hue_lut(s.dataset)
+        }
+    }
+}
+
+/// Renders one frame from an explicit map/camera and returns it with its stats.
+pub fn App9WorldStage.render_at(
+    mut s: App9WorldStage,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> (classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats)
+    fails { classicuo.graphics.GraphicsError } {
+    let scene = app9_world_scene_at(s.dataset, x, y, z, 0u64)
+    let out = s.renderer.render_frame(s.dataset, scene)?
+    let frame = out.0
+    let stats = out.1
+    s.last_stats = stats.clone()
+    s.frames += 1
+    (frame, stats)
+}
+
+/// Renders one frame at the dataset's default map-center camera (window/render-demo).
+pub fn App9WorldStage.render_default(
+    mut s: App9WorldStage,
+) -> (classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats)
+    fails { classicuo.graphics.GraphicsError } {
+    if s.camera is .Some(cam) {
+        return s.render_at(cam.0, cam.1, cam.2)?
+    }
+    let cam = app9_default_camera(s.dataset)
+    s.render_at(cam.0, cam.1, cam.2)?
+}
+
+/// Renders one live frame from a `SessionSnapshot` (player camera when in-game).
+pub fn App9WorldStage.render_snapshot(
+    mut s: App9WorldStage,
+    snap: classicuo.session.SessionSnapshot,
+) -> (classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats)
+    fails { classicuo.graphics.GraphicsError } {
+    let scene = app9_world_scene_for_stage(s.dataset, s.camera, snap)
+    let out = s.renderer.render_frame(s.dataset, scene)?
+    let frame = out.0
+    let stats = out.1
+    s.last_stats = stats.clone()
+    s.frames += 1
+    (frame, stats)
+}
+
+/// True when a loaded data set has enough map/art data to drive `UorWorldRenderer`.
+pub fn app9_dataset_usable(set: classicuo.asset_set.UODataSet) -> bool {
+    set.maps_loaded() && set.art_loaded() && set.map_default_size(0u64) is .Some(_)
+}
+
+/// Loads a usable `UODataSet` from `settings.ultima_online_directory`; `.None` when
+/// no directory is configured, missing, or lacks map/art data (synthetic fallback).
+pub fn app9_load_dataset(
+    settings: classicuo.configuration.Settings,
+) -> Option<classicuo.asset_set.UODataSet> needs { std.sys.Fs } {
+    let data_dir = settings.ultima_online_directory.trim()
+    if data_dir.is_empty() || !fs_is_dir(data_dir) {
+        return .None
+    }
+    let opts = classicuo.asset_set.AssetSetOptions.from_settings(settings)
+    let set = classicuo.asset_set.UODataSet.load(opts)
+    if app9_dataset_usable(set) {
+        .Some(set)
+    } else {
+        .None
+    }
+}
+
+pub fn app9_default_camera(set: classicuo.asset_set.UODataSet) -> (i32, i32, i32) {
+    if set.map_default_size(0u64) is .Some(size) {
+        let w = size.width().to_i32()
+        let h = size.height().to_i32()
+        let x = if w > 0 { w / 2 } else { 0 }
+        let y = if h > 0 { h / 2 } else { 0 }
+        return (x, y, 0)
+    }
+    (0, 0, 0)
+}
+
+pub fn app9_world_scene_at(
+    set: classicuo.asset_set.UODataSet,
+    x: i32,
+    y: i32,
+    z: i32,
+    map: u64,
+) -> classicuo.uo_renderer.UorScene {
+    let camera = classicuo.uo_renderer.UorCamera.new(x, y, z).with_map(map)
+    let scene = classicuo.uo_renderer.UorScene.new(camera)
+    scene.clear = color.Rgba.new(0.02f32, 0.03f32, 0.05f32, 1.0f32)
+    scene.brightlight = 1.0f32
+    scene.draw_land = true
+    scene.draw_map_statics = true
+    scene.draw_entities = true
+    scene.draw_gumps = set.gumps_loaded()
+    scene.draw_texts = set.fonts_loaded()
+    scene.draw_lights = set.lights_loaded()
+    scene.prefer_texmaps = false
+    scene.season_foliage = true
+    scene
+}
+
+priv fn app9_world_scene_for_stage(
+    set: classicuo.asset_set.UODataSet,
+    camera_override: Option<(i32, i32, i32)>,
+    snap: classicuo.session.SessionSnapshot,
+) -> classicuo.uo_renderer.UorScene {
+    if camera_override is .Some(cam) {
+        return app9_world_scene_at(set, cam.0, cam.1, cam.2, 0u64)
+    }
+    let map: u64 = if snap.map_index is .Some(index) && index >= 0 {
+        index.to_u64()
+    } else {
+        0u64
+    }
+    let x: i32 = if snap.in_game { snap.player_x.to_i32() } else { 0 }
+    let y: i32 = if snap.in_game { snap.player_y.to_i32() } else { 0 }
+    let z: i32 = if snap.in_game { snap.player_z.to_i32() } else { 0 }
+    let cam_x = if snap.in_game {
+        x
+    } else if set.map_default_size(map) is .Some(size) {
+        let w = size.width().to_i32()
+        if w > 0 { w / 2 } else { 0 }
+    } else {
+        0
+    }
+    let cam_y = if snap.in_game {
+        y
+    } else if set.map_default_size(map) is .Some(size) {
+        let h = size.height().to_i32()
+        if h > 0 { h / 2 } else { 0 }
+    } else {
+        0
+    }
+    let scene = app9_world_scene_at(set, cam_x, cam_y, z, map)
+    if snap.in_game && snap.player_serial is .Some(serial) {
+        scene.add_entity(classicuo.uo_renderer.UorEntity.new(
+            serial,
+            .Mobile,
+            x,
+            y,
+            snap.player_z,
+            0x0190u16,
+        ))
+    }
+    scene
+}
+
+@derive(Eq)
+pub struct App9WorldReport {
+    pub frames: u64
+    pub width: u32
+    pub height: u32
+    pub hash: u64
+    pub tiles_scanned: u64
+    pub land_drawn: u64
+    pub statics_drawn: u64
+    pub multi_parts_drawn: u64
+    pub mobiles_drawn: u64
+    pub items_drawn: u64
+    pub effects_drawn: u64
+    pub gumps_drawn: u64
+    pub texts_drawn: u64
+    pub lights_drawn: u64
+    pub sprites_culled: u64
+    pub sprites_total: u64
+    pub textures_created: u64
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub renderer_frames: u64
+}
+
+pub fn App9WorldReport.draws(r: App9WorldReport) -> u64 {
+    r.land_drawn + r.statics_drawn + r.multi_parts_drawn + r.mobiles_drawn
+        + r.items_drawn + r.effects_drawn + r.gumps_drawn + r.texts_drawn + r.lights_drawn
+}
+
+/// Offline world demo: renders `frames` deterministic frames at the given camera
+/// through `UorWorldRenderer`, reusing the asset cache across frames.
+pub fn app9_render_world_demo_frames(
+    set: classicuo.asset_set.UODataSet,
+    width: u32,
+    height: u32,
+    camera_x: i32,
+    camera_y: i32,
+    camera_z: i32,
+    frames: u64,
+) -> (classicuo.graphics.SoftwareFrame, App9WorldReport)
+    fails { classicuo.graphics.GraphicsError } {
+    let count = if frames == 0u64 { 1u64 } else { frames }
+    let renderer = classicuo.uo_renderer.UorWorldRenderer.new(
+        if width == 0u32 { 1u32 } else { width },
+        if height == 0u32 { 1u32 } else { height },
+    )
+    let pending: u64 = 0
+    let total_tiles = 0u64
+    let total_land = 0u64
+    let total_statics = 0u64
+    let total_multi = 0u64
+    let total_mobiles = 0u64
+    let total_items = 0u64
+    let total_effects = 0u64
+    let total_gumps = 0u64
+    let total_texts = 0u64
+    let total_lights = 0u64
+    let total_culled = 0u64
+    let total_sprites = 0u64
+    let last_hash = 0u64
+    let last_frame = classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0u8, 0u8, 0u8, 0u8])
+    while pending < count {
+        let scene = app9_world_scene_at(set, camera_x, camera_y, camera_z, 0u64)
+        let out = renderer.render_frame(set, scene)?
+        let frame = out.0
+        let stats = out.1
+        total_tiles += stats.tiles_scanned
+        total_land += stats.land_drawn
+        total_statics += stats.statics_drawn
+        total_multi += stats.multi_parts_drawn
+        total_mobiles += stats.mobiles_drawn
+        total_items += stats.items_drawn
+        total_effects += stats.effects_drawn
+        total_gumps += stats.gumps_drawn
+        total_texts += stats.texts_drawn
+        total_lights += stats.lights_drawn
+        total_culled += stats.sprites_culled
+        total_sprites += stats.sprites_total
+        last_hash = app5_pixel_hash(frame)
+        last_frame = frame
+        pending += 1u64
+    }
+    let cache = renderer.cache_stats()
+    let report = App9WorldReport {
+        frames: count,
+        width: last_frame.width,
+        height: last_frame.height,
+        hash: last_hash,
+        tiles_scanned: total_tiles,
+        land_drawn: total_land,
+        statics_drawn: total_statics,
+        multi_parts_drawn: total_multi,
+        mobiles_drawn: total_mobiles,
+        items_drawn: total_items,
+        effects_drawn: total_effects,
+        gumps_drawn: total_gumps,
+        texts_drawn: total_texts,
+        lights_drawn: total_lights,
+        sprites_culled: total_culled,
+        sprites_total: total_sprites,
+        textures_created: cache.textures_created,
+        cache_hits: cache.hits,
+        cache_misses: cache.misses,
+        renderer_frames: renderer.frames,
+    }
+    (last_frame, report)
+}
+
+priv fn app9_world_report_line(report: App9WorldReport, world_used: bool) -> str {
+    let line = "pipeline: world=$world_used, frames=${report.frames}, "
+    line.push("size=${report.width}x${report.height}, draws=${report.draws()}, ")
+    line.push("tiles=${report.tiles_scanned}, land=${report.land_drawn}, ")
+    line.push("statics=${report.statics_drawn}, sprites=${report.sprites_total}, ")
+    line.push("culled=${report.sprites_culled}, hash=${report.hash}, ")
+    line.push("textures=${report.textures_created}, cache_hits=${report.cache_hits}")
+    line
+}
+
+pub fn app9_run_headless_world(
+    options: AppOptions,
+    set: classicuo.asset_set.UODataSet,
+    version: u32,
+    language: str,
+    profile: classicuo.configuration.Profile,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = version
+    let _ = language
+    let _ = profile
+    let path = app5_output_path(options)
+    let cam = app9_default_camera(set)
+    let rendered: Result<(classicuo.graphics.SoftwareFrame, App9WorldReport), classicuo.graphics.GraphicsError> = try {
+        let pair = app9_render_world_demo_frames(
+            set,
+            APP5_FRAME_WIDTH,
+            APP5_FRAME_HEIGHT,
+            cam.0,
+            cam.1,
+            cam.2,
+            options.frames,
+        )?
+        .Ok(pair)
+    } catch {
+        _ => .Err(classicuo.graphics.GraphicsError.InvalidCommand),
+    }
+    match rendered {
+        .Ok(pair) => {
+            let frame = pair.0
+            let report = pair.1
+            let written = try {
+                app5_write_png(path, frame)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let _ = write_line("error: failed to write '$path' ($kind)")
+                    return 1
+                }
+            }
+            let _ = write_line(app9_world_report_line(report, true))
+            let out_line = "output: '$path' (${written} bytes)"
+            let _ = write_line(out_line)
+            0u8
+        }
+        .Err(err) => {
+            let _ = write_line("error: world graphics pipeline failed ($err)")
+            1u8
+        }
+    }
+}
+
+pub fn app9_run_window_world(
+    options: AppOptions,
+    move set: classicuo.asset_set.UODataSet,
+    version: u32,
+    language: str,
+    profile: classicuo.configuration.Profile,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let desc = classicuo.graphics.WindowDesc {
+        title: "classicuo.app world",
+        width: APP5_FRAME_WIDTH,
+        height: APP5_FRAME_HEIGHT,
+    }
+    let win = classicuo.graphics.UiWindowBackend.open(desc)
+    if !win.is_open() {
+        let _ = write_line("window: unavailable, falling back to headless world PNG")
+        return app9_run_headless_world(options, set, version, language, profile)
+    }
+    let path = app5_output_path(options)
+    let stage = App9WorldStage.new(set, APP5_FRAME_WIDTH, APP5_FRAME_HEIGHT)
+    let total = App9WorldReport {
+        frames: 0,
+        width: APP5_FRAME_WIDTH,
+        height: APP5_FRAME_HEIGHT,
+        hash: 0,
+        tiles_scanned: 0,
+        land_drawn: 0,
+        statics_drawn: 0,
+        multi_parts_drawn: 0,
+        mobiles_drawn: 0,
+        items_drawn: 0,
+        effects_drawn: 0,
+        gumps_drawn: 0,
+        texts_drawn: 0,
+        lights_drawn: 0,
+        sprites_culled: 0,
+        sprites_total: 0,
+        textures_created: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        renderer_frames: 0,
+    }
+    let last_frame = classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0u8, 0u8, 0u8, 0u8])
+    let last_hash = 0u64
+    let mapped_events = 0u64
+    let presented = 0u64
+    let should_close = false
+    let failed = false
+    let i: u64 = 0
+    while i < options.frames && !should_close && !failed {
+        let events: Vec<classicuo.graphics.WindowEvent> = Vec.new()
+        let _ = win.poll_events(0u64, mut events)
+        for raw in events {
+            let mapped = app5_map_window_event(raw)
+            mapped_events += 1u64
+            if mapped is .Quit | .Close {
+                should_close = true
+            }
+            if mapped is .Resize { width, height } {
+                stage.resize(width, height)
+            }
+        }
+        if !should_close {
+            let rendered: Result<(classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats), classicuo.graphics.GraphicsError> = try {
+                .Ok(stage.render_default()?)
+            } catch {
+                err => .Err(err)
+            }
+            match rendered {
+                .Ok(pair) => {
+                    let frame = pair.0
+                    let stats = pair.1
+                    total.tiles_scanned += stats.tiles_scanned
+                    total.land_drawn += stats.land_drawn
+                    total.statics_drawn += stats.statics_drawn
+                    total.multi_parts_drawn += stats.multi_parts_drawn
+                    total.mobiles_drawn += stats.mobiles_drawn
+                    total.items_drawn += stats.items_drawn
+                    total.effects_drawn += stats.effects_drawn
+                    total.gumps_drawn += stats.gumps_drawn
+                    total.texts_drawn += stats.texts_drawn
+                    total.lights_drawn += stats.lights_drawn
+                    total.sprites_culled += stats.sprites_culled
+                    total.sprites_total += stats.sprites_total
+                    last_hash = app5_pixel_hash(frame)
+                    last_frame = frame
+                    total.frames += 1u64
+                    if win.present_frame(last_frame) {
+                        presented += 1u64
+                    } else {
+                        failed = true
+                    }
+                }
+                .Err(err) => {
+                    let _ = write_line("error: window world pipeline failed ($err)")
+                    failed = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    win.close()
+    total.width = last_frame.width
+    total.height = last_frame.height
+    total.hash = last_hash
+    let cache = stage.renderer.cache_stats()
+    total.textures_created = cache.textures_created
+    total.cache_hits = cache.hits
+    total.cache_misses = cache.misses
+    total.renderer_frames = stage.renderer.frames
+    let _ = write_line(app9_world_report_line(total, true))
+    let window_line = "window: presented=${presented} frames, mapped_events=${mapped_events}, closed=true"
+    let _ = write_line(window_line)
+    let written = try {
+        app5_write_png(path, last_frame)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = write_line("error: failed to write '$path' ($kind)")
+            return 1
+        }
+    }
+    let out_line = "output: '$path' (${written} bytes)"
+    let _ = write_line(out_line)
+    if failed { 1u8 } else { 0u8 }
+}
