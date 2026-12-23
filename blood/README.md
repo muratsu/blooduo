@@ -23,6 +23,7 @@ blood lint          # finish gate
 | `packages/assets` | `src/ClassicUO.Assets` | Started: headless decoders for URL cache, string dictionary, hues, lights, texmaps, skills, speeches, cliloc, tiledata, animdata, verdata, multi/multimap, TileArt, professions, gumps |
 | `packages/network` | `src/ClassicUO.Client/Network` | Started: CircularBuffer, Huffman, NetStatistics, PacketsTable, LoginCrypt, MD5/Blowfish/Twofish behaviours, EncryptionHelper |
 | `packages/game` | `src/ClassicUO.Client/Game` | Started: SerialHelper, game data enums/flags/tables (Direction, Layers, StaticFilters, Mounts, Sextant, BuffTable, etc.) |
+| `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 
 ## Ported modules
 
