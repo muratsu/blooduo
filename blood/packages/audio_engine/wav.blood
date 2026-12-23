@@ -1,0 +1,219 @@
+// WAV container decoding/encoding and ClassicUO `SoundsLoader` compatibility.
+//
+// `decode_wav` walks RIFF chunks like `ClassicUO.Assets.SoundsLoader.ReadWave`
+// but accepts 8/16/24/32-bit PCM and 32-bit IEEE float, mono or stereo, at any
+// sample rate. The UO fast path still goes through `read_wave_samples` so the
+// 22,050 Hz mono 16-bit archive format stays byte-compatible with the port.
+
+namespace classicuo.audio_engine
+
+/// Decodes a RIFF/WAVE byte stream into a normalized mono/stereo `PcmClip`.
+pub fn decode_wav(raw: [u8]) -> PcmClip fails { WavError } {
+    if raw.len() < 12 {
+        fail WavError.TooShort
+    }
+    if !std.bytes.eq(raw[0..4], b"RIFF") {
+        fail WavError.NotRiff
+    }
+    if !std.bytes.eq(raw[8..12], b"WAVE") {
+        fail WavError.NotWave
+    }
+    let at: u64 = 12
+    let found_format = false
+    let format_tag: u16 = 0
+    let channels_raw: u16 = 0
+    let sample_rate: u32 = 0
+    let bits: u16 = 0
+    let found_data = false
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+    while at + 8 <= raw.len() {
+        let kind = raw[at..at + 4]
+        let declared = aud_read_u32_le(raw, at + 4).to_u64()
+        let available = raw.len() - at - 8
+        let size = if declared > available { available } else { declared }
+        if std.bytes.eq(kind, b"fmt ") && size >= 16 {
+            format_tag = aud_read_i16_le(raw, at + 8).to_u16()
+            channels_raw = aud_read_i16_le(raw, at + 10).to_u16()
+            sample_rate = aud_read_u32_le(raw, at + 12)
+            bits = aud_read_i16_le(raw, at + 22).to_u16()
+            found_format = true
+        } else if std.bytes.eq(kind, b"data") && !found_data {
+            data_start = at + 8
+            data_len = size
+            found_data = true
+        }
+        let step = size + (size & 1)
+        at += 8 + step
+    }
+    if !found_format {
+        fail WavError.MissingFormat
+    }
+    if !found_data {
+        fail WavError.MissingData
+    }
+    if channels_raw != 1 && channels_raw != 2 {
+        fail WavError.UnsupportedChannels
+    }
+    if sample_rate == 0 {
+        fail WavError.UnsupportedFormat
+    }
+    let is_float = format_tag == 3
+    let is_pcm = format_tag == 1
+    if !is_pcm && !is_float {
+        fail WavError.UnsupportedFormat
+    }
+    if is_float {
+        if bits != 32 {
+            fail WavError.UnsupportedDepth
+        }
+    } else if bits != 8 && bits != 16 && bits != 24 && bits != 32 {
+        fail WavError.UnsupportedDepth
+    }
+    if data_len == 0 {
+        fail WavError.EmptyData
+    }
+    let channels: classicuo.io.AudioChannels = if channels_raw == 1 { .Mono } else { .Stereo }
+    let width = (bits.to_u64() / 8u64)
+    if width == 0 || data_len < width {
+        fail WavError.EmptyData
+    }
+    let frame_bytes = width * channels_raw.to_u64()
+    let frames = data_len / frame_bytes
+    if frames == 0 {
+        fail WavError.EmptyData
+    }
+    let out: Vec<f32> = Vec.with_capacity(frames * channels_raw.to_u64())
+    let f: u64 = 0
+    while f < frames {
+        let c: u64 = 0
+        while c < channels_raw.to_u64() {
+            let pos = data_start + f * frame_bytes + c * width
+            let sample = aud_decode_wav_sample(raw, pos, bits, is_float)
+            out.push(sample)
+            c += 1
+        }
+        f += 1
+    }
+    PcmClip { sample_rate, channels, samples: out }
+}
+
+/// Option-returning convenience wrapper around `decode_wav`.
+pub fn try_decode_wav(raw: [u8]) -> Option<PcmClip> {
+    try {
+        .Some(decode_wav(raw)?)
+    } catch {
+        WavError.TooShort => .None,
+        WavError.NotRiff => .None,
+        WavError.NotWave => .None,
+        WavError.MissingFormat => .None,
+        WavError.UnsupportedFormat => .None,
+        WavError.UnsupportedChannels => .None,
+        WavError.UnsupportedDepth => .None,
+        WavError.MissingData => .None,
+        WavError.EmptyData => .None,
+    }
+}
+
+priv fn aud_decode_wav_sample(raw: [u8], pos: u64, bits: u16, is_float: bool) -> f32 {
+    if is_float {
+        let bits32 = aud_read_u32_le(raw, pos)
+        return aud_f32_from_bits(bits32) * aud_clamp_f32(1.0f32, 0.0f32, 1.0f32)
+    }
+    if bits == 8 {
+        return (raw[pos].to_f32() - 128.0f32) / 128.0f32
+    }
+    if bits == 16 {
+        return aud_read_i16_le(raw, pos).to_f32() / 32768.0f32
+    }
+    if bits == 24 {
+        let b0 = raw[pos].to_u32()
+        let b1 = raw[pos + 1].to_u32()
+        let b2 = raw[pos + 2].to_u32()
+        let raw24 = b0 | (b1 << 8u32) | (b2 << 16u32)
+        let signed = if (raw24 & 0x80_0000u32) != 0u32 {
+            (raw24 | 0xFF00_0000u32).to_i32()
+        } else {
+            raw24.to_i32()
+        }
+        return signed.to_f32() / 8_388_608.0f32
+    }
+    let signed32 = aud_read_u32_le(raw, pos).to_i32()
+    signed32.to_f32() / 2_147_483_648.0f32
+}
+
+priv fn aud_f32_from_bits(bits: u32) -> f32 {
+    let sign = if (bits & 0x8000_0000u32) != 0u32 { -1.0f64 } else { 1.0f64 }
+    let exponent = ((bits >> 23u32) & 0xFFu32).to_i32()
+    let mantissa = (bits & 0x7F_FFFFu32).to_f64()
+    if exponent == 255 {
+        return 0.0f32
+    }
+    if exponent == 0 {
+        return (sign * mantissa * std.f64.pow(2.0, -149.0)).to_f32()
+    }
+    let frac = 1.0f64 + mantissa / 8_388_608.0f64
+    (sign * frac * std.f64.pow(2.0, (exponent - 127).to_f64())).to_f32()
+}
+
+/// ClassicUO fast path: decodes the 22,050 Hz mono 16-bit `ReadWave` body using
+/// the existing `classicuo.assets` decoder, then falls back to `decode_wav`.
+pub fn decode_uo_wave(raw: [u8]) -> Option<PcmClip> {
+    if classicuo.assets.read_wave_samples(raw) is .Some(pcm_bytes) {
+        let samples = PcmClip.from_pcm16_bytes(22050, .Mono, pcm_bytes)
+        return .Some(samples)
+    }
+    try_decode_wav(raw)
+}
+
+/// Decoded UO `UOSound.wave_buffer` bytes as a playable clip. Archive and loose
+/// WAV entries arrive as full RIFF files (accepted through `decode_uo_wave`);
+/// `SoundsLoader.ReadWave` strips the header, so headerless buffers are raw
+/// 22,050 Hz mono signed 16-bit LE PCM sample bytes.
+pub fn decode_uosound_wave(raw: [u8]) -> Option<PcmClip> {
+    if raw.len() >= 12 && std.bytes.eq(raw[0..4], b"RIFF") && std.bytes.eq(raw[8..12], b"WAVE") {
+        return decode_uo_wave(raw)
+    }
+    if raw.len() < 2 {
+        return .None
+    }
+    .Some(PcmClip.from_pcm16_bytes(22050, .Mono, raw))
+}
+
+/// Encodes signed 16-bit LE PCM bytes as a canonical 44-byte-header WAV file.
+pub fn encode_wav_pcm(format: PcmFormat, pcm: [u8]) -> Vec<u8> {
+    let channels = format.channel_count().to_u16()
+    let align = channels * 2u16
+    let byte_rate = format.sample_rate * align.to_u32()
+    let data_size = (pcm.len() & 0xFFFF_FFFFu64).to_u32()
+    let riff_size = 36u32 + data_size
+    let out: Vec<u8> = Vec.with_capacity(pcm.len() + 44)
+    out.push_bytes(b"RIFF")
+    aud_push_u32_le(mut out, riff_size)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    aud_push_u32_le(mut out, 16)
+    aud_push_u16_le(mut out, 1)
+    aud_push_u16_le(mut out, channels)
+    aud_push_u32_le(mut out, format.sample_rate)
+    aud_push_u32_le(mut out, byte_rate)
+    aud_push_u16_le(mut out, align)
+    aud_push_u16_le(mut out, PCM_BITS_PER_SAMPLE)
+    out.push_bytes(b"data")
+    aud_push_u32_le(mut out, data_size)
+    out.push_bytes(pcm)
+    out
+}
+
+/// Debug helper for tests: build a minimal PCM16 WAV buffer.
+priv fn aud_build_wav(
+    sample_rate: u32,
+    channels: classicuo.io.AudioChannels,
+    samples: [i16],
+) -> Vec<u8> {
+    let pcm: Vec<u8> = Vec.with_capacity(samples.len() * 2)
+    for s in samples {
+        aud_push_i16_le(mut pcm, s)
+    }
+    encode_wav_pcm(PcmFormat { sample_rate, channels }, pcm)
+}

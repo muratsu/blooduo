@@ -1,0 +1,227 @@
+// Guarded native output backend.
+//
+// On macOS the C shim `native/aud_coreaudio.c` drives a CoreAudio AudioQueue
+// (16-bit signed LE PCM) from a ring buffer filled by `aud_native_write`; the
+// AudioQueue callback stays entirely in C. Everywhere else the same symbols are
+// linked stubs returning 0, so `open` reports `.Unavailable` / `.Failed`
+// instead of trapping. Linux ALSA next steps are documented in README.md.
+
+namespace classicuo.audio_engine
+
+/// FFI symbols implemented by `native/aud_coreaudio.c`.
+pub extern service NativeCoreAudio {
+    fn aud_native_available() -> u64 = "aud_native_available"
+    fn aud_native_last_error() -> i64 = "aud_native_last_error"
+    fn aud_native_open(
+        sample_rate: f64,
+        channels: u32,
+        buffer_frames: u32,
+        ring_bytes: u32,
+    ) -> i64 = "aud_native_open"
+    fn aud_native_write(handle: i64, pcm: [u8]) -> u64 = "aud_native_write"
+    fn aud_native_close(handle: i64) = "aud_native_close"
+    fn aud_native_status(handle: i64) -> u64 = "aud_native_status"
+    fn aud_native_underrun_frames(handle: i64) -> u64 = "aud_native_underrun_frames"
+    fn aud_native_queued_bytes(handle: i64) -> u64 = "aud_native_queued_bytes"
+}
+
+/// True when the linked platform shim has a real device implementation
+/// (macOS CoreAudio today; false on the stub platforms).
+pub fn native_platform_supported() -> bool needs { NativeCoreAudio } {
+    NativeCoreAudio.aud_native_available() != 0
+}
+
+/// Last OSStatus / error captured by the C shim (0 on success / non-Apple).
+pub fn native_last_error() -> i64 needs { NativeCoreAudio } {
+    NativeCoreAudio.aud_native_last_error()
+}
+
+/// Guarded CoreAudio AudioQueue output implementing `AudioBackend`.
+pub struct CoreAudioBackend {
+    priv status_value: BackendStatus
+    priv format_value: PcmFormat
+    priv handle: i64
+    priv buffer_frames: u32
+    priv ring_bytes: u32
+    priv open_calls: u64
+    priv write_calls: u64
+    priv close_calls: u64
+    priv accepted_bytes: u64
+    priv rejected_bytes: u64
+    priv last_queued_bytes: u64
+    priv last_callback_underrun_frames: u64
+}
+
+pub fn CoreAudioBackend.new() -> CoreAudioBackend {
+    CoreAudioBackend {
+        status_value: .Closed,
+        format_value: PcmFormat.cd(),
+        handle: 0,
+        buffer_frames: 512,
+        ring_bytes: 262144,
+        open_calls: 0,
+        write_calls: 0,
+        close_calls: 0,
+        accepted_bytes: 0,
+        rejected_bytes: 0,
+        last_queued_bytes: 0,
+        last_callback_underrun_frames: 0,
+    }
+}
+
+/// Sets the AudioQueue buffer size in frames (default 512) and ring capacity in
+/// bytes (default 262144) used by the next `open`.
+pub fn CoreAudioBackend.set_buffering(mut b: CoreAudioBackend, buffer_frames: u32, ring_bytes: u32) {
+    if buffer_frames > 0 {
+        b.buffer_frames = buffer_frames
+    }
+    if ring_bytes > 0 {
+        b.ring_bytes = ring_bytes
+    }
+}
+
+pub fn CoreAudioBackend.backend_status(b: CoreAudioBackend) -> BackendStatus {
+    b.status_value
+}
+
+pub fn CoreAudioBackend.open_calls(b: CoreAudioBackend) -> u64 { b.open_calls }
+pub fn CoreAudioBackend.write_calls(b: CoreAudioBackend) -> u64 { b.write_calls }
+pub fn CoreAudioBackend.close_calls(b: CoreAudioBackend) -> u64 { b.close_calls }
+pub fn CoreAudioBackend.accepted_bytes(b: CoreAudioBackend) -> u64 { b.accepted_bytes }
+pub fn CoreAudioBackend.rejected_bytes(b: CoreAudioBackend) -> u64 { b.rejected_bytes }
+pub fn CoreAudioBackend.queued_bytes(b: CoreAudioBackend) -> u64 { b.last_queued_bytes }
+pub fn CoreAudioBackend.callback_underrun_frames(b: CoreAudioBackend) -> u64 {
+    b.last_callback_underrun_frames
+}
+
+pub fn CoreAudioBackend.open_native(
+    mut b: CoreAudioBackend,
+    format: PcmFormat,
+) -> bool needs { NativeCoreAudio } {
+    b.open_calls += 1
+    if b.handle != 0 {
+        NativeCoreAudio.aud_native_close(b.handle)
+        b.handle = 0
+    }
+    b.format_value = format
+    if !format.is_valid() {
+        b.status_value = .Failed
+        return false
+    }
+    if !native_platform_supported() {
+        b.status_value = .Unavailable
+        return false
+    }
+    let channels = format.channel_count().to_u32()
+    let h = NativeCoreAudio.aud_native_open(
+        format.sample_rate.to_f64(),
+        channels,
+        b.buffer_frames,
+        b.ring_bytes,
+    )
+    if h == 0 {
+        b.status_value = .Failed
+        false
+    } else {
+        b.handle = h
+        b.status_value = .Ready
+        true
+    }
+}
+
+pub fn CoreAudioBackend.write_native(
+    mut b: CoreAudioBackend,
+    pcm: [u8],
+) -> u64 needs { NativeCoreAudio } {
+    b.write_calls += 1
+    if b.handle == 0 || !(b.status_value is .Ready) {
+        b.rejected_bytes += pcm.len()
+        return 0
+    }
+    let n = NativeCoreAudio.aud_native_write(b.handle, pcm)
+    b.accepted_bytes += n
+    b.rejected_bytes += pcm.len() - n
+    b.last_queued_bytes = NativeCoreAudio.aud_native_queued_bytes(b.handle)
+    b.last_callback_underrun_frames = NativeCoreAudio.aud_native_underrun_frames(b.handle)
+    n
+}
+
+pub fn CoreAudioBackend.close_native(mut b: CoreAudioBackend) needs { NativeCoreAudio } {
+    b.close_calls += 1
+    if b.handle != 0 {
+        NativeCoreAudio.aud_native_close(b.handle)
+        b.handle = 0
+    }
+    b.status_value = .Closed
+}
+
+pub fn CoreAudioBackend.status_code(b: CoreAudioBackend) -> i64 needs { NativeCoreAudio } {
+    if b.handle != 0 {
+        return NativeCoreAudio.aud_native_status(b.handle).to_i64()
+    }
+    0
+}
+
+/// Convenience engine that pumps a `Mixer` into a guarded `CoreAudioBackend`.
+/// Mirrors the `AudioEngine` subset for native output; `AudioEngine<B>` itself
+/// stays pure so `MemoryAudioBackend`/`WavFileBackend` need no FFI service.
+pub struct CoreAudioEngine {
+    pub mixer: Mixer,
+    pub backend: CoreAudioBackend,
+    priv backend_underruns: u64,
+    priv dropped_bytes: u64,
+    priv chunks_processed: u64,
+}
+
+pub fn CoreAudioEngine.new(
+    move backend: CoreAudioBackend,
+    format: PcmFormat,
+) -> CoreAudioEngine needs { NativeCoreAudio } {
+    let opened = backend.open_native(format)
+    let _unused = opened
+    CoreAudioEngine {
+        mixer: Mixer.new(format),
+        backend,
+        backend_underruns: 0,
+        dropped_bytes: 0,
+        chunks_processed: 0,
+    }
+}
+
+pub fn CoreAudioEngine.is_ready(e: CoreAudioEngine) -> bool {
+    e.backend.status_value is .Ready
+}
+
+pub fn CoreAudioEngine.backend_underruns(e: CoreAudioEngine) -> u64 {
+    e.backend_underruns
+}
+
+pub fn CoreAudioEngine.dropped_bytes(e: CoreAudioEngine) -> u64 {
+    e.dropped_bytes
+}
+
+pub fn CoreAudioEngine.chunks_processed(e: CoreAudioEngine) -> u64 {
+    e.chunks_processed
+}
+
+/// Mixes `frames` frames and writes them into the native ring buffer. When the
+/// ring is full (or the guarded backend is not Ready) the shortfall counts as a
+/// backend underrun / dropped bytes.
+pub fn CoreAudioEngine.process(
+    mut e: CoreAudioEngine,
+    frames: u64,
+) -> u64 needs { NativeCoreAudio } {
+    let pcm = e.mixer.mix_frames(frames)
+    let accepted = e.backend.write_native(pcm)
+    e.chunks_processed += 1
+    if accepted < pcm.len() {
+        e.backend_underruns += 1
+        e.dropped_bytes += pcm.len() - accepted
+    }
+    accepted
+}
+
+pub fn CoreAudioEngine.close(mut e: CoreAudioEngine) needs { NativeCoreAudio } {
+    e.mixer.stop_all()
+    e.backend.close_native()
+}

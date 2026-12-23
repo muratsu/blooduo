@@ -1,0 +1,1364 @@
+// Deterministic software mixer: clips, streaming voices, envelopes, priority,
+// spam guard and PCM frame generation.
+//
+// Mixing is integer-exact at the output boundary: every voice contributes
+// normalized f32 samples (linear resampling, equal-power mono pan or stereo
+// balance, volume/distance/fade gains), the sum is scaled by master volume,
+// clamped to [-1, 1] and rounded to signed 16-bit LE PCM.
+
+namespace classicuo.audio_engine
+
+@derive(Copy, Eq, Hash)
+priv enum AudSourceKind {
+    Clip
+    Stream
+}
+
+priv struct AudSource {
+    priv kind: AudSourceKind
+    priv clip_index: u64
+    priv format: PcmFormat
+    priv data: Vec<u8>
+    priv eof: bool
+}
+
+priv struct AudVoice {
+    priv id: VoiceId
+    priv source: AudSource
+    priv state: PlaybackState
+    priv volume: f32
+    priv pan: f32
+    priv priority: i32
+    priv looping: bool
+    priv fade_in_frames: u64
+    priv fade_out_tail_ms: f32
+    priv elapsed_frames: u64
+    priv position: f64
+    priv distance_enabled: bool
+    priv x: i32
+    priv y: i32
+    priv started_seq: u64
+    priv underrun_active: bool
+    priv underrun_events: u64
+    priv underrun_frames: u64
+    priv fade_out_active: bool
+    priv fade_out_total: u64
+    priv fade_out_remaining: u64
+    priv spam_key: u64
+}
+
+priv struct AudVoiceSlot {
+    priv voice: Option<AudVoice>
+    priv generation: u64
+}
+
+priv struct AudClipSlot {
+    priv clip: Option<PcmClip>
+    priv generation: u64
+}
+
+@derive(Copy)
+priv struct AudSampled {
+    priv left: f32
+    priv right: f32
+    priv mono: bool
+    priv alive: bool
+    priv tail_gain: f32
+    priv underrun_started: bool
+    priv in_underrun: bool
+    priv ended: bool
+}
+
+@derive(Copy)
+priv struct AudVoiceFrame {
+    priv left: f32
+    priv right: f32
+    priv alive: bool
+    priv underrun_started: bool
+    priv in_underrun: bool
+}
+
+/// Software mixer owning clips, voice slots, listener state and statistics.
+pub struct Mixer {
+    priv format: PcmFormat
+    priv max_voices: u64
+    priv master_volume: f32
+    priv clips: Vec<AudClipSlot>
+    priv voices: Vec<AudVoiceSlot>
+    priv rendered_frames: u64
+    priv next_seq: u64
+    priv listener_x: i32
+    priv listener_y: i32
+    priv listener_range: i32
+    priv spam_times: Vec<(u64, u64)>
+    priv stat_spam_rejects: u64
+    priv stat_limit_rejects: u64
+    priv stat_stolen: u64
+    priv stat_finished: u64
+    priv stream_underruns: u64
+    priv stream_underrun_frames: u64
+}
+
+pub fn Mixer.new(format: PcmFormat) -> Mixer {
+    Mixer.with_max_voices(format, DEFAULT_MAX_VOICES)
+}
+
+pub fn Mixer.with_max_voices(format: PcmFormat, max_voices: u64) -> Mixer {
+    Mixer {
+        format,
+        max_voices,
+        master_volume: 1.0f32,
+        clips: [],
+        voices: [],
+        rendered_frames: 0,
+        next_seq: 1,
+        listener_x: 0,
+        listener_y: 0,
+        listener_range: 18,
+        spam_times: [],
+        stat_spam_rejects: 0,
+        stat_limit_rejects: 0,
+        stat_stolen: 0,
+        stat_finished: 0,
+        stream_underruns: 0,
+        stream_underrun_frames: 0,
+    }
+}
+
+pub fn Mixer.format(m: Mixer) -> PcmFormat {
+    m.format
+}
+
+pub fn Mixer.max_voices(m: Mixer) -> u64 {
+    m.max_voices
+}
+
+pub fn Mixer.set_max_voices(mut m: Mixer, value: u64) {
+    m.max_voices = value
+}
+
+pub fn Mixer.master_volume(m: Mixer) -> f32 {
+    m.master_volume
+}
+
+pub fn Mixer.set_master_volume(mut m: Mixer, value: f32) {
+    m.master_volume = aud_clamp_f32(value, 0.0f32, 1.0f32)
+}
+
+/// Mixer timeline in milliseconds, advanced only by `mix_*` output frames.
+pub fn Mixer.now_ms(m: Mixer) -> u64 {
+    if m.format.sample_rate == 0 {
+        return 0
+    }
+    m.rendered_frames * 1000u64 / m.format.sample_rate.to_u64()
+}
+
+pub fn Mixer.rendered_frames(m: Mixer) -> u64 {
+    m.rendered_frames
+}
+
+// ---------------------------------------------------------------------------
+// Clip registry
+// ---------------------------------------------------------------------------
+
+/// Registers a decoded clip and returns its generation-tagged handle.
+pub fn Mixer.add_clip(mut m: Mixer, move clip: PcmClip) -> ClipId {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < m.clips.len() {
+        if m.clips[i].clip is .None {
+            found = .Some(i)
+            break
+        }
+        i += 1
+    }
+    if found is .Some(idx) {
+        let gen = m.clips[idx].generation + 1
+        m.clips[idx].generation = gen
+        m.clips[idx].clip = .Some(clip)
+        ClipId { index: idx + 1, generation: gen }
+    } else {
+        let idx = m.clips.len()
+        m.clips.push(AudClipSlot { clip: .Some(clip), generation: 1 })
+        ClipId { index: idx + 1, generation: 1 }
+    }
+}
+
+/// Removes a clip and stops voices still reading it. Returns false when stale.
+pub fn Mixer.remove_clip(mut m: Mixer, clip_id: ClipId) -> bool {
+    if aud_clip_slot(m, clip_id) is .None {
+        return false
+    }
+    let idx = clip_id.index - 1
+    let _old = std.mem.replace(mut m.clips[idx].clip, .None)
+    let vi: u64 = 0
+    while vi < m.voices.len() {
+        let maybe = aud_take_voice(mut m, vi)
+        match move maybe {
+            .Some(v) => {
+                if v.source.kind is .Clip && v.source.clip_index == idx {
+                    v.state = .Stopped
+                }
+                m.voices[vi].voice = .Some(v)
+            }
+            .None => {}
+        }
+        vi += 1
+    }
+    true
+}
+
+pub fn Mixer.clip_count(m: Mixer) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < m.clips.len() {
+        if m.clips[i].clip is .Some(_) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+pub fn Mixer.clip_exists(m: Mixer, clip_id: ClipId) -> bool {
+    aud_clip_slot(m, clip_id) is .Some(_)
+}
+
+pub fn Mixer.clip_duration_ms(m: Mixer, clip_id: ClipId) -> Option<f64> {
+    if aud_clip_slot(m, clip_id) is .Some(idx) {
+        if m.clips[idx].clip is .Some(clip) {
+            return .Some(clip.duration_ms())
+        }
+    }
+    .None
+}
+
+pub fn Mixer.clip_format(m: Mixer, clip_id: ClipId) -> Option<PcmFormat> {
+    if aud_clip_slot(m, clip_id) is .Some(idx) {
+        if m.clips[idx].clip is .Some(clip) {
+            return .Some(clip.format())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Voice creation and lifecycle
+// ---------------------------------------------------------------------------
+
+/// Starts a looping/non-looping clip voice. Returns `.None` when the clip is
+/// stale, the spam guard suppresses the trigger, or voice/instance limits reject
+/// it. A lower-priority request never steals a higher-priority voice; equal
+/// priority steals the oldest active voice.
+pub fn Mixer.play_clip(mut m: Mixer, clip_id: ClipId, params: VoiceParams) -> Option<VoiceId> {
+    if aud_clip_slot(m, clip_id) is .None {
+        return .None
+    }
+    let clip_idx = clip_id.index - 1
+    let now = m.now_ms()
+    let spam_key = if params.spam_key != 0 {
+        1_000_000_000u64 + params.spam_key.to_u64()
+    } else {
+        clip_id.index
+    }
+    if !aud_spam_allowed(m, spam_key, params.spam_guard_ms, now) {
+        m.stat_spam_rejects += 1
+        return .None
+    }
+    if params.max_instances > 0 {
+        let active = aud_count_clip_instances(m, clip_idx)
+        if active >= params.max_instances.to_u64() {
+            if aud_find_victim(m, true, clip_idx) is .Some(victim) {
+                if aud_victim_priority(m, victim) < params.priority {
+                    aud_steal_voice(mut m, victim)
+                } else {
+                    m.stat_limit_rejects += 1
+                    return .None
+                }
+            } else {
+                m.stat_limit_rejects += 1
+                return .None
+            }
+        }
+    }
+    if !aud_make_room(mut m, params.priority) {
+        return .None
+    }
+    aud_spam_record(mut m, spam_key, now)
+    let clip_format = aud_clip_format(m, clip_idx) ?? m.format
+    let voice = aud_new_voice(
+        move AudSource {
+            kind: .Clip,
+            clip_index: clip_idx,
+            format: clip_format,
+            data: [],
+            eof: true,
+        },
+        params,
+        m.format.sample_rate,
+        spam_key,
+    )
+    .Some(aud_alloc_voice(mut m, move voice))
+}
+
+/// Starts a stream voice from buffered signed 16-bit PCM bytes. `eof` marks the
+/// buffer complete; when false an empty queue reports underruns and emits
+/// silence until `push_stream` feeds more bytes or `finish_stream` sets EOF.
+pub fn Mixer.play_stream(
+    mut m: Mixer,
+    format: PcmFormat,
+    move data: Vec<u8>,
+    params: VoiceParams,
+    eof: bool,
+) -> Option<VoiceId> {
+    if !format.is_valid() {
+        return .None
+    }
+    let now = m.now_ms()
+    let spam_key = 0u64
+    if params.spam_key != 0 {
+        spam_key = 1_000_000_000u64 + params.spam_key.to_u64()
+        if !aud_spam_allowed(m, spam_key, params.spam_guard_ms, now) {
+            m.stat_spam_rejects += 1
+            return .None
+        }
+    }
+    if !aud_make_room(mut m, params.priority) {
+        return .None
+    }
+    if spam_key != 0 {
+        aud_spam_record(mut m, spam_key, now)
+    }
+    let voice = aud_new_voice(
+        move AudSource {
+            kind: .Stream,
+            clip_index: 0,
+            format,
+            data,
+            eof,
+        },
+        params,
+        m.format.sample_rate,
+        spam_key,
+    )
+    .Some(aud_alloc_voice(mut m, move voice))
+}
+
+/// Appends signed 16-bit PCM bytes to a live stream voice.
+pub fn Mixer.push_stream(mut m: Mixer, voice_id: VoiceId, bytes: [u8]) -> bool {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        let maybe = aud_take_voice(mut m, idx)
+        match move maybe {
+            .Some(v) => {
+                let ok = if v.source.kind is .Stream && v.state.is_active() {
+                    let voice = v
+                    voice.source.data.push_bytes(bytes)
+                    voice.underrun_active = false
+                    m.voices[idx].voice = .Some(voice)
+                    true
+                } else {
+                    m.voices[idx].voice = .Some(v)
+                    false
+                }
+                ok
+            }
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Marks a stream voice's source complete (EOF). A looping voice wraps to byte
+/// 0; a non-looping voice finishes after its buffered frames are consumed.
+pub fn Mixer.finish_stream(mut m: Mixer, voice_id: VoiceId) -> bool {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        let maybe = aud_take_voice(mut m, idx)
+        match move maybe {
+            .Some(v) => {
+                let ok = if v.source.kind is .Stream {
+                    let voice = v
+                    voice.source.eof = true
+                    m.voices[idx].voice = .Some(voice)
+                    true
+                } else {
+                    m.voices[idx].voice = .Some(v)
+                    false
+                }
+                ok
+            }
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// True when a voice is a stream (false for clips or stale ids).
+pub fn Mixer.voice_is_stream(m: Mixer, voice_id: VoiceId) -> bool {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return v.source.kind is .Stream
+        }
+    }
+    false
+}
+
+/// Remaining buffered bytes after the stream read cursor (0 for clips/stale).
+pub fn Mixer.voice_stream_queued_bytes(m: Mixer, voice_id: VoiceId) -> u64 {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            if v.source.kind is .Stream {
+                let fb = v.source.format.frame_bytes()
+                if fb == 0 {
+                    return 0
+                }
+                let total_frames = v.source.data.len() / fb
+                let at = v.position.to_u64()
+                let consumed = if at > total_frames { total_frames } else { at }
+                return (total_frames - consumed) * fb
+            }
+        }
+    }
+    0
+}
+
+pub fn Mixer.voice_state(m: Mixer, voice_id: VoiceId) -> Option<PlaybackState> {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return .Some(v.state)
+        }
+    }
+    .None
+}
+
+pub fn Mixer.voice_is_active(m: Mixer, voice_id: VoiceId) -> bool {
+    if m.voice_state(voice_id) is .Some(state) {
+        return state.is_active()
+    }
+    false
+}
+
+pub fn Mixer.voice_volume(m: Mixer, voice_id: VoiceId) -> Option<f32> {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return .Some(v.volume)
+        }
+    }
+    .None
+}
+
+pub fn Mixer.voice_pan(m: Mixer, voice_id: VoiceId) -> Option<f32> {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return .Some(v.pan)
+        }
+    }
+    .None
+}
+
+pub fn Mixer.voice_priority(m: Mixer, voice_id: VoiceId) -> Option<i32> {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return .Some(v.priority)
+        }
+    }
+    .None
+}
+
+pub fn Mixer.voice_underrun_events(m: Mixer, voice_id: VoiceId) -> Option<u64> {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return .Some(v.underrun_events)
+        }
+    }
+    .None
+}
+
+pub fn Mixer.voice_underrun_frames(m: Mixer, voice_id: VoiceId) -> Option<u64> {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return .Some(v.underrun_frames)
+        }
+    }
+    .None
+}
+
+pub fn Mixer.voice_underrun_active(m: Mixer, voice_id: VoiceId) -> bool {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return v.underrun_active
+        }
+    }
+    false
+}
+
+pub fn Mixer.voice_position_frames(m: Mixer, voice_id: VoiceId) -> Option<f64> {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        if m.voices[idx].voice is .Some(v) {
+            return .Some(v.position)
+        }
+    }
+    .None
+}
+
+/// Counts voices currently Playing or Paused.
+pub fn Mixer.active_voice_count(m: Mixer) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < m.voices.len() {
+        if m.voices[i].voice is .Some(v) && v.state.is_active() {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Counts live slots (including Stopped/Finished voices awaiting reuse).
+pub fn Mixer.voice_slot_count(m: Mixer) -> u64 {
+    m.voices.len()
+}
+
+/// Counts active voices that belong to one clip.
+pub fn Mixer.clip_instances(m: Mixer, clip_id: ClipId) -> u64 {
+    if aud_clip_slot(m, clip_id) is .None {
+        return 0
+    }
+    aud_count_clip_instances(m, clip_id.index - 1)
+}
+
+// ---------------------------------------------------------------------------
+// Voice controls
+// ---------------------------------------------------------------------------
+
+pub fn Mixer.set_volume(mut m: Mixer, voice_id: VoiceId, value: f32) {
+    aud_mutate_voice(mut m, voice_id) { v =>
+        v.volume = aud_clamp_f32(value, 0.0f32, 1.0f32)
+    }
+}
+
+pub fn Mixer.set_pan(mut m: Mixer, voice_id: VoiceId, value: f32) {
+    aud_mutate_voice(mut m, voice_id) { v =>
+        v.pan = aud_clamp_f32(value, -1.0f32, 1.0f32)
+    }
+}
+
+pub fn Mixer.set_priority(mut m: Mixer, voice_id: VoiceId, value: i32) {
+    aud_mutate_voice(mut m, voice_id) { v =>
+        v.priority = value
+    }
+}
+
+pub fn Mixer.set_looping(mut m: Mixer, voice_id: VoiceId, looping: bool) {
+    aud_mutate_voice(mut m, voice_id) { v =>
+        v.looping = looping
+    }
+}
+
+pub fn Mixer.set_distance(mut m: Mixer, voice_id: VoiceId, x: i32, y: i32, enabled: bool) {
+    aud_mutate_voice(mut m, voice_id) { v =>
+        v.x = x
+        v.y = y
+        v.distance_enabled = enabled
+    }
+}
+
+pub fn Mixer.set_listener(mut m: Mixer, x: i32, y: i32, view_range: i32) {
+    m.listener_x = x
+    m.listener_y = y
+    m.listener_range = if view_range < 0 { 0 } else { view_range }
+}
+
+pub fn Mixer.listener_x(m: Mixer) -> i32 { m.listener_x }
+pub fn Mixer.listener_y(m: Mixer) -> i32 { m.listener_y }
+pub fn Mixer.listener_range(m: Mixer) -> i32 { m.listener_range }
+
+pub fn Mixer.pause(mut m: Mixer, voice_id: VoiceId) -> bool {
+    let changed = false
+    aud_mutate_voice(mut m, voice_id) { v =>
+        if v.state is .Playing {
+            v.state = .Paused
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn Mixer.resume(mut m: Mixer, voice_id: VoiceId) -> bool {
+    let changed = false
+    aud_mutate_voice(mut m, voice_id) { v =>
+        if v.state is .Paused {
+            v.state = .Playing
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn Mixer.stop(mut m: Mixer, voice_id: VoiceId) -> bool {
+    let changed = false
+    aud_mutate_voice(mut m, voice_id) { v =>
+        if v.state.is_active() {
+            v.state = .Stopped
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Schedules a linear fade-out over `ms` mixer milliseconds; the voice becomes
+/// `Finished` after the final faded frame. `ms <= 0` stops immediately.
+pub fn Mixer.fade_out(mut m: Mixer, voice_id: VoiceId, ms: f32) -> bool {
+    let changed = false
+    let rate = m.format.sample_rate.to_f64()
+    aud_mutate_voice(mut m, voice_id) { v =>
+        if v.state.is_active() {
+            if ms <= 0.0f32 || rate <= 0.0 {
+                v.state = .Stopped
+                changed = true
+            } else {
+                let frames = aud_ms_to_frames_f64(ms.to_f64(), rate)
+                if frames > 0 {
+                    v.fade_out_active = true
+                    v.fade_out_total = frames
+                    v.fade_out_remaining = frames
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Cancels a scheduled fade-out, keeping the voice at its current position.
+pub fn Mixer.cancel_fade_out(mut m: Mixer, voice_id: VoiceId) {
+    aud_mutate_voice(mut m, voice_id) { v =>
+        v.fade_out_active = false
+        v.fade_out_total = 0
+        v.fade_out_remaining = 0
+    }
+}
+
+pub fn Mixer.stop_all(mut m: Mixer) {
+    let i: u64 = 0
+    while i < m.voices.len() {
+        let maybe = aud_take_voice(mut m, i)
+        match move maybe {
+            .Some(v) => {
+                if v.state.is_active() {
+                    let voice = v
+                    voice.state = .Stopped
+                    m.voices[i].voice = .Some(voice)
+                } else {
+                    m.voices[i].voice = .Some(v)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+pub fn Mixer.pause_all(mut m: Mixer) {
+    let i: u64 = 0
+    while i < m.voices.len() {
+        let maybe = aud_take_voice(mut m, i)
+        match move maybe {
+            .Some(v) => {
+                let voice = v
+                if voice.state is .Playing {
+                    voice.state = .Paused
+                }
+                m.voices[i].voice = .Some(voice)
+            }
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+pub fn Mixer.resume_all(mut m: Mixer) {
+    let i: u64 = 0
+    while i < m.voices.len() {
+        let maybe = aud_take_voice(mut m, i)
+        match move maybe {
+            .Some(v) => {
+                let voice = v
+                if voice.state is .Paused {
+                    voice.state = .Playing
+                }
+                m.voices[i].voice = .Some(voice)
+            }
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+/// Clears inactive voice slots (keeps generations monotonic for stale ids).
+pub fn Mixer.reap_inactive(mut m: Mixer) {
+    let i: u64 = 0
+    while i < m.voices.len() {
+        if m.voices[i].voice is .Some(v) {
+            if !v.state.is_active() {
+                m.voices[i].voice = .None
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------
+
+pub fn Mixer.spam_rejects(m: Mixer) -> u64 { m.stat_spam_rejects }
+pub fn Mixer.limit_rejects(m: Mixer) -> u64 { m.stat_limit_rejects }
+pub fn Mixer.stolen_voices(m: Mixer) -> u64 { m.stat_stolen }
+pub fn Mixer.finished_voices(m: Mixer) -> u64 { m.stat_finished }
+pub fn Mixer.stream_underruns(m: Mixer) -> u64 { m.stream_underruns }
+pub fn Mixer.stream_underrun_frames(m: Mixer) -> u64 { m.stream_underrun_frames }
+
+// ---------------------------------------------------------------------------
+// Frame mixing
+// ---------------------------------------------------------------------------
+
+/// Mixes `frames` output frames and returns interleaved signed 16-bit LE bytes.
+pub fn Mixer.mix_frames(mut m: Mixer, frames: u64) -> Vec<u8> {
+    let samples = m.mix_samples(frames)
+    let out: Vec<u8> = Vec.with_capacity(samples.len() * 2)
+    for s in samples {
+        aud_push_i16_le(mut out, s)
+    }
+    out
+}
+
+/// Mixes `frames` output frames as interleaved signed 16-bit samples.
+pub fn Mixer.mix_samples(mut m: Mixer, frames: u64) -> Vec<i16> {
+    let channels = m.format.channel_count()
+    let out: Vec<i16> = Vec.with_capacity(frames * channels)
+    let out_stereo = m.format.channels is .Stereo
+    let f: u64 = 0
+    while f < frames {
+        let acc_l: f32 = 0.0f32
+        let acc_r: f32 = 0.0f32
+        let vi: u64 = 0
+        while vi < m.voices.len() {
+            let maybe = aud_take_voice(mut m, vi)
+            match move maybe {
+                .Some(v) => {
+                    let voice = v
+                    if voice.state is .Playing {
+                        let frame = aud_render_voice_frame(
+                            mut voice,
+                            m.clips.view_of(),
+                            m.format,
+                            m.listener_x,
+                            m.listener_y,
+                            m.listener_range,
+                        )
+                        acc_l += frame.left
+                        acc_r += frame.right
+                        if frame.underrun_started {
+                            m.stream_underruns += 1
+                        }
+                        if frame.in_underrun {
+                            m.stream_underrun_frames += 1
+                        }
+                        if !frame.alive {
+                            voice.state = .Finished
+                            m.stat_finished += 1
+                        }
+                    }
+                    m.voices[vi].voice = .Some(voice)
+                }
+                .None => {}
+            }
+            vi += 1
+        }
+        let master = m.master_volume
+        if out_stereo {
+            out.push(aud_f32_to_i16(acc_l * master))
+            out.push(aud_f32_to_i16(acc_r * master))
+        } else {
+            out.push(aud_f32_to_i16(acc_l * master))
+        }
+        f += 1
+    }
+    m.rendered_frames += frames
+    out
+}
+
+/// Mixes `frames` output frames and appends interleaved signed 16-bit LE bytes
+/// to `out`.
+pub fn Mixer.mix_into(mut m: Mixer, frames: u64, mut out: Vec<u8>) {
+    let samples = m.mix_samples(frames)
+    for s in samples {
+        aud_push_i16_le(mut out, s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attenuation / pan helpers
+// ---------------------------------------------------------------------------
+
+/// ClassicUO `AudioManager.PlaySoundWithDistance` attenuation: Chebyshev distance
+/// over `view_range + 1`, clamped to [0, 1]; beyond `view_range` is silent.
+pub fn distance_attenuation(
+    x: i32,
+    y: i32,
+    listener_x: i32,
+    listener_y: i32,
+    view_range: i32,
+) -> f32 {
+    let range = if view_range < 0 { 0 } else { view_range }
+    let dist = classicuo.utility.distance(listener_x, listener_y, x, y)
+    if dist <= 0 {
+        return 1.0f32
+    }
+    if dist > range {
+        return 0.0f32
+    }
+    let gain = 1.0f64 - dist.to_f64() / (range.to_f64() + 1.0)
+    aud_clamp_f32(gain.to_f32(), 0.0f32, 1.0f32)
+}
+
+/// Equal-power pan gains for a mono source (`pan` clamped to [-1, 1]).
+pub fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = aud_clamp_f32(pan, -1.0f32, 1.0f32).to_f64()
+    let angle = (p + 1.0) * (std.f64.PI / 4.0)
+    (std.f64.cos(angle).to_f32(), std.f64.sin(angle).to_f32())
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn aud_clip_slot(m: Mixer, id: ClipId) -> Option<u64> {
+    if id.index == 0 || id.generation == 0 || id.index > m.clips.len() {
+        return .None
+    }
+    let idx = id.index - 1
+    if m.clips[idx].generation != id.generation {
+        return .None
+    }
+    if m.clips[idx].clip is .None {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn aud_clip_format(m: Mixer, clip_idx: u64) -> Option<PcmFormat> {
+    if m.clips[clip_idx].clip is .Some(clip) {
+        return .Some(clip.format())
+    }
+    .None
+}
+
+priv fn aud_voice_slot(m: Mixer, id: VoiceId) -> Option<u64> {
+    if id.index == 0 || id.generation == 0 || id.index > m.voices.len() {
+        return .None
+    }
+    let idx = id.index - 1
+    if m.voices[idx].generation != id.generation {
+        return .None
+    }
+    if m.voices[idx].voice is .None {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn aud_take_voice(mut m: Mixer, idx: u64) -> Option<AudVoice> {
+    let maybe: Option<AudVoice> = std.mem.replace(mut m.voices[idx].voice, .None)
+    maybe
+}
+
+priv fn aud_mutate_voice(
+    mut m: Mixer,
+    voice_id: VoiceId,
+    f: (mut AudVoice) -> () from { f },
+) {
+    if aud_voice_slot(m, voice_id) is .Some(idx) {
+        let maybe = aud_take_voice(mut m, idx)
+        match move maybe {
+            .Some(v) => {
+                let voice = v
+                f(mut voice)
+                m.voices[idx].voice = .Some(voice)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn aud_victim_priority(m: Mixer, idx: u64) -> i32 {
+    if m.voices[idx].voice is .Some(v) {
+        return v.priority
+    }
+    0
+}
+
+priv fn aud_find_victim(m: Mixer, filter_clip: bool, clip_idx: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_prio: i32 = 0
+    let best_seq: u64 = 0
+    let i: u64 = 0
+    while i < m.voices.len() {
+        if m.voices[i].voice is .Some(v) {
+            if v.state.is_active()
+                && (!filter_clip
+                    || (v.source.kind is .Clip && v.source.clip_index == clip_idx))
+            {
+                if best is .None
+                    || v.priority < best_prio
+                    || (v.priority == best_prio && v.started_seq < best_seq)
+                {
+                    best = .Some(i)
+                    best_prio = v.priority
+                    best_seq = v.started_seq
+                }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn aud_steal_voice(mut m: Mixer, idx: u64) {
+    let maybe = aud_take_voice(mut m, idx)
+    match move maybe {
+        .Some(v) => {
+            let voice = v
+            if voice.state.is_active() {
+                voice.state = .Stopped
+                m.stat_stolen += 1
+            }
+            m.voices[idx].voice = .Some(voice)
+        }
+        .None => {}
+    }
+}
+
+priv fn aud_make_room(mut m: Mixer, priority: i32) -> bool {
+    if m.max_voices == 0 {
+        m.stat_limit_rejects += 1
+        return false
+    }
+    if aud_active_voice_count(m) < m.max_voices {
+        return true
+    }
+    if aud_find_victim(m, false, 0) is .Some(victim) {
+        if priority >= aud_victim_priority(m, victim) {
+            aud_steal_voice(mut m, victim)
+            return true
+        }
+    }
+    m.stat_limit_rejects += 1
+    false
+}
+
+priv fn aud_active_voice_count(m: Mixer) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < m.voices.len() {
+        if m.voices[i].voice is .Some(v) && v.state.is_active() {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn aud_count_clip_instances(m: Mixer, clip_idx: u64) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < m.voices.len() {
+        if m.voices[i].voice is .Some(v) {
+            if v.state.is_active()
+                && v.source.kind is .Clip
+                && v.source.clip_index == clip_idx
+            {
+                count += 1
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn aud_spam_allowed(m: Mixer, key: u64, window_ms: u32, now: u64) -> bool {
+    if window_ms == 0 {
+        return true
+    }
+    let i: u64 = 0
+    while i < m.spam_times.len() {
+        if m.spam_times[i].0 == key {
+            let last = m.spam_times[i].1
+            let end = last + window_ms.to_u64()
+            return now >= end
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn aud_spam_record(mut m: Mixer, key: u64, now: u64) {
+    let i: u64 = 0
+    while i < m.spam_times.len() {
+        if m.spam_times[i].0 == key {
+            m.spam_times[i].1 = now
+            return
+        }
+        i += 1
+    }
+    m.spam_times.push((key, now))
+}
+
+priv fn aud_new_voice(
+    move source: AudSource,
+    params: VoiceParams,
+    output_sample_rate: u32,
+    spam_key: u64,
+) -> AudVoice {
+    AudVoice {
+        id: VoiceId { index: 0, generation: 0 },
+        source,
+        state: .Playing,
+        volume: aud_clamp_f32(params.volume, 0.0f32, 1.0f32),
+        pan: aud_clamp_f32(params.pan, -1.0f32, 1.0f32),
+        priority: params.priority,
+        looping: params.looping,
+        fade_in_frames: aud_ms_to_frames(params.fade_in_ms, output_sample_rate),
+        fade_out_tail_ms: if params.fade_out_ms < 0.0f32 { 0.0f32 } else { params.fade_out_ms },
+        elapsed_frames: 0,
+        position: 0.0,
+        distance_enabled: params.distance,
+        x: params.x,
+        y: params.y,
+        started_seq: 0,
+        underrun_active: false,
+        underrun_events: 0,
+        underrun_frames: 0,
+        fade_out_active: false,
+        fade_out_total: 0,
+        fade_out_remaining: 0,
+        spam_key,
+    }
+}
+
+priv fn aud_alloc_voice(mut m: Mixer, move voice: AudVoice) -> VoiceId {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < m.voices.len() {
+        let reusable = if m.voices[i].voice is .Some(v) {
+            !v.state.is_active()
+        } else {
+            true
+        }
+        if reusable {
+            found = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let seq = m.next_seq
+    m.next_seq += 1
+    let v = voice
+    v.started_seq = seq
+    if found is .Some(idx) {
+        let gen = m.voices[idx].generation + 1
+        m.voices[idx].generation = gen
+        let id = VoiceId { index: idx + 1, generation: gen }
+        v.id = id
+        m.voices[idx].voice = .Some(v)
+        id
+    } else {
+        let idx = m.voices.len()
+        let id = VoiceId { index: idx + 1, generation: 1 }
+        v.id = id
+        m.voices.push(AudVoiceSlot { voice: .Some(v), generation: 1 })
+        id
+    }
+}
+
+priv fn aud_ms_to_frames(ms: f32, sample_rate: u32) -> u64 {
+    aud_ms_to_frames_f64(ms.to_f64(), sample_rate.to_f64())
+}
+
+priv fn aud_ms_to_frames_f64(ms: f64, rate: f64) -> u64 {
+    if ms <= 0.0 || rate <= 0.0 {
+        return 0
+    }
+    let frames = ms * rate / 1000.0
+    if frames < 1.0 {
+        1
+    } else {
+        (frames + 0.5).to_u64()
+    }
+}
+
+priv fn aud_pan_gains(pan: f32) -> (f32, f32) {
+    pan_gains(pan)
+}
+
+priv fn aud_stereo_balance(pan: f32) -> (f32, f32) {
+    let p = aud_clamp_f32(pan, -1.0f32, 1.0f32)
+    let left = if p <= 0.0f32 { 1.0f32 } else { 1.0f32 - p }
+    let right = if p >= 0.0f32 { 1.0f32 } else { 1.0f32 + p }
+    (left, right)
+}
+
+priv fn aud_distance_gain(v: AudVoice, lx: i32, ly: i32, lrange: i32) -> f32 {
+    if !v.distance_enabled {
+        return 1.0f32
+    }
+    distance_attenuation(v.x, v.y, lx, ly, lrange)
+}
+
+priv fn aud_dead_sample() -> AudSampled {
+    AudSampled {
+        left: 0.0f32,
+        right: 0.0f32,
+        mono: true,
+        alive: false,
+        tail_gain: 1.0f32,
+        underrun_started: false,
+        in_underrun: false,
+        ended: false,
+    }
+}
+
+priv fn aud_read_stream_sample(data: [u8], frame: u64, ch: u64, src_ch: u64) -> f32 {
+    let idx = (frame * src_ch + ch) * 2
+    aud_i16_to_f32(aud_read_i16_le(data, idx))
+}
+
+priv fn aud_sample_source(
+    mut v: AudVoice,
+    clips: [AudClipSlot],
+    out_rate: f64,
+) -> AudSampled {
+    if v.source.kind is .Clip {
+        let idx = v.source.clip_index
+        if idx >= clips.len() {
+            return aud_dead_sample()
+        }
+        if clips[idx].clip is .Some(clip) {
+            let total_frames = clip.frame_count()
+            if total_frames == 0 {
+                return aud_dead_sample()
+            }
+            let total_f = total_frames.to_f64()
+            if v.looping {
+                if v.position >= total_f || v.position < 0.0 {
+                    v.position = std.f64.rem_euclid(v.position, total_f)
+                }
+            } else if v.position >= total_f {
+                return aud_dead_sample()
+            }
+            let i0 = v.position.to_u64()
+            let frac = (v.position - i0.to_f64()).to_f32()
+            let i1 = if i0 + 1 < total_frames {
+                i0 + 1
+            } else if v.looping {
+                0
+            } else {
+                i0
+            }
+            let src_ch = clip.channel_count()
+            let mono = src_ch == 1
+            let l0 = clip.sample_at(i0, 0)
+            let l1 = clip.sample_at(i1, 0)
+            let left = l0 + (l1 - l0) * frac
+            let right = if mono {
+                left
+            } else {
+                let r0 = clip.sample_at(i0, 1)
+                let r1 = clip.sample_at(i1, 1)
+                r0 + (r1 - r0) * frac
+            }
+            let remaining = total_f - v.position
+            let tail = if !v.looping && v.fade_out_tail_ms > 0.0f32 {
+                let tail_src = v.fade_out_tail_ms.to_f64()
+                    * clip.sample_rate().to_f64()
+                    / 1000.0
+                if tail_src <= 0.0 {
+                    1.0f32
+                } else {
+                    aud_clamp_f32((remaining / tail_src).to_f32(), 0.0f32, 1.0f32)
+                }
+            } else {
+                1.0f32
+            }
+            let src_rate = clip.sample_rate().to_f64()
+            if src_rate > 0.0 && out_rate > 0.0 {
+                v.position += src_rate / out_rate
+            }
+            let ended_after = false
+            if v.looping && v.position >= total_f {
+                v.position = std.f64.rem_euclid(v.position, total_f)
+            } else if !v.looping && v.position >= total_f {
+                ended_after = true
+            }
+            return AudSampled {
+                left,
+                right,
+                mono,
+                alive: true,
+                tail_gain: tail,
+                underrun_started: false,
+                in_underrun: false,
+                ended: ended_after,
+            }
+        }
+        return aud_dead_sample()
+    }
+    let fmt = v.source.format
+    let frame_bytes = fmt.frame_bytes()
+    let total_frames = if frame_bytes == 0 { 0 } else { v.source.data.len() / frame_bytes }
+    if frame_bytes == 0 {
+        return aud_dead_sample()
+    }
+    if v.position >= total_frames.to_f64() {
+        if v.source.eof {
+            if v.looping && total_frames > 0 {
+                v.position = std.f64.rem_euclid(v.position, total_frames.to_f64())
+            } else {
+                return aud_dead_sample()
+            }
+        } else {
+            let started = !v.underrun_active
+            v.underrun_active = true
+            if started {
+                v.underrun_events += 1
+            }
+            v.underrun_frames += 1
+            return AudSampled {
+                left: 0.0f32,
+                right: 0.0f32,
+                mono: true,
+                alive: true,
+                tail_gain: 1.0f32,
+                underrun_started: started,
+                in_underrun: true,
+                ended: false,
+            }
+        }
+    }
+    v.underrun_active = false
+    let total_f = total_frames.to_f64()
+    let i0 = v.position.to_u64()
+    let frac = (v.position - i0.to_f64()).to_f32()
+    let i1 = if i0 + 1 < total_frames {
+        i0 + 1
+    } else if v.looping && v.source.eof {
+        0
+    } else {
+        i0
+    }
+    let src_ch = fmt.channel_count()
+    let mono = src_ch == 1
+    let l0 = aud_read_stream_sample(v.source.data, i0, 0, src_ch)
+    let l1 = aud_read_stream_sample(v.source.data, i1, 0, src_ch)
+    let left = l0 + (l1 - l0) * frac
+    let right = if mono {
+        left
+    } else {
+        let r0 = aud_read_stream_sample(v.source.data, i0, 1, src_ch)
+        let r1 = aud_read_stream_sample(v.source.data, i1, 1, src_ch)
+        r0 + (r1 - r0) * frac
+    }
+    let src_rate = fmt.sample_rate.to_f64()
+    if src_rate > 0.0 && out_rate > 0.0 {
+        v.position += src_rate / out_rate
+    }
+    let ended_after = false
+    if v.looping && v.source.eof && v.position >= total_f {
+        v.position = std.f64.rem_euclid(v.position, total_f)
+    } else if !v.looping && v.source.eof && v.position >= total_f {
+        ended_after = true
+    }
+    AudSampled {
+        left,
+        right,
+        mono,
+        alive: true,
+        tail_gain: 1.0f32,
+        underrun_started: false,
+        in_underrun: false,
+        ended: ended_after,
+    }
+}
+
+priv fn aud_render_voice_frame(
+    mut v: AudVoice,
+    clips: [AudClipSlot],
+    out_format: PcmFormat,
+    lx: i32,
+    ly: i32,
+    lrange: i32,
+) -> AudVoiceFrame {
+    let sampled = aud_sample_source(mut v, clips, out_format.sample_rate.to_f64())
+    if !sampled.alive {
+        return AudVoiceFrame {
+            left: 0.0f32,
+            right: 0.0f32,
+            alive: false,
+            underrun_started: false,
+            in_underrun: false,
+        }
+    }
+    let fade_in = if v.fade_in_frames > 0 && v.elapsed_frames + 1 < v.fade_in_frames {
+        (v.elapsed_frames + 1).to_f32() / v.fade_in_frames.to_f32()
+    } else {
+        1.0f32
+    }
+    let fade_out = if v.fade_out_active && v.fade_out_total > 0 {
+        v.fade_out_remaining.to_f32() / v.fade_out_total.to_f32()
+    } else {
+        1.0f32
+    }
+    let dist = aud_distance_gain(v, lx, ly, lrange)
+    let gain = v.volume * dist * fade_in * fade_out * sampled.tail_gain
+    let out_l: f32 = 0.0f32
+    let out_r: f32 = 0.0f32
+    let out_stereo = out_format.channels is .Stereo
+    if out_stereo {
+        if sampled.mono {
+            let (gl, gr) = aud_pan_gains(v.pan)
+            out_l = sampled.left * gain * gl
+            out_r = sampled.left * gain * gr
+        } else {
+            let (gl, gr) = aud_stereo_balance(v.pan)
+            out_l = sampled.left * gain * gl
+            out_r = sampled.right * gain * gr
+        }
+    } else {
+        let mono_val = if sampled.mono {
+            sampled.left
+        } else {
+            (sampled.left + sampled.right) * 0.5f32
+        }
+        out_l = mono_val * gain
+        out_r = 0.0f32
+    }
+    v.elapsed_frames += 1
+    let alive = !sampled.ended
+    if v.fade_out_active {
+        if v.fade_out_remaining > 0 {
+            v.fade_out_remaining -= 1
+        }
+        if v.fade_out_remaining == 0 {
+            alive = false
+        }
+    }
+    AudVoiceFrame {
+        left: out_l,
+        right: out_r,
+        alive,
+        underrun_started: sampled.underrun_started,
+        in_underrun: sampled.in_underrun,
+    }
+}

@@ -1,0 +1,898 @@
+namespace classicuo.audio_engine
+
+priv fn aud_test_clip(rate: u32, channels: classicuo.io.AudioChannels, samples: [i16]) -> PcmClip {
+    PcmClip.from_i16(rate, channels, samples)
+}
+
+priv fn aud_test_pcm16(samples: [i16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(samples.len() * 2)
+    for s in samples {
+        aud_push_i16_le(mut out, s)
+    }
+    out
+}
+
+priv fn aud_test_i16_at(bytes: [u8], sample_index: u64) -> i16 {
+    std.bytes.load_i16_le(bytes, sample_index * 2)
+}
+
+priv fn aud_test_near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let mag = if d < 0.0f32 { -d } else { d }
+    mag <= eps
+}
+
+priv fn aud_test_near64(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    let mag = if d < 0.0 { -d } else { d }
+    mag <= eps
+}
+
+priv fn aud_test_voice(o: Option<VoiceId>) -> VoiceId {
+    if o is .Some(v) {
+        return v
+    }
+    assert false
+    VoiceId { index: 0, generation: 0 }
+}
+
+priv fn aud_test_clip_id(o: Option<ClipId>) -> ClipId {
+    if o is .Some(v) {
+        return v
+    }
+    assert false
+    ClipId { index: 0, generation: 0 }
+}
+
+priv fn aud_test_pcm(move o: Option<PcmClip>) -> PcmClip {
+    match move o {
+        .Some(v) => v,
+        .None => {
+            assert false
+            PcmClip.new(22050, .Mono, [])
+        }
+    }
+}
+
+test "wav decode and encode roundtrip mono and stereo" {
+    let mono_samples: [i16; 5] = [0, 16384, -16384, 32767, -32768]
+    let wav = aud_build_wav(1000, .Mono, mono_samples)
+    assert wav.len() == 44 + 10
+    assert std.bytes.eq(wav[0..4], b"RIFF")
+    assert std.bytes.eq(wav[8..12], b"WAVE")
+    let clip = decode_wav(wav)?
+    assert clip.sample_rate() == 1000
+    assert clip.channels() is .Mono
+    assert clip.frame_count() == 5
+    assert aud_test_near(clip.sample_at(1, 0), 0.5f32, 0.0001f32)
+    assert aud_test_near(clip.sample_at(2, 0), -0.5f32, 0.0001f32)
+    assert aud_test_near(clip.sample_at(4, 0), -1.0f32, 0.0001f32)
+    let roundtrip = clip.to_pcm16_bytes()
+    assert roundtrip.len() == 10
+    assert aud_test_i16_at(roundtrip, 0) == 0
+    assert aud_test_i16_at(roundtrip, 1) == 16384
+    assert aud_test_i16_at(roundtrip, 2) == -16384
+    assert aud_test_i16_at(roundtrip, 3) == 32767
+    assert aud_test_i16_at(roundtrip, 4) == -32768
+    let stereo_samples: [i16; 4] = [16384, -16384, 8192, 4096]
+    let stereo_wav = aud_build_wav(22050, .Stereo, stereo_samples)
+    let stereo = decode_wav(stereo_wav)?
+    assert stereo.channels() is .Stereo
+    assert stereo.frame_count() == 2
+    assert aud_test_near(stereo.sample_at(0, 0), 0.5f32, 0.0001f32)
+    assert aud_test_near(stereo.sample_at(0, 1), -0.5f32, 0.0001f32)
+    assert aud_test_near(stereo.sample_at(1, 1), 0.125f32, 0.0001f32)
+    let stereo_rt = stereo.to_pcm16_bytes()
+    assert aud_test_i16_at(stereo_rt, 0) == 16384
+    assert aud_test_i16_at(stereo_rt, 1) == -16384
+    assert aud_test_i16_at(stereo_rt, 2) == 8192
+    assert aud_test_i16_at(stereo_rt, 3) == 4096
+    assert stereo.duration_ms() > 0.0
+}
+
+test "wav rejects malformed input and accepts UO fast path" {
+    assert try_decode_wav(b"bad").is_none()
+    assert try_decode_wav(b"not a wav file at all").is_none()
+    let small: [i16; 3] = [16384, 0, -16384]
+    let uo_wav = aud_build_wav(22050, .Mono, small)
+    let uo = aud_test_pcm(decode_uo_wave(uo_wav))
+    assert uo.sample_rate() == 22050
+    assert uo.channels() is .Mono
+    assert uo.frame_count() == 3
+    assert aud_test_i16_at(uo.to_pcm16_bytes(), 0) == 16384
+    let generic_wav = aud_build_wav(44100, .Stereo, small)
+    assert classicuo.assets.read_wave_samples(generic_wav).is_none()
+    let fallback = aud_test_pcm(decode_uo_wave(generic_wav))
+    assert fallback.sample_rate() == 44100
+    assert fallback.channels() is .Stereo
+    let decoded_whole = decode_wav(generic_wav)?
+    assert decoded_whole.frame_count() == 1
+    let empty_body = encode_wav_pcm(PcmFormat.mono(22050), [])
+    assert try_decode_wav(empty_body).is_none()
+}
+
+test "mixer clip volume pan and master volume" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let clip_id = m.add_clip(aud_test_clip(1000, .Mono, [16384, 16384]))
+    let v1 = aud_test_voice(m.play_clip(clip_id, VoiceParams { pan: -1.0f32 }))
+    let pcm = m.mix_frames(2)
+    assert pcm.len() == 8
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 1) == 0
+    assert aud_test_i16_at(pcm, 2) == 16384
+    assert m.voice_state(v1) is .Some(.Finished)
+
+    let v2 = aud_test_voice(m.play_clip(clip_id, VoiceParams { pan: 1.0f32, volume: 0.5f32 }))
+    let pcm2 = m.mix_frames(1)
+    assert aud_test_i16_at(pcm2, 0) == 0
+    assert aud_test_i16_at(pcm2, 1) == 8192
+    assert m.voice_volume(v2) is .Some(x) && aud_test_near(x, 0.5f32, 0.0001f32)
+    m.set_volume(v2, 2.0f32)
+    assert m.voice_volume(v2) is .Some(x2) && aud_test_near(x2, 1.0f32, 0.0001f32)
+    m.set_volume(v2, -3.0f32)
+    assert m.voice_volume(v2) is .Some(x3) && aud_test_near(x3, 0.0f32, 0.0001f32)
+
+    let v3 = aud_test_voice(m.play_clip(clip_id, VoiceParams { pan: -1.0f32, looping: true }))
+    m.set_master_volume(0.5f32)
+    let pcm3 = m.mix_frames(1)
+    assert aud_test_i16_at(pcm3, 0) == 8192
+    m.set_master_volume(5.0f32)
+    assert aud_test_near(m.master_volume(), 1.0f32, 0.0001f32)
+    m.set_master_volume(-1.0f32)
+    assert aud_test_near(m.master_volume(), 0.0f32, 0.0001f32)
+    assert m.stop(v3)
+}
+
+test "mixer equal power pan center and stereo balance" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let mono = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let v = aud_test_voice(m.play_clip(mono, VoiceParams { pan: 0.0f32 }))
+    let pcm = m.mix_frames(1)
+    assert aud_test_i16_at(pcm, 0) == 11585
+    assert aud_test_i16_at(pcm, 1) == 11585
+    let _ = v
+    let (gl, gr) = pan_gains(0.0f32)
+    assert aud_test_near(gl, 0.70710677f32, 0.0001f32)
+    assert aud_test_near(gr, 0.70710677f32, 0.0001f32)
+    let stereo = m.add_clip(aud_test_clip(1000, .Stereo, [16384, -16384]))
+    let vs = aud_test_voice(m.play_clip(stereo, VoiceParams { pan: 0.5f32 }))
+    let pcm2 = m.mix_frames(1)
+    assert aud_test_i16_at(pcm2, 0) == 8192
+    assert aud_test_i16_at(pcm2, 1) == -16384
+    m.set_pan(vs, -1.0f32)
+    let vs2 = aud_test_voice(m.play_clip(stereo, VoiceParams { pan: -1.0f32 }))
+    let pcm3 = m.mix_frames(1)
+    assert aud_test_i16_at(pcm3, 0) == 16384
+    assert aud_test_i16_at(pcm3, 1) == 0
+    let _ = vs2
+}
+
+test "mixer mixes multiple voices with clamping and linear resampling" {
+    let m = Mixer.new(PcmFormat.stereo(2000))
+    let a = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let b = m.add_clip(aud_test_clip(2000, .Mono, [8192]))
+    let _va = aud_test_voice(m.play_clip(a, VoiceParams { pan: -1.0f32 }))
+    let _vb = aud_test_voice(m.play_clip(b, VoiceParams { pan: -1.0f32 }))
+    let pcm = m.mix_frames(1)
+    assert aud_test_i16_at(pcm, 0) == 16384 + 8192
+    assert aud_test_i16_at(pcm, 1) == 0
+
+    let m2 = Mixer.new(PcmFormat.mono(2000))
+    let ramp = m2.add_clip(aud_test_clip(1000, .Mono, [16384, 0]))
+    let _vr = aud_test_voice(m2.play_clip(ramp, VoiceParams {}))
+    let pcm2 = m2.mix_frames(4)
+    assert aud_test_i16_at(pcm2, 0) == 16384
+    assert aud_test_i16_at(pcm2, 1) == 8192
+    assert aud_test_i16_at(pcm2, 2) == 0
+    assert aud_test_i16_at(pcm2, 3) == 0
+
+    let m3 = Mixer.new(PcmFormat.mono(1000))
+    let loud = m3.add_clip(aud_test_clip(1000, .Mono, [32767]))
+    let _l1 = aud_test_voice(m3.play_clip(loud, VoiceParams {}))
+    let _l2 = aud_test_voice(m3.play_clip(loud, VoiceParams {}))
+    let pcm3 = m3.mix_frames(1)
+    assert aud_test_i16_at(pcm3, 0) == 32767
+}
+
+test "mixer distance attenuation and listener movement" {
+    let m = Mixer.new(PcmFormat.mono(1000))
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    m.set_listener(100, 100, 9)
+    let v = aud_test_voice(m.play_clip(clip, VoiceParams { distance: true, x: 105, y: 100 }))
+    let pcm = m.mix_frames(1)
+    assert aud_test_i16_at(pcm, 0) == 8192
+    assert aud_test_near(distance_attenuation(105, 100, 100, 100, 9), 0.5f32, 0.0001f32)
+    assert aud_test_near(distance_attenuation(100, 100, 100, 100, 9), 1.0f32, 0.0001f32)
+    assert aud_test_near(distance_attenuation(110, 100, 100, 100, 9), 0.0f32, 0.0001f32)
+    // Chebyshev distance is max(|dx|, |dy|).
+    assert aud_test_near(distance_attenuation(103, 104, 100, 100, 9), 0.6f32, 0.0001f32)
+    m.set_distance(v, 100, 100, true)
+    let v2 = aud_test_voice(m.play_clip(clip, VoiceParams { distance: true, x: 100, y: 100 }))
+    let pcm2 = m.mix_frames(1)
+    assert aud_test_i16_at(pcm2, 0) == 16384
+    m.set_listener(0, 0, 5)
+    m.set_distance(v2, 7, 0, true)
+    let v3 = aud_test_voice(m.play_clip(clip, VoiceParams { distance: true, x: 7, y: 0 }))
+    let pcm3 = m.mix_frames(1)
+    assert aud_test_i16_at(pcm3, 0) == 0
+    let _ = m.stop(v3)
+    let _ = m.stop(v2)
+}
+
+test "mixer spam guard follows the frame timeline" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let p = VoiceParams { spam_guard_ms: 100u32 }
+    assert m.play_clip(clip, p).is_some()
+    assert m.play_clip(clip, p).is_none()
+    assert m.spam_rejects() == 1
+    let _ = m.mix_samples(50)
+    assert m.play_clip(clip, p).is_none()
+    let _ = m.mix_samples(50)
+    assert m.now_ms() == 100
+    assert m.play_clip(clip, p).is_some()
+    assert m.play_clip(clip, p).is_none()
+    let _ = m.mix_samples(100)
+    assert m.play_clip(clip, p).is_some()
+    // A different clip has an independent spam key.
+    let other = m.add_clip(aud_test_clip(1000, .Mono, [8192]))
+    assert m.play_clip(other, p).is_some()
+    // Zero window disables the guard.
+    assert m.play_clip(other, VoiceParams {}).is_some()
+}
+
+test "mixer priority steals lowest priority and refuses lower priority" {
+    let m = Mixer.with_max_voices(PcmFormat.stereo(1000), 2)
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384, 16384, 16384, 16384]))
+    let v1 = aud_test_voice(m.play_clip(clip, VoiceParams { priority: 1, looping: true }))
+    let v2 = aud_test_voice(m.play_clip(clip, VoiceParams { priority: 5, looping: true }))
+    assert m.active_voice_count() == 2
+    let v3 = aud_test_voice(m.play_clip(clip, VoiceParams { priority: 3, looping: true }))
+    assert m.stolen_voices() == 1
+    assert m.voice_state(v1).is_none()
+    assert m.voice_state(v2) is .Some(.Playing)
+    assert m.voice_state(v3) is .Some(.Playing)
+    assert m.active_voice_count() == 2
+    assert m.play_clip(clip, VoiceParams { priority: 2, looping: true }).is_none()
+    assert m.limit_rejects() == 1
+    assert m.voice_state(v2) is .Some(.Playing)
+    let v4 = aud_test_voice(m.play_clip(clip, VoiceParams { priority: 5, looping: true }))
+    assert m.stolen_voices() == 2
+    // v3 had priority 3 (the unique minimum) and was stolen (its slot is reused).
+    assert m.voice_state(v3).is_none()
+    // Equal priority steals the oldest remaining active voice (v2 started before v4).
+    let v5 = aud_test_voice(m.play_clip(clip, VoiceParams { priority: 5, looping: true }))
+    assert m.stolen_voices() == 3
+    assert m.voice_state(v2).is_none()
+    assert m.voice_state(v4) is .Some(.Playing)
+    assert m.voice_state(v5) is .Some(.Playing)
+    assert m.active_voice_count() == 2
+}
+
+test "mixer max instances caps per clip and priority can override" {
+    let m = Mixer.with_max_voices(PcmFormat.stereo(1000), 8)
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384, 16384]))
+    let v1 = aud_test_voice(m.play_clip(clip, VoiceParams { max_instances: 2u32, priority: 1, looping: true }))
+    let v2 = aud_test_voice(m.play_clip(clip, VoiceParams { max_instances: 2u32, priority: 1, looping: true }))
+    assert m.clip_instances(clip) == 2
+    assert m.play_clip(clip, VoiceParams { max_instances: 2u32, priority: 1, looping: true }).is_none()
+    assert m.limit_rejects() == 1
+    let v3 = aud_test_voice(m.play_clip(clip, VoiceParams { max_instances: 2u32, priority: 2, looping: true }))
+    assert m.stolen_voices() == 1
+    assert m.voice_state(v1).is_none()
+    assert m.voice_state(v2) is .Some(.Playing)
+    assert m.voice_state(v3) is .Some(.Playing)
+    assert m.clip_instances(clip) == 2
+}
+
+test "mixer looping wraps and finishing stops natural clips" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384, 8192, 0]))
+    let v = aud_test_voice(m.play_clip(clip, VoiceParams { looping: true, pan: -1.0f32 }))
+    let pcm = m.mix_frames(6)
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 2) == 8192
+    assert aud_test_i16_at(pcm, 4) == 0
+    assert aud_test_i16_at(pcm, 6) == 16384
+    assert aud_test_i16_at(pcm, 8) == 8192
+    assert aud_test_i16_at(pcm, 10) == 0
+    assert m.voice_state(v) is .Some(.Playing)
+    m.set_looping(v, false)
+    let pcm2 = m.mix_frames(4)
+    assert aud_test_i16_at(pcm2, 0) == 16384
+    assert aud_test_i16_at(pcm2, 2) == 8192
+    assert aud_test_i16_at(pcm2, 4) == 0
+    assert aud_test_i16_at(pcm2, 6) == 0
+    assert m.voice_state(v) is .Some(.Finished)
+    assert m.finished_voices() == 1
+    assert m.voice_is_active(v) == false
+}
+
+test "mixer tail fade and initial fade in" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let v = aud_test_voice(m.play_clip(clip, VoiceParams { looping: true, pan: -1.0f32, fade_in_ms: 4.0f32 }))
+    let pcm = m.mix_frames(5)
+    assert aud_test_i16_at(pcm, 0) == 4096
+    assert aud_test_i16_at(pcm, 2) == 8192
+    assert aud_test_i16_at(pcm, 4) == 12288
+    assert aud_test_i16_at(pcm, 6) == 16384
+    assert aud_test_i16_at(pcm, 8) == 16384
+    assert m.fade_out(v, 4.0f32)
+    let pcm2 = m.mix_frames(5)
+    assert aud_test_i16_at(pcm2, 0) == 16384
+    assert aud_test_i16_at(pcm2, 2) == 12288
+    assert aud_test_i16_at(pcm2, 4) == 8192
+    assert aud_test_i16_at(pcm2, 6) == 4096
+    assert m.voice_state(v) is .Some(.Finished)
+
+    let four = m.add_clip(aud_test_clip(1000, .Mono, [16384, 16384, 16384, 16384]))
+    let vt = aud_test_voice(m.play_clip(four, VoiceParams { pan: -1.0f32, fade_out_ms: 4.0f32 }))
+    let pcm3 = m.mix_frames(4)
+    assert aud_test_i16_at(pcm3, 0) == 16384
+    assert aud_test_i16_at(pcm3, 2) == 12288
+    assert aud_test_i16_at(pcm3, 4) == 8192
+    assert aud_test_i16_at(pcm3, 6) == 4096
+    assert m.voice_state(vt) is .Some(.Finished)
+}
+
+test "mixer pause resume stop and stale ids" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384, 16384]))
+    let v = aud_test_voice(m.play_clip(clip, VoiceParams { looping: true, pan: -1.0f32 }))
+    assert aud_test_i16_at(m.mix_frames(1), 0) == 16384
+    assert m.pause(v)
+    assert m.voice_state(v) is .Some(.Paused)
+    let paused = m.mix_frames(2)
+    assert aud_test_i16_at(paused, 0) == 0 && aud_test_i16_at(paused, 2) == 0
+    assert m.voice_position_frames(v) is .Some(p) && aud_test_near64(p, 1.0, 0.0001)
+    assert m.resume(v)
+    assert aud_test_i16_at(m.mix_frames(1), 0) == 16384
+    assert m.pause(v)
+    assert m.stop(v)
+    assert m.voice_state(v) is .Some(.Stopped)
+    assert aud_test_i16_at(m.mix_frames(1), 0) == 0
+    assert !m.resume(v)
+    assert !m.stop(v)
+    assert !m.pause(v)
+    // Reusing the inactive slot invalidates the old generation.
+    let v2 = aud_test_voice(m.play_clip(clip, VoiceParams { looping: true }))
+    assert v2 != v
+    assert m.voice_state(v).is_none()
+    assert m.voice_state(v2) is .Some(.Playing)
+    m.stop_all()
+    assert m.active_voice_count() == 0
+}
+
+test "mixer remove clip stops its voices and reuses slot generation" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let v = aud_test_voice(m.play_clip(clip, VoiceParams { looping: true }))
+    assert m.clip_exists(clip)
+    assert m.clip_count() == 1
+    assert m.remove_clip(clip)
+    assert !m.remove_clip(clip)
+    assert !m.clip_exists(clip)
+    assert m.clip_count() == 0
+    assert m.voice_state(v) is .Some(.Stopped)
+    let clip2 = m.add_clip(aud_test_clip(1000, .Mono, [8192]))
+    assert clip2 != clip
+    assert m.clip_exists(clip2)
+    assert m.clip_format(clip2) is .Some(f) && f.sample_rate == 1000
+}
+
+test "streaming voice underruns and resumes on pushed buffers" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let data = aud_test_pcm16([16384, 8192])
+    let v = aud_test_voice(m.play_stream(PcmFormat.mono(1000), move data, VoiceParams { pan: -1.0f32 }, false))
+    assert m.voice_is_stream(v)
+    let pcm = m.mix_frames(2)
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 2) == 8192
+    let under1 = m.mix_frames(2)
+    assert aud_test_i16_at(under1, 0) == 0 && aud_test_i16_at(under1, 2) == 0
+    assert m.voice_state(v) is .Some(.Playing)
+    assert m.voice_underrun_active(v)
+    assert m.voice_underrun_events(v) is .Some(1)
+    assert m.voice_underrun_frames(v) is .Some(2)
+    assert m.stream_underruns() == 1
+    assert m.stream_underrun_frames() == 2
+    assert m.push_stream(v, aud_test_pcm16([4096]))
+    let resumed = m.mix_frames(1)
+    assert aud_test_i16_at(resumed, 0) == 4096
+    assert !m.voice_underrun_active(v)
+    assert m.voice_stream_queued_bytes(v) == 0
+    assert m.finish_stream(v)
+    let ended = m.mix_frames(1)
+    assert aud_test_i16_at(ended, 0) == 0
+    assert m.voice_state(v) is .Some(.Finished)
+    assert m.stream_underruns() == 1
+    assert !m.push_stream(v, aud_test_pcm16([4096]))
+}
+
+test "streaming voice loops, resamples and rejects clip pushes" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let cv = aud_test_voice(m.play_clip(clip, VoiceParams { looping: true }))
+    assert !m.push_stream(cv, b"xx")
+    assert !m.voice_is_stream(cv)
+    m.stop(cv)
+    let data = aud_test_pcm16([16384, 0, -16384])
+    let v = aud_test_voice(m.play_stream(PcmFormat.mono(1000), move data, VoiceParams { pan: -1.0f32, looping: true }, true))
+    let pcm = m.mix_frames(5)
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 2) == 0
+    assert aud_test_i16_at(pcm, 4) == -16384
+    assert aud_test_i16_at(pcm, 6) == 16384
+    assert aud_test_i16_at(pcm, 8) == 0
+    assert m.voice_state(v) is .Some(.Playing)
+
+    let m2 = Mixer.new(PcmFormat.stereo(2000))
+    let data2 = aud_test_pcm16([16384, 0])
+    let v2 = aud_test_voice(m2.play_stream(PcmFormat.mono(1000), move data2, VoiceParams { pan: -1.0f32 }, true))
+    let pcm2 = m2.mix_frames(4)
+    assert aud_test_i16_at(pcm2, 0) == 16384
+    assert aud_test_i16_at(pcm2, 2) == 8192
+    assert aud_test_i16_at(pcm2, 4) == 0
+    assert aud_test_i16_at(pcm2, 6) == 0
+    assert m2.voice_state(v2) is .Some(.Finished)
+    assert m2.play_stream(PcmFormat { sample_rate: 0, channels: .Mono }, [], VoiceParams {}, true).is_none()
+}
+
+test "memory backend engine process and partial write underruns" {
+    let format = PcmFormat.stereo(1000)
+    let backend = MemoryAudioBackend.new()
+    let engine = AudioEngine.new(move backend, format)
+    assert engine.is_ready()
+    assert engine.backend_name() == "memory"
+    assert engine.backend_status() is .Ready
+    let clip = engine.mixer.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let _v = aud_test_voice(engine.mixer.play_clip(clip, VoiceParams { looping: true, pan: -1.0f32 }))
+    let accepted = engine.process(4)
+    assert accepted == 16
+    assert engine.backend_underruns() == 0
+    assert engine.dropped_bytes() == 0
+    assert engine.chunks_processed() == 1
+    let pcm = engine.backend.pcm_bytes()
+    assert pcm.len() == 16
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 1) == 0
+    assert aud_test_i16_at(pcm, 6) == 16384
+    assert engine.backend.chunk_count() == 1
+    assert engine.backend.write_calls() == 1
+    assert engine.backend.accepted_bytes() == 16
+
+    MemoryAudioBackend.set_write_limit(mut engine.backend, 4)
+    let accepted2 = engine.process(4)
+    assert accepted2 == 4
+    assert engine.backend_underruns() == 1
+    assert engine.dropped_bytes() == 12
+    assert engine.backend.rejected_bytes() == 12
+    assert engine.backend.pcm_bytes().len() == 20
+    engine.close()
+    assert engine.backend_status() is .Closed
+    assert engine.backend.flush_calls() == 1
+    assert engine.backend.close_calls() == 1
+    assert engine.process(1) == 0
+}
+
+test "wav file backend renders decodable wav and saves through memfs" {
+    let format = PcmFormat.stereo(1000)
+    let backend = WavFileBackend.new()
+    let engine = AudioEngine.new(move backend, format)
+    assert engine.backend_name() == "wav-file"
+    let clip = engine.mixer.add_clip(aud_test_clip(1000, .Mono, [16384, 8192]))
+    let _v = aud_test_voice(engine.mixer.play_clip(clip, VoiceParams { pan: -1.0f32 }))
+    assert engine.process(2) == 8
+    let wav = engine.backend.to_wav()
+    assert wav.len() == 44 + 8
+    let decoded = decode_wav(wav)?
+    assert decoded.frame_count() == 2
+    assert aud_test_i16_at(decoded.to_pcm16_bytes(), 0) == 16384
+    assert aud_test_i16_at(decoded.to_pcm16_bytes(), 1) == 0
+    assert aud_test_i16_at(decoded.to_pcm16_bytes(), 2) == 8192
+    assert aud_test_i16_at(decoded.to_pcm16_bytes(), 3) == 0
+
+    provide { std.sys.MemFs } {
+        engine.backend.save("/render.wav")?
+        let saved = std.sys.Fs.read("/render.wav")?
+        assert saved.len() == wav.len()
+        let from_disk = decode_wav(saved)?
+        assert from_disk.frame_count() == 2
+
+        let m = Mixer.new(PcmFormat.mono(1000))
+        let c = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+        let _mv = aud_test_voice(m.play_clip(c, VoiceParams {}))
+        render_wav_file("/offline.wav", mut m, 1)?
+        let offline = decode_wav(std.sys.Fs.read("/offline.wav")?)?
+        assert offline.frame_count() == 1
+        assert aud_test_i16_at(offline.to_pcm16_bytes(), 0) == 16384
+    }
+}
+
+test "mixer audio device implements classicuo.io audio device over mixer" {
+    let d = MixerAudioDevice.new(1000, .Stereo)
+    assert d.frequency() == 1000
+    assert d.channels() is .Stereo
+    assert d.state() is .Stopped
+    assert !d.is_disposed()
+    assert aud_test_near(d.volume(), 1.0f32, 0.0001f32)
+    assert d.pending_buffer_count() == 0
+    assert aud_test_near64(d.sample_duration_ms(16), 4.0, 0.0001)
+    d.set_volume(0.5f32)
+    assert aud_test_near(d.volume(), 0.5f32, 0.0001f32)
+    let stereo_bytes = aud_test_pcm16([16384, -16384, 8192, 4096])
+    d.submit_buffer(stereo_bytes)
+    assert d.submitted_count() == 1
+    assert d.submitted_bytes() == 8
+    assert d.pending_buffer_count() == 1
+    assert d.state() is .Stopped
+    assert aud_test_i16_at(d.peek_mix(2), 0) == 0
+    d.play()
+    assert d.state() is .Playing
+    assert d.play_calls() == 1
+    let pcm = d.mix_frames(2)
+    assert aud_test_i16_at(pcm, 0) == 8192
+    assert aud_test_i16_at(pcm, 1) == -8192
+    assert aud_test_i16_at(pcm, 2) == 4096
+    assert aud_test_i16_at(pcm, 3) == 2048
+    d.complete_buffers(1)
+    assert d.complete_calls() == 1
+    assert d.pending_buffer_count() == 0
+    d.stop()
+    assert d.state() is .Stopped
+    assert d.stop_calls() == 1
+    assert d.pending_buffer_count() == 0
+    d.dispose()
+    assert d.is_disposed()
+    assert d.state() is .Stopped
+}
+
+test "uosound plays through mixer device and mixes deterministic pcm" {
+    let samples: [i16; 4] = [16384, 0, -16384, 0]
+    let pcm_bytes = aud_test_pcm16(samples)
+    let u: classicuo.io.UOSound<MixerAudioDevice> = classicuo.io.UOSound.new("hit.mp3", 7, pcm_bytes)
+    assert u.name() == "hit"
+    assert u.delay() == 0
+    assert u.play(0, 0.5f32, 0.0f32, true)
+    assert u.device().state() is .Playing
+    assert u.device().submitted_count() == 1
+    assert u.device().pending_buffer_count() == 1
+    let pcm = u.device().peek_mix(4)
+    assert pcm.len() == 8
+    assert aud_test_i16_at(pcm, 0) == 8192
+    assert aud_test_i16_at(pcm, 1) == 0
+    assert aud_test_i16_at(pcm, 2) == -8192
+    assert aud_test_i16_at(pcm, 3) == 0
+    assert u.is_playing(0)
+    u.stop()
+    assert u.device().state() is .Stopped
+    let v = u.play(100, 1.0f32, 0.25f32, false)
+    assert v
+    let pcm2 = u.device().peek_mix(4)
+    assert aud_test_i16_at(pcm2, 0) == 12288
+    assert aud_test_i16_at(pcm2, 2) == -12288
+    u.dispose()
+    assert u.device().is_disposed()
+}
+
+test "uosound helper decodes clip and registers spam guard" {
+    let samples: [i16; 3] = [16384, 8192, 0]
+    let pcm_bytes = aud_test_pcm16(samples)
+    let u: classicuo.io.UOSound<MixerAudioDevice> = classicuo.io.UOSound.new("step.wav", 3, pcm_bytes)
+    let m = Mixer.new(PcmFormat.mono(22050))
+    let clip_id = aud_test_clip_id(add_uosound_clip(mut m, u))
+    assert m.clip_count() == 1
+    let v = aud_test_voice(m.play_clip(clip_id, VoiceParams {}))
+    let pcm = m.mix_frames(3)
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 1) == 8192
+    assert aud_test_i16_at(pcm, 2) == 0
+    assert m.voice_state(v) is .Some(.Finished)
+
+    let big: Vec<u8> = Vec.zeroed_u8(10000)
+    let ub: classicuo.io.UOSound<MixerAudioDevice> = classicuo.io.UOSound.new("long.wav", 4, big)
+    assert ub.delay() == 113
+    let m2 = Mixer.new(PcmFormat.mono(22050))
+    let v2 = aud_test_voice(play_uosound(mut m2, ub, VoiceParams {}))
+    assert m2.spam_rejects() == 0
+    assert play_uosound(mut m2, ub, VoiceParams {}).is_none()
+    assert m2.spam_rejects() == 1
+    assert m2.voice_state(v2) is .Some(.Playing)
+}
+
+test "wav music stream implements classicuo.io music stream" {
+    let stereo_samples: [i16; 4] = [16384, -16384, 8192, 4096]
+    let wav = aud_build_wav(1000, .Stereo, stereo_samples)
+    let s = WavMusicStream.new("Music/theme.wav", wav)
+    assert !s.open("Music/other.wav")
+    assert !s.is_open()
+    assert s.open_calls() == 1
+    assert s.open("Music/theme.wav")
+    assert s.is_open()
+    assert s.frequency() == 1000
+    assert s.channels() is .Stereo
+    assert s.pcm_len() == 8
+    assert s.format().sample_rate == 1000
+    let buf = Vec.zeroed_u8(4)
+    assert s.read(mut buf, 0, 4) == 4
+    assert aud_test_i16_at(buf, 0) == 16384
+    assert aud_test_i16_at(buf, 1) == -16384
+    assert s.position() == 4
+    assert s.read(mut buf, 0, 4) == 4
+    assert aud_test_i16_at(buf, 0) == 8192
+    assert s.read(mut buf, 0, 4) == 0
+    s.rewind()
+    assert s.position() == 0
+    assert s.read(mut buf, 0, 2) == 2
+    s.close()
+    assert !s.is_open()
+    let bad = WavMusicStream.new("bad.wav", b"not-a-wav")
+    assert !bad.open("bad.wav")
+}
+
+test "uomusic loops through wav music stream and pumps buffers" {
+    let big: Vec<i16> = []
+    big.push(16384)
+    big.push(-16384)
+    big.push(8192)
+    big.push(4096)
+    let i: u64 = 4
+    while i < 16400 {
+        big.push(0)
+        i += 1
+    }
+    let wav = aud_build_wav(1000, .Stereo, big)
+    let stream = WavMusicStream.new("Music/theme.wav", wav)
+    let m: classicuo.io.UOMusic<MixerAudioDevice, WavMusicStream> = classicuo.io.UOMusic.new(
+        12,
+        "theme",
+        true,
+        "Music/theme.wav",
+        move stream,
+    )
+    assert m.name() == "theme"
+    assert m.index() == 12
+    assert m.is_loop()
+    assert m.frequency() == 22050
+    assert m.channels() is .Stereo
+    assert m.play(0, 1.0f32, 0.0f32, false)
+    assert m.frequency() == 1000
+    assert m.device().state() is .Playing
+    assert m.device().submitted_count() == 1
+    assert m.device().submitted_bytes() == 32768
+    let pcm = m.device().peek_mix(2)
+    assert pcm.len() == 8
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 1) == -16384
+    assert aud_test_i16_at(pcm, 2) == 8192
+    assert aud_test_i16_at(pcm, 3) == 4096
+    m.update()
+    assert m.device().submitted_count() == 3
+    assert m.device().pending_buffer_count() == 3
+    assert m.device().submitted_bytes() > 32768
+    m.complete_buffers(1)
+    assert m.device().pending_buffer_count() == 2
+    m.update()
+    assert m.device().submitted_count() == 4
+    assert m.device().pending_buffer_count() == 3
+    assert m.stream().is_open()
+    assert m.stream().open_calls() == 1
+    m.stop()
+    assert m.device().state() is .Stopped
+    assert !m.stream().is_open()
+    m.dispose()
+    assert m.device().is_disposed()
+}
+
+test "uomusic non looping stream stops on exhausted update" {
+    let stereo_samples: [i16; 2] = [16384, -16384]
+    let wav = aud_build_wav(1000, .Stereo, stereo_samples)
+    let stream = WavMusicStream.new("Music/once.wav", wav)
+    let m: classicuo.io.UOMusic<MixerAudioDevice, WavMusicStream> = classicuo.io.UOMusic.new(
+        1,
+        "once",
+        false,
+        "Music/once.wav",
+        move stream,
+    )
+    assert m.play(0, 1.0f32, 0.0f32, false)
+    assert m.device().submitted_count() == 1
+    assert m.device().submitted_bytes() == 4
+    // A short read on a non-repeating stream still returns the original byte count.
+    m.update()
+    assert m.device().state() is .Stopped
+    assert !m.stream().is_open()
+}
+
+test "music stream feeder streams chunks and reports underruns" {
+    let data = aud_test_pcm16([16384, 8192, 0])
+    let stream = PcmMusicStream.new("track.pcm", data, 1000, .Mono)
+    let feeder = MusicStreamFeeder.new(move stream, "track.pcm", .Mono, 4)
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let v = aud_test_voice(feeder.start(mut m, VoiceParams { pan: -1.0f32 }, false))
+    assert feeder.opened()
+    assert feeder.format().sample_rate == 1000
+    assert feeder.chunks_read() == 1
+    assert feeder.bytes_read() == 4
+    assert !feeder.is_eof()
+    let pcm = m.mix_frames(2)
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 2) == 8192
+    let under = m.mix_frames(2)
+    assert aud_test_i16_at(under, 0) == 0
+    assert m.voice_underrun_events(v) is .Some(1)
+    assert m.voice_underrun_frames(v) is .Some(2)
+    let pushed = feeder.pump(mut m, v, 2)
+    assert pushed == 2
+    assert feeder.is_eof()
+    assert feeder.chunks_read() == 2
+    assert feeder.bytes_read() == 6
+    assert m.mix_frames(1).len() == 4
+    assert m.voice_state(v) is .Some(.Finished)
+    assert feeder.pump(mut m, v, 2) == 0
+}
+
+test "music stream feeder repeats by rewinding without underrun" {
+    let data = aud_test_pcm16([16384, 8192])
+    let stream = PcmMusicStream.new("loop.pcm", data, 1000, .Mono)
+    let feeder = MusicStreamFeeder.new(move stream, "loop.pcm", .Mono, 4)
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let v = aud_test_voice(feeder.start(mut m, VoiceParams { pan: -1.0f32 }, true))
+    let pcm = m.mix_frames(2)
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 2) == 8192
+    assert feeder.pump(mut m, v, 2) == 8
+    assert feeder.chunks_read() == 3
+    assert feeder.bytes_read() == 12
+    assert !feeder.is_eof()
+    let pcm2 = m.mix_frames(4)
+    assert aud_test_i16_at(pcm2, 0) == 16384
+    assert aud_test_i16_at(pcm2, 2) == 8192
+    assert aud_test_i16_at(pcm2, 4) == 16384
+    assert aud_test_i16_at(pcm2, 6) == 8192
+    assert m.stream_underruns() == 0
+    assert m.voice_state(v) is .Some(.Playing)
+}
+
+test "music stream feeder rejects missing paths and empty streams" {
+    let stream = PcmMusicStream.new("a.pcm", [], 1000, .Mono)
+    let feeder = MusicStreamFeeder.new(move stream, "b.pcm", .Mono, 4)
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    assert feeder.start(mut m, VoiceParams {}, false).is_none()
+    assert !feeder.opened()
+
+    let stream2 = PcmMusicStream.new("a.pcm", [], 0, .Mono)
+    let feeder2 = MusicStreamFeeder.new(move stream2, "a.pcm", .Mono, 4)
+    assert feeder2.open() == false
+
+    let stream3 = PcmMusicStream.new("empty.pcm", [], 1000, .Mono)
+    let feeder3 = MusicStreamFeeder.new(move stream3, "empty.pcm", .Mono, 4)
+    let v = aud_test_voice(feeder3.start(mut m, VoiceParams {}, false))
+    assert feeder3.is_eof()
+    let pcm = m.mix_frames(1)
+    assert pcm.len() == 4
+    assert m.voice_state(v) is .Some(.Finished)
+}
+
+test "coreaudio backend is guarded and pumps when a device is available" {
+    provide { NativeCoreAudio } {
+        let supported = native_platform_supported()
+        if std.os.target() is .MacOs {
+            assert supported
+        } else {
+            assert !supported
+        }
+        let backend = CoreAudioBackend.new()
+        CoreAudioBackend.set_buffering(mut backend, 512, 65536)
+        assert CoreAudioBackend.backend_status(backend) is .Closed
+        let engine = CoreAudioEngine.new(move backend, PcmFormat.stereo(44100))
+        assert engine.backend.open_calls() == 1
+        if !supported {
+            assert !engine.is_ready()
+            assert CoreAudioBackend.backend_status(engine.backend) is .Unavailable
+            assert engine.process(16) == 0
+            assert engine.backend_underruns() == 1
+            assert engine.dropped_bytes() == 16 * 2 * 2
+            engine.close()
+            assert engine.backend.close_calls() == 1
+            assert CoreAudioBackend.backend_status(engine.backend) is .Closed
+        } else if engine.is_ready() {
+            // Silence only: no voices are playing, so the device receives zeros.
+            let accepted = engine.process(512)
+            assert accepted == 512 * 2 * 2
+            assert engine.backend.accepted_bytes() == accepted
+            assert engine.backend.write_calls() == 1
+            assert engine.chunks_processed() == 1
+            assert engine.backend_underruns() == 0
+            assert CoreAudioBackend.status_code(engine.backend) == 1
+            engine.close()
+            assert engine.backend.close_calls() == 1
+            assert CoreAudioBackend.backend_status(engine.backend) is .Closed
+            assert CoreAudioBackend.status_code(engine.backend) == 0
+        } else {
+            // Guarded failure when the host has no usable output device.
+            assert CoreAudioBackend.backend_status(engine.backend) is .Failed
+            assert engine.process(16) == 0
+            engine.close()
+            assert CoreAudioBackend.backend_status(engine.backend) is .Closed
+        }
+    }
+}
+
+priv fn aud_test_wav_custom(
+    format_tag: u16,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    body: [u8],
+) -> Vec<u8> {
+    let align = channels * (bits / 8u16)
+    let out: Vec<u8> = Vec.with_capacity(body.len() + 44)
+    out.push_bytes(b"RIFF")
+    aud_push_u32_le(mut out, 36u32 + body.len().to_u32())
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    aud_push_u32_le(mut out, 16)
+    aud_push_u16_le(mut out, format_tag)
+    aud_push_u16_le(mut out, channels)
+    aud_push_u32_le(mut out, rate)
+    aud_push_u32_le(mut out, rate * align.to_u32())
+    aud_push_u16_le(mut out, align)
+    aud_push_u16_le(mut out, bits)
+    out.push_bytes(b"data")
+    aud_push_u32_le(mut out, body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+test "wav decoder handles pcm8 pcm24 float32 and rejects bad formats" {
+    let pcm8: [u8; 3] = [128, 255, 0]
+    let wav8 = aud_test_wav_custom(1, 1, 8000, 8, pcm8)
+    let c8 = decode_wav(wav8)?
+    assert c8.sample_rate() == 8000
+    assert c8.frame_count() == 3
+    assert aud_test_near(c8.sample_at(0, 0), 0.0f32, 0.0001f32)
+    assert aud_test_near(c8.sample_at(1, 0), 127.0f32 / 128.0f32, 0.001f32)
+    assert aud_test_near(c8.sample_at(2, 0), -1.0f32, 0.0001f32)
+
+    let pcm24: [u8; 6] = [0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80]
+    let wav24 = aud_test_wav_custom(1, 2, 22050, 24, pcm24)
+    let c24 = decode_wav(wav24)?
+    assert c24.channels() is .Stereo
+    assert c24.frame_count() == 1
+    assert aud_test_near(c24.sample_at(0, 0), 1.0f32, 0.0001f32)
+    assert aud_test_near(c24.sample_at(0, 1), -1.0f32, 0.0001f32)
+
+    let float32: [u8; 8] = [0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x80, 0xBE]
+    let wavf = aud_test_wav_custom(3, 2, 48000, 32, float32)
+    let cf = decode_wav(wavf)?
+    assert cf.sample_rate() == 48000
+    assert cf.frame_count() == 1
+    assert aud_test_near(cf.sample_at(0, 0), 0.5f32, 0.0001f32)
+    assert aud_test_near(cf.sample_at(0, 1), -0.25f32, 0.0001f32)
+
+    let bad_channels = aud_test_wav_custom(1, 3, 8000, 16, [0, 0, 0, 0, 0, 0])
+    assert try_decode_wav(bad_channels).is_none()
+    let bad_bits = aud_test_wav_custom(1, 1, 8000, 12, [0, 0])
+    assert try_decode_wav(bad_bits).is_none()
+    let bad_tag = aud_test_wav_custom(2, 1, 8000, 16, [0, 0])
+    assert try_decode_wav(bad_tag).is_none()
+}
+
+test "mixer cancel fade out and zero fade stops immediately" {
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let clip = m.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let v = aud_test_voice(m.play_clip(clip, VoiceParams { looping: true, pan: -1.0f32 }))
+    assert m.fade_out(v, 4.0f32)
+    let first = m.mix_frames(1)
+    assert aud_test_i16_at(first, 0) == 16384
+    m.cancel_fade_out(v)
+    let steady = m.mix_frames(4)
+    assert aud_test_i16_at(steady, 0) == 16384
+    assert aud_test_i16_at(steady, 6) == 16384
+    assert m.voice_state(v) is .Some(.Playing)
+    assert m.fade_out(v, 0.0f32)
+    assert m.voice_state(v) is .Some(.Stopped)
+    assert aud_test_i16_at(m.mix_frames(1), 0) == 0
+}

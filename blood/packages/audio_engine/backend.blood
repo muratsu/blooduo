@@ -1,0 +1,290 @@
+// Output backend contract, deterministic in-memory sink, WAV file renderer and
+// the sample-pump engine that couples `Mixer` output to a backend.
+//
+// A real device backend (CoreAudio/ALSA) only needs to implement
+// `AudioBackend`: `open` negotiates the PCM format, `write` accepts interleaved
+// 16-bit LE bytes and returns how many bytes were consumed, and `close` releases
+// the device. Partial writes are surfaced as backend underruns by `AudioEngine`.
+
+namespace classicuo.audio_engine
+
+/// Audio output sink for already-mixed signed 16-bit LE PCM.
+pub trait AudioBackend {
+    fn name(b: Self) -> str
+    fn status(b: Self) -> BackendStatus
+    fn open(mut b: Self, format: PcmFormat) -> bool
+    fn format(b: Self) -> PcmFormat
+    fn write(mut b: Self, pcm: [u8]) -> u64
+    fn flush(mut b: Self)
+    fn close(mut b: Self)
+}
+
+/// Deterministic in-memory backend used for headless rendering and tests.
+pub struct MemoryAudioBackend {
+    priv status_value: BackendStatus
+    priv format_value: PcmFormat
+    priv pcm: Vec<u8>
+    priv chunks: Vec<Vec<u8>>
+    priv write_calls: u64
+    priv open_calls: u64
+    priv close_calls: u64
+    priv flush_calls: u64
+    priv accepted_bytes: u64
+    priv rejected_bytes: u64
+    priv write_limit: u64
+}
+
+pub fn MemoryAudioBackend.new() -> MemoryAudioBackend {
+    MemoryAudioBackend {
+        status_value: .Closed,
+        format_value: PcmFormat.cd(),
+        pcm: [],
+        chunks: [],
+        write_calls: 0,
+        open_calls: 0,
+        close_calls: 0,
+        flush_calls: 0,
+        accepted_bytes: 0,
+        rejected_bytes: 0,
+        write_limit: 0,
+    }
+}
+
+pub fn MemoryAudioBackend.pcm_bytes(b: MemoryAudioBackend) -> [u8] {
+    b.pcm
+}
+
+pub fn MemoryAudioBackend.chunk_count(b: MemoryAudioBackend) -> u64 {
+    b.chunks.len()
+}
+
+pub fn MemoryAudioBackend.chunk(b: MemoryAudioBackend, index: u64) -> Option<Vec<u8>> {
+    if index < b.chunks.len() {
+        return .Some(b.chunks[index].clone())
+    }
+    .None
+}
+
+pub fn MemoryAudioBackend.write_calls(b: MemoryAudioBackend) -> u64 { b.write_calls }
+pub fn MemoryAudioBackend.open_calls(b: MemoryAudioBackend) -> u64 { b.open_calls }
+pub fn MemoryAudioBackend.close_calls(b: MemoryAudioBackend) -> u64 { b.close_calls }
+pub fn MemoryAudioBackend.flush_calls(b: MemoryAudioBackend) -> u64 { b.flush_calls }
+pub fn MemoryAudioBackend.accepted_bytes(b: MemoryAudioBackend) -> u64 { b.accepted_bytes }
+pub fn MemoryAudioBackend.rejected_bytes(b: MemoryAudioBackend) -> u64 { b.rejected_bytes }
+
+/// Caps how many bytes each `write` accepts (0 = unlimited), for underrun tests.
+pub fn MemoryAudioBackend.set_write_limit(mut b: MemoryAudioBackend, limit: u64) {
+    b.write_limit = limit
+}
+
+pub fn MemoryAudioBackend.write_limit(b: MemoryAudioBackend) -> u64 {
+    b.write_limit
+}
+
+pub fn MemoryAudioBackend.clear(mut b: MemoryAudioBackend) {
+    b.pcm.clear()
+    b.chunks.clear()
+    b.accepted_bytes = 0
+    b.rejected_bytes = 0
+    b.write_calls = 0
+    b.flush_calls = 0
+}
+
+impl AudioBackend for MemoryAudioBackend {
+    fn name(b: MemoryAudioBackend) -> str {
+        let _unused = b
+        "memory"
+    }
+
+    fn status(b: MemoryAudioBackend) -> BackendStatus {
+        b.status_value
+    }
+
+    fn open(mut b: MemoryAudioBackend, format: PcmFormat) -> bool {
+        b.open_calls += 1
+        if format.sample_rate == 0 {
+            b.status_value = .Failed
+            return false
+        }
+        b.format_value = format
+        b.status_value = .Ready
+        true
+    }
+
+    fn format(b: MemoryAudioBackend) -> PcmFormat {
+        b.format_value
+    }
+
+    fn write(mut b: MemoryAudioBackend, pcm: [u8]) -> u64 {
+        b.write_calls += 1
+        if !(b.status_value is .Ready) {
+            b.rejected_bytes += pcm.len()
+            return 0
+        }
+        let n = pcm.len()
+        if b.write_limit > 0 && b.write_limit < n {
+            n = b.write_limit
+        }
+        b.pcm.push_bytes(pcm[0..n])
+        b.chunks.push(pcm[0..n].to_vec())
+        b.accepted_bytes += n
+        b.rejected_bytes += pcm.len() - n
+        n
+    }
+
+    fn flush(mut b: MemoryAudioBackend) {
+        b.flush_calls += 1
+    }
+
+    fn close(mut b: MemoryAudioBackend) {
+        b.close_calls += 1
+        b.status_value = .Closed
+    }
+}
+
+/// WAV-file rendering backend: accumulates mixed PCM and encodes a canonical
+/// 44-byte-header WAV via `to_wav`, or writes it through `std.sys.Fs` with
+/// `save`.
+pub struct WavFileBackend {
+    priv inner: MemoryAudioBackend
+}
+
+pub fn WavFileBackend.new() -> WavFileBackend {
+    WavFileBackend { inner: MemoryAudioBackend.new() }
+}
+
+pub fn WavFileBackend.pcm_bytes(b: WavFileBackend) -> Vec<u8> {
+    b.inner.pcm.clone()
+}
+
+pub fn WavFileBackend.written_bytes(b: WavFileBackend) -> u64 {
+    b.inner.accepted_bytes
+}
+
+pub fn WavFileBackend.to_wav(b: WavFileBackend) -> Vec<u8> {
+    encode_wav_pcm(b.inner.format_value, b.inner.pcm)
+}
+
+pub fn WavFileBackend.save(b: WavFileBackend, path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, b.to_wav())?
+}
+
+impl AudioBackend for WavFileBackend {
+    fn name(b: WavFileBackend) -> str {
+        let _unused = b
+        "wav-file"
+    }
+
+    fn status(b: WavFileBackend) -> BackendStatus {
+        b.inner.status()
+    }
+
+    fn open(mut b: WavFileBackend, format: PcmFormat) -> bool {
+        b.inner.open(format)
+    }
+
+    fn format(b: WavFileBackend) -> PcmFormat {
+        b.inner.format()
+    }
+
+    fn write(mut b: WavFileBackend, pcm: [u8]) -> u64 {
+        b.inner.write(pcm)
+    }
+
+    fn flush(mut b: WavFileBackend) {
+        b.inner.flush()
+    }
+
+    fn close(mut b: WavFileBackend) {
+        b.inner.close()
+    }
+}
+
+/// Wraps a mixer and an output backend into a frame-pumping engine. The mixer
+/// and backend remain public fields so callers can drive voice controls and
+/// inspect backend state directly.
+pub struct AudioEngine<B: AudioBackend> {
+    pub mixer: Mixer,
+    pub backend: B,
+    priv backend_underruns: u64,
+    priv dropped_bytes: u64,
+    priv chunks_processed: u64,
+}
+
+/// Creates an engine, opens its backend and keeps going even when the backend
+/// reports failure (inspect `backend_status()` / `is_ready()`).
+pub fn AudioEngine.new<B: AudioBackend>(move backend: B, format: PcmFormat) -> AudioEngine<B> {
+    let _opened = backend.open(format)
+    AudioEngine {
+        mixer: Mixer.new(format),
+        backend,
+        backend_underruns: 0,
+        dropped_bytes: 0,
+        chunks_processed: 0,
+    }
+}
+
+pub fn AudioEngine.backend_status<B: AudioBackend>(e: AudioEngine<B>) -> BackendStatus {
+    e.backend.status()
+}
+
+pub fn AudioEngine.is_ready<B: AudioBackend>(e: AudioEngine<B>) -> bool {
+    e.backend_status() is .Ready
+}
+
+pub fn AudioEngine.backend_name<B: AudioBackend>(e: AudioEngine<B>) -> str {
+    e.backend.name()
+}
+
+pub fn AudioEngine.backend_underruns<B: AudioBackend>(e: AudioEngine<B>) -> u64 {
+    e.backend_underruns
+}
+
+pub fn AudioEngine.dropped_bytes<B: AudioBackend>(e: AudioEngine<B>) -> u64 {
+    e.dropped_bytes
+}
+
+pub fn AudioEngine.chunks_processed<B: AudioBackend>(e: AudioEngine<B>) -> u64 {
+    e.chunks_processed
+}
+
+/// Mixes `frames` frames and writes them to the backend, returning accepted
+/// bytes. When the backend accepts fewer bytes than mixed, the shortfall is
+/// recorded as one backend underrun and dropped bytes (the mixer timeline still
+/// advances; the next `process` starts at a fresh frame boundary).
+pub fn AudioEngine.process<B: AudioBackend>(mut e: AudioEngine<B>, frames: u64) -> u64 {
+    let pcm = e.mixer.mix_frames(frames)
+    let accepted = e.backend.write(pcm)
+    e.chunks_processed += 1
+    if accepted < pcm.len() {
+        e.backend_underruns += 1
+        e.dropped_bytes += pcm.len() - accepted
+    }
+    accepted
+}
+
+/// Flushes and closes the backend, stopping all voices first.
+pub fn AudioEngine.close<B: AudioBackend>(mut e: AudioEngine<B>) {
+    e.mixer.stop_all()
+    e.backend.flush()
+    e.backend.close()
+}
+
+/// Mixes `frames` frames and returns a complete WAV file without touching a
+/// backend (useful for offline rendering and golden tests).
+pub fn mix_to_wav(mut mixer: Mixer, frames: u64) -> Vec<u8> {
+    let format = mixer.format()
+    let pcm = mixer.mix_frames(frames)
+    encode_wav_pcm(format, pcm)
+}
+
+/// Offline render helper: mixes `frames` frames and writes the result as a WAV
+/// file through `std.sys.Fs`.
+pub fn render_wav_file(
+    path: str,
+    mut mixer: Mixer,
+    frames: u64,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wav = mix_to_wav(mut mixer, frames)
+    std.sys.Fs.write(path, wav)?
+}

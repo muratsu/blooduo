@@ -31,6 +31,7 @@ blood lint          # finish gate
 | `packages/bootstrap` | `src/ClassicUO.Bootstrap` | Started: bootstrap plugin host, library loader adapters, internal plugin/reflection model, startup/crash flow |
 | `packages/graphics` | FNA/renderer backend | GPU command encoder, software rasterizer, headless audit backend, `pkg/ui` window backend, PNG smoke output |
 | `packages/asset_set` | full UO data loading | Unified `UODataSet.load` for all ported asset decoders with verdata/art.def/override/loose-file handling and diagnostics |
+| `packages/audio_engine` | audio playback backend | PCM/WAV decode+encode, mixer/voices/fades/streaming, AudioDevice adapters, WAV file backend, macOS CoreAudio AudioQueue backend |
 | `packages/netio` | real socket transport | Non-blocking TCP and RFC6455 WebSocket clients, NetClient/Socket driver integration, loopback tests |
 | `packages/session` | end-to-end client session | Unified packet dispatch, login/item/gump/talk/walk flows, frame tick, outgoing packet/render command collection |
 | `packages/app` | runnable integration | CLI app with `--self-check`, `--render-demo` (PNG frame pipeline), and `--window` (native `pkg/ui` window presentation) modes wiring config, assets, network, world, scenes, UI/gumps, graphics |

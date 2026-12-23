@@ -1,0 +1,110 @@
+# classicuo.audio_engine
+
+Headless/software audio playback engine and backend package for the ClassicUO Blood port.
+`package.blood` declares `classicuo.audio_engine` v0.1.0 with deps `classicuo.io`,
+`classicuo.assets`, `classicuo.utility` and a small FFI shim for guarded macOS CoreAudio output.
+The Blood package `audio` was inspected with `blood pkg add audio --dry-run` (available in the
+package store, requires `caps: [.Fs]`); it is a synthesis/score/effects library, not needed for
+decoding or playback, so it is intentionally not a dependency.
+
+## Files
+
+| File | Responsibility |
+| --- | --- |
+| `types.blood` | `PcmFormat` (mono/stereo, 16-bit LE output), `ClipId`/`VoiceId`, `PlaybackState`, `VoiceParams`, `WavError`, `BackendStatus`. |
+| `pcm.blood` | `PcmClip` normalized `f32` buffer, exact PCM16 LE round-trip (`/32768` decode, rounded `*32768` encode clamped to `[-32768,32767]`), PCM16 byte conversion, helpers. |
+| `wav.blood` | RIFF/WAVE decoder (PCM 8/16/24/32 and IEEE float32, mono/stereo), WAV encoder, `classicuo.assets.read_wave_samples` UO fast path (`decode_uo_wave`), raw PCM `UOSound.wave_buffer` decoding (`decode_uosound_wave`). |
+| `mixer.blood` | `Mixer`: clip registry, generation-tagged voice slots, spam guard, priority/voice stealing, per-clip instance cap, distance/pan/volume/fade envelopes, looping clips, streaming buffers with underrun tracking, `mix_frames`/`mix_samples`/`mix_into`. |
+| `backend.blood` | Pure `AudioBackend` trait, `MemoryAudioBackend` (deterministic sink + write-limit fault injection), `WavFileBackend` (WAV render/save), `AudioEngine<B>` pump + backend-underun stats, `mix_to_wav`, `render_wav_file`. |
+| `device.blood` | `classicuo.io` adapters: `MixerAudioDevice` (`AudioDevice`), `WavMusicStream` and `PcmMusicStream` (`MusicStream`), `MusicStreamFeeder<S>`, `add_uosound_clip` / `play_uosound`. |
+| `native.blood` | Extern service `NativeCoreAudio`, `CoreAudioBackend` (inherent guarded API), `CoreAudioEngine`, platform probe/error helpers. |
+| `native/aud_coreaudio.c` | C shim: macOS AudioQueue output over 16-bit signed LE PCM with a C-only callback draining a ring buffer; guarded stubs elsewhere. |
+| `audio_engine_tests.blood` | 29 deterministic tests: WAV formats/errors, volume/pan/distance/master, clamping/resampling, spam/priority/instances, looping, fades, pause/resume/stop/stale ids, streaming underrun/loop/feed, WAV file render/save, UOSound/UOMusic integration, CoreAudio guard. |
+
+## API summary
+
+- **Decode/render:** `decode_wav` / `try_decode_wav`, `decode_uo_wave`, `decode_uosound_wave`,
+  `encode_wav_pcm`, `PcmClip.to_wav`, `mix_to_wav(mixer, frames)`,
+  `render_wav_file(path, mixer, frames) needs { std.sys.Fs }`.
+- **Mixer:** `Mixer.new(format)` / `with_max_voices(format, n)`, `add_clip` / `remove_clip`,
+  `play_clip(clip_id, VoiceParams) -> Option<VoiceId>`,
+  `play_stream(format, data, params, eof) -> Option<VoiceId>`, `push_stream`, `finish_stream`,
+  `set_volume` / `set_pan` / `set_priority` / `set_looping` / `set_distance`, `set_listener`,
+  `pause` / `resume` / `stop` / `stop_all` / `pause_all` / `resume_all`, `fade_out(voice, ms)` /
+  `cancel_fade_out`, `mix_frames(frames) -> Vec<u8>` (interleaved PCM16 LE),
+  `mix_samples(frames) -> Vec<i16>`, `mix_into(frames, out)`.
+- **VoiceParams:** `volume`, `pan`, `priority`, `looping`, `fade_in_ms`, `fade_out_ms` (tail fade),
+  `max_instances`, `spam_guard_ms`, `spam_key` (override clip spam key; used by `play_uosound`),
+  `distance`, `x`, `y`.
+- **Stats/getters:** `active_voice_count`, `spam_rejects`, `limit_rejects`, `stolen_voices`,
+  `finished_voices`, `stream_underruns`, `stream_underrun_frames`, per-voice underrun/position/
+  queue queries, `now_ms`, `rendered_frames`.
+- **Backends/engine:** `AudioBackend` (`name`, `status`, `open`, `format`, `write`, `flush`,
+  `close`), `MemoryAudioBackend` (`pcm_bytes`, `chunk`, `set_write_limit`, counters),
+  `WavFileBackend` (`to_wav`, `save needs { std.sys.Fs }`), `AudioEngine<B>` (`new(move backend,
+  format)`, `process(frames) -> accepted_bytes`, `close`, `backend_underruns`, `dropped_bytes`,
+  `chunks_processed`).
+- **classicuo.io adapters:** `MixerAudioDevice` implements `classicuo.io.AudioDevice` over a
+  `Mixer` (submitted buffers become a streaming voice; `peek_mix(frames)` renders a read-only
+  deterministic preview, `mix_frames` mutates); `WavMusicStream` / `PcmMusicStream` implement
+  `classicuo.io.MusicStream`; `MusicStreamFeeder<S>` pumps any `MusicStream` into a stream voice
+  with optional repeat-on-EOF rewinding.
+
+## Mixing semantics
+
+- Voices are generation-tagged slots; stale ids return `.None` and slots are reused for
+  `Stopped`/`Finished` voices (old ids invalidated).
+- Mono sources use equal-power pan (`pan_gains`), center = `0.7071` per channel; stereo sources
+  use balance (`pan <= 0` keeps left, attenuates right). Mono output downmixes and ignores pan.
+- Distance attenuation matches ClassicUO `AudioManager.PlaySoundWithDistance`:
+  `max(0, 1 - chebyshev(listener, voice) / (view_range + 1))`, 0 beyond range; uses
+  `classicuo.utility.distance`.
+- Priority: a full voice pool steals the lowest-priority oldest voice when the new priority is
+  `>=` the victim's; lower priority is rejected. `max_instances` caps concurrent clip instances
+  and lets higher priority steal the lowest-priority instance, otherwise rejects.
+- Spam guard: keyed by clip id (or `spam_key` when non-zero) with mixer timeline `now_ms()`;
+  a trigger inside `spam_guard_ms` is rejected and counted in `spam_rejects`.
+- Envelopes: `fade_in_ms` ramps over initial output frames; `fade_out_ms` is a tail fade over the
+  last N ms of a non-looping clip; `fade_out(voice, ms)` schedules a linear fade that finishes the
+  voice after its last faded frame; `cancel_fade_out` removes the schedule.
+- Streaming: `push_stream` appends PCM16 LE bytes; while empty and not EOF the voice stays
+  `Playing`, emits silence, increments underrun events once per dry spell and counts underrun
+  frames; EOF without looping finishes after the last buffered frame; EOF with looping wraps to
+  byte 0 continuously.
+- Backend underrun: `AudioEngine.process` mixes a whole frame chunk and writes it; if the backend
+  accepts fewer bytes than mixed, one backend underrun and the byte shortfall are recorded (the
+  mixer timeline still advances, next call starts on a fresh frame boundary).
+
+## Native device status
+
+- **macOS CoreAudio: implemented and verified on this host.** `native/aud_coreaudio.c` builds an
+  `AudioQueue` with 16-bit signed LE PCM (`kAudioFormatLinearPCM`, packed/signed integer), two
+  512-frame buffers (`set_buffering` configurable) and a C-only output callback draining a ring
+  buffer. Blood calls only scalar/`[u8]` FFI symbols; no callback ever re-enters Blood.
+- `native_platform_supported()` is true on macOS and false on the stub platforms. `open_native`
+  returns false with `.Unavailable` off Apple and `.Failed` when AudioQueue creation/start fails
+  (for example no audio hardware); `write_native` returns accepted bytes (partial when the ring
+  is full); `close_native` stops/disposes the queue; `status_code` exposes `AudioQueue` liveness.
+- Observed test on macOS arm64: `blood test packages/audio_engine` opened a real 44.1 kHz stereo
+  AudioQueue, pumped 512 silent frames (2048 bytes, `accepted_bytes == 2048`, `write_calls == 1`,
+  status 1), then closed it (`status 0`, `.Closed`) and the test passed along with the other 28
+  deterministic tests.
+- **Trait note:** Blood `trait` operations are strictly pure, so a backend needing extern service
+  authority cannot implement the pure `AudioBackend` trait. `CoreAudioBackend` exposes the same
+  contract as inherent `open_native`/`write_native`/`close_native` methods carrying
+  `needs { NativeCoreAudio }`, plus `CoreAudioEngine` mirroring `AudioEngine` for native output.
+  `AudioEngine<B>` + `MemoryAudioBackend`/`WavFileBackend` stay service-free for tests/headless.
+- **Linux/ALSA next steps (not implemented; stubs compile):** add an `#elif defined(__linux__)`
+  branch in `native/aud_coreaudio.c` including `<alsa/asoundlib.h>`/`<alsa/pcm.h>`, open
+  `"default"` with `snd_pcm_open(..., SND_PCM_STREAM_PLAYBACK, 0)`, configure
+  `snd_pcm_set_params` to `SND_PCM_FORMAT_S16_LE` at the requested rate/channels with
+  `snd_pcm_access_rw_interleaved`, replace the ring buffer with `snd_pcm_writei` + `snd_pcm_recover`
+  on `-EPIPE` (underrun: count frames and resume), and `snd_pcm_drain`/`snd_pcm_close` on close;
+  add `libs: ["asound"]` to the manifest `linux: Link`. Keep the same `aud_native_*` symbols and
+  set `aud_native_available()` to 1 only when the library/device opens, so the guard behavior
+  stays identical. WASM/other targets can keep the stub or use `WavFileBackend`.
+
+## Verification
+
+From the workspace copy: `blood check packages/audio_engine`, `blood test packages/audio_engine`
+(29 passed), `blood lint packages/audio_engine` (0 findings).
