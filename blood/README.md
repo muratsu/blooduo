@@ -34,6 +34,7 @@ blood lint          # finish gate
 | `packages/uo_renderer` | classic game scene renderer | Real asset-driven isometric world renderer: land/statics/art/gumps/text/texmaps/lights/hues/multis via `UODataSet` + GPU/software backend |
 | `packages/asset_set` | full UO data loading | Unified `UODataSet.load` for all ported asset decoders with verdata/art.def/override/loose-file handling and diagnostics |
 | `packages/audio_engine` | audio playback backend | PCM/WAV decode+encode, mixer/voices/fades/streaming, AudioDevice adapters, WAV file backend, macOS CoreAudio AudioQueue backend |
+| `packages/mp3` | `external/MP3Sharp` | Bit-exact MPEG-1/2/2.5 Layer III decoder, seekable PCM stream, `MusicStream`/file adapter, reference-fixture tests |
 | `packages/netio` | real socket transport | Non-blocking TCP and RFC6455 WebSocket clients, NetClient/Socket driver integration, loopback tests |
 | `packages/session` | end-to-end client session | Unified dispatch for all 5 packet handler parts, UIManager/UODataSet hooks, login/character/container/party/chat/target/house/trade flows, frame tick, outgoing bytes/render commands |
 | `packages/app` | runnable integration | CLI app: `--self-check`, `--render-demo`/`--world-demo`, `--window`, `--live --connect HOST:PORT` with real TCP + UO encryption/Huffman session, UODataSet + `uo_renderer` scene rendering, and audio engine adapter |

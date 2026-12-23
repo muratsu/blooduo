@@ -1,0 +1,261 @@
+namespace classicuo.mp3
+
+priv fn mp3_test_hex(digest: [u8; 16]) -> str {
+    let hex = "0123456789abcdef"
+    let out: str = ""
+    for b in digest {
+        out.push_scalar(hex.byte((b >> 4).to_u64()).to_u32())
+        out.push_scalar(hex.byte((b & 15).to_u64()).to_u32())
+    }
+    out
+}
+
+priv fn mp3_test_check_fixture(
+    name: str,
+    freq: u32,
+    source_channels: u32,
+    mp3_frames: u64,
+    pcm_len: u64,
+    md5_hex: str,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let raw = std.sys.Fs.read("packages/mp3/fixtures/$name.mp3")?
+    let audio = decode(raw)?
+    assert audio.sample_rate() == freq
+    assert audio.source_channel_count() == source_channels
+    assert audio.output_channels() is .Stereo
+    assert audio.mp3_frame_count() == mp3_frames
+    assert audio.pcm_len() == pcm_len
+    assert audio.frame_count() == pcm_len / 4u64
+    assert audio.duration_ms() > 0.0
+    assert mp3_test_hex(classicuo.network.md5(audio.pcm16())) == md5_hex
+    let non_silent = false
+    for b in audio.pcm16() {
+        if b != 0 {
+            non_silent = true
+        }
+    }
+    assert non_silent
+    true
+}
+
+priv fn mp3_test_error(raw: [u8]) -> Option<Error> {
+    try {
+        let _audio = decode(raw)?
+        .None
+    } catch {
+        Error.Empty => .Some(.Empty),
+        Error.NoFrame => .Some(.NoFrame),
+        Error.Truncated => .Some(.Truncated),
+        Error.Unsupported => .Some(.Unsupported),
+    }
+}
+
+test "decodes generated MPEG layer III fixtures bit-exact against MP3Sharp" {
+    provide { std.sys.Host } {
+        // MPEG-1 stereo joint-stereo (ID3v2 tag included).
+        assert mp3_test_check_fixture(
+            "stereo_44100", 44100, 2, 7, 32256,
+            "d1d48ffe7371444e9775ab103837679e",
+        )?
+        assert mp3_test_check_fixture(
+            "joint_44100", 44100, 2, 7, 32256,
+            "d1d48ffe7371444e9775ab103837679e",
+        )?
+        // MPEG-1 stereo at 48 kHz and 32 kHz.
+        assert mp3_test_check_fixture(
+            "stereo_48000", 48000, 2, 8, 36864,
+            "1b4eb1e0174ece22ad8e7979e4b420c3",
+        )?
+        assert mp3_test_check_fixture(
+            "stereo_32000", 32000, 2, 6, 27648,
+            "9bc98807600b16d1ef03df966b45a949",
+        )?
+        // MPEG-2 LSF stereo and mono (mono duplicates only after frame 0 in MP3Sharp).
+        assert mp3_test_check_fixture(
+            "stereo_22050", 22050, 2, 8, 18432,
+            "9bef7406970bc3a19e7f621123a160c8",
+        )?
+        assert mp3_test_check_fixture(
+            "mono_22050", 22050, 1, 8, 18432,
+            "5ad242058f3c7b16734ecd63fb624c96",
+        )?
+        // MPEG-2.5 LSF mono at 8 kHz.
+        assert mp3_test_check_fixture(
+            "mono_8000", 8000, 1, 5, 11520,
+            "6251093a45a3633131091d3849d540de",
+        )?
+    }
+}
+
+test "reference music excerpt matches MP3Sharp PCM hash" {
+    provide { std.sys.Host } {
+        assert mp3_test_check_fixture(
+            "reference_excerpt", 44100, 2, 32, 147456,
+            "49951d3167e7b71167f42d2f85e9d830",
+        )?
+    }
+}
+
+test "header parsing and frame scanner skip ID3 and reject invalid sync" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("packages/mp3/fixtures/stereo_44100.mp3")?
+        assert raw.len() == 2969
+        assert std.bytes.eq(raw[0..3], b"ID3")
+        if Header.from_bytes(raw, 44u64) is .Some(h) {
+            assert h.version == MPEG1
+            assert h.layer == 3u32
+            assert h.mode == MODE_JOINT_STEREO
+            assert h.mode_extension == 2u32
+            assert h.sample_rate == 44100
+            assert h.channels == 2u32
+            assert h.frame_size == 413u32
+            assert h.slots == 381u32
+            assert h.bitrate() == 128000
+            assert h.is_joint_stereo() && !h.is_mono() && h.is_mpeg1()
+        } else {
+            assert false
+        }
+        assert Header.from_bytes(b"\xff\xf9\x90\x64", 0u64).is_none()
+        assert Header.from_bytes(b"\xff\xfb\xf0\x64", 0u64).is_none()
+        assert Header.from_bytes(b"not!", 0u64).is_none()
+        assert Header.from_bytes(raw, 0u64).is_none()
+
+        let scanner = FrameScanner.new(raw.len())
+        if scanner.next(raw) is .Some(first) {
+            assert first.complete
+            assert first.body_start == 48u64
+            assert first.header.sample_rate == 44100
+            assert scanner.position() == 461u64
+            if scanner.next(raw) is .Some(second) {
+                assert second.complete
+                assert second.body_start == 465u64
+                assert second.header.slots == 382u32
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "PCM stream supports length queries, partial reads and seeking" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("packages/mp3/fixtures/stereo_44100.mp3")?
+        let audio = decode(raw)?
+        let expected = audio.pcm16().to_vec()
+        let stream = audio.into_stream()
+        assert stream.len() == 32256u64
+        assert stream.frame_count() == 8064u64
+        assert stream.sample_rate() == 44100u32
+        assert stream.channels() is .Stereo
+        assert stream.output_channels() is .Stereo
+        assert stream.position() == 0u64
+
+        let buf = Vec.zeroed_u8(256)
+        assert stream.read(mut buf, 10u64, 100u64) == 100u64
+        assert std.bytes.eq(buf[10..110], expected[0..100])
+        assert stream.position() == 100u64
+
+        stream.seek(4096u64)
+        assert stream.position() == 4096u64
+        assert stream.read(mut buf, 0u64, 128u64) == 128u64
+        assert std.bytes.eq(buf[0..128], expected[4096..4224])
+        assert stream.position() == 4224u64
+
+        stream.seek(999999u64)
+        assert stream.position() == 32256u64
+        assert stream.read(mut buf, 0u64, 16u64) == 0u64
+        stream.rewind()
+        assert stream.position() == 0u64
+        assert stream.read(mut buf, 0u64, 4u64) == 4u64
+        assert std.bytes.eq(buf[0..4], expected[0..4])
+    }
+}
+
+test "ClassicUO music stream adapter serves decoded chunks and file loader works" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("packages/mp3/fixtures/stereo_44100.mp3")?
+        let m = Mp3MusicStream.new("Music/theme.mp3", raw)
+        assert !m.is_open()
+        assert m.pcm_len() == 0u64
+        assert !m.open("Music/other.mp3")
+        assert m.open_calls() == 1u64
+        assert !m.is_open()
+        assert m.open("Music/theme.mp3")
+        assert m.open_calls() == 2u64
+        assert m.is_open()
+        assert m.frequency() == 44100
+        assert m.source_channel_count() == 2u32
+        assert m.pcm_len() == 32256u64
+
+        let buf = Vec.zeroed_u8(32768)
+        assert m.read(mut buf, 0u64, 32768u64) == 32256u64
+        assert m.read(mut buf, 0u64, 32768u64) == 0u64
+        assert m.read_calls() == 2u64
+        assert buf[0] == 0 && buf[32255] != 0xff
+        m.rewind()
+        assert m.position() == 0u64
+        assert m.read(mut buf, 0u64, 16u64) == 16u64
+        m.close()
+        assert !m.is_open()
+        assert m.pcm_len() == 0u64
+
+        if decode_file("packages/mp3/fixtures/stereo_44100.mp3") is .Some(audio) {
+            assert audio.sample_rate() == 44100
+            assert audio.pcm_len() == 32256u64
+        } else {
+            assert false
+        }
+        assert decode_file("packages/mp3/fixtures/does_not_exist.mp3").is_none()
+        if decode_file_pcm16("packages/mp3/fixtures/mono_22050.mp3") is .Some(pcm) {
+            assert pcm.len() == 18432u64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "malformed and truncated input fails cleanly or returns decoded prefix" {
+    provide { std.sys.Host } {
+        assert mp3_test_error([]) is .Some(.Empty)
+        assert mp3_test_error(b"not an mp3 file at all") is .Some(.NoFrame)
+        assert mp3_test_error(b"\xff\xff\xff\xff") is .Some(.NoFrame)
+        assert mp3_test_error(b"ID3\x04\x00\x00\x00\x00\x00\x00") is .Some(.NoFrame)
+        assert mp3_test_error(b"\xff\xfb\x90\x64") is .Some(.Truncated)
+
+        let raw = std.sys.Fs.read("packages/mp3/fixtures/stereo_44100.mp3")?
+        assert mp3_test_error(raw[0..100]) is .Some(.Truncated)
+
+        // Two complete frames followed by a truncated third frame.
+        let cut = raw[0..929].to_vec()
+        let partial = decode(cut)?
+        assert partial.mp3_frame_count() == 2u64
+        assert partial.pcm_len() == 9216u64
+        assert partial.sample_rate() == 44100u32
+        assert partial.source_channel_count() == 2u32
+
+        // A valid sync header with zero side info decodes one silent frame.
+        let zero_frame: Vec<u8> = b"\xff\xfb\x90\x64"
+        while zero_frame.len() < 417u64 {
+            zero_frame.push(0)
+        }
+        if try_decode(zero_frame) is .Some(silent) {
+            assert silent.pcm_len() == 4608u64
+            assert silent.mp3_frame_count() == 1u64
+            for b in silent.pcm16() {
+                assert b == 0
+            }
+        } else {
+            assert false
+        }
+
+        let junk: Vec<u8> = []
+        let i: u64 = 0
+        while i < 512u64 {
+            junk.push(((i * 37u64 + 11u64) & 0x7Fu64).to_u8())
+            i += 1u64
+        }
+        assert try_decode(junk).is_none()
+    }
+}

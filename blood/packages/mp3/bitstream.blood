@@ -1,0 +1,330 @@
+// MPEG audio frame header parsing, byte scanning and Layer III bit reservoir.
+//
+// Port of MP3Sharp's Header, Bitstream (frame sync / body reader) and BitReserve.
+
+namespace classicuo.mp3
+
+pub const MPEG2_LSF: u32 = 0
+pub const MPEG1: u32 = 1
+pub const MPEG25_LSF: u32 = 2
+
+pub const MODE_STEREO: u32 = 0
+pub const MODE_JOINT_STEREO: u32 = 1
+pub const MODE_DUAL_CHANNEL: u32 = 2
+pub const MODE_SINGLE_CHANNEL: u32 = 3
+
+pub const FREQ_44K: u32 = 0
+pub const FREQ_48K: u32 = 1
+pub const FREQ_32K: u32 = 2
+
+/// Parsed MPEG audio header. Layer III is the only supported layer.
+@derive(Copy, Eq)
+pub struct Header {
+    pub version: u32
+    pub layer: u32
+    pub protection_bit: u32
+    pub bitrate_index: u32
+    pub padding_bit: u32
+    pub mode: u32
+    pub mode_extension: u32
+    pub sample_frequency_index: u32
+    pub sample_rate: u32
+    pub channels: u32
+    pub frame_size: u32
+    pub slots: u32
+    pub body_offset: u64
+}
+
+pub fn Header.bitrate(h: Header) -> u32 {
+    MP3_BITRATES[(h.version * 48u32 + (h.layer - 1u32) * 16u32 + h.bitrate_index).to_u64()]
+}
+
+pub fn Header.is_mono(h: Header) -> bool {
+    h.mode == MODE_SINGLE_CHANNEL
+}
+
+pub fn Header.is_joint_stereo(h: Header) -> bool {
+    h.mode == MODE_JOINT_STEREO
+}
+
+pub fn Header.is_mpeg1(h: Header) -> bool {
+    h.version == MPEG1
+}
+
+/// Predicts a header from four bytes without scanning.
+pub fn Header.from_bytes(raw: [u8], at: u64) -> Option<Header> {
+    if at + 4 > raw.len() {
+        return .None
+    }
+    let h = raw[at].to_u32() << 24u32
+        | raw[at + 1].to_u32() << 16u32
+        | raw[at + 2].to_u32() << 8u32
+        | raw[at + 3].to_u32()
+    mp3_header_from_word(h, at + 4)
+}
+
+priv fn mp3_header_from_word(headerstring: u32, body_offset: u64) -> Option<Header> {
+    if (headerstring & 0xFFE0_0000u32) != 0xFFE0_0000u32 {
+        return .None
+    }
+    let version_bits = (headerstring >> 19u32) & 3u32
+    if version_bits == 1u32 {
+        return .None
+    }
+    let version = if (headerstring >> 20u32) & 1u32 == 0u32 {
+        if version_bits == 0u32 { MPEG25_LSF } else { return .None }
+    } else if version_bits == 3u32 {
+        MPEG1
+    } else if version_bits == 2u32 {
+        MPEG2_LSF
+    } else {
+        return .None
+    }
+    let layer_bits = (headerstring >> 17u32) & 3u32
+    if layer_bits == 0u32 {
+        return .None
+    }
+    let layer = 4u32 - layer_bits
+    if layer != 3u32 {
+        return .None
+    }
+    let sample_frequency_index = (headerstring >> 10u32) & 3u32
+    if sample_frequency_index == 3u32 {
+        return .None
+    }
+    let protection_bit = (headerstring >> 16u32) & 1u32
+    let bitrate_index = (headerstring >> 12u32) & 0xFu32
+    if bitrate_index == 0u32 || bitrate_index == 15u32 {
+        return .None
+    }
+    let padding_bit = (headerstring >> 9u32) & 1u32
+    let mode = (headerstring >> 6u32) & 3u32
+    let mode_extension = (headerstring >> 4u32) & 3u32
+    let sample_rate = MP3_FREQUENCIES[(version * 4u32 + sample_frequency_index).to_u64()]
+    if sample_rate == 0u32 || sample_rate == 1u32 {
+        return .None
+    }
+    let bitrate = MP3_BITRATES[(version * 48u32 + (layer - 1u32) * 16u32 + bitrate_index).to_u64()]
+    if bitrate == 0u32 {
+        return .None
+    }
+    let frame_size = 144u32 * bitrate / sample_rate
+    if version == MPEG2_LSF || version == MPEG25_LSF {
+        frame_size >>= 1u32
+    }
+    if padding_bit != 0u32 {
+        frame_size += 1u32
+    }
+    let channels = if mode == MODE_SINGLE_CHANNEL { 1u32 } else { 2u32 }
+    let crc_bytes = if protection_bit != 0u32 { 0u32 } else { 2u32 }
+    let side_info = if version == MPEG1 {
+        if channels == 1u32 { 17u32 } else { 32u32 }
+    } else {
+        if channels == 1u32 { 9u32 } else { 17u32 }
+    }
+    if frame_size < 4u32 + crc_bytes + side_info {
+        return .None
+    }
+    let slots = frame_size - crc_bytes - side_info - 4u32
+    .Some(Header {
+        version,
+        layer,
+        protection_bit,
+        bitrate_index,
+        padding_bit,
+        mode,
+        mode_extension,
+        sample_frequency_index,
+        sample_rate,
+        channels,
+        frame_size: frame_size - 4u32,
+        slots,
+        body_offset,
+    })
+}
+
+/// One located frame: header + raw body bytes (borrowed via offsets).
+pub struct FrameLocation {
+    pub header: Header
+    pub body_start: u64
+    pub body_end: u64
+    pub complete: bool
+}
+
+/// Byte-level frame/sync scanner over a complete MP3 file image.
+@derive(Copy)
+pub struct FrameScanner {
+    priv source_len: u64
+    priv position: u64
+}
+
+pub fn FrameScanner.new(source_len: u64) -> FrameScanner {
+    FrameScanner { source_len, position: 0 }
+}
+
+pub fn FrameScanner.position(s: FrameScanner) -> u64 {
+    s.position
+}
+
+pub fn FrameScanner.set_position(mut s: FrameScanner, position: u64) {
+    s.position = position
+}
+
+/// Finds the next frame header, skipping ID3v2 tags, ID3v1 tags and junk bytes.
+pub fn FrameScanner.next(mut s: FrameScanner, raw: [u8]) -> Option<FrameLocation> {
+    let n = raw.len()
+    while s.position < n {
+        let p = s.position
+        // ID3v2 tag ("ID3" + version/flags + 4-byte synchsafe size).
+        if p + 10 <= n && raw[p] == 'I' && raw[p + 1] == 'D' && raw[p + 2] == '3' {
+            let size = (raw[p + 6] & 0x7Fu8).to_u64() << 21u64
+                | (raw[p + 7] & 0x7Fu8).to_u64() << 14u64
+                | (raw[p + 8] & 0x7Fu8).to_u64() << 7u64
+                | (raw[p + 9] & 0x7Fu8).to_u64()
+            if size <= n - p - 10u64 {
+                s.position = p + 10u64 + size
+                continue
+            } else {
+                s.position = n
+                return .None
+            }
+        }
+        // ID3v1 tag at the tail.
+        if p + 3 <= n && raw[p] == 'T' && raw[p + 1] == 'A' && raw[p + 2] == 'G' {
+            if n - p <= 128u64 {
+                s.position = n
+                return .None
+            }
+        }
+        if p + 4 <= n && raw[p] == 0xFF && (raw[p + 1] & 0xE0) == 0xE0 {
+            if Header.from_bytes(raw, p) is .Some(header) {
+                let body_start = p + 4u64
+                let body_len = header.frame_size.to_u64()
+                let full_end = body_start + body_len
+                let complete = full_end <= n
+                let body_end = if complete { full_end } else { n }
+                s.position = body_end
+                return .Some(FrameLocation { header, body_start, body_end, complete })
+            }
+        }
+        s.position = p + 1u64
+    }
+    .None
+}
+
+/// Frame-body bit reader matching Bitstream.GetBitsFromBuffer (MSB first).
+@derive(Copy)
+pub struct FrameBits {
+    priv bit_index: u64
+}
+
+pub fn FrameBits.new() -> FrameBits {
+    FrameBits { bit_index: 0 }
+}
+
+pub fn FrameBits.bit_index(b: FrameBits) -> u64 {
+    b.bit_index
+}
+
+pub fn FrameBits.skip(mut b: FrameBits, bits: u64) {
+    b.bit_index += bits
+}
+
+pub fn FrameBits.read(mut b: FrameBits, body: [u8], count: u32) -> u32 {
+    if count == 0u32 {
+        return 0u32
+    }
+    let value: u32 = 0
+    let left = count
+    while left > 0u32 {
+        value <<= 1u32
+        let at = b.bit_index >> 3u64
+        let bit = 7u32 - (b.bit_index & 7u64).to_u32()
+        if at < body.len() && ((body[at].to_u32() >> bit) & 1u32) != 0u32 {
+            value |= 1u32
+        }
+        b.bit_index += 1u64
+        left -= 1u32
+    }
+    value
+}
+
+/// Bit reservoir for Layer III main data (32768 bit slots, 4096 bytes).
+pub struct BitReserve {
+    priv buffer: Vec<u8>
+    priv offset: u64
+    priv totbit: i64
+    priv buf_byte_idx: u64
+}
+
+const MP3_BITRESERVE_BITS: u64 = 32768u64
+const MP3_BITRESERVE_MASK: u64 = 32767u64
+
+pub fn BitReserve.new() -> BitReserve {
+    BitReserve {
+        buffer: Vec.zeroed_u8(MP3_BITRESERVE_BITS),
+        offset: 0,
+        totbit: 0,
+        buf_byte_idx: 0,
+    }
+}
+
+pub fn BitReserve.hss_tell(b: BitReserve) -> i64 {
+    b.totbit
+}
+
+@overflow(wrap)
+pub fn BitReserve.read_bits(mut b: BitReserve, count: u32) -> u32 {
+    b.totbit += count.to_i64()
+    let value: u32 = 0
+    let left = count
+    while left > 0u32 {
+        value = (value << 1u32) | b.buffer[b.buf_byte_idx].to_u32()
+        b.buf_byte_idx = (b.buf_byte_idx + 1u64) & MP3_BITRESERVE_MASK
+        left -= 1u32
+    }
+    value
+}
+
+pub fn BitReserve.read_one_bit(mut b: BitReserve) -> u32 {
+    b.totbit += 1
+    let value = b.buffer[b.buf_byte_idx].to_u32()
+    b.buf_byte_idx = (b.buf_byte_idx + 1u64) & MP3_BITRESERVE_MASK
+    value
+}
+
+pub fn BitReserve.put_buffer(mut b: BitReserve, val: u32) {
+    let mask: u32 = 0x80u32
+    let i: u32 = 0
+    while i < 8u32 {
+        b.buffer[b.offset] = if (val & mask) != 0u32 { 1u8 } else { 0u8 }
+        b.offset += 1u64
+        if b.offset == MP3_BITRESERVE_BITS {
+            b.offset = 0
+        }
+        mask >>= 1u32
+        i += 1u32
+    }
+}
+
+pub fn BitReserve.rewind_stream_bits(mut b: BitReserve, bit_count: i64) {
+    b.totbit -= bit_count
+    let next = b.buf_byte_idx.to_i64() - bit_count
+    b.buf_byte_idx = mp3_mod_bits(next)
+}
+
+pub fn BitReserve.rewind_stream_bytes(mut b: BitReserve, byte_count: i64) {
+    let bits = byte_count * 8
+    b.totbit -= bits
+    let next = b.buf_byte_idx.to_i64() - bits
+    b.buf_byte_idx = mp3_mod_bits(next)
+}
+
+priv fn mp3_mod_bits(value: i64) -> u64 {
+    let n = MP3_BITRESERVE_BITS.to_i64()
+    let v = value % n
+    if v < 0 {
+        v += n
+    }
+    v.to_u64()
+}

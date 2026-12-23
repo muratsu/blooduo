@@ -1,0 +1,1554 @@
+// Port of MP3Sharp Decoding/Decoders/LayerIIIDecoder.cs.
+//
+// Covers Layer III side info, scalefactors (MPEG-1 and LSF/MPEG-2.5),
+// Huffman decoding, dequantization, joint stereo (MS/intensity), reordering,
+// antialias butterflies, hybrid IMDCT, overlap-add and polyphase synthesis.
+
+namespace classicuo.mp3
+
+const MP3_SSLIMIT: u64 = 18u64
+const MP3_SBLIMIT: u64 = 32u64
+
+pub struct GranuleInfo {
+    pub part23_length: u32
+    pub big_values: u32
+    pub global_gain: u32
+    pub scale_fac_compress: u32
+    pub window_switching_flag: u32
+    pub block_type: u32
+    pub mixed_block_flag: u32
+    pub table_select: [u32; 3]
+    pub subblock_gain: [u32; 3]
+    pub region0_count: u32
+    pub region1_count: u32
+    pub preflag: u32
+    pub scale_fac_scale: u32
+    pub count1_table_select: u32
+}
+
+pub fn GranuleInfo.zero() -> GranuleInfo {
+    GranuleInfo {
+        part23_length: 0,
+        big_values: 0,
+        global_gain: 0,
+        scale_fac_compress: 0,
+        window_switching_flag: 0,
+        block_type: 0,
+        mixed_block_flag: 0,
+        table_select: [0u32; 3],
+        subblock_gain: [0u32; 3],
+        region0_count: 0,
+        region1_count: 0,
+        preflag: 0,
+        scale_fac_scale: 0,
+        count1_table_select: 0,
+    }
+}
+
+pub struct ChannelData {
+    pub granules: [GranuleInfo; 2]
+    pub scale_factor_bits: [u32; 4]
+}
+
+pub fn ChannelData.zero() -> ChannelData {
+    ChannelData {
+        granules: [GranuleInfo.zero(), GranuleInfo.zero()],
+        scale_factor_bits: [0u32; 4],
+    }
+}
+
+pub struct SideInfo {
+    pub main_data_begin: u32
+    pub private_bits: u32
+    pub channels: [ChannelData; 2]
+}
+
+pub fn SideInfo.zero() -> SideInfo {
+    SideInfo {
+        main_data_begin: 0,
+        private_bits: 0,
+        channels: [ChannelData.zero(), ChannelData.zero()],
+    }
+}
+
+pub struct Layer3Decoder {
+    priv ro: [[[f32; 18]; 32]; 2]
+    priv lr: [[[f32; 18]; 32]; 2]
+    priv out1d: [f32; 576]
+    priv is1d: [i32; 580]
+    priv prevblck: [[f32; 576]; 2]
+    priv k: [[f32; 576]; 2]
+    priv scalefac_l: [[i32; 23]; 2]
+    priv scalefac_s: [[[i32; 13]; 3]; 2]
+    priv nonzero: [u32; 2]
+    priv is_pos: [i32; 576]
+    priv is_ratio: [f32; 576]
+    priv new_slen: [u32; 4]
+    priv scalefac_buffer: [i32; 54]
+    priv side_info: SideInfo
+    priv bitreserve: BitReserve
+    priv frame_start: i64
+    priv power_table: Vec<f32>
+    priv filter_left: SynthesisFilter
+    priv filter_right: SynthesisFilter
+    priv double_mono: bool
+    pub frame_pcm: Vec<i16>
+}
+
+pub fn Layer3Decoder.new() -> Layer3Decoder {
+    let power: Vec<f32> = Vec.with_capacity(8192u64)
+    let i: u64 = 0
+    while i < 8192u64 {
+        power.push(std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32())
+        i += 1u64
+    }
+    Layer3Decoder {
+        ro: [[[0.0f32; 18]; 32]; 2],
+        lr: [[[0.0f32; 18]; 32]; 2],
+        out1d: [0.0f32; 576],
+        is1d: [0i32; 580],
+        prevblck: [[0.0f32; 576]; 2],
+        k: [[0.0f32; 576]; 2],
+        scalefac_l: [[0i32; 23]; 2],
+        scalefac_s: [[[0i32; 13]; 3]; 2],
+        nonzero: [576u32, 576u32],
+        is_pos: [0i32; 576],
+        is_ratio: [0.0f32; 576],
+        new_slen: [0u32; 4],
+        scalefac_buffer: [0i32; 54],
+        side_info: SideInfo.zero(),
+        bitreserve: BitReserve.new(),
+        frame_start: 0,
+        power_table: power,
+        filter_left: SynthesisFilter.new(0u32),
+        filter_right: SynthesisFilter.new(1u32),
+        double_mono: false,
+        frame_pcm: Vec.filled(2304u64, 0i16),
+    }
+}
+
+/// Resets overlap state, filters and reservoir (MP3Sharp SeekNotify).
+pub fn Layer3Decoder.reset(mut s: Layer3Decoder) {
+    s.frame_start = 0
+    let ch: u64 = 0
+    while ch < 2u64 {
+        let j: u64 = 0
+        while j < 576u64 {
+            s.prevblck[ch][j] = 0.0f32
+            j += 1u64
+        }
+        ch += 1u64
+    }
+    s.bitreserve = BitReserve.new()
+    s.filter_left.reset()
+    s.filter_right.reset()
+    s.double_mono = false
+}
+
+priv fn mp3_sfb_l(sfreq: u32, index: u64) -> u32 {
+    MP3_SFB_L[(sfreq.to_u64() * 23u64 + index)]
+}
+
+priv fn mp3_sfb_s(sfreq: u32, index: u64) -> u32 {
+    MP3_SFB_S[(sfreq.to_u64() * 14u64 + index)]
+}
+
+/// Decodes one Layer III frame body. Returns the number of stereo PCM frames
+/// (0 or 576 / 1152) written into `frame_pcm`.
+pub fn Layer3Decoder.decode_frame(
+    mut s: Layer3Decoder,
+    raw: [u8],
+    header: Header,
+) -> u64 {
+    let body_start = header.body_offset
+    let body_len = header.frame_size.to_u64()
+    let body = raw[body_start..body_start + body_len]
+    let bits = FrameBits.new()
+    if header.protection_bit == 0u32 {
+        bits.skip(16u64)
+    }
+    mp3_l3_read_side_info(mut s, body, header, mut bits)
+
+    let nslots = header.slots.to_u64()
+    let slot_start = bits.bit_index() >> 3u64
+    let i: u64 = 0
+    while i < nslots {
+        let at = slot_start + i
+        let byte: u32 = if at < body.len() { body[at].to_u32() } else { 0u32 }
+        s.bitreserve.put_buffer(byte)
+        i += 1u64
+    }
+
+    let main_data_end_initial = s.bitreserve.hss_tell() >> 3
+    let main_data_end = main_data_end_initial
+    let flush_main = s.bitreserve.hss_tell() & 7
+    if flush_main != 0 {
+        let _ = s.bitreserve.read_bits((8 - flush_main).to_u32())
+        main_data_end += 1
+    }
+    let bytes_to_discard = s.frame_start - main_data_end - s.side_info.main_data_begin.to_i64()
+    s.frame_start += nslots.to_i64()
+
+    if bytes_to_discard < 0 {
+        return 0u64
+    }
+    if main_data_end > 4096 {
+        s.frame_start -= 4096
+        s.bitreserve.rewind_stream_bytes(4096)
+    }
+    while bytes_to_discard > 0 {
+        let _ = s.bitreserve.read_bits(8u32)
+        bytes_to_discard -= 1
+    }
+
+    let channels = header.channels
+    let mono_to_stereo = channels == 1u32 && s.double_mono
+    s.double_mono = true
+    let max_gr: u32 = if header.version == MPEG1 { 2u32 } else { 1u32 }
+    let sfreq = header.sample_frequency_index
+        + (if header.version == MPEG1 { 3u32 } else if header.version == MPEG25_LSF { 6u32 } else { 0u32 })
+
+    let gr: u32 = 0
+    while gr < max_gr {
+        let ch: u32 = 0
+        while ch < channels {
+            let part2_start = s.bitreserve.hss_tell()
+            mp3_l3_read_scalefactors(mut s, header, ch, gr, sfreq)
+            mp3_l3_huffman_decode(mut s, header, ch, gr, sfreq, part2_start)
+            mp3_l3_dequantize(mut s, ch, gr, sfreq)
+            ch += 1u32
+        }
+
+        mp3_l3_stereo(mut s, header, gr, sfreq)
+
+        let c: u32 = 0
+        while c < channels {
+            mp3_l3_reorder(mut s, c, gr, sfreq)
+            mp3_l3_antialias(mut s, c, gr)
+            mp3_l3_hybrid(mut s, c, gr)
+
+            let sb18: u64 = 18u64
+            while sb18 < 576u64 {
+                let ss: u64 = 1u64
+                while ss < MP3_SSLIMIT {
+                    s.out1d[(sb18 + ss)] = -s.out1d[(sb18 + ss)]
+                    ss += 2u64
+                }
+                sb18 += 36u64
+            }
+
+            let ss: u64 = 0
+            while ss < MP3_SSLIMIT {
+                let sb: u64 = 0
+                while sb < MP3_SBLIMIT {
+                    let value = s.out1d[(sb * 18u64 + ss)]
+                    if c == 0u32 {
+                        s.filter_left.set_sample(sb, value)
+                    } else {
+                        s.filter_right.set_sample(sb, value)
+                    }
+                    sb += 1u64
+                }
+                let frame_offset = gr.to_u64() * 576u64 + ss * 32u64
+                if c == 0u32 {
+                    s.filter_left.calculate_samples(mut s.frame_pcm, frame_offset, mono_to_stereo)
+                } else {
+                    s.filter_right.calculate_samples(mut s.frame_pcm, frame_offset, mono_to_stereo)
+                }
+                ss += 1u64
+            }
+            c += 1u32
+        }
+        gr += 1u32
+    }
+    max_gr.to_u64() * 576u64
+}
+
+priv fn mp3_l3_read_side_info(
+    mut s: Layer3Decoder,
+    body: [u8],
+    header: Header,
+    mut bits: FrameBits,
+) {
+    let channels = header.channels
+    if header.version == MPEG1 {
+        s.side_info.main_data_begin = bits.read(body, 9u32)
+        if channels == 1u32 {
+            s.side_info.private_bits = bits.read(body, 5u32)
+        } else {
+            s.side_info.private_bits = bits.read(body, 3u32)
+        }
+        let ch: u32 = 0
+        while ch < channels {
+            s.side_info.channels[ch.to_u64()].scale_factor_bits[0] = bits.read(body, 1u32)
+            s.side_info.channels[ch.to_u64()].scale_factor_bits[1] = bits.read(body, 1u32)
+            s.side_info.channels[ch.to_u64()].scale_factor_bits[2] = bits.read(body, 1u32)
+            s.side_info.channels[ch.to_u64()].scale_factor_bits[3] = bits.read(body, 1u32)
+            ch += 1u32
+        }
+        let gr: u32 = 0
+        while gr < 2u32 {
+            let ch2: u32 = 0
+            while ch2 < channels {
+                mp3_l3_read_granule_info_mpeg1(mut s, body, mut bits, ch2, gr)
+                ch2 += 1u32
+            }
+            gr += 1u32
+        }
+    } else {
+        s.side_info.main_data_begin = bits.read(body, 8u32)
+        if channels == 1u32 {
+            s.side_info.private_bits = bits.read(body, 1u32)
+        } else {
+            s.side_info.private_bits = bits.read(body, 2u32)
+        }
+        let ch: u32 = 0
+        while ch < channels {
+            mp3_l3_read_granule_info_lsf(mut s, body, mut bits, ch)
+            ch += 1u32
+        }
+    }
+}
+
+priv fn mp3_l3_read_granule_info_mpeg1(
+    mut s: Layer3Decoder,
+    body: [u8],
+    mut bits: FrameBits,
+    ch: u32,
+    gr: u32,
+) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    let part23 = bits.read(body, 12u32)
+    let big_values = bits.read(body, 9u32)
+    let global_gain = bits.read(body, 8u32)
+    let scale_fac_compress = bits.read(body, 4u32)
+    let window_switching = bits.read(body, 1u32)
+    if window_switching != 0u32 {
+        let block_type = bits.read(body, 2u32)
+        let mixed = bits.read(body, 1u32)
+        let ts0 = bits.read(body, 5u32)
+        let ts1 = bits.read(body, 5u32)
+        let sg0 = bits.read(body, 3u32)
+        let sg1 = bits.read(body, 3u32)
+        let sg2 = bits.read(body, 3u32)
+        s.side_info.channels[ci].granules[gi].part23_length = part23
+        s.side_info.channels[ci].granules[gi].big_values = big_values
+        s.side_info.channels[ci].granules[gi].global_gain = global_gain
+        s.side_info.channels[ci].granules[gi].scale_fac_compress = scale_fac_compress
+        s.side_info.channels[ci].granules[gi].window_switching_flag = window_switching
+        s.side_info.channels[ci].granules[gi].block_type = block_type
+        s.side_info.channels[ci].granules[gi].mixed_block_flag = mixed
+        s.side_info.channels[ci].granules[gi].table_select[0] = ts0
+        s.side_info.channels[ci].granules[gi].table_select[1] = ts1
+        s.side_info.channels[ci].granules[gi].subblock_gain[0] = sg0
+        s.side_info.channels[ci].granules[gi].subblock_gain[1] = sg1
+        s.side_info.channels[ci].granules[gi].subblock_gain[2] = sg2
+        if block_type == 0u32 {
+            return
+        }
+        let r0: u32 = if block_type == 2u32 && mixed == 0u32 { 8u32 } else { 7u32 }
+        s.side_info.channels[ci].granules[gi].region0_count = r0
+        s.side_info.channels[ci].granules[gi].region1_count = 20u32 - r0
+    } else {
+        let ts0 = bits.read(body, 5u32)
+        let ts1 = bits.read(body, 5u32)
+        let ts2 = bits.read(body, 5u32)
+        let r0 = bits.read(body, 4u32)
+        let r1 = bits.read(body, 3u32)
+        s.side_info.channels[ci].granules[gi].part23_length = part23
+        s.side_info.channels[ci].granules[gi].big_values = big_values
+        s.side_info.channels[ci].granules[gi].global_gain = global_gain
+        s.side_info.channels[ci].granules[gi].scale_fac_compress = scale_fac_compress
+        s.side_info.channels[ci].granules[gi].window_switching_flag = window_switching
+        s.side_info.channels[ci].granules[gi].table_select[0] = ts0
+        s.side_info.channels[ci].granules[gi].table_select[1] = ts1
+        s.side_info.channels[ci].granules[gi].table_select[2] = ts2
+        s.side_info.channels[ci].granules[gi].region0_count = r0
+        s.side_info.channels[ci].granules[gi].region1_count = r1
+        s.side_info.channels[ci].granules[gi].block_type = 0u32
+    }
+    let preflag = bits.read(body, 1u32)
+    let scale_fac_scale = bits.read(body, 1u32)
+    let count1 = bits.read(body, 1u32)
+    s.side_info.channels[ci].granules[gi].preflag = preflag
+    s.side_info.channels[ci].granules[gi].scale_fac_scale = scale_fac_scale
+    s.side_info.channels[ci].granules[gi].count1_table_select = count1
+}
+
+priv fn mp3_l3_read_granule_info_lsf(
+    mut s: Layer3Decoder,
+    body: [u8],
+    mut bits: FrameBits,
+    ch: u32,
+) {
+    let ci = ch.to_u64()
+    let part23 = bits.read(body, 12u32)
+    let big_values = bits.read(body, 9u32)
+    let global_gain = bits.read(body, 8u32)
+    let scale_fac_compress = bits.read(body, 9u32)
+    let window_switching = bits.read(body, 1u32)
+    if window_switching != 0u32 {
+        let block_type = bits.read(body, 2u32)
+        let mixed = bits.read(body, 1u32)
+        let ts0 = bits.read(body, 5u32)
+        let ts1 = bits.read(body, 5u32)
+        let sg0 = bits.read(body, 3u32)
+        let sg1 = bits.read(body, 3u32)
+        let sg2 = bits.read(body, 3u32)
+        s.side_info.channels[ci].granules[0].part23_length = part23
+        s.side_info.channels[ci].granules[0].big_values = big_values
+        s.side_info.channels[ci].granules[0].global_gain = global_gain
+        s.side_info.channels[ci].granules[0].scale_fac_compress = scale_fac_compress
+        s.side_info.channels[ci].granules[0].window_switching_flag = window_switching
+        s.side_info.channels[ci].granules[0].block_type = block_type
+        s.side_info.channels[ci].granules[0].mixed_block_flag = mixed
+        s.side_info.channels[ci].granules[0].table_select[0] = ts0
+        s.side_info.channels[ci].granules[0].table_select[1] = ts1
+        s.side_info.channels[ci].granules[0].subblock_gain[0] = sg0
+        s.side_info.channels[ci].granules[0].subblock_gain[1] = sg1
+        s.side_info.channels[ci].granules[0].subblock_gain[2] = sg2
+        if block_type == 0u32 {
+            return
+        }
+        let r0: u32 = if block_type == 2u32 && mixed == 0u32 { 8u32 } else { 7u32 }
+        s.side_info.channels[ci].granules[0].region0_count = r0
+        s.side_info.channels[ci].granules[0].region1_count = 20u32 - r0
+    } else {
+        let ts0 = bits.read(body, 5u32)
+        let ts1 = bits.read(body, 5u32)
+        let ts2 = bits.read(body, 5u32)
+        let r0 = bits.read(body, 4u32)
+        let r1 = bits.read(body, 3u32)
+        s.side_info.channels[ci].granules[0].part23_length = part23
+        s.side_info.channels[ci].granules[0].big_values = big_values
+        s.side_info.channels[ci].granules[0].global_gain = global_gain
+        s.side_info.channels[ci].granules[0].scale_fac_compress = scale_fac_compress
+        s.side_info.channels[ci].granules[0].window_switching_flag = window_switching
+        s.side_info.channels[ci].granules[0].table_select[0] = ts0
+        s.side_info.channels[ci].granules[0].table_select[1] = ts1
+        s.side_info.channels[ci].granules[0].table_select[2] = ts2
+        s.side_info.channels[ci].granules[0].region0_count = r0
+        s.side_info.channels[ci].granules[0].region1_count = r1
+        s.side_info.channels[ci].granules[0].block_type = 0u32
+    }
+    let scale_fac_scale = bits.read(body, 1u32)
+    let count1 = bits.read(body, 1u32)
+    s.side_info.channels[ci].granules[0].scale_fac_scale = scale_fac_scale
+    s.side_info.channels[ci].granules[0].count1_table_select = count1
+}
+
+priv fn mp3_l3_read_scalefactors(
+    mut s: Layer3Decoder,
+    header: Header,
+    ch: u32,
+    gr: u32,
+    sfreq: u32,
+) {
+    if header.version == MPEG1 {
+        mp3_l3_read_scalefactors_mpeg1(mut s, ch, gr)
+    } else {
+        mp3_l3_glsf_scalefactors(mut s, header, ch, gr)
+    }
+}
+
+priv fn mp3_l3_read_scalefactors_mpeg1(mut s: Layer3Decoder, ch: u32, gr: u32) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    let scale_comp = s.side_info.channels[ci].granules[gi].scale_fac_compress
+    let length0 = MP3_SLEN[scale_comp.to_u64()]
+    let length1 = MP3_SLEN[16u64 + scale_comp.to_u64()]
+    let window_switching = s.side_info.channels[ci].granules[gi].window_switching_flag
+    let block_type = s.side_info.channels[ci].granules[gi].block_type
+    let mixed = s.side_info.channels[ci].granules[gi].mixed_block_flag
+    if window_switching != 0u32 && block_type == 2u32 {
+        if mixed != 0u32 {
+            let sfb: u64 = 0
+            while sfb < 8u64 {
+                s.scalefac_l[ci][sfb] = s.bitreserve.read_bits(length0).to_i32()
+                sfb += 1
+            }
+            let sfb2: u64 = 3u64
+            while sfb2 < 6u64 {
+                let w: u64 = 0
+                while w < 3u64 {
+                    s.scalefac_s[ci][w][sfb2] = s.bitreserve.read_bits(length0).to_i32()
+                    w += 1
+                }
+                sfb2 += 1
+            }
+            let sfb3: u64 = 6u64
+            while sfb3 < 12u64 {
+                let w2: u64 = 0
+                while w2 < 3u64 {
+                    s.scalefac_s[ci][w2][sfb3] = s.bitreserve.read_bits(length1).to_i32()
+                    w2 += 1
+                }
+                sfb3 += 1
+            }
+            let w3: u64 = 0
+            while w3 < 3u64 {
+                s.scalefac_s[ci][w3][12u64] = 0
+                w3 += 1
+            }
+        } else {
+            let sfb: u64 = 0
+            while sfb < 6u64 {
+                let w: u64 = 0
+                while w < 3u64 {
+                    s.scalefac_s[ci][w][sfb] = s.bitreserve.read_bits(length0).to_i32()
+                    w += 1
+                }
+                sfb += 1
+            }
+            let sfb2: u64 = 6u64
+            while sfb2 < 12u64 {
+                let w: u64 = 0
+                while w < 3u64 {
+                    s.scalefac_s[ci][w][sfb2] = s.bitreserve.read_bits(length1).to_i32()
+                    w += 1
+                }
+                sfb2 += 1
+            }
+            let w3: u64 = 0
+            while w3 < 3u64 {
+                s.scalefac_s[ci][w3][12u64] = 0
+                w3 += 1
+            }
+        }
+    } else {
+        if s.side_info.channels[ci].scale_factor_bits[0] == 0u32 || gr == 0u32 {
+            let i: u64 = 0
+            while i < 6u64 {
+                s.scalefac_l[ci][i] = s.bitreserve.read_bits(length0).to_i32()
+                i += 1
+            }
+        }
+        if s.side_info.channels[ci].scale_factor_bits[1] == 0u32 || gr == 0u32 {
+            let i: u64 = 6u64
+            while i < 11u64 {
+                s.scalefac_l[ci][i] = s.bitreserve.read_bits(length0).to_i32()
+                i += 1
+            }
+        }
+        if s.side_info.channels[ci].scale_factor_bits[2] == 0u32 || gr == 0u32 {
+            let i: u64 = 11u64
+            while i < 16u64 {
+                s.scalefac_l[ci][i] = s.bitreserve.read_bits(length1).to_i32()
+                i += 1
+            }
+        }
+        if s.side_info.channels[ci].scale_factor_bits[3] == 0u32 || gr == 0u32 {
+            let i: u64 = 16u64
+            while i < 21u64 {
+                s.scalefac_l[ci][i] = s.bitreserve.read_bits(length1).to_i32()
+                i += 1
+            }
+        }
+        s.scalefac_l[ci][21u64] = 0
+        s.scalefac_l[ci][22u64] = 0
+    }
+}
+
+priv fn mp3_l3_get_lsf_scale_data(
+    mut s: Layer3Decoder,
+    header: Header,
+    ch: u32,
+    gr: u32,
+) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    let mode_ext = header.mode_extension
+    let scalefac_comp = s.side_info.channels[ci].granules[gi].scale_fac_compress.to_i64()
+    let block_type = s.side_info.channels[ci].granules[gi].block_type
+    let mixed = s.side_info.channels[ci].granules[gi].mixed_block_flag
+
+    let blocktypenumber: i32 = 0
+    if block_type == 2u32 {
+        if mixed == 0u32 {
+            blocktypenumber = 1
+        } else if mixed == 1u32 {
+            blocktypenumber = 2
+        } else {
+            blocktypenumber = 0
+        }
+    }
+    let blocknumber: i64 = 0
+    let is_intensity = (mode_ext == 1u32 || mode_ext == 3u32) && ch == 1u32
+    if !is_intensity {
+        if scalefac_comp < 400 {
+            s.new_slen[0] = ((scalefac_comp >> 4) / 5).to_u32()
+            s.new_slen[1] = ((scalefac_comp >> 4) % 5).to_u32()
+            s.new_slen[2] = ((scalefac_comp & 0xF) >> 2).to_u32()
+            s.new_slen[3] = (scalefac_comp & 3).to_u32()
+            s.side_info.channels[ci].granules[gi].preflag = 0
+            blocknumber = 0
+        } else if scalefac_comp < 500 {
+            s.new_slen[0] = (((scalefac_comp - 400) >> 2) / 5).to_u32()
+            s.new_slen[1] = (((scalefac_comp - 400) >> 2) % 5).to_u32()
+            s.new_slen[2] = ((scalefac_comp - 400) & 3).to_u32()
+            s.new_slen[3] = 0
+            s.side_info.channels[ci].granules[gi].preflag = 0
+            blocknumber = 1
+        } else if scalefac_comp < 512 {
+            s.new_slen[0] = ((scalefac_comp - 500) / 3).to_u32()
+            s.new_slen[1] = ((scalefac_comp - 500) % 3).to_u32()
+            s.new_slen[2] = 0
+            s.new_slen[3] = 0
+            s.side_info.channels[ci].granules[gi].preflag = 1
+            blocknumber = 2
+        }
+    }
+    if is_intensity {
+        let int_scalefac_comp = scalefac_comp >> 1
+        if int_scalefac_comp < 180 {
+            s.new_slen[0] = (int_scalefac_comp / 36).to_u32()
+            s.new_slen[1] = ((int_scalefac_comp % 36) / 6).to_u32()
+            s.new_slen[2] = ((int_scalefac_comp % 36) % 6).to_u32()
+            s.new_slen[3] = 0
+            s.side_info.channels[ci].granules[gi].preflag = 0
+            blocknumber = 3
+        } else if int_scalefac_comp < 244 {
+            s.new_slen[0] = (((int_scalefac_comp - 180) & 0x3F) >> 4).to_u32()
+            s.new_slen[1] = (((int_scalefac_comp - 180) & 0xF) >> 2).to_u32()
+            s.new_slen[2] = ((int_scalefac_comp - 180) & 3).to_u32()
+            s.new_slen[3] = 0
+            s.side_info.channels[ci].granules[gi].preflag = 0
+            blocknumber = 4
+        } else if int_scalefac_comp < 255 {
+            s.new_slen[0] = ((int_scalefac_comp - 244) / 3).to_u32()
+            s.new_slen[1] = ((int_scalefac_comp - 244) % 3).to_u32()
+            s.new_slen[2] = 0
+            s.new_slen[3] = 0
+            s.side_info.channels[ci].granules[gi].preflag = 0
+            blocknumber = 5
+        }
+    }
+
+    let x: u64 = 0
+    while x < 45u64 {
+        s.scalefac_buffer[x] = 0
+        x += 1
+    }
+    let m: u64 = 0
+    let i: u64 = 0
+    while i < 4u64 {
+        let count = MP3_NR_OF_SFB_BLOCK[((blocknumber * 3 + blocktypenumber.to_i64()) * 4 + i.to_i64()).to_u64()].to_u64()
+        let j: u64 = 0
+        while j < count {
+            let slen = s.new_slen[i]
+            s.scalefac_buffer[m] = if slen == 0u32 { 0 } else { s.bitreserve.read_bits(slen).to_i32() }
+            m += 1
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn mp3_l3_glsf_scalefactors(
+    mut s: Layer3Decoder,
+    header: Header,
+    ch: u32,
+    gr: u32,
+) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    mp3_l3_get_lsf_scale_data(mut s, header, ch, gr)
+    let window_switching = s.side_info.channels[ci].granules[gi].window_switching_flag
+    let block_type = s.side_info.channels[ci].granules[gi].block_type
+    let mixed = s.side_info.channels[ci].granules[gi].mixed_block_flag
+    let m: u64 = 0
+    if window_switching != 0u32 && block_type == 2u32 {
+        if mixed != 0u32 {
+            let sfb: u64 = 0
+            while sfb < 8u64 {
+                s.scalefac_l[ci][sfb] = s.scalefac_buffer[m]
+                m += 1
+                sfb += 1
+            }
+            let sfb2: u64 = 3u64
+            while sfb2 < 12u64 {
+                let w: u64 = 0
+                while w < 3u64 {
+                    s.scalefac_s[ci][w][sfb2] = s.scalefac_buffer[m]
+                    m += 1
+                    w += 1
+                }
+                sfb2 += 1
+            }
+            let w2: u64 = 0
+            while w2 < 3u64 {
+                s.scalefac_s[ci][w2][12u64] = 0
+                w2 += 1
+            }
+        } else {
+            let sfb: u64 = 0
+            while sfb < 12u64 {
+                let w: u64 = 0
+                while w < 3u64 {
+                    s.scalefac_s[ci][w][sfb] = s.scalefac_buffer[m]
+                    m += 1
+                    w += 1
+                }
+                sfb += 1
+            }
+            let w2: u64 = 0
+            while w2 < 3u64 {
+                s.scalefac_s[ci][w2][12u64] = 0
+                w2 += 1
+            }
+        }
+    } else {
+        let sfb: u64 = 0
+        while sfb < 21u64 {
+            s.scalefac_l[ci][sfb] = s.scalefac_buffer[m]
+            m += 1
+            sfb += 1
+        }
+        s.scalefac_l[ci][21u64] = 0
+        s.scalefac_l[ci][22u64] = 0
+    }
+}
+
+priv fn mp3_l3_huffman_decode(
+    mut s: Layer3Decoder,
+    header: Header,
+    ch: u32,
+    gr: u32,
+    sfreq: u32,
+    part2_start: i64,
+) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    let part23_len = s.side_info.channels[ci].granules[gi].part23_length.to_i64()
+    let part23_end = part2_start + part23_len
+    let region1_start: u64 = 0
+    let region2_start: u64 = 0
+    let window_switching = s.side_info.channels[ci].granules[gi].window_switching_flag
+    let block_type = s.side_info.channels[ci].granules[gi].block_type
+    if window_switching != 0u32 && block_type == 2u32 {
+        region1_start = if sfreq == 8u32 { 72u64 } else { 36u64 }
+        region2_start = 576u64
+    } else {
+        let buf = (s.side_info.channels[ci].granules[gi].region0_count + 1u32).to_u64()
+        let buf1 = buf + s.side_info.channels[ci].granules[gi].region1_count.to_u64() + 1u64
+        if buf1 > 22u64 {
+            buf1 = 22u64
+        }
+        region1_start = mp3_sfb_l(sfreq, buf).to_u64()
+        region2_start = mp3_sfb_l(sfreq, buf1).to_u64()
+    }
+
+    let index: u64 = 0
+    let big_values = s.side_info.channels[ci].granules[gi].big_values.to_u64()
+    let i: u64 = 0
+    while i < (big_values << 1u64) {
+        let table: u32 = 0
+        if i < region1_start {
+            table = s.side_info.channels[ci].granules[gi].table_select[0]
+        } else if i < region2_start {
+            table = s.side_info.channels[ci].granules[gi].table_select[1]
+        } else {
+            table = s.side_info.channels[ci].granules[gi].table_select[2]
+        }
+        let r = decode_huffman(table, mut s.bitreserve)
+        if index + 1u64 < 580u64 {
+            s.is1d[index] = r.x
+            s.is1d[index + 1u64] = r.y
+        }
+        index += 2u64
+        i += 2u64
+    }
+
+    let count1_table = s.side_info.channels[ci].granules[gi].count1_table_select + 32u32
+    let nu_bits = s.bitreserve.hss_tell()
+    while nu_bits < part23_end && index < 576u64 {
+        let r = decode_huffman(count1_table, mut s.bitreserve)
+        if index + 3u64 < 580u64 {
+            s.is1d[index] = r.v
+            s.is1d[index + 1u64] = r.w
+            s.is1d[index + 2u64] = r.x
+            s.is1d[index + 3u64] = r.y
+        }
+        index += 4u64
+        nu_bits = s.bitreserve.hss_tell()
+    }
+    if nu_bits > part23_end {
+        s.bitreserve.rewind_stream_bits(nu_bits - part23_end)
+        if index >= 4u64 {
+            index -= 4u64
+        }
+    }
+    nu_bits = s.bitreserve.hss_tell()
+    if nu_bits < part23_end {
+        let bits_left = (part23_end - nu_bits).to_u32()
+        let _ = s.bitreserve.read_bits(bits_left)
+    }
+    if index < 576u64 {
+        s.nonzero[ci] = index.to_u32()
+    } else {
+        s.nonzero[ci] = 576u32
+    }
+    while index < 576u64 {
+        s.is1d[index] = 0
+        index += 1u64
+    }
+}
+
+priv fn mp3_l3_dequantize(mut s: Layer3Decoder, ch: u32, gr: u32, sfreq: u32) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    let window_switching = s.side_info.channels[ci].granules[gi].window_switching_flag
+    let block_type = s.side_info.channels[ci].granules[gi].block_type
+    let mixed = s.side_info.channels[ci].granules[gi].mixed_block_flag
+    let cb: i64 = 0
+    let cb_begin: i64 = 0
+    let cb_width: i64 = 0
+    let next_cb_boundary: i64 = 0
+    if window_switching != 0u32 && block_type == 2u32 {
+        if mixed != 0u32 {
+            next_cb_boundary = mp3_sfb_l(sfreq, 1u64).to_i64()
+        } else {
+            cb_width = mp3_sfb_s(sfreq, 1u64).to_i64()
+            next_cb_boundary = (cb_width << 2) - cb_width
+            cb_begin = 0
+        }
+    } else {
+        next_cb_boundary = mp3_sfb_l(sfreq, 1u64).to_i64()
+    }
+
+    let g_gain = std.f64.pow(2.0, 0.25 * (s.side_info.channels[ci].granules[gi].global_gain.to_i64() - 210).to_f64()).to_f32()
+    let nonzero = s.nonzero[ci].to_u64()
+    let j: u64 = 0
+    while j < nonzero {
+        let reste = (j % MP3_SSLIMIT)
+        let quotien = ((j - reste) / MP3_SSLIMIT)
+        let v = s.is1d[j]
+        if v == 0 {
+            s.ro[ci][quotien][reste] = 0.0f32
+        } else {
+            let abv = v
+            let table_len = s.power_table.len().to_i32()
+            if abv > 0 {
+                if abv < table_len {
+                    s.ro[ci][quotien][reste] = g_gain * s.power_table[abv.to_u64()]
+                } else {
+                    s.ro[ci][quotien][reste] = g_gain * std.f64.pow(abv.to_f64(), 4.0 / 3.0).to_f32()
+                }
+            } else {
+                let mag = -abv
+                if mag < table_len {
+                    s.ro[ci][quotien][reste] = -g_gain * s.power_table[mag.to_u64()]
+                } else {
+                    s.ro[ci][quotien][reste] = -g_gain * std.f64.pow(mag.to_f64(), 4.0 / 3.0).to_f32()
+                }
+            }
+        }
+        j += 1u64
+    }
+
+    let index: i64 = 0
+    j = 0
+    while j < nonzero {
+        let reste = (j % MP3_SSLIMIT)
+        let quotien = ((j - reste) / MP3_SSLIMIT)
+        if index == next_cb_boundary {
+            if window_switching != 0u32 && block_type == 2u32 {
+                if mixed != 0u32 {
+                    if index == mp3_sfb_l(sfreq, 8u64).to_i64() {
+                        next_cb_boundary = mp3_sfb_s(sfreq, 4u64).to_i64()
+                        next_cb_boundary = (next_cb_boundary << 2) - next_cb_boundary
+                        cb = 3
+                        cb_width = mp3_sfb_s(sfreq, 4u64).to_i64() - mp3_sfb_s(sfreq, 3u64).to_i64()
+                        cb_begin = mp3_sfb_s(sfreq, 3u64).to_i64()
+                        cb_begin = (cb_begin << 2) - cb_begin
+                    } else if index < mp3_sfb_l(sfreq, 8u64).to_i64() {
+                        cb += 1
+                        next_cb_boundary = mp3_sfb_l(sfreq, (cb + 1).to_u64()).to_i64()
+                    } else {
+                        cb += 1
+                        next_cb_boundary = mp3_sfb_s(sfreq, (cb + 1).to_u64()).to_i64()
+                        next_cb_boundary = (next_cb_boundary << 2) - next_cb_boundary
+                        cb_begin = mp3_sfb_s(sfreq, cb.to_u64()).to_i64()
+                        cb_width = mp3_sfb_s(sfreq, (cb + 1).to_u64()).to_i64() - cb_begin
+                        cb_begin = (cb_begin << 2) - cb_begin
+                    }
+                } else {
+                    cb += 1
+                    next_cb_boundary = mp3_sfb_s(sfreq, (cb + 1).to_u64()).to_i64()
+                    next_cb_boundary = (next_cb_boundary << 2) - next_cb_boundary
+                    cb_begin = mp3_sfb_s(sfreq, cb.to_u64()).to_i64()
+                    cb_width = mp3_sfb_s(sfreq, (cb + 1).to_u64()).to_i64() - cb_begin
+                    cb_begin = (cb_begin << 2) - cb_begin
+                }
+            } else {
+                cb += 1
+                next_cb_boundary = mp3_sfb_l(sfreq, (cb + 1).to_u64()).to_i64()
+            }
+        }
+
+        if window_switching != 0u32
+            && (block_type == 2u32 && mixed == 0u32
+                || block_type == 2u32 && mixed != 0u32 && j >= 36u64)
+        {
+            let t_index = ((index - cb_begin) / cb_width).to_u64()
+            let idx = s.scalefac_s[ci][t_index][cb.to_u64()] << s.side_info.channels[ci].granules[gi].scale_fac_scale.to_i32()
+            idx += s.side_info.channels[ci].granules[gi].subblock_gain[t_index].to_i32() << 2
+            s.ro[ci][quotien][reste] *= MP3_TWO_TO_NEG_HALF_POW[idx.to_u64()]
+        } else {
+            let idx = s.scalefac_l[ci][cb.to_u64()]
+            if s.side_info.channels[ci].granules[gi].preflag != 0u32 {
+                idx += MP3_PRETAB[cb.to_u64()].to_i32()
+            }
+            idx = idx << s.side_info.channels[ci].granules[gi].scale_fac_scale.to_i32()
+            s.ro[ci][quotien][reste] *= MP3_TWO_TO_NEG_HALF_POW[idx.to_u64()]
+        }
+        index += 1
+        j += 1u64
+    }
+    while j < 576u64 {
+        let reste = (j % MP3_SSLIMIT)
+        let quotien = ((j - reste) / MP3_SSLIMIT)
+        s.ro[ci][quotien][reste] = 0.0f32
+        j += 1u64
+    }
+}
+
+priv fn mp3_l3_reorder(mut s: Layer3Decoder, ch: u32, gr: u32, sfreq: u32) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    let window_switching = s.side_info.channels[ci].granules[gi].window_switching_flag
+    let block_type = s.side_info.channels[ci].granules[gi].block_type
+    let mixed = s.side_info.channels[ci].granules[gi].mixed_block_flag
+    if window_switching != 0u32 && block_type == 2u32 {
+        let index: u64 = 0
+        while index < 576u64 {
+            s.out1d[index] = 0.0f32
+            index += 1u64
+        }
+        if mixed != 0u32 {
+            let idx: u64 = 0
+            while idx < 36u64 {
+                let reste = idx % MP3_SSLIMIT
+                let quotien = (idx - reste) / MP3_SSLIMIT
+                s.out1d[idx] = s.lr[ci][quotien][reste]
+                idx += 1u64
+            }
+            let sfb: u64 = 3u64
+            while sfb < 13u64 {
+                let sfb_start = mp3_sfb_s(sfreq, sfb).to_u64()
+                let sfb_lines = mp3_sfb_s(sfreq, sfb + 1u64).to_u64() - sfb_start
+                let sfb_start3 = (sfb_start << 2u64) - sfb_start
+                let freq: u64 = 0
+                let freq3: u64 = 0
+                while freq < sfb_lines {
+                    let src_line = sfb_start3 + freq
+                    let des_line = sfb_start3 + freq3
+                    let reste = src_line % MP3_SSLIMIT
+                    let quotien = (src_line - reste) / MP3_SSLIMIT
+                    s.out1d[des_line] = s.lr[ci][quotien][reste]
+                    src_line += sfb_lines
+                    des_line += 1u64
+                    reste = src_line % MP3_SSLIMIT
+                    quotien = (src_line - reste) / MP3_SSLIMIT
+                    s.out1d[des_line] = s.lr[ci][quotien][reste]
+                    src_line += sfb_lines
+                    des_line += 1u64
+                    reste = src_line % MP3_SSLIMIT
+                    quotien = (src_line - reste) / MP3_SSLIMIT
+                    s.out1d[des_line] = s.lr[ci][quotien][reste]
+                    freq += 1u64
+                    freq3 += 3u64
+                }
+                sfb += 1u64
+            }
+        } else {
+            let index: u64 = 0
+            while index < 576u64 {
+                let j = MP3_REORDER[(sfreq.to_u64() * 576u64 + index)].to_u64()
+                let reste = j % MP3_SSLIMIT
+                let quotien = (j - reste) / MP3_SSLIMIT
+                s.out1d[index] = s.lr[ci][quotien][reste]
+                index += 1u64
+            }
+        }
+    } else {
+        let index: u64 = 0
+        while index < 576u64 {
+            let reste = index % MP3_SSLIMIT
+            let quotien = (index - reste) / MP3_SSLIMIT
+            s.out1d[index] = s.lr[ci][quotien][reste]
+            index += 1u64
+        }
+    }
+}
+
+priv fn mp3_l3_get_k_stereo_values(mut s: Layer3Decoder, is_pos: i32, io_type: u32, i: u64) {
+    if is_pos == 0 {
+        s.k[0][i] = 1.0f32
+        s.k[1][i] = 1.0f32
+    } else if (is_pos & 1) != 0 {
+        let idx = ((is_pos + 1) >> 1).to_u64()
+        s.k[0][i] = MP3_IO[io_type.to_u64() * 32u64 + idx]
+        s.k[1][i] = 1.0f32
+    } else {
+        let idx = (is_pos >> 1).to_u64()
+        s.k[0][i] = 1.0f32
+        s.k[1][i] = MP3_IO[io_type.to_u64() * 32u64 + idx]
+    }
+}
+
+priv fn mp3_l3_stereo(mut s: Layer3Decoder, header: Header, gr: u32, sfreq: u32) {
+    if header.channels == 1u32 {
+        let sb: u64 = 0
+        while sb < 32u64 {
+            let ss: u64 = 0
+            while ss < 18u64 {
+                s.lr[0][sb][ss] = s.ro[0][sb][ss]
+                s.lr[0][sb][ss + 1u64] = s.ro[0][sb][ss + 1u64]
+                s.lr[0][sb][ss + 2u64] = s.ro[0][sb][ss + 2u64]
+                ss += 3u64
+            }
+            sb += 1u64
+        }
+        return
+    }
+
+    let gi = gr.to_u64()
+    let mode_ext = header.mode_extension
+    let gr_scale_fac_compress = s.side_info.channels[0].granules[gi].scale_fac_compress
+    let gr_window_switching = s.side_info.channels[0].granules[gi].window_switching_flag
+    let gr_block_type = s.side_info.channels[0].granules[gi].block_type
+    let gr_mixed = s.side_info.channels[0].granules[gi].mixed_block_flag
+    let ms_stereo = header.mode == MODE_JOINT_STEREO && (mode_ext & 2u32) != 0u32
+    let i_stereo = header.mode == MODE_JOINT_STEREO && (mode_ext & 1u32) != 0u32
+    let lsf = header.version == MPEG2_LSF || header.version == MPEG25_LSF
+    let io_type = gr_scale_fac_compress & 1u32
+
+    let i0: u64 = 0
+    while i0 < 576u64 {
+        s.is_pos[i0] = 7
+        s.is_ratio[i0] = 0.0f32
+        i0 += 1u64
+    }
+
+    if i_stereo {
+        if gr_window_switching != 0u32 && gr_block_type == 2u32 {
+            if gr_mixed != 0u32 {
+                let max_sfb: i64 = 0
+                let j: i64 = 0
+                while j < 3 {
+                    let sfbcnt: i64 = 2
+                    let sfb: i64 = 12
+                    while sfb >= 3 {
+                        let temp = mp3_sfb_s(sfreq, sfb.to_u64()).to_i64()
+                        let lines = mp3_sfb_s(sfreq, (sfb + 1).to_u64()).to_i64() - temp
+                        let ii = (temp << 2) - temp + (j + 1) * lines - 1
+                        while lines > 0 {
+                            if s.ro[1][(ii / 18).to_u64()][(ii % 18).to_u64()] != 0.0f32 {
+                                sfbcnt = sfb
+                                sfb = -10
+                                lines = -10
+                            }
+                            lines -= 1
+                            ii -= 1
+                        }
+                        sfb -= 1
+                    }
+                    sfb = sfbcnt + 1
+                    if sfb > max_sfb {
+                        max_sfb = sfb
+                    }
+                    while sfb < 12 {
+                        let temp = mp3_sfb_s(sfreq, sfb.to_u64()).to_i64()
+                        let sb = (mp3_sfb_s(sfreq, (sfb + 1).to_u64()).to_i64() - temp)
+                        let ii = (temp << 2) - temp + j * sb
+                        while sb > 0 {
+                            s.is_pos[ii.to_u64()] = s.scalefac_s[1][j.to_u64()][sfb.to_u64()]
+                            if s.is_pos[ii.to_u64()] != 7 {
+                                if lsf {
+                                    mp3_l3_get_k_stereo_values(mut s, s.is_pos[ii.to_u64()], io_type, ii.to_u64())
+                                } else {
+                                    s.is_ratio[ii.to_u64()] = MP3_TAN12[s.is_pos[ii.to_u64()].to_u64()]
+                                }
+                            }
+                            ii += 1
+                            sb -= 1
+                        }
+                        sfb += 1
+                    }
+                    let temp_sfb = mp3_sfb_s(sfreq, 10u64).to_i64()
+                    let sb = (mp3_sfb_s(sfreq, 11u64).to_i64() - temp_sfb)
+                    let sfb_src = (temp_sfb << 2) - temp_sfb + j * sb
+                    let temp2 = mp3_sfb_s(sfreq, 11u64).to_i64()
+                    sb = mp3_sfb_s(sfreq, 12u64).to_i64() - temp2
+                    let ii = (temp2 << 2) - temp2 + j * sb
+                    while sb > 0 {
+                        s.is_pos[ii.to_u64()] = s.is_pos[sfb_src.to_u64()]
+                        if lsf {
+                            s.k[0][ii.to_u64()] = s.k[0][sfb_src.to_u64()]
+                            s.k[1][ii.to_u64()] = s.k[1][sfb_src.to_u64()]
+                        } else {
+                            s.is_ratio[ii.to_u64()] = s.is_ratio[sfb_src.to_u64()]
+                        }
+                        ii += 1
+                        sb -= 1
+                    }
+                    j += 1
+                }
+                if max_sfb <= 3 {
+                    let ii: i64 = 2
+                    let ss: i64 = 17
+                    let sb: i64 = -1
+                    while ii >= 0 {
+                        if s.ro[1][ii.to_u64()][ss.to_u64()] != 0.0f32 {
+                            sb = (ii << 4) + (ii << 1) + ss
+                            ii = -1
+                        } else {
+                            ss -= 1
+                            if ss < 0 {
+                                ii -= 1
+                                ss = 17
+                            }
+                        }
+                    }
+                    ii = 0
+                    while mp3_sfb_l(sfreq, ii.to_u64()).to_i64() <= sb {
+                        ii += 1
+                    }
+                    let sfb2 = ii
+                    ii = mp3_sfb_l(sfreq, ii.to_u64()).to_i64()
+                    while sfb2 < 8 {
+                        let sb2 = mp3_sfb_l(sfreq, (sfb2 + 1).to_u64()).to_i64() - mp3_sfb_l(sfreq, sfb2.to_u64()).to_i64()
+                        while sb2 > 0 {
+                            s.is_pos[ii.to_u64()] = s.scalefac_l[1][sfb2.to_u64()]
+                            if s.is_pos[ii.to_u64()] != 7 {
+                                if lsf {
+                                    mp3_l3_get_k_stereo_values(mut s, s.is_pos[ii.to_u64()], io_type, ii.to_u64())
+                                } else {
+                                    s.is_ratio[ii.to_u64()] = MP3_TAN12[s.is_pos[ii.to_u64()].to_u64()]
+                                }
+                            }
+                            ii += 1
+                            sb2 -= 1
+                        }
+                        sfb2 += 1
+                    }
+                }
+            } else {
+                let j: i64 = 0
+                while j < 3 {
+                    let sfbcnt: i64 = -1
+                    let sfb: i64 = 12
+                    while sfb >= 0 {
+                        let temp = mp3_sfb_s(sfreq, sfb.to_u64()).to_i64()
+                        let lines = mp3_sfb_s(sfreq, (sfb + 1).to_u64()).to_i64() - temp
+                        let ii = (temp << 2) - temp + (j + 1) * lines - 1
+                        while lines > 0 {
+                            if s.ro[1][(ii / 18).to_u64()][(ii % 18).to_u64()] != 0.0f32 {
+                                sfbcnt = sfb
+                                sfb = -10
+                                lines = -10
+                            }
+                            lines -= 1
+                            ii -= 1
+                        }
+                        sfb -= 1
+                    }
+                    sfb = sfbcnt + 1
+                    while sfb < 12 {
+                        let temp = mp3_sfb_s(sfreq, sfb.to_u64()).to_i64()
+                        let sb = (mp3_sfb_s(sfreq, (sfb + 1).to_u64()).to_i64() - temp)
+                        let ii = (temp << 2) - temp + j * sb
+                        while sb > 0 {
+                            s.is_pos[ii.to_u64()] = s.scalefac_s[1][j.to_u64()][sfb.to_u64()]
+                            if s.is_pos[ii.to_u64()] != 7 {
+                                if lsf {
+                                    mp3_l3_get_k_stereo_values(mut s, s.is_pos[ii.to_u64()], io_type, ii.to_u64())
+                                } else {
+                                    s.is_ratio[ii.to_u64()] = MP3_TAN12[s.is_pos[ii.to_u64()].to_u64()]
+                                }
+                            }
+                            ii += 1
+                            sb -= 1
+                        }
+                        sfb += 1
+                    }
+                    let temp = mp3_sfb_s(sfreq, 10u64).to_i64()
+                    let temp2 = mp3_sfb_s(sfreq, 11u64).to_i64()
+                    let sb = temp2 - temp
+                    let sfb_src = (temp << 2) - temp + j * sb
+                    sb = mp3_sfb_s(sfreq, 12u64).to_i64() - temp2
+                    let ii = (temp2 << 2) - temp2 + j * sb
+                    while sb > 0 {
+                        s.is_pos[ii.to_u64()] = s.is_pos[sfb_src.to_u64()]
+                        if lsf {
+                            s.k[0][ii.to_u64()] = s.k[0][sfb_src.to_u64()]
+                            s.k[1][ii.to_u64()] = s.k[1][sfb_src.to_u64()]
+                        } else {
+                            s.is_ratio[ii.to_u64()] = s.is_ratio[sfb_src.to_u64()]
+                        }
+                        ii += 1
+                        sb -= 1
+                    }
+                    j += 1
+                }
+            }
+        } else {
+            let ii: i64 = 31
+            let ss: i64 = 17
+            let sb: i64 = 0
+            while ii >= 0 {
+                if s.ro[1][ii.to_u64()][ss.to_u64()] != 0.0f32 {
+                    sb = (ii << 4) + (ii << 1) + ss
+                    ii = -1
+                } else {
+                    ss -= 1
+                    if ss < 0 {
+                        ii -= 1
+                        ss = 17
+                    }
+                }
+            }
+            ii = 0
+            while mp3_sfb_l(sfreq, ii.to_u64()).to_i64() <= sb {
+                ii += 1
+            }
+            let sfb = ii
+            ii = mp3_sfb_l(sfreq, ii.to_u64()).to_i64()
+            while sfb < 21 {
+                let sb2 = mp3_sfb_l(sfreq, (sfb + 1).to_u64()).to_i64() - mp3_sfb_l(sfreq, sfb.to_u64()).to_i64()
+                while sb2 > 0 {
+                    s.is_pos[ii.to_u64()] = s.scalefac_l[1][sfb.to_u64()]
+                    if s.is_pos[ii.to_u64()] != 7 {
+                        if lsf {
+                            mp3_l3_get_k_stereo_values(mut s, s.is_pos[ii.to_u64()], io_type, ii.to_u64())
+                        } else {
+                            s.is_ratio[ii.to_u64()] = MP3_TAN12[s.is_pos[ii.to_u64()].to_u64()]
+                        }
+                    }
+                    ii += 1
+                    sb2 -= 1
+                }
+                sfb += 1
+            }
+            let sfb_src = mp3_sfb_l(sfreq, 20u64).to_i64()
+            let sb3 = 576i64 - mp3_sfb_l(sfreq, 21u64).to_i64()
+            while sb3 > 0 && ii < 576 {
+                s.is_pos[ii.to_u64()] = s.is_pos[sfb_src.to_u64()]
+                if lsf {
+                    s.k[0][ii.to_u64()] = s.k[0][sfb_src.to_u64()]
+                    s.k[1][ii.to_u64()] = s.k[1][sfb_src.to_u64()]
+                } else {
+                    s.is_ratio[ii.to_u64()] = s.is_ratio[sfb_src.to_u64()]
+                }
+                ii += 1
+                sb3 -= 1
+            }
+        }
+    }
+
+    let idx: u64 = 0
+    for sb in 0..32u64 {
+        for ss in 0..18u64 {
+            if s.is_pos[idx] == 7 {
+                if ms_stereo {
+                    let l = s.ro[0][sb][ss]
+                    let r = s.ro[1][sb][ss]
+                    s.lr[0][sb][ss] = (l + r) * 0.707106781f32
+                    s.lr[1][sb][ss] = (l - r) * 0.707106781f32
+                } else {
+                    s.lr[0][sb][ss] = s.ro[0][sb][ss]
+                    s.lr[1][sb][ss] = s.ro[1][sb][ss]
+                }
+            } else if i_stereo {
+                if lsf {
+                    s.lr[0][sb][ss] = s.ro[0][sb][ss] * s.k[0][idx]
+                    s.lr[1][sb][ss] = s.ro[0][sb][ss] * s.k[1][idx]
+                } else {
+                    s.lr[1][sb][ss] = s.ro[0][sb][ss] / (1.0f32 + s.is_ratio[idx])
+                    s.lr[0][sb][ss] = s.lr[1][sb][ss] * s.is_ratio[idx]
+                }
+            } else {
+                s.lr[0][sb][ss] = s.ro[0][sb][ss]
+                s.lr[1][sb][ss] = s.ro[1][sb][ss]
+            }
+            idx += 1u64
+        }
+    }
+}
+
+priv fn mp3_l3_antialias(mut s: Layer3Decoder, ch: u32, gr: u32) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    let window_switching = s.side_info.channels[ci].granules[gi].window_switching_flag
+    let block_type = s.side_info.channels[ci].granules[gi].block_type
+    let mixed = s.side_info.channels[ci].granules[gi].mixed_block_flag
+    if window_switching != 0u32 && block_type == 2u32 && mixed == 0u32 {
+        return
+    }
+    let sb18_lim: u64 = 558u64
+    if window_switching != 0u32 && mixed != 0u32 && block_type == 2u32 {
+        sb18_lim = 18u64
+    }
+    let sb18: u64 = 0
+    while sb18 < sb18_lim {
+        let ss: u64 = 0
+        while ss < 8u64 {
+            let src1 = sb18 + 17u64 - ss
+            let src2 = sb18 + 18u64 + ss
+            let bu = s.out1d[src1]
+            let bd = s.out1d[src2]
+            s.out1d[src1] = bu * MP3_CS[ss] - bd * MP3_CA[ss]
+            s.out1d[src2] = bd * MP3_CS[ss] + bu * MP3_CA[ss]
+            ss += 1u64
+        }
+        sb18 += 18u64
+    }
+}
+
+priv fn mp3_l3_hybrid(mut s: Layer3Decoder, ch: u32, gr: u32) {
+    let ci = ch.to_u64()
+    let gi = gr.to_u64()
+    let window_switching = s.side_info.channels[ci].granules[gi].window_switching_flag
+    let mixed = s.side_info.channels[ci].granules[gi].mixed_block_flag
+    let block_type = s.side_info.channels[ci].granules[gi].block_type
+    let sb18: u64 = 0
+    while sb18 < 576u64 {
+        let bt: u32 = if window_switching != 0u32 && mixed != 0u32 && sb18 < 36u64 {
+            0u32
+        } else {
+            block_type
+        }
+        let ts_in: [f32; 18] = [0.0f32; 18]
+        let cc: u64 = 0
+        while cc < 18u64 {
+            ts_in[cc] = s.out1d[sb18 + cc]
+            cc += 1u64
+        }
+        let raw = mp3_inverse_mdct(ts_in, bt)
+        let cc2: u64 = 0
+        while cc2 < 18u64 {
+            s.out1d[sb18 + cc2] = raw[cc2] + s.prevblck[ci][sb18 + cc2]
+            s.prevblck[ci][sb18 + cc2] = raw[cc2 + 18u64]
+            cc2 += 1u64
+        }
+        sb18 += 18u64
+    }
+}
+
+priv fn mp3_inverse_mdct(input: [f32; 18], block_type: u32) -> [f32; 36] {
+    let in_values: [f32; 18] = input
+    let out_values: [f32; 36] = [0.0f32; 36]
+    if block_type == 2u32 {
+        let six_i: u64 = 0
+        let i: u64 = 0
+        while i < 3u64 {
+            in_values[15u64 + i] += in_values[12u64 + i]
+            in_values[12u64 + i] += in_values[9u64 + i]
+            in_values[9u64 + i] += in_values[6u64 + i]
+            in_values[6u64 + i] += in_values[3u64 + i]
+            in_values[3u64 + i] += in_values[0u64 + i]
+
+            in_values[15u64 + i] += in_values[9u64 + i]
+            in_values[9u64 + i] += in_values[3u64 + i]
+
+            let pp2 = in_values[12u64 + i] * 0.500000000f32
+            let pp1 = in_values[6u64 + i] * 0.866025403f32
+            let sum = in_values[0u64 + i] + pp2
+            let tmpf1 = in_values[0u64 + i] - in_values[12u64 + i]
+            let tmpf0 = sum + pp1
+            let tmpf2 = sum - pp1
+
+            pp2 = in_values[15u64 + i] * 0.500000000f32
+            pp1 = in_values[9u64 + i] * 0.866025403f32
+            sum = in_values[3u64 + i] + pp2
+            let tmpf4 = in_values[3u64 + i] - in_values[15u64 + i]
+            let tmpf5 = sum + pp1
+            let tmpf3 = sum - pp1
+
+            tmpf3 *= 1.931851653f32
+            tmpf4 *= 0.707106781f32
+            tmpf5 *= 0.517638090f32
+
+            let save = tmpf0
+            tmpf0 += tmpf5
+            tmpf5 = save - tmpf5
+            save = tmpf1
+            tmpf1 += tmpf4
+            tmpf4 = save - tmpf4
+            save = tmpf2
+            tmpf2 += tmpf3
+            tmpf3 = save - tmpf3
+
+            tmpf0 *= 0.504314480f32
+            tmpf1 *= 0.541196100f32
+            tmpf2 *= 0.630236207f32
+            tmpf3 *= 0.821339815f32
+            tmpf4 *= 1.306562965f32
+            tmpf5 *= 3.830648788f32
+
+            let tmpf8 = -tmpf0 * 0.793353340f32
+            let tmpf9 = -tmpf0 * 0.608761429f32
+            let tmpf7 = -tmpf1 * 0.923879532f32
+            let tmpf10 = -tmpf1 * 0.382683432f32
+            let tmpf6 = -tmpf2 * 0.991444861f32
+            let tmpf11 = -tmpf2 * 0.130526192f32
+
+            tmpf0 = tmpf3
+            tmpf1 = tmpf4 * 0.382683432f32
+            tmpf2 = tmpf5 * 0.608761429f32
+
+            tmpf3 = -tmpf5 * 0.793353340f32
+            tmpf4 = -tmpf4 * 0.923879532f32
+            tmpf5 = -tmpf0 * 0.991444861f32
+            tmpf0 *= 0.130526192f32
+
+            out_values[six_i + 6u64] += tmpf0
+            out_values[six_i + 7u64] += tmpf1
+            out_values[six_i + 8u64] += tmpf2
+            out_values[six_i + 9u64] += tmpf3
+            out_values[six_i + 10u64] += tmpf4
+            out_values[six_i + 11u64] += tmpf5
+            out_values[six_i + 12u64] += tmpf6
+            out_values[six_i + 13u64] += tmpf7
+            out_values[six_i + 14u64] += tmpf8
+            out_values[six_i + 15u64] += tmpf9
+            out_values[six_i + 16u64] += tmpf10
+            out_values[six_i + 17u64] += tmpf11
+            six_i += 6u64
+            i += 1u64
+        }
+        return out_values
+    }
+
+    in_values[17] += in_values[16]
+    in_values[16] += in_values[15]
+    in_values[15] += in_values[14]
+    in_values[14] += in_values[13]
+    in_values[13] += in_values[12]
+    in_values[12] += in_values[11]
+    in_values[11] += in_values[10]
+    in_values[10] += in_values[9]
+    in_values[9] += in_values[8]
+    in_values[8] += in_values[7]
+    in_values[7] += in_values[6]
+    in_values[6] += in_values[5]
+    in_values[5] += in_values[4]
+    in_values[4] += in_values[3]
+    in_values[3] += in_values[2]
+    in_values[2] += in_values[1]
+    in_values[1] += in_values[0]
+
+    in_values[17] += in_values[15]
+    in_values[15] += in_values[13]
+    in_values[13] += in_values[11]
+    in_values[11] += in_values[9]
+    in_values[9] += in_values[7]
+    in_values[7] += in_values[5]
+    in_values[5] += in_values[3]
+    in_values[3] += in_values[1]
+
+    let i00 = in_values[0] + in_values[0]
+    let iip12 = i00 + in_values[12]
+    let tmp0 = iip12 + in_values[4] * 1.8793852415718f32 + in_values[8] * 1.532088886238f32 + in_values[16] * 0.34729635533386f32
+    let tmp1 = i00 + in_values[4] - in_values[8] - in_values[12] - in_values[12] - in_values[16]
+    let tmp2 = iip12 - in_values[4] * 0.34729635533386f32 - in_values[8] * 1.8793852415718f32 + in_values[16] * 1.532088886238f32
+    let tmp3 = iip12 - in_values[4] * 1.532088886238f32 + in_values[8] * 0.34729635533386f32 - in_values[16] * 1.8793852415718f32
+    let tmp4 = in_values[0] - in_values[4] + in_values[8] - in_values[12] + in_values[16]
+
+    let i66 = in_values[6] * 1.732050808f32
+    let tmp0x = in_values[2] * 1.9696155060244f32 + i66 + in_values[10] * 1.2855752193731f32 + in_values[14] * 0.68404028665134f32
+    let tmp1x = (in_values[2] - in_values[10] - in_values[14]) * 1.732050808f32
+    let tmp2x = in_values[2] * 1.2855752193731f32 - i66 - in_values[10] * 0.68404028665134f32 + in_values[14] * 1.9696155060244f32
+    let tmp3x = in_values[2] * 0.68404028665134f32 - i66 + in_values[10] * 1.9696155060244f32 - in_values[14] * 1.2855752193731f32
+
+    let i0 = in_values[1] + in_values[1]
+    let i0p12 = i0 + in_values[13]
+    let tmp0o = i0p12 + in_values[5] * 1.8793852415718f32 + in_values[9] * 1.532088886238f32 + in_values[17] * 0.34729635533386f32
+    let tmp1o = i0 + in_values[5] - in_values[9] - in_values[13] - in_values[13] - in_values[17]
+    let tmp2o = i0p12 - in_values[5] * 0.34729635533386f32 - in_values[9] * 1.8793852415718f32 + in_values[17] * 1.532088886238f32
+    let tmp3o = i0p12 - in_values[5] * 1.532088886238f32 + in_values[9] * 0.34729635533386f32 - in_values[17] * 1.8793852415718f32
+    let tmp4o = (in_values[1] - in_values[5] + in_values[9] - in_values[13] + in_values[17]) * 0.707106781f32
+
+    let i6 = in_values[7] * 1.732050808f32
+    let tmp0xo = in_values[3] * 1.9696155060244f32 + i6 + in_values[11] * 1.2855752193731f32 + in_values[15] * 0.68404028665134f32
+    let tmp1xo = (in_values[3] - in_values[11] - in_values[15]) * 1.732050808f32
+    let tmp2xo = in_values[3] * 1.2855752193731f32 - i6 - in_values[11] * 0.68404028665134f32 + in_values[15] * 1.9696155060244f32
+    let tmp3xo = in_values[3] * 0.68404028665134f32 - i6 + in_values[11] * 1.9696155060244f32 - in_values[15] * 1.2855752193731f32
+
+    let nv: [f32; 18] = [0.0f32; 18]
+    let e = tmp0 + tmp0x
+    let o = (tmp0o + tmp0xo) * 0.501909918f32
+    nv[0] = e + o
+    nv[17] = e - o
+    e = tmp1 + tmp1x
+    o = (tmp1o + tmp1xo) * 0.517638090f32
+    nv[1] = e + o
+    nv[16] = e - o
+    e = tmp2 + tmp2x
+    o = (tmp2o + tmp2xo) * 0.551688959f32
+    nv[2] = e + o
+    nv[15] = e - o
+    e = tmp3 + tmp3x
+    o = (tmp3o + tmp3xo) * 0.610387294f32
+    nv[3] = e + o
+    nv[14] = e - o
+    nv[4] = tmp4 + tmp4o
+    nv[13] = tmp4 - tmp4o
+    e = tmp3 - tmp3x
+    o = (tmp3o - tmp3xo) * 0.871723397f32
+    nv[5] = e + o
+    nv[12] = e - o
+    e = tmp2 - tmp2x
+    o = (tmp2o - tmp2xo) * 1.183100792f32
+    nv[6] = e + o
+    nv[11] = e - o
+    e = tmp1 - tmp1x
+    o = (tmp1o - tmp1xo) * 1.931851653f32
+    nv[7] = e + o
+    nv[10] = e - o
+    e = tmp0 - tmp0x
+    o = (tmp0o - tmp0xo) * 5.736856623f32
+    nv[8] = e + o
+    nv[9] = e - o
+
+    let wb = block_type.to_u64() * 36u64
+    out_values[0] = -nv[9] * MP3_WIN[wb + 0u64]
+    out_values[1] = -nv[10] * MP3_WIN[wb + 1u64]
+    out_values[2] = -nv[11] * MP3_WIN[wb + 2u64]
+    out_values[3] = -nv[12] * MP3_WIN[wb + 3u64]
+    out_values[4] = -nv[13] * MP3_WIN[wb + 4u64]
+    out_values[5] = -nv[14] * MP3_WIN[wb + 5u64]
+    out_values[6] = -nv[15] * MP3_WIN[wb + 6u64]
+    out_values[7] = -nv[16] * MP3_WIN[wb + 7u64]
+    out_values[8] = -nv[17] * MP3_WIN[wb + 8u64]
+    out_values[9] = nv[17] * MP3_WIN[wb + 9u64]
+    out_values[10] = nv[16] * MP3_WIN[wb + 10u64]
+    out_values[11] = nv[15] * MP3_WIN[wb + 11u64]
+    out_values[12] = nv[14] * MP3_WIN[wb + 12u64]
+    out_values[13] = nv[13] * MP3_WIN[wb + 13u64]
+    out_values[14] = nv[12] * MP3_WIN[wb + 14u64]
+    out_values[15] = nv[11] * MP3_WIN[wb + 15u64]
+    out_values[16] = nv[10] * MP3_WIN[wb + 16u64]
+    out_values[17] = nv[9] * MP3_WIN[wb + 17u64]
+    out_values[18] = nv[8] * MP3_WIN[wb + 18u64]
+    out_values[19] = nv[7] * MP3_WIN[wb + 19u64]
+    out_values[20] = nv[6] * MP3_WIN[wb + 20u64]
+    out_values[21] = nv[5] * MP3_WIN[wb + 21u64]
+    out_values[22] = nv[4] * MP3_WIN[wb + 22u64]
+    out_values[23] = nv[3] * MP3_WIN[wb + 23u64]
+    out_values[24] = nv[2] * MP3_WIN[wb + 24u64]
+    out_values[25] = nv[1] * MP3_WIN[wb + 25u64]
+    out_values[26] = nv[0] * MP3_WIN[wb + 26u64]
+    out_values[27] = nv[0] * MP3_WIN[wb + 27u64]
+    out_values[28] = nv[1] * MP3_WIN[wb + 28u64]
+    out_values[29] = nv[2] * MP3_WIN[wb + 29u64]
+    out_values[30] = nv[3] * MP3_WIN[wb + 30u64]
+    out_values[31] = nv[4] * MP3_WIN[wb + 31u64]
+    out_values[32] = nv[5] * MP3_WIN[wb + 32u64]
+    out_values[33] = nv[6] * MP3_WIN[wb + 33u64]
+    out_values[34] = nv[7] * MP3_WIN[wb + 34u64]
+    out_values[35] = nv[8] * MP3_WIN[wb + 35u64]
+    out_values
+}
