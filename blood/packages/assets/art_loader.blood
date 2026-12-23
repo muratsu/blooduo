@@ -1,0 +1,546 @@
+// Port of ClassicUO.Assets.ArtLoader art entry decoding.
+//
+// The archive image (`art.mul` / `artidx.mul` or `artLegacyMUL.uop`) is kept as an owned
+// byte buffer plus the parsed `UOFileIndex` table, so `get_art` is a pure byte-slice decoder.
+// Loose shard art under `Art/Statics` and `Art/Land` is read eagerly by `load_ours` through
+// `std.sys.Fs`; callers without a filesystem can use the pure override/decoder helpers.
+//
+// Differences from the C# unsafe reader:
+// - Negative or oversized image dimensions yield an empty `ArtInfo` instead of allocating or
+//   trapping; image dimensions are capped at `ART_MAX_RUN_DIMENSION`.
+// - `LoadArt` decodes exactly the entry bytes supplied to `decode_art_entry`; the C# reader
+//   reads `entry.Length` bytes after the 8-byte header, which can overrun into the next entry.
+// - Logging (`Log.Trace`/`Log.Warn`) is omitted; failed loose-file reads fall through to the
+//   archive just like C#'s `Slurp` returning null.
+
+namespace classicuo.assets
+
+pub const MAX_LAND_DATA_INDEX_COUNT: u64 = 0x4000
+pub const MAX_STATIC_DATA_INDEX_COUNT: u64 = 0x14000
+pub const ART_LAND_SIZE: u64 = 44
+pub const ART_LAND_PIXEL_COUNT: u64 = 44 * 44
+pub const ART_LAND_RAW_BYTES: u64 = 2024
+pub const ART_MAX_OUR_DIMENSION: i64 = 1024
+pub const ART_MAX_RUN_DIMENSION: i64 = 4096
+pub const ART_UOP_PATTERN: str = "build/artlegacymul/{0:D8}.tga"
+
+const ART_HEADER_BYTES: u64 = 8
+const ART_MAX_ENTRY_BYTES: u64 = 16_777_216
+
+/// Decoded art image: packed RGBA pixels (`0xAARRGGBB`) in row order.
+pub struct ArtInfo {
+    pixels: Vec<u32>
+    width: u64
+    height: u64
+}
+
+pub fn ArtInfo.empty() -> ArtInfo {
+    ArtInfo {
+        pixels: [],
+        width: 0,
+        height: 0,
+    }
+}
+
+pub fn ArtInfo.pixels(self_: ArtInfo) -> [u32] {
+    self_.pixels.view_of()
+}
+
+pub fn ArtInfo.width(self_: ArtInfo) -> u64 {
+    self_.width
+}
+
+pub fn ArtInfo.height(self_: ArtInfo) -> u64 {
+    self_.height
+}
+
+pub fn ArtInfo.pixel_count(self_: ArtInfo) -> u64 {
+    self_.pixels.len()
+}
+
+pub fn ArtInfo.is_empty(self_: ArtInfo) -> bool {
+    self_.pixels.is_empty()
+}
+
+pub fn ArtInfo.pixel_at(self_: ArtInfo, x: u64, y: u64) -> Option<u32> {
+    if x >= self_.width || y >= self_.height {
+        return .None
+    }
+    let index = y * self_.width + x
+    if index >= self_.pixels.len() {
+        return .None
+    }
+    .Some(self_.pixels[index])
+}
+
+priv fn art_read_u16(buf: [u8], at: u64) -> Option<u16> {
+    if at > buf.len() || 2 > buf.len() - at {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(buf, at))
+}
+
+priv fn art_read_u8_zero(buf: [u8], at: u64) -> u8 {
+    if at < buf.len() {
+        buf[at]
+    } else {
+        0
+    }
+}
+
+priv fn art_read_u16_zero(buf: [u8], at: u64) -> u16 {
+    let lo = art_read_u8_zero(buf, at).to_u16()
+    let hi = art_read_u8_zero(buf, at + 1).to_u16()
+    lo | (hi << 8)
+}
+
+priv fn art_read_i16_zero(buf: [u8], at: u64) -> i16 {
+    art_read_u16_zero(buf, at).to_i16()
+}
+
+priv fn art_copy_range_zero(data: [u8], offset: u64, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    if offset > data.len() {
+        for _ in 0..length {
+            out.push(0)
+        }
+        return out
+    }
+    for i in 0..length {
+        let at = offset + i
+        out.push(if at < data.len() { data[at] } else { 0 })
+    }
+    out
+}
+
+/// Decodes the 1,012 pixels of a 44x44 land tile diamond (matching C# `Diamond`).
+pub fn decode_land_pixels(raw: [u8]) -> Vec<u32> {
+    let data: Vec<u32> = Vec.with_capacity(ART_LAND_PIXEL_COUNT)
+    for _ in 0..ART_LAND_PIXEL_COUNT {
+        data.push(0)
+    }
+    let at: u64 = 0
+    for i in 0..22u64 {
+        let start = 22 - (i + 1)
+        let pos = i * 44 + start
+        let end = start + ((i + 1) << 1)
+        let j = start
+        while j < end {
+            let val = art_read_u16_zero(raw, at)
+            data[pos] = classicuo.utility.color16_to_32(val) | 0xFF000000
+            pos += 1
+            at += 2
+            j += 1
+        }
+    }
+    for i in 0..22u64 {
+        let pos = (i + 22) * 44 + i
+        let end = i + ((22 - i) << 1)
+        let j = i
+        while j < end {
+            let val = art_read_u16_zero(raw, at)
+            data[pos] = classicuo.utility.color16_to_32(val) | 0xFF000000
+            pos += 1
+            at += 2
+            j += 1
+        }
+    }
+    data
+}
+
+/// Decodes a 44x44 land tile from raw pixels (missing bytes read as zero).
+pub fn decode_land(raw: [u8]) -> ArtInfo {
+    ArtInfo {
+        pixels: decode_land_pixels(raw),
+        width: ART_LAND_SIZE,
+        height: ART_LAND_SIZE,
+    }
+}
+
+priv fn art_line_start(buf: [u8], height: u64, y: u64) -> Option<u64> {
+    let table_end = height * 2
+    let .Some(offset) = art_read_u16(buf, y * 2) else { return .None }
+    let start = table_end + offset.to_u64() * 2
+    if start > buf.len() {
+        return .None
+    }
+    .Some(start)
+}
+
+priv fn art_runs(buf: [u8], width: i64, height: i64) -> Vec<u32> {
+    let total = width.to_u64() * height.to_u64()
+    let data: Vec<u32> = Vec.with_capacity(total)
+    for _ in 0..total {
+        data.push(0)
+    }
+    let hu = height.to_u64()
+    let .Some(first_ptr) = art_line_start(buf, hu, 0) else { return data }
+    let ptr = first_ptr
+    let x: i64 = 0
+    let y: u64 = 0
+    let stopped = false
+    while y < hu && !stopped {
+        let .Some(xoffs) = art_read_u16(buf, ptr) else { break }
+        let .Some(run) = art_read_u16(buf, ptr + 2) else { break }
+        let next_ptr = ptr + 4
+        let span = xoffs.to_u32() + run.to_u32()
+        if span >= 2048 {
+            break
+        }
+        if span != 0 {
+            let available = buf.len() - next_ptr
+            if run.to_u64() * 2 > available {
+                break
+            }
+            x += xoffs.to_i64()
+            let pos = y.to_i64() * width + x
+            let p = next_ptr
+            for _ in 0..run.to_u64() {
+                let val = std.bytes.load_u16_le(buf, p)
+                p += 2
+                if val != 0 {
+                    if pos >= 0 && pos.to_u64() < total {
+                        data[pos.to_u64()] = classicuo.utility.color16_to_32(val) | 0xFF000000
+                    }
+                }
+                pos += 1
+            }
+            x += run.to_i64()
+            ptr = p
+        } else {
+            x = 0
+            y += 1
+            if y < hu {
+                if art_line_start(buf, hu, y) is .Some(next) {
+                    ptr = next
+                } else {
+                    stopped = true
+                }
+            }
+        }
+    }
+    data
+}
+
+/// Decodes a static art run-length buffer (`Runs`) into a width by height image.
+pub fn decode_runs(buf: [u8], width: i64, height: i64) -> ArtInfo {
+    art_info_from_runs(buf, width, height)
+}
+
+priv fn art_info_from_runs(buf: [u8], width: i64, height: i64) -> ArtInfo {
+    if width <= 0 || height <= 0 || width > ART_MAX_RUN_DIMENSION || height > ART_MAX_RUN_DIMENSION {
+        return ArtInfo.empty()
+    }
+    let pixels = art_runs(buf, width, height)
+    ArtInfo {
+        pixels,
+        width: width.to_u64(),
+        height: height.to_u64(),
+    }
+}
+
+/// Decodes one archived static art entry: `u32 flags`, `i16 width`, `i16 height`, then runs.
+pub fn decode_art_entry(data: [u8]) -> ArtInfo {
+    if data.is_empty() {
+        return ArtInfo.empty()
+    }
+    let flags = art_read_u16_zero(data, 0).to_u32() | (art_read_u16_zero(data, 2).to_u32() << 16)
+    let _flags = flags
+    let width = art_read_i16_zero(data, 4)
+    let height = art_read_i16_zero(data, 6)
+    if width <= 0 || height <= 0 {
+        return ArtInfo.empty()
+    }
+    let buf: [u8] = if data.len() > ART_HEADER_BYTES {
+        data[ART_HEADER_BYTES..]
+    } else {
+        data[0..0]
+    }
+    art_info_from_runs(buf, width.to_i64(), height.to_i64())
+}
+
+/// Decodes one loose static `.art` file (C# `OurArt`).
+pub fn decode_our_static(raw: [u8]) -> Option<ArtInfo> {
+    if raw.len() < ART_HEADER_BYTES {
+        return .None
+    }
+    let width = art_read_i16_zero(raw, 4)
+    let height = art_read_i16_zero(raw, 6)
+    if width <= 0 || height <= 0 || width.to_i64() > ART_MAX_OUR_DIMENSION || height.to_i64() > ART_MAX_OUR_DIMENSION {
+        return .None
+    }
+    let row_bytes = height.to_i64().to_u64() * 2
+    if raw.len() < ART_HEADER_BYTES + row_bytes {
+        return .None
+    }
+    let buf = raw[ART_HEADER_BYTES..]
+    .Some(art_info_from_runs(buf, width.to_i64(), height.to_i64()))
+}
+
+/// Decodes one loose land `.art` file (C# `OurLand`).
+pub fn decode_our_land(raw: [u8]) -> Option<ArtInfo> {
+    if raw.len() < ART_LAND_RAW_BYTES {
+        return .None
+    }
+    .Some(decode_land(raw))
+}
+
+/// C# `AddBlackBorder`: an opaque pixel touching any transparent neighbor becomes opaque black.
+pub fn add_black_border(mut pixels: [u32], width: u64, height: u64) {
+    if width == 0 || height == 0 {
+        return
+    }
+    let total = width * height
+    if total > pixels.len() {
+        return
+    }
+    let yy: u64 = 0
+    while yy < height {
+        let start_y: i64 = if yy != 0 { -1 } else { 0 }
+        let end_y: i64 = if yy + 1 < height { 2 } else { 1 }
+        let xx: u64 = 0
+        while xx < width {
+            let index = yy * width + xx
+            if pixels[index] == 0 {
+                xx += 1
+                continue
+            }
+            let start_x: i64 = if xx != 0 { -1 } else { 0 }
+            let end_x: i64 = if xx + 1 < width { 2 } else { 1 }
+            let i = start_y
+            while i < end_y {
+                let current_y = yy.to_i64() + i
+                let j = start_x
+                while j < end_x {
+                    let current_x = xx.to_i64() + j
+                    if current_y >= 0 && current_y < height.to_i64() && current_x >= 0 && current_x < width.to_i64() {
+                        let neighbor = current_y.to_u64() * width + current_x.to_u64()
+                        if pixels[neighbor] == 0 {
+                            pixels[index] = 0xFF000000
+                        }
+                    }
+                    j += 1
+                }
+                i += 1
+            }
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+priv fn art_load_land_from_file(file_data: [u8], entry: classicuo.io.UOFileIndex) -> ArtInfo {
+    if entry.length == 0 {
+        return ArtInfo.empty()
+    }
+    if entry.offset < 0 {
+        return ArtInfo.empty()
+    }
+    let raw = art_copy_range_zero(file_data, entry.offset.to_u64(), ART_LAND_RAW_BYTES)
+    decode_land(raw)
+}
+
+priv fn art_load_static_from_file(file_data: [u8], entry: classicuo.io.UOFileIndex) -> ArtInfo {
+    if entry.length <= 0 || entry.offset < 0 {
+        return ArtInfo.empty()
+    }
+    let offset = entry.offset.to_u64()
+    if offset > file_data.len() {
+        return ArtInfo.empty()
+    }
+    let width = art_read_i16_zero(file_data, offset + 4)
+    let height = art_read_i16_zero(file_data, offset + 6)
+    if width <= 0 || height <= 0 {
+        return ArtInfo.empty()
+    }
+    let buf_len = entry.length.to_u64()
+    if buf_len > ART_MAX_ENTRY_BYTES {
+        return ArtInfo.empty()
+    }
+    let buf = art_copy_range_zero(file_data, offset + ART_HEADER_BYTES, buf_len)
+    art_info_from_runs(buf, width.to_i64(), height.to_i64())
+}
+
+/// Parsed art archive plus optional loose shard overrides.
+pub struct ArtLoader {
+    priv file_data: Vec<u8>
+    priv entries: Vec<classicuo.io.UOFileIndex>
+    priv our_statics: Map<i64, Vec<u8>>
+    priv our_land: Map<i64, Vec<u8>>
+}
+
+pub fn ArtLoader.empty() -> ArtLoader {
+    ArtLoader {
+        file_data: [],
+        entries: [],
+        our_statics: Map.new(),
+        our_land: Map.new(),
+    }
+}
+
+/// Parses `art.mul` and its 12-byte `artidx.mul` index records.
+pub fn ArtLoader.from_mul(mul_data: [u8], idx_data: [u8]) -> ArtLoader {
+    ArtLoader {
+        file_data: mul_data.to_vec(),
+        entries: parse_mul_index(idx_data),
+        our_statics: Map.new(),
+        our_land: Map.new(),
+    }
+}
+
+/// Parses `artLegacyMUL.uop` with the `build/artlegacymul/{0:D8}.tga` path pattern.
+pub fn ArtLoader.from_uop(uop_data: [u8]) -> ArtLoader fails { classicuo.io.UopError } {
+    let entries = classicuo.io.fill_entries(uop_data, ART_UOP_PATTERN)?
+    ArtLoader {
+        file_data: uop_data.to_vec(),
+        entries,
+        our_statics: Map.new(),
+        our_land: Map.new(),
+    }
+}
+
+pub fn ArtLoader.entries_len(self_: ArtLoader) -> u64 {
+    self_.entries.len()
+}
+
+pub fn ArtLoader.entries_view(self_: ArtLoader) -> [classicuo.io.UOFileIndex] {
+    self_.entries.view_of()
+}
+
+pub fn ArtLoader.entry_at(self_: ArtLoader, index: u64) -> Option<classicuo.io.UOFileIndex> {
+    self_.entries.get_cloned(index)
+}
+
+pub fn ArtLoader.our_static_count(self_: ArtLoader) -> u64 {
+    self_.our_statics.len()
+}
+
+pub fn ArtLoader.our_land_count(self_: ArtLoader) -> u64 {
+    self_.our_land.len()
+}
+
+/// Adds or replaces a loose static override, keyed like `Art/Statics/<id>.art` (0-relative).
+pub fn ArtLoader.set_our_static(mut self_: ArtLoader, id: i64, raw: [u8]) -> bool {
+    let limit = (MAX_STATIC_DATA_INDEX_COUNT - MAX_LAND_DATA_INDEX_COUNT).to_i64()
+    if id < 0 || id >= limit {
+        return false
+    }
+    self_.our_statics.insert(id, raw.to_vec())
+    true
+}
+
+/// Adds or replaces a loose land override, keyed like `Art/Land/<id>.art`.
+pub fn ArtLoader.set_our_land(mut self_: ArtLoader, id: i64, raw: [u8]) -> bool {
+    if id < 0 || id >= MAX_LAND_DATA_INDEX_COUNT.to_i64() {
+        return false
+    }
+    self_.our_land.insert(id, raw.to_vec())
+    true
+}
+
+/// Scans `<base_path>/Art/Statics/*.art` and `<base_path>/Art/Land/*.art`.
+pub fn ArtLoader.load_ours(mut self_: ArtLoader, base_path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    self_.our_statics = Map.new()
+    self_.our_land = Map.new()
+    let art_root = std.path.join(base_path, "Art")
+    let statics_root = std.path.join(art_root, "Statics")
+    let land_root = std.path.join(art_root, "Land")
+    let static_limit = (MAX_STATIC_DATA_INDEX_COUNT - MAX_LAND_DATA_INDEX_COUNT).to_i64()
+    let statics = art_gather_dir(statics_root, static_limit)?
+    for item in move statics {
+        let (id, bytes) = item
+        self_.our_statics.insert(id, bytes)
+    }
+    let lands = art_gather_dir(land_root, MAX_LAND_DATA_INDEX_COUNT.to_i64())?
+    for item in move lands {
+        let (id, bytes) = item
+        self_.our_land.insert(id, bytes)
+    }
+}
+
+priv fn art_parse_id(name: str, limit: i64) -> Option<i64> {
+    if name.len() <= 4 {
+        return .None
+    }
+    let lower = std.text.lower(name)
+    if !lower.ends_with(".art") {
+        return .None
+    }
+    let stem = name[0..name.len() - 4]
+    if stem.is_empty() {
+        return .None
+    }
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(stem)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(id) {
+        if id < 0 || id >= limit {
+            return .None
+        }
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn art_gather_dir(folder: str, limit: i64) -> Vec<(i64, Vec<u8>)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(i64, Vec<u8>)> = []
+    if !std.sys.Fs.exists(folder)? {
+        return out
+    }
+    let entries = std.sys.Fs.list(folder)?
+    for entry in entries {
+        if !(entry.kind is .File) {
+            continue
+        }
+        if art_parse_id(entry.name, limit) is .Some(id) {
+            let path = std.path.join(folder, entry.name)
+            let read: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(path)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match move read {
+                .Some(bytes) => out.push((id, bytes)),
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+/// Returns art for `idx` (`< 0x4000` land, otherwise static), honoring loose overrides.
+pub fn ArtLoader.get_art(self_: ArtLoader, idx: u64) -> ArtInfo {
+    if idx < MAX_LAND_DATA_INDEX_COUNT {
+        let key = idx.to_i64()
+        if self_.our_land.get_cloned(key) is .Some(raw) {
+            if decode_our_land(raw) is .Some(info) {
+                return info
+            }
+        }
+    } else {
+        let key = (idx - MAX_LAND_DATA_INDEX_COUNT).to_i64()
+        if self_.our_statics.get_cloned(key) is .Some(raw) {
+            if decode_our_static(raw) is .Some(info) {
+                return info
+            }
+        }
+    }
+    let entry = if idx < self_.entries.len() {
+        self_.entries[idx].or_invalid()
+    } else {
+        classicuo.io.UOFileIndex.invalid()
+    }
+    if !entry.is_valid() {
+        return ArtInfo.empty()
+    }
+    if idx < MAX_LAND_DATA_INDEX_COUNT {
+        art_load_land_from_file(self_.file_data, entry)
+    } else {
+        art_load_static_from_file(self_.file_data, entry)
+    }
+}

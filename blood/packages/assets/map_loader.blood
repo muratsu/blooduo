@@ -1,0 +1,743 @@
+// Port of ClassicUO.Assets.MapLoader map index, static index and patch decoding.
+//
+// File discovery and the `UOFileManager` globals stay outside this module: callers pass raw
+// map/staidx bytes, UOP entry tables and patch payloads directly. `IndexMap.MapFile` /
+// `StaticFile` become neutral `i64` file ids like `classicuo.io.UOFileIndex.file_id`.
+//
+// The stateful `MapLoader` keeps the default map sizes, per-map block tables, patch counts
+// and current-file bookkeeping needed by `ApplyPatches`/`ResetPatchesInBlockTable`.
+// `LoadMap`'s file-open/caching path is represented by `build_map_blocks`; the C# X-file
+// fallback can be reproduced by passing the chosen file data. Verdata and packet patch
+// application are explicit Rust-free byte-slice helpers rather than globals.
+//
+// Radar structs (`RadarMapcells`/`RadarMapBlock`) are unused by MapLoader.cs and omitted.
+
+namespace classicuo.assets
+
+pub const DEFAULT_MAPS_COUNT: u64 = 6
+pub const MAP_BLOCK_CELLS: u64 = 64
+pub const MAP_CELL_SIZE: u64 = 3
+pub const MAP_BLOCK_SIZE: u64 = 196
+pub const STAIDX_BLOCK_SIZE: u64 = 12
+pub const STAIDX_VERDATA_BLOCK_SIZE: u64 = 7
+pub const STATICS_BLOCK_SIZE: u64 = 7
+pub const MAP_PATCH_FILE_ID: i64 = -2
+pub const STATIC_PATCH_FILE_ID: i64 = -3
+
+@derive(Copy, Eq)
+pub struct MapSize {
+    priv width: i64
+    priv height: i64
+}
+
+pub fn MapSize.new(width: i64, height: i64) -> MapSize {
+    MapSize { width, height }
+}
+
+pub fn MapSize.width(self_: MapSize) -> i64 {
+    self_.width
+}
+
+pub fn MapSize.height(self_: MapSize) -> i64 {
+    self_.height
+}
+
+/// The six built-in `MapsDefaultSize` rows from ClassicUO: `(width, height)`.
+pub fn default_map_sizes() -> Vec<MapSize> {
+    let out: Vec<MapSize> = []
+    out.push(MapSize.new(7168, 4096))
+    out.push(MapSize.new(7168, 4096))
+    out.push(MapSize.new(2304, 1600))
+    out.push(MapSize.new(2560, 2048))
+    out.push(MapSize.new(1448, 1448))
+    out.push(MapSize.new(1280, 4096))
+    out
+}
+
+priv fn map_parse_csharp_i32(raw: str) -> Option<i64> {
+    let token = raw.trim()
+    if token.is_empty() {
+        return .None
+    }
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(token)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(v) {
+        if v < -2147483648 || v > 2147483647 {
+            return .None
+        }
+        return .Some(v)
+    }
+    .None
+}
+
+/// Parses the `width,height;width,height` override layout string.
+///
+/// Empty `;`/`,` fields are dropped like C# `StringSplitOptions.RemoveEmptyEntries`; malformed
+/// entries produce `(0, 0)` and invalid numbers leave zero, matching `MapsDefaultSize`'s fresh
+/// zero-initialized rows. An empty input returns an empty list (caller keeps defaults).
+pub fn parse_maps_layouts(layouts: str) -> Vec<MapSize> {
+    let out: Vec<MapSize> = []
+    if layouts.is_empty() {
+        return out
+    }
+    for raw_value in layouts.split(";") {
+        if raw_value.is_empty() {
+            continue
+        }
+        let parts: Vec<str> = []
+        for raw_part in raw_value.split(",") {
+            if !raw_part.is_empty() {
+                parts.push(raw_part.clone())
+            }
+        }
+        let width: i64 = 0
+        let height: i64 = 0
+        if parts.len() >= 2 {
+            if map_parse_csharp_i32(parts[0]) is .Some(w) {
+                if map_parse_csharp_i32(parts[1]) is .Some(h) {
+                    width = w
+                    height = h
+                }
+            }
+        }
+        out.push(MapSize.new(width, height))
+    }
+    out
+}
+
+/// `StaticsBlock`: 7-byte packed entry (`u16 Color`, `u8 X`, `u8 Y`, `i8 Z`, `u16 Hue`).
+@derive(Copy, Eq)
+pub struct StaticsBlock {
+    priv color: u16
+    priv x: u8
+    priv y: u8
+    priv z: i8
+    priv hue: u16
+}
+
+pub fn StaticsBlock.new(color: u16, x: u8, y: u8, z: i8, hue: u16) -> StaticsBlock {
+    StaticsBlock { color, x, y, z, hue }
+}
+
+pub fn StaticsBlock.color(self_: StaticsBlock) -> u16 { self_.color }
+pub fn StaticsBlock.x(self_: StaticsBlock) -> u8 { self_.x }
+pub fn StaticsBlock.y(self_: StaticsBlock) -> u8 { self_.y }
+pub fn StaticsBlock.z(self_: StaticsBlock) -> i8 { self_.z }
+pub fn StaticsBlock.hue(self_: StaticsBlock) -> u16 { self_.hue }
+
+/// `StaidxBlock`: 12-byte packed static index entry.
+@derive(Copy, Eq)
+pub struct StaidxBlock {
+    priv position: u32
+    priv size: u32
+    priv unknown: u32
+}
+
+pub fn StaidxBlock.new(position: u32, size: u32, unknown: u32) -> StaidxBlock {
+    StaidxBlock { position, size, unknown }
+}
+
+pub fn StaidxBlock.position(self_: StaidxBlock) -> u32 { self_.position }
+pub fn StaidxBlock.size(self_: StaidxBlock) -> u32 { self_.size }
+pub fn StaidxBlock.unknown(self_: StaidxBlock) -> u32 { self_.unknown }
+
+/// `StaidxBlockVerdata`: 7-byte packed verdata static index entry.
+@derive(Copy, Eq)
+pub struct StaidxBlockVerdata {
+    priv position: u32
+    priv size: u16
+    priv unknown: u8
+}
+
+pub fn StaidxBlockVerdata.new(position: u32, size: u16, unknown: u8) -> StaidxBlockVerdata {
+    StaidxBlockVerdata { position, size, unknown }
+}
+
+pub fn StaidxBlockVerdata.position(self_: StaidxBlockVerdata) -> u32 { self_.position }
+pub fn StaidxBlockVerdata.size(self_: StaidxBlockVerdata) -> u16 { self_.size }
+pub fn StaidxBlockVerdata.unknown(self_: StaidxBlockVerdata) -> u8 { self_.unknown }
+
+/// `MapCells`: 3-byte packed land cell (`u16 TileID`, `i8 Z`).
+@derive(Copy, Eq)
+pub struct MapCell {
+    priv tile_id: u16
+    priv z: i8
+}
+
+pub fn MapCell.new(tile_id: u16, z: i8) -> MapCell {
+    MapCell { tile_id, z }
+}
+
+pub fn MapCell.tile_id(self_: MapCell) -> u16 { self_.tile_id }
+pub fn MapCell.z(self_: MapCell) -> i8 { self_.z }
+
+/// `MapBlock`: `u32 Header` followed by 64 `MapCell`s (196 bytes).
+pub struct MapBlock {
+    priv header: u32
+    priv cells: Vec<MapCell>
+}
+
+pub fn MapBlock.header(self_: MapBlock) -> u32 { self_.header }
+pub fn MapBlock.cells(self_: MapBlock) -> [MapCell] { self_.cells.view_of() }
+pub fn MapBlock.cell_at(self_: MapBlock, index: u64) -> Option<MapCell> { self_.cells.get_cloned(index) }
+
+priv fn map_u8(data: [u8], at: u64) -> u8 {
+    if at < data.len() { data[at] } else { 0 }
+}
+
+priv fn map_u16(data: [u8], at: u64) -> u16 {
+    if at > data.len() || 2 > data.len() - at {
+        return 0
+    }
+    std.bytes.load_u16_le(data, at)
+}
+
+priv fn map_u32(data: [u8], at: u64) -> u32 {
+    if at > data.len() || 4 > data.len() - at {
+        return 0
+    }
+    std.bytes.load_u32_le(data, at)
+}
+
+pub fn StaidxBlock.from_bytes(data: [u8]) -> StaidxBlock {
+    StaidxBlock.from_bytes_at(data, 0)
+}
+
+pub fn StaidxBlock.from_bytes_at(data: [u8], at: u64) -> StaidxBlock {
+    StaidxBlock {
+        position: map_u32(data, at),
+        size: map_u32(data, at + 4),
+        unknown: map_u32(data, at + 8),
+    }
+}
+
+pub fn StaticsBlock.from_bytes(data: [u8]) -> StaticsBlock {
+    StaticsBlock.from_bytes_at(data, 0)
+}
+
+pub fn StaticsBlock.from_bytes_at(data: [u8], at: u64) -> StaticsBlock {
+    StaticsBlock {
+        color: map_u16(data, at),
+        x: map_u8(data, at + 2),
+        y: map_u8(data, at + 3),
+        z: map_u8(data, at + 4).to_i8(),
+        hue: map_u16(data, at + 5),
+    }
+}
+
+pub fn StaidxBlockVerdata.from_bytes(data: [u8]) -> StaidxBlockVerdata {
+    StaidxBlockVerdata.from_bytes_at(data, 0)
+}
+
+pub fn StaidxBlockVerdata.from_bytes_at(data: [u8], at: u64) -> StaidxBlockVerdata {
+    StaidxBlockVerdata {
+        position: map_u32(data, at),
+        size: map_u16(data, at + 4),
+        unknown: map_u8(data, at + 6),
+    }
+}
+
+pub fn MapCell.from_bytes(data: [u8]) -> MapCell {
+    MapCell.from_bytes_at(data, 0)
+}
+
+pub fn MapCell.from_bytes_at(data: [u8], at: u64) -> MapCell {
+    MapCell {
+        tile_id: map_u16(data, at),
+        z: map_u8(data, at + 2).to_i8(),
+    }
+}
+
+pub fn MapBlock.from_bytes(data: [u8]) -> MapBlock {
+    MapBlock.from_bytes_at(data, 0)
+}
+
+/// Decodes a 196-byte `MapBlock` at `at`; missing bytes read as zero.
+pub fn MapBlock.from_bytes_at(data: [u8], at: u64) -> MapBlock {
+    let cells: Vec<MapCell> = Vec.with_capacity(MAP_BLOCK_CELLS)
+    for i in 0..MAP_BLOCK_CELLS {
+        cells.push(MapCell.from_bytes_at(data, at + 4 + i * MAP_CELL_SIZE))
+    }
+    MapBlock {
+        header: map_u32(data, at),
+        cells,
+    }
+}
+
+/// Decodes sequential 7-byte `StaticsBlock` entries starting at `at`, up to `count`.
+pub fn parse_statics_blocks(data: [u8], at: u64, count: u64) -> Vec<StaticsBlock> {
+    let out: Vec<StaticsBlock> = []
+    if at >= data.len() {
+        return out
+    }
+    let available = (data.len() - at) / STATICS_BLOCK_SIZE
+    let actual = std.num.min(count, available)
+    for i in 0..actual {
+        out.push(StaticsBlock.from_bytes_at(data, at + i * STATICS_BLOCK_SIZE))
+    }
+    out
+}
+
+/// Decoded block table entry (C# `IndexMap`) with neutral file ids.
+@derive(Copy, Eq)
+pub struct IndexMap {
+    pub map_file_id: i64
+    pub static_file_id: i64
+    pub map_address: u64
+    pub original_map_address: u64
+    pub original_static_address: u64
+    pub original_static_count: u32
+    pub static_address: u64
+    pub static_count: u32
+}
+
+pub fn IndexMap.invalid() -> IndexMap {
+    IndexMap {
+        map_file_id: 0,
+        static_file_id: 0,
+        map_address: u64.MAX,
+        original_map_address: 0,
+        original_static_address: 0,
+        original_static_count: 0,
+        static_address: 0,
+        static_count: 0,
+    }
+}
+
+pub fn IndexMap.is_valid(self_: IndexMap) -> bool {
+    self_.map_address != u64.MAX
+}
+
+/// Explicit patch payload slices for `MapLoader.apply_patches` (empty slice = absent file).
+pub struct MapPatchFiles {
+    pub map_difl: [u8]
+    pub map_dif: [u8]
+    pub sta_difl: [u8]
+    pub sta_difi: [u8]
+    pub sta_dif: [u8]
+}
+
+pub fn MapPatchFiles.empty() -> MapPatchFiles {
+    MapPatchFiles {
+        map_difl: b"",
+        map_dif: b"",
+        sta_difl: b"",
+        sta_difi: b"",
+        sta_dif: b"",
+    }
+}
+
+pub fn MapPatchFiles.new(
+    map_difl: [u8],
+    map_dif: [u8],
+    sta_difl: [u8],
+    sta_difi: [u8],
+    sta_dif: [u8],
+) -> MapPatchFiles {
+    MapPatchFiles { map_difl, map_dif, sta_difl, sta_difi, sta_dif }
+}
+
+/// Stateful map layout/index/patch state matching `ClassicUO.Assets.MapLoader`.
+pub struct MapLoader {
+    priv maps_count: u64
+    priv default_sizes: Vec<MapSize>
+    priv block_sizes: Vec<MapSize>
+    priv blocks: Vec<Vec<IndexMap>>
+    priv map_patch_count: Vec<i64>
+    priv static_patch_count: Vec<i64>
+    priv patches_count: i64
+    priv current_map_len: Vec<u64>
+    priv reset_eligible: Vec<bool>
+}
+
+pub fn MapLoader.new(layouts: str = "") -> MapLoader {
+    let defaults = default_map_sizes()
+    let count: u64 = if layouts.is_empty() { defaults.len() } else { parse_maps_layouts(layouts).len() }
+    let chosen: Vec<MapSize> = if layouts.is_empty() {
+        defaults
+    } else {
+        parse_maps_layouts(layouts)
+    }
+    let block_sizes: Vec<MapSize> = []
+    let blocks: Vec<Vec<IndexMap>> = []
+    let map_patch_count: Vec<i64> = []
+    let static_patch_count: Vec<i64> = []
+    let current_map_len: Vec<u64> = []
+    let reset_eligible: Vec<bool> = []
+    for _ in 0..count {
+        block_sizes.push(MapSize.new(0, 0))
+        blocks.push([])
+        map_patch_count.push(0)
+        static_patch_count.push(0)
+        current_map_len.push(0)
+        reset_eligible.push(false)
+    }
+    MapLoader {
+        maps_count: count,
+        default_sizes: chosen,
+        block_sizes,
+        blocks,
+        map_patch_count,
+        static_patch_count,
+        patches_count: 0,
+        current_map_len,
+        reset_eligible,
+    }
+}
+
+pub fn MapLoader.maps_count(self_: MapLoader) -> u64 {
+    self_.maps_count
+}
+
+pub fn MapLoader.default_size(self_: MapLoader, map: u64) -> Option<MapSize> {
+    self_.default_sizes.get_cloned(map)
+}
+
+pub fn MapLoader.block_size(self_: MapLoader, map: u64) -> Option<MapSize> {
+    self_.block_sizes.get_cloned(map)
+}
+
+pub fn MapLoader.block_count(self_: MapLoader, map: u64) -> Option<u64> {
+    if map >= self_.blocks.len() {
+        return .None
+    }
+    .Some(self_.blocks[map].len())
+}
+
+pub fn MapLoader.patches_count(self_: MapLoader) -> i64 {
+    self_.patches_count
+}
+
+pub fn MapLoader.map_patch_count(self_: MapLoader) -> [i64] {
+    self_.map_patch_count.view_of()
+}
+
+pub fn MapLoader.static_patch_count(self_: MapLoader) -> [i64] {
+    self_.static_patch_count.view_of()
+}
+
+pub fn MapLoader.current_map_len(self_: MapLoader, map: u64) -> Option<u64> {
+    self_.current_map_len.get_cloned(map)
+}
+
+/// Replicates the legacy map-size override applied after map files are opened.
+///
+/// Sets map 0 and map 1 default widths to 6144 when map 0 holds 393216 blocks or the client
+/// version predates `CV_4011D`.
+pub fn MapLoader.apply_legacy_map_size(mut self_: MapLoader, map0_len: u64, version: u32) -> bool {
+    let legacy = map0_len / MAP_BLOCK_SIZE == 393216 || version < classicuo.utility.CV_4011D
+    if !legacy {
+        return false
+    }
+    if self_.maps_count >= 1 {
+        let old = self_.default_sizes[0]
+        self_.default_sizes[0] = MapSize.new(6144, old.height)
+    }
+    if self_.maps_count >= 2 {
+        let old = self_.default_sizes[1]
+        self_.default_sizes[1] = MapSize.new(6144, old.height)
+    }
+    true
+}
+
+/// Builds one map's `BlockData` table from raw map/statics index bytes.
+///
+/// `uop_entries` is used only when `map_is_uop`; block positions subtract the 4096-block
+/// group offset like `LoadMap`'s UOP branch. Returns `false` for an out-of-range map index.
+pub fn MapLoader.build_map_blocks(
+    mut self_: MapLoader,
+    map_index: u64,
+    map_is_uop: bool,
+    map_len: u64,
+    uop_entries: [classicuo.io.UOFileIndex],
+    map_file_id: i64,
+    statics_idx_data: [u8],
+    static_file_id: i64,
+    statics_file_len: u64,
+) -> bool {
+    if map_index >= self_.maps_count {
+        return false
+    }
+    let def = self_.default_sizes[map_index]
+    let width = def.width >> 3
+    let height = def.height >> 3
+    self_.block_sizes[map_index] = MapSize.new(width, height)
+    let max_block_count = width * height
+    let count: u64 = if max_block_count > 0 { max_block_count.to_u64() } else { 0 }
+    let list: Vec<IndexMap> = Vec.with_capacity(count)
+    let uop_offset: u64 = 0
+    let file_number: i64 = -1
+    for block in 0..count {
+        let blocknum = block
+        if map_is_uop {
+            blocknum = block & 4095
+            let shifted = (block >> 12).to_i64()
+            if file_number != shifted {
+                file_number = shifted
+                if shifted >= 0 && shifted.to_u64() < uop_entries.len() {
+                    uop_offset = uop_entries[shifted.to_u64()].offset.to_u64()
+                }
+            }
+        }
+        let map_pos = uop_offset + blocknum * MAP_BLOCK_SIZE
+        let st = StaidxBlock.from_bytes_at(statics_idx_data, block * STAIDX_BLOCK_SIZE)
+        let static_pos: u64 = 0
+        let static_count: u32 = 0
+        if st.size > 0 && st.position != 0xFFFF_FFFF {
+            static_pos = st.position.to_u64()
+            let computed = st.size.to_u64() / STATICS_BLOCK_SIZE
+            static_count = std.num.min(1024u64, computed).to_u32()
+        }
+        list.push(IndexMap {
+            map_file_id,
+            static_file_id,
+            map_address: map_pos,
+            original_map_address: map_pos,
+            original_static_address: static_pos,
+            original_static_count: static_count,
+            static_address: static_pos,
+            static_count,
+        })
+    }
+    self_.blocks[map_index] = list
+    self_.current_map_len[map_index] = map_len
+    // ResetPatchesInBlockTable only resets when all three current files are `UOFileMul`s.
+    self_.reset_eligible[map_index] = !map_is_uop
+        && map_len != 0
+        && statics_idx_data.len() != 0
+        && statics_file_len != 0
+    true
+}
+
+/// C# `PatchMapBlock`: retargets block `block` of map 0 into a patch file.
+pub fn MapLoader.patch_map_block(mut self_: MapLoader, block: u64, file_id: i64, address: u64) -> bool {
+    if self_.maps_count == 0 {
+        return false
+    }
+    let size = self_.block_sizes[0]
+    if size.width * size.height < 1 {
+        return false
+    }
+    if block >= self_.blocks[0].len() {
+        return false
+    }
+    let entry = self_.blocks[0][block]
+    entry.map_file_id = file_id
+    entry.original_map_address = address
+    entry.map_address = address
+    self_.blocks[0][block] = entry
+    true
+}
+
+/// C# `PatchStaticBlock`: retargets block `block` of map 0 into a verdata static block.
+pub fn MapLoader.patch_static_block(
+    mut self_: MapLoader,
+    block: u64,
+    file_id: i64,
+    address: u64,
+    count: u32,
+) -> bool {
+    if self_.maps_count == 0 {
+        return false
+    }
+    let size = self_.block_sizes[0]
+    if size.width * size.height < 1 {
+        return false
+    }
+    if block >= self_.blocks[0].len() {
+        return false
+    }
+    let computed = count / STAIDX_VERDATA_BLOCK_SIZE.to_u32()
+    if computed > 1024 {
+        computed = 1024
+    }
+    let entry = self_.blocks[0][block]
+    entry.static_file_id = file_id
+    entry.static_address = address
+    entry.original_static_address = address
+    entry.static_count = computed
+    entry.original_static_count = computed
+    self_.blocks[0][block] = entry
+    true
+}
+
+/// C# `ResetPatchesInBlockTable`: restores original addresses/counts where all three
+/// current base files are non-empty.
+pub fn MapLoader.reset_patches_in_block_table(mut self_: MapLoader) {
+    let i: u64 = 0
+    while i < self_.maps_count {
+        if self_.blocks[i].is_empty() {
+            i += 1
+            continue
+        }
+        let w = self_.block_sizes[i].width
+        let h = self_.block_sizes[i].height
+        if w * h < 1 {
+            return
+        }
+        if self_.reset_eligible[i] {
+            for block in 0..self_.blocks[i].len() {
+                let entry = self_.blocks[i][block]
+                entry.map_address = entry.original_map_address
+                entry.static_address = entry.original_static_address
+                entry.static_count = entry.original_static_count
+                self_.blocks[i][block] = entry
+            }
+        }
+        i += 1
+    }
+}
+
+/// C# `ApplyPatches`: reads the server map-patch packet from `reader` and updates blocks.
+///
+/// `patch_files[i]` holds map `i`'s `mapdifl/mapdif/stadifl/stadifi/stadif` bytes; empty
+/// slices match absent/null files. Map presence uses the `current_map_len` from the last
+/// `build_map_blocks` call. Returns whether any block was patched.
+pub fn MapLoader.apply_patches(
+    mut self_: MapLoader,
+    mut reader: classicuo.io.StackDataReader,
+    patch_files: [MapPatchFiles],
+) -> bool {
+    self_.reset_patches_in_block_table()
+    let raw_count = reader.read_u32_be().to_i32().to_i64()
+    let count = raw_count
+    if count < 0 {
+        count = 0
+    }
+    if count > self_.maps_count.to_i64() {
+        count = self_.maps_count.to_i64()
+    }
+    self_.patches_count = count
+    for i in 0..self_.maps_count {
+        self_.map_patch_count[i] = 0
+        self_.static_patch_count[i] = 0
+    }
+    let result = false
+    for i in 0..count.to_u64() {
+        if self_.current_map_len[i] == 0 {
+            reader.skip(8)
+            continue
+        }
+        let static_patches = reader.read_u32_be().to_i32().to_i64()
+        self_.static_patch_count[i] = static_patches
+        let map_patches = reader.read_u32_be().to_i32().to_i64()
+        self_.map_patch_count[i] = map_patches
+        let size = self_.block_sizes[i]
+        let max_block_count = size.width * size.height
+        let map_difl: [u8] = b""
+        let map_dif: [u8] = b""
+        let sta_difl: [u8] = b""
+        let sta_difi: [u8] = b""
+        let sta_dif: [u8] = b""
+        if i < patch_files.len() {
+            map_difl = patch_files[i].map_difl
+            map_dif = patch_files[i].map_dif
+            sta_difl = patch_files[i].sta_difl
+            sta_difi = patch_files[i].sta_difi
+            sta_dif = patch_files[i].sta_dif
+        }
+
+        if map_patches != 0 {
+            if map_difl.is_empty() || map_dif.is_empty() {
+                continue
+            }
+            let difl = map_difl
+            let max_records = (difl.len() / 4).to_i64()
+            let actual = map_patches
+            if actual > max_records {
+                actual = max_records
+            }
+            if actual > 0 {
+                let j: i64 = 0
+                while j < actual {
+                    let block_index = std.bytes.load_u32_le(difl, (j * 4).to_u64())
+                    if block_index.to_i64() < max_block_count {
+                        let block = block_index.to_u64()
+                        if block < self_.blocks[i].len() {
+                            let entry = self_.blocks[i][block]
+                            entry.map_file_id = MAP_PATCH_FILE_ID
+                            entry.map_address = (j * MAP_BLOCK_SIZE.to_i64()).to_u64()
+                            self_.blocks[i][block] = entry
+                            result = true
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+
+        if static_patches != 0 {
+            let difl = sta_difl
+            let difi = sta_difi
+            let dif = sta_dif
+            if difl.is_empty() || difi.is_empty() || dif.is_empty() {
+                continue
+            }
+            let max_records = (difl.len() / 4).to_i64()
+            let actual = static_patches
+            if actual > max_records {
+                actual = max_records
+            }
+            if actual > 0 {
+                let j: i64 = 0
+                while j < actual {
+                    let difl_pos = (j * 4).to_u64()
+                    let difi_pos = (j * STAIDX_BLOCK_SIZE.to_i64()).to_u64()
+                    if difl_pos >= difl.len() || difi_pos >= difi.len() {
+                        break
+                    }
+                    let block_index = map_u32(difl, difl_pos)
+                    let st = StaidxBlock.from_bytes_at(difi, difi_pos)
+                    if block_index.to_i64() < max_block_count {
+                        let block = block_index.to_u64()
+                        if block < self_.blocks[i].len() {
+                            let entry = self_.blocks[i][block]
+                            let real_address: u64 = 0
+                            let real_count: u32 = 0
+                            if st.size > 0 && st.position != 0xFFFF_FFFF {
+                                real_address = st.position.to_u64()
+                                let computed = st.size.to_u64() / STATICS_BLOCK_SIZE
+                                real_count = std.num.min(1024u64, computed).to_u32()
+                            }
+                            entry.static_file_id = STATIC_PATCH_FILE_ID
+                            entry.static_address = real_address
+                            entry.static_count = real_count
+                            self_.blocks[i][block] = entry
+                            result = true
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+    result
+}
+
+/// C# `GetIndex`: `block = x * blocksHeight + y` into map `map`'s block table.
+pub fn MapLoader.get_index(self_: MapLoader, map: u64, x: i64, y: i64) -> Option<IndexMap> {
+    if map >= self_.maps_count || map >= self_.blocks.len() {
+        return .None
+    }
+    if self_.blocks[map].is_empty() {
+        return .None
+    }
+    let height = self_.block_sizes[map].height
+    if height <= 0 {
+        return .None
+    }
+    let block = x * height + y
+    if block < 0 || block.to_u64() >= self_.blocks[map].len() {
+        return .None
+    }
+    .Some(self_.blocks[map][block.to_u64()])
+}
+
+/// C# `SanitizeMapIndex`: map 1 falls back to map 0 when its files are incomplete.
+pub fn sanitize_map_index(map: i64, map1_complete: bool) -> i64 {
+    if map == 1 && !map1_complete { 0 } else { map }
+}

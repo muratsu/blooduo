@@ -1,0 +1,319 @@
+// Tests for classicuo.assets.UOFileManager path resolution, loading and definitions.
+
+namespace classicuo.assets
+
+priv fn manager_land_raw(first_color: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(first_color)
+    for _ in 2..ART_LAND_RAW_BYTES {
+        out.push_byte(0)
+    }
+    out
+}
+
+priv fn manager_art_mul_pair() -> (Vec<u8>, Vec<u8>) {
+    let raw = manager_land_raw(0x7FFF)
+    let idx: Vec<u8> = []
+    idx.push_u32_le(0)
+    idx.push_u32_le(raw.len().to_u32())
+    idx.push_u32_le(0)
+    (raw, idx)
+}
+
+priv fn manager_art_uop_bytes() -> Vec<u8> {
+    let raw = manager_land_raw(0x7FFF)
+    let hash = classicuo.io.create_hash("build/artlegacymul/00000000.tga")
+    let w = classicuo.io.StackDataWriter.new(4096)
+    w.write_u32_le(0x0050_594D)
+    w.write_u32_le(1)
+    w.write_u32_le(0)
+    w.write_i64_le(28)
+    w.write_u32_le(64)
+    w.write_i32_le(1)
+    w.write_i32_le(1)
+    w.write_i64_le(0)
+    w.write_i64_le(92)
+    w.write_i32_le(8)
+    w.write_i32_le(raw.len().to_i32())
+    w.write_i32_le(raw.len().to_i32())
+    w.write_u64_le(hash)
+    w.write_u32_le(0)
+    w.write_i16_le(0)
+    w.seek(100, .Begin)
+    w.write(raw)
+    w.buffer_written().to_vec()
+}
+
+priv fn manager_push_idx_record(mut idx: Vec<u8>, offset: u32, length: i32) {
+    idx.push_u32_le(offset)
+    idx.push_u32_le(length.to_u32())
+    idx.push_u32_le(0)
+}
+
+test "uo file manager resolves base and override paths case-insensitively" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/uo/Maps")?
+        std.sys.Fs.make_dir_all("/alt")?
+        std.sys.write_text("/uo/Maps/Foo.txt", "base")?
+        std.sys.write_text("/alt/art.mul", "alt")?
+        let manager = UOFileManager.new_simple(classicuo.utility.CV_6000, "/uo")
+        assert manager.version() == classicuo.utility.CV_6000
+        assert manager.base_path() == "/uo"
+        assert !manager.is_uop_installation()
+        assert manager.get_uo_file_path("maps/foo.txt")? == "/uo/Maps/Foo.txt"
+        assert manager.has_file("MAPS/FOO.TXT")?
+        assert manager.read_file("maps/foo.txt")?.is_some()
+        if manager.read_file("maps/foo.txt")? is .Some(data2) {
+            assert data2.len() == 4 && data2[0] == 'b'
+        }
+        assert manager.read_file("missing.bin")?.is_none()
+
+        let overrides = Map.new<str, str>()
+        overrides.insert("art.mul", "/alt/ART.MUL")
+        let with_override = UOFileManager.new(classicuo.utility.CV_6000, "/uo", overrides)
+        assert with_override.override_path("ART.MUL").is_some()
+        if with_override.override_path("art.mul") is .Some(p2) {
+            assert p2 == "/alt/ART.MUL"
+        }
+        assert with_override.get_uo_file_path("Art.Mul")? == "/alt/art.mul"
+        assert with_override.has_file("Art.Mul")?
+        assert with_override.read_file("Art.Mul")?.is_some()
+        if with_override.read_file("Art.Mul")? is .Some(alt_bytes2) {
+            assert alt_bytes2.len() == 3 && alt_bytes2[0] == 'a'
+        }
+    }
+}
+
+test "uo file manager detects UOP installation from mainmisc and version" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/uop")?
+        std.sys.write_text("/uop/mainmisc.uop", "x")?
+        let new_client = UOFileManager.new_simple(classicuo.utility.CV_7000, "/uop")
+        assert new_client.is_uop_installation()
+
+        let old_client = UOFileManager.new_simple(classicuo.utility.CV_6000, "/uop")
+        assert !old_client.is_uop_installation()
+
+        std.sys.Fs.make_dir_all("/plain")?
+        let plain = UOFileManager.new_simple(classicuo.utility.CV_7000, "/plain")
+        assert !plain.is_uop_installation()
+    }
+}
+
+test "uo file manager opens file backed, mul, indexed mul and uop helpers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/open")?
+        std.sys.Fs.write("/open/data.bin", b"DATA")?
+        let raw = manager_land_raw(0x7FFF)
+        let idx: Vec<u8> = []
+        manager_push_idx_record(mut idx, 0, raw.len().to_i32())
+        std.sys.Fs.write("/open/a.mul", raw)?
+        std.sys.Fs.write("/open/a.idx", idx)?
+        let uop_bytes = manager_art_uop_bytes()
+        std.sys.Fs.write("/open/test.uop", uop_bytes)?
+
+        let manager = UOFileManager.new_simple(classicuo.utility.CV_6000, "/open")
+        let backed = manager.open_file_backed("data.bin")?
+        assert backed.is_some()
+        if manager.open_file_backed("DATA.BIN")? is .Some(b2) {
+            assert b2.length() == 4 && b2.byte_at(1) == 'A'
+        }
+        assert manager.open_file_backed("missing.bin")?.is_none()
+
+        let mul = manager.open_mul("a.mul")?
+        assert mul.is_some()
+        if manager.open_mul("A.MUL")? is .Some(m2) {
+            assert m2.file.length() == ART_LAND_RAW_BYTES.to_i64()
+            assert m2.file.entries_len() == 0
+        }
+        assert manager.open_mul("missing.mul")?.is_none()
+
+        let filled = manager.open_mul_with_idx("a.mul", "a.idx")?
+        assert filled.is_some()
+        if manager.open_mul_with_idx("a.mul", "a.idx")? is .Some(f2) {
+            assert f2.file.entries_len() == 1
+            assert f2.file.entry(0) is .Some(e) && e.length == 2024
+        }
+        assert manager.open_mul_with_idx("a.mul", "a.idx", false)?.is_some()
+        if manager.open_mul_with_idx("a.mul", "a.idx", false)? is .Some(raw_only2) {
+            assert raw_only2.file.entries_len() == 0
+        }
+        assert manager.open_mul_with_idx("a.mul", "missing.idx")?.is_none()
+
+        let parsed = manager.open_uop("test.uop", ART_UOP_PATTERN)?
+        assert parsed.is_some()
+        if manager.open_uop("test.uop", ART_UOP_PATTERN)? is .Some(u2) {
+            assert u2.file.entries_len() == 0xFFFF + 0x4000
+            assert u2.try_get_uop_data(classicuo.io.create_hash("build/artlegacymul/00000000.tga")).is_some()
+        }
+        assert manager.open_uop("missing.uop", ART_UOP_PATTERN)?.is_none()
+    }
+}
+
+test "uo file manager load_art uses mul and loose overrides" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game/Art/Land")?
+        let (mul, idx) = manager_art_mul_pair()
+        std.sys.Fs.write("/game/art.mul", mul)?
+        std.sys.Fs.write("/game/artidx.mul", idx)?
+        let manager = UOFileManager.new_simple(classicuo.utility.CV_6000, "/game")
+        let art = manager.load_art()?
+        assert art.is_some()
+        if manager.load_art()? is .Some(a2) {
+            assert a2.entries_len() == 1
+            assert a2.get_art(0).pixel_at(21, 0) == .Some(0xFFFFFFFF)
+        }
+
+        std.sys.Fs.write("/game/Art/Land/0.art", manager_land_raw(0x001F))?
+        let overridden = manager.load_art()?
+        assert overridden.is_some()
+        if manager.load_art()? is .Some(o2) {
+            assert o2.our_land_count() == 1
+            assert o2.get_art(0).pixel_at(21, 0) == .Some(0xFFFF0000)
+        }
+
+        std.sys.Fs.make_dir_all("/empty")?
+        let missing = UOFileManager.new_simple(classicuo.utility.CV_6000, "/empty")
+        assert missing.load_art()?.is_none()
+    }
+}
+
+test "uo file manager load_art uses uop installation when mainmisc is present" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/uogame")?
+        std.sys.Fs.write("/uogame/MainMisc.uop", b"")?
+        std.sys.Fs.write("/uogame/artLegacyMUL.uop", manager_art_uop_bytes())?
+        let manager = UOFileManager.new_simple(classicuo.utility.CV_7000, "/uogame")
+        assert manager.is_uop_installation()
+        let art = manager.load_art()?
+        assert art.is_some()
+        if manager.load_art()? is .Some(a2) {
+            assert a2.entries_len() == 0xFFFF + 0x4000
+            assert a2.get_art(0).pixel_at(21, 0) == .Some(0xFFFFFFFF)
+        }
+
+        // UOP installation with no art uop falls back to the .mul pair when present.
+        std.sys.Fs.make_dir_all("/fallback")?
+        std.sys.Fs.write("/fallback/MainMisc.uop", b"")?
+        let (mul, idx) = manager_art_mul_pair()
+        std.sys.Fs.write("/fallback/art.mul", mul)?
+        std.sys.Fs.write("/fallback/artidx.mul", idx)?
+        let fallback = UOFileManager.new_simple(classicuo.utility.CV_7000, "/fallback")
+        let fallback_art = fallback.load_art()?
+        assert fallback_art.is_some()
+        if fallback.load_art()? is .Some(fa2) {
+            assert fa2.entries_len() == 1
+            assert fa2.get_art(0).pixel_at(21, 0) == .Some(0xFFFFFFFF)
+        }
+    }
+}
+
+test "uo file manager parses art def and applies art entry remaps" {
+    let text = """
+        # comment
+        0 {5, 6}
+        2 {7}
+        -1 {1}
+        999999 {1}
+        1 not_a_group
+        3 {4, x}
+        """
+    let rules = parse_art_def(text, 2)
+    assert rules.len() == 3
+    assert rules[0].index() == 0 && rules[0].group().len() == 2
+    assert rules[0].group()[0] == 5 && rules[0].group()[1] == 6
+    assert rules[1].index() == 2 && rules[1].group()[0] == 7
+    assert rules[2].index() == 3 && rules[2].group().len() == 1 && rules[2].group()[0] == 4
+
+    let entries: Vec<classicuo.io.UOFileIndex> = []
+    for i in 0..8u64 {
+        if i == 5 || i == 6 || i == 7 {
+            entries.push(classicuo.io.UOFileIndex.new(0, 100 + i.to_i64() * 10, 20, 0))
+        } else {
+            entries.push(classicuo.io.UOFileIndex.invalid())
+        }
+    }
+    let updated = apply_art_def_entries(entries, rules, 2)
+    assert updated[0].equals(updated[5])
+    assert updated[0].offset == 150
+    assert updated[2].equals(updated[7])
+    assert updated[2].offset == 170
+    // Rule 3's group item 4 is invalid, so entry 3 stays invalid.
+    assert updated[3].is_invalid()
+    // Existing valid entries are not overwritten.
+    assert updated[5].offset == 150
+
+    let bad: Vec<classicuo.io.UOFileIndex> = []
+    bad.push(classicuo.io.UOFileIndex.new(0, 1, 1, 0))
+    let kept = apply_art_def_entries(bad, rules, 2)
+    assert kept.len() == 1 && kept[0].offset == 1
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/defs")?
+        std.sys.write_text("/defs/art.def", "0 {5}\n")?
+        let manager = UOFileManager.new_simple(classicuo.utility.CV_6000, "/defs")
+        let loaded = manager.load_art_def(2)?
+        assert loaded.is_some()
+        if manager.load_art_def(2)? is .Some(loaded2) {
+            assert loaded2.len() == 1 && loaded2[0].index() == 0
+        }
+        std.sys.Fs.make_dir_all("/nodefs")?
+        let empty = UOFileManager.new_simple(classicuo.utility.CV_6000, "/nodefs")
+        assert empty.load_art_def(2)?.is_none()
+    }
+}
+
+test "uo file manager version decisions and verdata patches" {
+    provide { std.sys.MemFs } {
+        let old = UOFileManager.new_simple(classicuo.utility.CV_400B, "/none")
+        assert old.resolve_use_verdata(false, 0, 0)
+        assert old.uses_old_tiledata()
+        let modern = UOFileManager.new_simple(classicuo.utility.CV_7090, "/none")
+        assert !modern.resolve_use_verdata(false, 0, 0)
+        assert modern.resolve_use_verdata(true, 0, 0)
+        assert modern.resolve_use_verdata(false, 100, 2)
+        assert !modern.resolve_use_verdata(false, 0, 2)
+        assert !modern.uses_old_tiledata()
+        let v700 = UOFileManager.new_simple(classicuo.utility.CV_7000, "/none")
+        assert v700.uses_old_tiledata()
+    }
+
+    let entries: Vec<classicuo.io.UOFileIndex> = []
+    for i in 0..3u64 {
+        entries.push(classicuo.io.UOFileIndex.new(0, i.to_i64(), 1, 0))
+    }
+    let patches: Vec<classicuo.io.UOFileIndex5D> = []
+    patches.push(classicuo.io.UOFileIndex5D.new(VERDATA_FILE_ART, 1, 70, 12))
+    patches.push(classicuo.io.UOFileIndex5D.new(VERDATA_FILE_ART, 5, 90, 12))
+    patches.push(classicuo.io.UOFileIndex5D.new(VERDATA_FILE_GUMPS, 0, 10, 4))
+    let applied = apply_verdata_art_patches(mut entries, patches)
+    assert applied == 1
+    assert entries[1].file_id == VERDATA_PATCH_FILE_ID
+    assert entries[1].offset == 70 && entries[1].length == 12
+    assert entries[1].decompressed_length == 0
+    assert entries[0].offset == 0 && entries[2].offset == 2
+
+    let loader = MapLoader.new("64,32")
+    let idx_data: Vec<u8> = []
+    for _ in 0..32 {
+        idx_data.push_u32_le(0)
+        idx_data.push_u32_le(0)
+        idx_data.push_u32_le(0)
+    }
+    assert loader.build_map_blocks(0, false, 100, [], 10, idx_data, 20, 500)
+    let map_patches: Vec<classicuo.io.UOFileIndex5D> = []
+    map_patches.push(classicuo.io.UOFileIndex5D.new(VERDATA_FILE_MAP0, 2, 500, 196))
+    map_patches.push(classicuo.io.UOFileIndex5D.new(VERDATA_FILE_STATICS0, 3, 600, 7 * 3000))
+    map_patches.push(classicuo.io.UOFileIndex5D.new(VERDATA_FILE_ART, 1, 10, 4))
+    let map_applied = apply_verdata_map_patches(mut loader, map_patches)
+    assert map_applied == 2
+    if loader.get_index(0, 0, 2) is .Some(e) {
+        assert e.map_file_id == VERDATA_PATCH_FILE_ID
+        assert e.map_address == 500 && e.original_map_address == 500
+    }
+    if loader.get_index(0, 0, 3) is .Some(e) {
+        assert e.static_file_id == VERDATA_PATCH_FILE_ID
+        assert e.static_address == 600 && e.static_count == 1024
+        assert e.original_static_address == 600 && e.original_static_count == 1024
+    }
+}

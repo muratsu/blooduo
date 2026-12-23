@@ -1,0 +1,367 @@
+// Headless port of ClassicUO.Assets.UOFileManager path resolution, version/definitions and
+// file-backed loading helpers.
+//
+// The C# manager owns one instance of every asset loader and applies `verdata.mul` patches
+// into their live tables. Here the loaders are pure byte decoders plus optional `std.sys.Fs`
+// convenience methods, so this module ports:
+// - `BasePath`/`Version`/`IsUOPInstallation` detection and `GetUOFilePath` (override map +
+//   case-insensitive path lookup on non-Windows, using `classicuo.utility.get_path_ignore_case`);
+// - explicit file-backed open helpers over `classicuo.io` (`FileBacked`, `UOFileMul`,
+//   `UOFileMul`+idx, `UOFileUop`) and `load_art` orchestration;
+// - `ReadArtDefFile` parsing and the art-entry remap half of its application;
+// - the verdata `useVerdata` decision and pure patch appliers for map/static blocks and art
+//   entries.
+//
+// Omitted / documented limitations:
+// - No global loader registry or `Dispose` cascade (Blood has no inheritance; UOFileLoader
+//   tracks lifecycle state explicitly).
+// - `Load`'s calls into UI/font/animation/audio/sound/etc. loaders are not orchestrated here
+//   because those loaders are headless decoders without stateful file objects; callers load
+//   each file they need through the open helpers or the new art/map loaders.
+// - `ReadArtDefFile`'s TileData land/static remapping is omitted because the existing
+//   immutable `TileDataLoader` has no mutation API; `parse_art_def`/`apply_art_def_entries`
+//   port the art-entry remap and expose the parsed rules.
+// - Verdata patches for gumps, multis, skills, tiledata and hues (file ids 12/14/16/30/32)
+//   are not applied here; the parsed `classicuo.assets.VerdataLoader` patch table is available
+//   and the map/static/art cases are exposed as pure functions.
+// - Logging/stopwatch timing globals are not referenced; callers log or profile explicitly.
+
+namespace classicuo.assets
+
+pub const ART_DEF_FILE_NAME: str = "art.def"
+pub const VERDATA_PATCH_FILE_ID: i64 = -1
+
+/// One parsed `art.def` line: target art index and its substitute group.
+pub struct ArtDefRule {
+    priv index: i64
+    priv group: Vec<i32>
+}
+
+pub fn ArtDefRule.index(self_: ArtDefRule) -> i64 {
+    self_.index
+}
+
+pub fn ArtDefRule.group(self_: ArtDefRule) -> [i32] {
+    self_.group.view_of()
+}
+
+/// Parses `art.def` with `DefReader(min_size = 1)` (C# `ReadArtDefFile` loop).
+///
+/// Lines whose target index is negative or `>= 0x4000 + static_data_len` are skipped before
+/// reading their group, matching the C# bounds check.
+pub fn parse_art_def(text: str, static_data_len: u64) -> Vec<ArtDefRule> {
+    let out: Vec<ArtDefRule> = []
+    let reader = classicuo.io.DefReader.from_text(text, 1)
+    let total = MAX_LAND_DATA_INDEX_COUNT.to_i64() + static_data_len.to_i64()
+    while reader.next() {
+        let index = reader.read_int().to_i64()
+        if index < 0 || index >= total {
+            continue
+        }
+        if reader.read_group() is .Some(group) {
+            out.push(ArtDefRule { index, group })
+        }
+    }
+    out
+}
+
+/// Applies the art-entry copy part of C# `ReadArtDefFile` to an entry table.
+///
+/// When `index` has an invalid entry and a group item has a valid one, the group entry is
+/// copied into `index` (first matching group item wins). TileData remapping is not applied.
+pub fn apply_art_def_entries(
+    move entries: Vec<classicuo.io.UOFileIndex>,
+    rules: [ArtDefRule],
+    static_data_len: u64,
+) -> Vec<classicuo.io.UOFileIndex> {
+    let total = MAX_LAND_DATA_INDEX_COUNT.to_i64() + static_data_len.to_i64()
+    for rule in rules {
+        let index = rule.index
+        if index < 0 || index >= total {
+            continue
+        }
+        for i in 0..rule.group.len() {
+            let check_index = rule.group[i].to_i64()
+            if check_index < 0 || check_index >= total {
+                continue
+            }
+            if index < entries.len().to_i64() && check_index < entries.len().to_i64() {
+                let current = entries.get_cloned(index.to_u64()) ?? classicuo.io.UOFileIndex.invalid()
+                let candidate = entries.get_cloned(check_index.to_u64()) ?? classicuo.io.UOFileIndex.invalid()
+                if current.equals(classicuo.io.UOFileIndex.invalid())
+                    && !candidate.equals(classicuo.io.UOFileIndex.invalid()) {
+                    entries[index.to_u64()] = candidate
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// Applies C# `Load`'s verdata art patch (file id 4) to an art entry table.
+pub fn apply_verdata_art_patches(
+    mut entries: Vec<classicuo.io.UOFileIndex>,
+    patches: [classicuo.io.UOFileIndex5D],
+) -> u64 {
+    let applied: u64 = 0
+    for patch in patches {
+        if patch.file_id == VERDATA_FILE_ART {
+            let block = patch.block_id.to_u64()
+            if block < entries.len() {
+                entries[block] = classicuo.io.UOFileIndex.new(
+                    VERDATA_PATCH_FILE_ID,
+                    patch.position.to_i64(),
+                    patch.length.to_i32(),
+                    0,
+                )
+                applied += 1
+            }
+        }
+    }
+    applied
+}
+
+/// Applies C# `Load`'s verdata map/static patches (file ids 0 and 2) to map 0's block table.
+pub fn apply_verdata_map_patches(mut maps: MapLoader, patches: [classicuo.io.UOFileIndex5D]) -> u64 {
+    let applied: u64 = 0
+    for patch in patches {
+        if patch.file_id == VERDATA_FILE_MAP0 {
+            if maps.patch_map_block(
+                patch.block_id.to_u64(),
+                VERDATA_PATCH_FILE_ID,
+                patch.position.to_u64(),
+            ) {
+                applied += 1
+            }
+        } else if patch.file_id == VERDATA_FILE_STATICS0 {
+            if maps.patch_static_block(
+                patch.block_id.to_u64(),
+                VERDATA_PATCH_FILE_ID,
+                patch.position.to_u64(),
+                patch.length,
+            ) {
+                applied += 1
+            }
+        }
+    }
+    applied
+}
+
+/// Headless UO data directory manager: version, base path and override map.
+pub struct UOFileManager {
+    priv version: u32
+    priv base_path: str
+    priv override_map: Map<str, str>
+    priv is_uop_installation: bool
+}
+
+pub fn UOFileManager.new(
+    version: u32,
+    base_path: str,
+    override_map: Map<str, str>,
+) -> UOFileManager needs { std.sys.Fs } {
+    let manager = UOFileManager {
+        version,
+        base_path: base_path.clone(),
+        override_map: override_map.clone(),
+        is_uop_installation: false,
+    }
+    let is_uop = if version >= classicuo.utility.CV_7000 {
+        try {
+            let path = manager.get_uo_file_path("MainMisc.uop")?
+            uo_path_exists_quiet(path)
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        false
+    }
+    UOFileManager {
+        is_uop_installation: is_uop,
+        ..manager
+    }
+}
+
+pub fn UOFileManager.new_simple(version: u32, base_path: str) -> UOFileManager needs { std.sys.Fs } {
+    UOFileManager.new(version, base_path, Map.new<str, str>())
+}
+
+pub fn UOFileManager.version(self_: UOFileManager) -> u32 {
+    self_.version
+}
+
+pub fn UOFileManager.base_path(self_: UOFileManager) -> str {
+    self_.base_path.clone()
+}
+
+pub fn UOFileManager.is_uop_installation(self_: UOFileManager) -> bool {
+    self_.is_uop_installation
+}
+
+/// Returns the override-map target for `file` (keyed lowercase), if any.
+pub fn UOFileManager.override_path(self_: UOFileManager, file: str) -> Option<str> {
+    self_.override_map.get_cloned(std.text.lower(file))
+}
+
+/// C# `GetUOFilePath`: override map first, then case-insensitive base-path resolution.
+pub fn UOFileManager.get_uo_file_path(self_: UOFileManager, file: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = std.text.lower(file)
+    if self_.override_map.get_cloned(key) is .Some(overridden) {
+        let uo_path = overridden
+        if !uo_is_windows() && !uo_path_exists_quiet(uo_path) {
+            let flavor = std.path.host_flavor()
+            let dir = try {
+                std.path.parent_in(flavor, uo_path)?
+            } catch {
+                NotFound { .. } => self_.base_path.clone(),
+            }
+            let name = try {
+                std.path.file_name_in(flavor, uo_path)?
+            } catch {
+                NotFound { .. } => return uo_path,
+            }
+            return classicuo.utility.get_path_ignore_case(dir, name)?
+        }
+        return uo_path
+    }
+    if uo_is_windows() {
+        std.path.join(self_.base_path, file)
+    } else {
+        classicuo.utility.get_path_ignore_case(self_.base_path, file)?
+    }
+}
+
+pub fn UOFileManager.has_file(self_: UOFileManager, file: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = self_.get_uo_file_path(file)?
+    std.sys.Fs.exists(path)?
+}
+
+/// Reads `file` when present, returning `.None` for a missing file.
+pub fn UOFileManager.read_file(self_: UOFileManager, file: str) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = self_.get_uo_file_path(file)?
+    if !uo_path_exists_quiet(path) {
+        return .None
+    }
+    .Some(std.sys.Fs.read(path)?)
+}
+
+/// Opens `file` as a `FileBacked` byte image when present.
+pub fn UOFileManager.open_file_backed(self_: UOFileManager, file: str) -> Option<classicuo.io.FileBacked>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = self_.get_uo_file_path(file)?
+    if !uo_path_exists_quiet(path) {
+        return .None
+    }
+    .Some(classicuo.io.FileBacked.from_file(path)?)
+}
+
+/// Opens a `.mul` file without parsing entries (matching `new UOFileMul(path)`).
+pub fn UOFileManager.open_mul(self_: UOFileManager, file: str) -> Option<classicuo.io.UOFileMul>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = self_.get_uo_file_path(file)?
+    if !uo_path_exists_quiet(path) {
+        return .None
+    }
+    .Some(classicuo.io.UOFileMul.new(path)?)
+}
+
+/// Opens a `.mul`/`.idx` pair; fills entries by default like C# loader `FillEntries`.
+pub fn UOFileManager.open_mul_with_idx(
+    self_: UOFileManager,
+    file: str,
+    idx_file: str,
+    fill: bool = true,
+) -> Option<classicuo.io.UOFileMul> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = self_.get_uo_file_path(file)?
+    let idx_path = self_.get_uo_file_path(idx_file)?
+    if !uo_path_exists_quiet(path) || !uo_path_exists_quiet(idx_path) {
+        return .None
+    }
+    let mul = classicuo.io.UOFileMul.new_with_idx(path, idx_path)?
+    if fill {
+        mul.fill_entries()
+    }
+    .Some(mul)
+}
+
+/// Opens and fills a UOP archive using `pattern` and optional extra dimensions.
+pub fn UOFileManager.open_uop(
+    self_: UOFileManager,
+    file: str,
+    pattern: str,
+    has_extra: bool = false,
+) -> Option<classicuo.io.UOFileUop>
+    needs { std.sys.Fs } fails { std.sys.IoError, classicuo.io.UopError } {
+    let path = self_.get_uo_file_path(file)?
+    if !uo_path_exists_quiet(path) {
+        return .None
+    }
+    let uop = classicuo.io.UOFileUop.new(path, pattern, has_extra)?
+    uop.fill_entries()?
+    .Some(uop)
+}
+
+/// C# `ArtLoader.Load`: UOP when enabled and present, else `art.mul`/`artidx.mul`, then ours.
+pub fn UOFileManager.load_art(self_: UOFileManager) -> Option<ArtLoader>
+    needs { std.sys.Fs } fails { std.sys.IoError, classicuo.io.UopError } {
+    let uop_path = self_.get_uo_file_path("artLegacyMUL.uop")?
+    if self_.is_uop_installation && uo_path_exists_quiet(uop_path) {
+        let data = std.sys.Fs.read(uop_path)?
+        let art = ArtLoader.from_uop(data)?
+        art.load_ours(self_.base_path)?
+        return .Some(art)
+    }
+    let mul_path = self_.get_uo_file_path("art.mul")?
+    let idx_path = self_.get_uo_file_path("artidx.mul")?
+    if uo_path_exists_quiet(mul_path) && uo_path_exists_quiet(idx_path) {
+        let mul_data = std.sys.Fs.read(mul_path)?
+        let idx_data = std.sys.Fs.read(idx_path)?
+        let art = ArtLoader.from_mul(mul_data, idx_data)
+        art.load_ours(self_.base_path)?
+        return .Some(art)
+    }
+    .None
+}
+
+/// Reads and parses `art.def` when present (`ReadArtDefFile` parsing half).
+pub fn UOFileManager.load_art_def(self_: UOFileManager, static_data_len: u64) -> Option<Vec<ArtDefRule>>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = self_.get_uo_file_path(ART_DEF_FILE_NAME)?
+    if !uo_path_exists_quiet(path) {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path)?
+    .Some(parse_art_def(text, static_data_len))
+}
+
+/// C# `Load`'s verdata decision: below 5.0.0a verdata is forced when requested/available.
+pub fn UOFileManager.resolve_use_verdata(
+    self_: UOFileManager,
+    use_verdata: bool,
+    verdata_len: u64,
+    patch_count: u64,
+) -> bool {
+    let force = self_.version < classicuo.utility.CV_500A || (verdata_len != 0 && patch_count != 0)
+    use_verdata || force
+}
+
+/// C# `Load`'s `tiledata.mul` old/new selection (`Version < CV_7090`).
+pub fn UOFileManager.uses_old_tiledata(self_: UOFileManager) -> bool {
+    self_.version < classicuo.utility.CV_7090
+}
+
+priv fn uo_is_windows() -> bool {
+    std.os.target() is .Windows
+}
+
+priv fn uo_path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let found = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    found
+}
