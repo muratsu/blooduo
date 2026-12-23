@@ -1,0 +1,1455 @@
+// Second half of the PacketHandlers port: BookData (0x66) through UnicodeTalk (0xAE),
+// plus the two internal book-parsing helpers that live inside lines 1745-3704.
+
+namespace classicuo.packets
+
+priv fn p2_child_x(ctx: Packet2Context, serial: u64) -> i32 {
+    if ctx.world.items.get_view(serial) is .Some(i) {
+        return i.x.to_i32()
+    }
+    0
+}
+
+priv fn p2_sort_children_by_x(ctx: Packet2Context, children: [u64]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(children.len())
+    for c in children {
+        order.push(c)
+    }
+    let n = order.len()
+    let i: u64 = 1
+    while i < n {
+        let key = order[i]
+        let key_x = p2_child_x(ctx, key)
+        let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            if p2_child_x(ctx, prev) > key_x {
+                order[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key
+        i += 1
+    }
+    order
+}
+
+/// Port of `ReadBookPages` (lines 2373-2407).
+pub fn read_book_pages(
+    mut p: classicuo.io.StackDataReader,
+    page_cnt: i64,
+    total: i64,
+    unicode: bool,
+) -> Option<Vec<PacketBookPage>> {
+    if page_cnt > total || page_cnt > p.remaining() / 4 {
+        return .None
+    }
+    if page_cnt < 0 {
+        return .None
+    }
+    let pages: Vec<PacketBookPage> = Vec.with_capacity(page_cnt.to_u64())
+    for _ in 0..page_cnt.to_u64() {
+        if p.remaining() < 4 {
+            return .None
+        }
+        let page = p.read_u16_be().to_i64() - 1
+        let count = p.read_u16_be().to_i64()
+        if page < 0 || page >= total || count > BOOK_MAX_ROWS || count > p.remaining() {
+            return .None
+        }
+        let rows: Vec<str> = Vec.with_capacity(count.to_u64())
+        for _ in 0..count.to_u64() {
+            let pos = p.position()
+            let buf = p.buffer()
+            let has_zero = false
+            if pos >= 0 && pos.to_u64() <= buf.len() {
+                let start = pos.to_u64()
+                for i in start..buf.len() {
+                    if buf[i] == 0 {
+                        has_zero = true
+                        break
+                    }
+                }
+            }
+            if !has_zero {
+                return .None
+            }
+            let row = if unicode {
+                p.read_utf8(-1, true)
+            } else {
+                p.read_ascii(-1, false)
+            }
+            rows.push(row)
+        }
+        pages.push(PacketBookPage { index: page, rows })
+    }
+    .Some(pages)
+}
+
+/// Port of `ReadBookFields` (lines 3189-3209).
+pub fn read_book_fields(
+    mut p: classicuo.io.StackDataReader,
+    legacy: bool,
+) -> Option<PacketBookFields> {
+    let min_remaining = if legacy { 90 } else { 4 }
+    if p.remaining() < min_remaining {
+        return .None
+    }
+    let title_length: i64 = if legacy { 60 } else { p.read_u16_be().to_i64() }
+    let author_fixed = if legacy { 30 } else { 2 }
+    if p.remaining() < title_length + author_fixed {
+        return .None
+    }
+    let title = p.read_utf8(title_length, true)
+    let author_length: i64 = if legacy { 30 } else { p.read_u16_be().to_i64() }
+    if p.remaining() < author_length {
+        return .None
+    }
+    let author = p.read_utf8(author_length, true)
+    .Some(PacketBookFields { title, author })
+}
+
+/// Port of `BookData` (0x66).
+pub fn book_data(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let page_cnt = p.read_u16_be().to_i64()
+    let gump_opt = ctx.ui.books.get_cloned(serial)
+    if gump_opt is .None {
+        return events
+    }
+    let gump = gump_opt ?? p2_book_state(serial, 0, "", "", false, false)
+    if gump.disposed {
+        return events
+    }
+    let unicode = ctx.version > classicuo.utility.CV_200
+    let pages_opt = read_book_pages(mut p, page_cnt, gump.page_count, unicode)
+    if pages_opt is .None {
+        return events
+    }
+    let pages = pages_opt ?? []
+    for page in move pages {
+        if ctx.ui.books.get_cloned(serial) is .Some(cur) {
+            let _ = cur.pages.insert(page.index, page.rows.clone())
+            let _ = ctx.ui.books.insert(serial, cur)
+        }
+        events.push(PacketAction2.BookPageReceived {
+            serial,
+            page: page.index,
+            rows: page.rows,
+        })
+    }
+    events.push(PacketAction2.BookRefreshPages { serial })
+    events
+}
+
+/// Port of `CharacterAnimation` (0x6E).
+pub fn character_animation(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let mobile_opt = p2_get_mobile(ctx, serial)
+    if mobile_opt is .None {
+        return events
+    }
+    let mobile = mobile_opt ?? classicuo.world.WorldMobile.new(serial)
+    let action = p.read_u16_be()
+    let frame_count = p.read_u16_be()
+    let repeat_count = p.read_u16_be()
+    let forward = !p.read_bool()
+    let repeat = p.read_bool()
+    let delay = p.read_u8()
+    let animation_id = p2_replaced_object_animation(ctx, mobile.graphic, action)
+    events.push(PacketAction2.SetAnimation {
+        serial,
+        graphic: mobile.graphic,
+        action,
+        animation_id,
+        delay,
+        frame_count: frame_count.to_u8(),
+        repeat_count: repeat_count.to_u8(),
+        repeat,
+        forward,
+        from_server: true,
+    })
+    events
+}
+
+/// Port of `GraphicEffect` (0x70 / 0xC7).
+pub fn graphic_effect(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if ctx.world.player_serial is .None {
+        return events
+    }
+    let p = p2_reader(packet)
+    let raw_type = p.read_u8()
+    if raw_type > 3 {
+        if raw_type == 4 && p2_first_byte(p) == 0x70 {
+            p.skip(8)
+            let val = p.read_u16_be()
+            if val > 4 {
+                val = 4
+            }
+            let _ = val
+            events.push(PacketAction2.LogWarning { message: "Effect not implemented" })
+        }
+        return events
+    }
+    let effect_type = classicuo.game.GraphicEffectType.from_code(raw_type) ?? .Moving
+    let source = p.read_u32_be().to_u64()
+    let target = p.read_u32_be().to_u64()
+    let graphic = p.read_u16_be()
+    let src_x = p.read_u16_be()
+    let src_y = p.read_u16_be()
+    let src_z = p.read_i8()
+    let target_x = p.read_u16_be()
+    let target_y = p.read_u16_be()
+    let target_z = p.read_i8()
+    let speed = p.read_u8()
+    let duration = p.read_u8()
+    let _unk = p.read_u16_be()
+    let fixed_direction = p.read_bool()
+    let does_explode = p.read_bool()
+    let hue: u32 = 0
+    let blend_raw: u32 = 0
+    let tile_id: u16 = 0
+    let explode_effect: u16 = 0
+    let explode_sound: u16 = 0
+    let extra_serial: u64 = 0
+    let extra_layer: u8 = 0
+    if p2_first_byte(p) != 0x70 {
+        hue = p.read_u32_be()
+        blend_raw = p.read_u32_be()
+        if p2_first_byte(p) == 0xC7 {
+            tile_id = p.read_u16_be()
+            explode_effect = p.read_u16_be()
+            explode_sound = p.read_u16_be()
+            extra_serial = p.read_u32_be().to_u64()
+            extra_layer = p.read_u8()
+            p.skip(2)
+        }
+    }
+    let blend_mode = classicuo.game.GraphicEffectBlendMode.from_code((blend_raw % 7).to_u8()) ?? .Normal
+    events.push(PacketAction2.SpawnEffect {
+        effect_type,
+        source,
+        target,
+        graphic,
+        hue: hue.to_u16(),
+        src_x,
+        src_y,
+        src_z,
+        target_x,
+        target_y,
+        target_z,
+        speed,
+        duration,
+        fixed_direction,
+        does_explode,
+        blend_mode,
+        tile_id,
+        explode_effect,
+        explode_sound,
+        serial: extra_serial,
+        layer: extra_layer,
+    })
+    events
+}
+
+/// Port of `ClientViewRange` (0x57).
+pub fn client_view_range(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let range = p.read_u8()
+    ctx.world.view_range = range
+    events.push(PacketAction2.ClientViewRangeChanged { range })
+    events
+}
+
+/// Port of `BulletinBoardData` (0x71).
+pub fn bulletin_board_data(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let case_id = p.read_u8()
+    if case_id == 0 {
+        let serial = p.read_u32_be().to_u64()
+        if p2_get_item(ctx, serial) is .None {
+            return events
+        }
+        if ctx.ui.bulletin_boards.get_cloned(serial) is .Some(old) {
+            let old_board = old
+            old_board.disposed = true
+            let _ = ctx.ui.bulletin_boards.insert(serial, old_board)
+            events.push(PacketAction2.DisposeBulletinBoard { serial })
+        }
+        let x = (ctx.client_width >> 1) - 245
+        let y = (ctx.client_height >> 1) - 205
+        let name = p.read_utf8(22, true)
+        let board = PacketBulletinBoardState {
+            serial,
+            name: name.clone(),
+            x,
+            y,
+            objects: Vec.new(),
+            items: Vec.new(),
+            disposed: false,
+        }
+        let _ = ctx.ui.bulletin_boards.insert(serial, board)
+        events.push(PacketAction2.OpenBulletinBoard { serial, x, y, name })
+        let _ = ctx.opened_items.insert(serial)
+        events.push(PacketAction2.SetItemOpened { serial, opened: true })
+    } else if case_id == 1 {
+        let board_serial = p.read_u32_be().to_u64()
+        if ctx.ui.bulletin_boards.get_cloned(board_serial) is .Some(board) {
+            let serial = p.read_u32_be().to_u64()
+            let parent_id = p.read_u32_be().to_u64()
+            let len0 = p.read_u8().to_i64()
+            let part0 = if len0 <= 0 { "" } else { p.read_utf8(len0, true) }
+            let text = "${part0} - "
+            let len1 = p.read_u8().to_i64()
+            let part1 = if len1 <= 0 { "" } else { p.read_utf8(len1, true) }
+            text.push("${part1} - ")
+            let len2 = p.read_u8().to_i64()
+            let part2 = if len2 <= 0 { "" } else { p.read_utf8(len2, true) }
+            text.push(part2)
+            board.objects.push(PacketBulletinObject { serial, text: text.clone() })
+            let _ = ctx.ui.bulletin_boards.insert(board_serial, board)
+            events.push(PacketAction2.BulletinBoardObjectAdded {
+                board: board_serial,
+                serial,
+                parent_id,
+                text,
+            })
+        }
+    } else if case_id == 2 {
+        let board_serial = p.read_u32_be().to_u64()
+        if ctx.ui.bulletin_boards.get_cloned(board_serial) is .Some(board) {
+            let serial = p.read_u32_be().to_u64()
+            let poster_len = p.read_u8().to_i64()
+            let poster = if poster_len > 0 { p.read_ascii(poster_len, false) } else { "" }
+            let subject_len = p.read_u8().to_i64()
+            let subject = if subject_len > 0 { p.read_utf8(subject_len, true) } else { "" }
+            let time_len = p.read_u8().to_i64()
+            let datatime = if time_len > 0 { p.read_ascii(time_len, false) } else { "" }
+            p.skip(4)
+            let unk = p.read_u8().to_i64()
+            if unk > 0 {
+                p.skip(unk * 4)
+            }
+            let lines = p.read_u8().to_u64()
+            let msg = ""
+            for _ in 0..lines {
+                let line_len = p.read_u8().to_i64()
+                if line_len > 0 {
+                    let putta = p.read_utf8(line_len, true)
+                    msg.push(putta)
+                    msg.push("\n")
+                }
+            }
+            let player_name = if ctx.world.player() is .Some(pl) { pl.name } else { "" }
+            let variant: u8 = 1 + (if poster == player_name { 1 } else { 0 })
+            let trimmed = msg.trim_start()
+            let item = PacketBulletinItem {
+                serial,
+                poster: poster.clone(),
+                subject: subject.clone(),
+                datatime: datatime.clone(),
+                message: trimmed.clone(),
+                variant,
+                x: 40,
+                y: 40,
+            }
+            board.items.push(item)
+            let _ = ctx.ui.bulletin_boards.insert(board_serial, board)
+            events.push(PacketAction2.BulletinBoardItemAdded {
+                board: board_serial,
+                serial,
+                poster,
+                subject,
+                datatime,
+                message: trimmed,
+                variant,
+                x: 40,
+                y: 40,
+            })
+        }
+    }
+    events
+}
+
+/// Port of `Warmode` (0x72).
+pub fn warmode(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let value = p.read_bool()
+    if ctx.world.player_serial is .Some(ps) {
+        if p2_get_mobile(ctx, ps) is .Some(m) {
+            m.in_war_mode = value
+            p2_update_mobile(mut ctx, m)
+        }
+    }
+    events
+}
+
+/// Port of `Ping` (0x73).
+pub fn ping(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let index = p.read_u8()
+    ctx.statistics.ping_received(index, ctx.tick.to_u32())
+    events.push(PacketAction2.PingReceived { index })
+    events
+}
+
+/// Port of `BuyList` (0x74).
+pub fn buy_list(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let container_serial = p.read_u32_be().to_u64()
+    let container_opt = p2_get_item(ctx, container_serial)
+    if container_opt is .None {
+        return events
+    }
+    let container = container_opt ?? classicuo.world.WorldItem.new(container_serial)
+    let vendor_serial = container.container.to_u64()
+    if ctx.world.mobiles.get_view(vendor_serial) is .None {
+        return events
+    }
+
+    let keep_existing = false
+    if p2_shop_first(ctx) is .Some(existing_vendor) {
+        let existing = ctx.ui.shops.get_cloned(existing_vendor) ?? PacketShopState {
+            vendor: existing_vendor,
+            is_buy: false,
+            x: 0,
+            y: 0,
+            items: Vec.new(),
+        }
+        if existing.vendor != vendor_serial || !existing.is_buy {
+            let _ = p2_shop_remove(mut ctx, existing_vendor)
+            events.push(PacketAction2.DisposeShopGump { serial: existing_vendor })
+        } else {
+            keep_existing = true
+        }
+    }
+    if !keep_existing {
+        let shop = PacketShopState {
+            vendor: vendor_serial,
+            is_buy: true,
+            x: 150,
+            y: 5,
+            items: Vec.new(),
+        }
+        let _ = ctx.ui.shops.insert(vendor_serial, shop)
+        ctx.ui.shop_order.push(vendor_serial)
+        events.push(PacketAction2.OpenShopGump {
+            vendor: vendor_serial,
+            is_buy: true,
+            x: 150,
+            y: 5,
+        })
+    }
+
+    if container.layer is .ShopBuyRestock | .ShopBuy {
+        let count = p.read_u8().to_u64()
+        let children = container.children
+        if children.is_empty() {
+            return events
+        }
+        let reverse = container.graphic != 0x2AF8
+        let ordered = if reverse {
+            let copy: Vec<u64> = Vec.with_capacity(children.len())
+            for c in children {
+                copy.push(c)
+            }
+            copy
+        } else {
+            p2_sort_children_by_x(ctx, children)
+        }
+        if !reverse {
+            if ctx.world.items.get_cloned(container_serial) is .Some(cur) {
+                cur.children = ordered.clone()
+                let _ = ctx.world.items.insert(container_serial, cur)
+            }
+        }
+        let len_i = ordered.len().to_i64()
+        let idx: i64 = if reverse { len_i - 1 } else { 0 }
+        let step: i64 = if reverse { -1 } else { 1 }
+        for _ in 0..count {
+            if idx < 0 || idx >= len_i {
+                break
+            }
+            let it_serial = ordered[idx.to_u64()]
+            let it = p2_get_item(ctx, it_serial) ?? classicuo.world.WorldItem.new(it_serial)
+            let price = p.read_u32_be()
+            let name_len = p.read_u8().to_i64()
+            let name = p.read_ascii(name_len, false)
+            let item_data_name = ctx.tile_names.get_cloned(it.graphic) ?? ""
+            let resolved = name.clone()
+            let from_cliloc = false
+            let opl = ctx.opl.try_get_name_and_data(it.serial.to_u32())
+            if opl is .Some(pair) {
+                resolved = pair.0
+            } else if p2_parse_i32_trimmed(name) is .Some(cliloc) {
+                let arg = "\t${item_data_name}: \t${it.amount}"
+                resolved = p2_translate_cliloc(ctx, cliloc, arg, true)
+                from_cliloc = true
+            } else if name.is_empty() {
+                resolved = item_data_name
+            }
+            let _ = ctx.item_names.insert(it_serial, resolved.clone())
+            let _ = ctx.item_prices.insert(it_serial, price)
+            if ctx.ui.shops.get_cloned(vendor_serial) is .Some(shop) {
+                shop.items.push(PacketShopItem {
+                    serial: it_serial,
+                    graphic: it.graphic,
+                    hue: it.hue,
+                    amount: it.amount,
+                    price,
+                    name: resolved.clone(),
+                    from_cliloc,
+                })
+                let _ = ctx.ui.shops.insert(vendor_serial, shop)
+            }
+            events.push(PacketAction2.ShopItemAdded {
+                serial: it_serial,
+                graphic: it.graphic,
+                hue: it.hue,
+                amount: it.amount,
+                price,
+                name: resolved,
+                from_cliloc,
+            })
+            idx += step
+        }
+    }
+    events
+}
+
+/// Port of `UpdateCharacter` (0x77).
+pub fn update_character(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if ctx.world.player_serial is .None {
+        return events
+    }
+    if ctx.world.player().is_none() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let mobile_opt = p2_get_mobile(ctx, serial)
+    if mobile_opt is .None {
+        return events
+    }
+    let mobile = mobile_opt ?? classicuo.world.WorldMobile.new(serial)
+    let graphic = p.read_u16_be()
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let z = p.read_i8()
+    let direction_raw = p.read_u8()
+    let hue = p.read_u16_be()
+    let flags = p.read_u8()
+    let notoriety_code = p.read_u8()
+    let notoriety = classicuo.game.NotorietyFlag.from_code(notoriety_code) ?? .Unknown
+    mobile.notoriety = notoriety
+    p2_update_mobile(mut ctx, mobile)
+    if ctx.world.player_serial == .Some(serial) {
+        if p2_get_mobile(ctx, serial) is .Some(pl) {
+            pl.flags = flags
+            p2_set_mobile_graphic(mut pl, graphic)
+            pl.hue = classicuo.game.fix_entity_hue(hue)
+            p2_update_mobile(mut ctx, pl)
+        }
+    } else {
+        events.push(PacketAction2.UpdateGameObject {
+            serial,
+            graphic,
+            graphic_inc: 0,
+            count: 0,
+            x,
+            y,
+            z,
+            direction: direction_raw,
+            hue,
+            flags,
+            unk: 0,
+            kind: 1,
+            unk2: 1,
+        })
+    }
+    events
+}
+
+/// Port of `UpdateObject` (0x78 / 0xF3).
+pub fn update_object(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if ctx.world.player_serial is .None {
+        return events
+    }
+    if ctx.world.player().is_none() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let graphic = p.read_u16_be()
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let z = p.read_i8()
+    let direction_raw = p.read_u8()
+    let hue = p.read_u16_be()
+    let flags = p.read_u8()
+    let notoriety_code = p.read_u8()
+    let notoriety = classicuo.game.NotorietyFlag.from_code(notoriety_code) ?? .Unknown
+    let old_dead = false
+    if ctx.world.player_serial == .Some(serial) {
+        if p2_get_mobile(ctx, serial) is .Some(pl) {
+            old_dead = pl.is_dead
+            pl.flags = flags
+            p2_set_mobile_graphic(mut pl, graphic)
+            pl.hue = classicuo.game.fix_entity_hue(hue)
+            p2_update_mobile(mut ctx, pl)
+        }
+    } else {
+        events.push(PacketAction2.UpdateGameObject {
+            serial,
+            graphic,
+            graphic_inc: 0,
+            count: 0,
+            x,
+            y,
+            z,
+            direction: direction_raw,
+            hue,
+            flags,
+            unk: 0,
+            kind: 0,
+            unk2: 1,
+        })
+        // UpdateGameObject creates the entity if it is missing; mirror that so the
+        // equipment loop below still parses for a brand-new serial.
+        if classicuo.game.is_mobile(serial.to_u32()) {
+            if p2_get_mobile(ctx, serial) is .None {
+                let m = classicuo.world.WorldMobile.new(serial)
+                let _ = ctx.world.mobiles.insert(serial, m)
+            }
+        } else if p2_get_item(ctx, serial) is .None {
+            let i = classicuo.world.WorldItem.new(serial)
+            let _ = ctx.world.items.insert(serial, i)
+        }
+    }
+
+    let kind_opt = ctx.world.get_entity_kind(serial)
+    if kind_opt is .None {
+        return events
+    }
+    let children: Vec<u64> = match kind_opt {
+        .Some(.Item) => (p2_get_item(ctx, serial) ?? classicuo.world.WorldItem.new(serial)).children,
+        .Some(.Mobile) => (p2_get_mobile(ctx, serial) ?? classicuo.world.WorldMobile.new(serial)).children,
+        .None => [],
+    }
+    if !children.is_empty() {
+        for child in move children {
+            if p2_get_item(ctx, child) is .Some(it) {
+                if !ctx.opened_items.contains(child) && it.layer != .Backpack {
+                    let _ = ctx.world.remove_item(child, true)
+                }
+            }
+        }
+    }
+
+    if classicuo.game.is_mobile(serial.to_u32()) && kind_opt == .Some(.Mobile) {
+        if p2_get_mobile(ctx, serial) is .Some(m) {
+            m.notoriety = notoriety
+            p2_update_mobile(mut ctx, m)
+        }
+        p2_refresh_paperdoll_if_open(ctx, serial, mut events)
+    }
+
+    if p2_first_byte(p) != 0x78 {
+        p.skip(6)
+    }
+    let item_serial = p.read_u32_be()
+    while item_serial != 0 && p.position() < p.length() {
+        let item_serial64 = item_serial.to_u64()
+        let item_graphic = p.read_u16_be()
+        let layer_code = p.read_u8()
+        let item_hue: u16 = 0
+        if ctx.version >= classicuo.utility.CV_70331 {
+            item_hue = p.read_u16_be()
+        } else if (item_graphic & 0x8000) != 0 {
+            item_graphic = item_graphic & 0x7FFF
+            item_hue = p.read_u16_be()
+        }
+        let _ = ctx.world.ensure_item(item_serial64)
+        let item = p2_get_item(ctx, item_serial64) ?? classicuo.world.WorldItem.new(item_serial64)
+        item.graphic = item_graphic
+        item.hue = classicuo.game.fix_entity_hue(item_hue)
+        item.amount = 1
+        p2_update_item(mut ctx, item)
+        let world_events = ctx.world.remove_item_from_container(item_serial64)
+        p2_push_world_events(mut events, move world_events)
+        let updated = p2_get_item(ctx, item_serial64) ?? classicuo.world.WorldItem.new(item_serial64)
+        updated.container = serial.to_u32()
+        updated.layer = classicuo.game.Layer.from_code(layer_code) ?? .Invalid
+        p2_update_item(mut ctx, updated)
+        if ctx.world.get_entity_kind(serial) is .Some(_) {
+            let _ = ctx.world.attach_item_to_container(item_serial64, serial)
+        }
+        item_serial = p.read_u32_be()
+    }
+
+    if ctx.world.player_serial == .Some(serial) {
+        let player_now = ctx.world.player() ?? classicuo.world.WorldMobile.new(serial)
+        if old_dead != player_now.is_dead {
+            if player_now.is_dead {
+                ctx.world.season = .Desolation
+                events.push(PacketAction2.ChangeSeason { season: .Desolation, music_index: 42 })
+            } else {
+                let old_season = ctx.world.old_season
+                let old_music = ctx.world.old_music_index
+                ctx.world.season = old_season
+                events.push(PacketAction2.ChangeSeason {
+                    season: old_season,
+                    music_index: old_music,
+                })
+            }
+        }
+        p2_refresh_paperdoll_if_open(ctx, serial, mut events)
+        events.push(PacketAction2.UpdatePlayerAbilities { serial })
+    }
+    events
+}
+
+/// Port of `OpenMenu` (0x7C).
+pub fn open_menu(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let id = p.read_u16_be()
+    let name_len = p.read_u8().to_i64()
+    let name = p.read_ascii(name_len, false)
+    let count = p.read_u8()
+    let menu_id = p.read_u16_be()
+    p.seek(p.position() - 2)
+
+    if menu_id != 0 {
+        let items: Vec<PacketMenuItem> = Vec.with_capacity(count.to_u64())
+        let pos_x: i32 = 0
+        for i in 0..count.to_u64() {
+            let graphic = p.read_u16_be()
+            let hue = p.read_u16_be()
+            let item_name_len = p.read_u8().to_i64()
+            let item_name = p.read_ascii(item_name_len, false)
+            let art = ctx.art_sizes.get_cloned(graphic) ?? PacketSize { width: 0, height: 0 }
+            if art.width != 0 && art.height != 0 {
+                let art_h = art.height.to_i32()
+                let pos_y = if art_h >= 47 { 0 } else { (47 - art_h) >> 1 }
+                items.push(PacketMenuItem {
+                    graphic,
+                    hue,
+                    name: item_name,
+                    x: pos_x,
+                    y: pos_y,
+                    index: i.to_i32() + 1,
+                })
+                pos_x += art.width.to_i32()
+            }
+        }
+        events.push(PacketAction2.OpenMenuGump {
+            serial,
+            server_id: id,
+            name,
+            x: 100,
+            y: 100,
+            items,
+        })
+    } else {
+        let x = (ctx.client_width >> 1) - 200
+        let y = (ctx.client_height >> 1) - ((121 + count.to_i32() * 21) >> 1)
+        let offset_y: i32 = 35 + GRAY_MENU_LABEL_HEIGHT
+        let gump_height: i32 = 70 + offset_y
+        let items: Vec<PacketGrayMenuItem> = Vec.with_capacity(count.to_u64())
+        for _ in 0..count.to_u64() {
+            p.skip(4)
+            let item_name_len = p.read_u8().to_i64()
+            let item_name = p.read_ascii(item_name_len, false)
+            items.push(PacketGrayMenuItem {
+                name: item_name,
+                y: offset_y,
+            })
+            let add_height = GRAY_MENU_MIN_ROW_HEIGHT
+            offset_y += add_height - 1
+            gump_height += add_height
+        }
+        offset_y += 5
+        events.push(PacketAction2.OpenGrayMenuGump {
+            serial,
+            server_id: id,
+            name,
+            x,
+            y,
+            height: gump_height,
+            items,
+            button_y: offset_y,
+        })
+    }
+    events
+}
+
+/// Port of `OpenPaperdoll` (0x88).
+pub fn open_paperdoll(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    if p2_get_mobile(ctx, serial) is .None {
+        return events
+    }
+    let text = p.read_ascii(60, false)
+    let flags = p.read_u8()
+    let _ = ctx.mobile_titles.insert(serial, text.clone())
+    let can_lift = (flags & 0x02) != 0
+    if ctx.ui.paperdolls.get_cloned(serial) is .Some(pd) {
+        let old_lift = pd.can_lift
+        pd.can_lift = can_lift
+        pd.title = text.clone()
+        let _ = ctx.ui.paperdolls.insert(serial, pd)
+        events.push(PacketAction2.UpdatePaperdoll {
+            serial,
+            can_lift,
+            title: text,
+            request_contents: old_lift != can_lift,
+        })
+        events.push(PacketAction2.FocusPaperdoll { serial })
+    } else {
+        let loc = ctx.ui.saved_positions.get_cloned(serial) ?? PacketPosition { x: 100, y: 100 }
+        let pd = PacketPaperdollState {
+            serial,
+            can_lift,
+            title: text.clone(),
+            x: loc.x,
+            y: loc.y,
+        }
+        let _ = ctx.ui.paperdolls.insert(serial, pd)
+        events.push(PacketAction2.OpenPaperdoll {
+            serial,
+            can_lift,
+            x: loc.x,
+            y: loc.y,
+            title: text,
+            flags,
+        })
+    }
+    events
+}
+
+/// Port of `CorpseEquipment` (0x89).
+pub fn corpse_equipment(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    if ctx.world.get_entity_kind(serial) is .None {
+        return events
+    }
+    let graphic = p2_entity_graphic(ctx, serial) ?? 0
+    if graphic != 0x2006 {
+        return events
+    }
+    let layer_raw = p.read_u8()
+    while layer_raw != 0 && p.position() < p.length() {
+        let item_serial = p.read_u32_be().to_u64()
+        let prev_code = (layer_raw.to_i32() - 1).to_u8()
+        if prev_code != 0x15 {
+            let _ = ctx.world.ensure_item(item_serial)
+            let world_events = ctx.world.remove_item_from_container(item_serial)
+            p2_push_world_events(mut events, move world_events)
+            let item = p2_get_item(ctx, item_serial) ?? classicuo.world.WorldItem.new(item_serial)
+            item.container = serial.to_u32()
+            item.layer = classicuo.game.Layer.from_code(prev_code) ?? .Invalid
+            p2_update_item(mut ctx, item)
+            if ctx.world.get_entity_kind(serial) is .Some(_) {
+                let _ = ctx.world.attach_item_to_container(item_serial, serial)
+            }
+        }
+        layer_raw = p.read_u8()
+    }
+    events
+}
+
+/// Port of `DisplayMap` (0x90).
+pub fn display_map(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let gump_id = p.read_u16_be()
+    let start_x = p.read_u16_be()
+    let start_y = p.read_u16_be()
+    let end_x = p.read_u16_be()
+    let end_y = p.read_u16_be()
+    let width = p.read_u16_be()
+    let height = p.read_u16_be()
+    let first = p2_first_byte(p)
+    let facet: Option<u16> = .None
+    if first == 0xF5 || ctx.version >= classicuo.utility.CV_308Z {
+        if first == 0xF5 {
+            facet = .Some(p.read_u16_be())
+        } else {
+            facet = .Some(0)
+        }
+    }
+    let key: u16 = facet ?? 0xFFFF
+    let texture = ctx.multi_map_textures.get_cloned(key) ?? PacketSize { width: 0, height: 0 }
+    let has_texture = texture.width != 0 && texture.height != 0
+    let state = PacketMapGumpState.new(serial, gump_id, width, height)
+    if has_texture {
+        state.has_texture = true
+        state.texture_width = texture.width.to_u16()
+        state.texture_height = texture.height.to_u16()
+    }
+    let _ = ctx.ui.map_gumps.insert(serial, state)
+    events.push(PacketAction2.OpenMapGump {
+        serial,
+        gump_id,
+        width,
+        height,
+        facet,
+        start_x,
+        start_y,
+        end_x,
+        end_y,
+        has_texture,
+        texture_width: texture.width.to_u16(),
+        texture_height: texture.height.to_u16(),
+    })
+    if p2_get_item(ctx, serial) is .Some(_) {
+        let _ = ctx.opened_items.insert(serial)
+        events.push(PacketAction2.SetItemOpened { serial, opened: true })
+    }
+    events
+}
+
+/// Port of `OpenBook` (0x93).
+pub fn open_book(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let old_packet = p2_first_byte(p) == 0x93
+    let editable = p.read_bool()
+    if !old_packet {
+        editable = p.read_bool()
+    } else {
+        p.skip(1)
+    }
+    let count = p.read_u16_be().to_i64()
+    if count > BOOK_COVER_MAX_PAGES {
+        return events
+    }
+    let fields_opt = read_book_fields(mut p, old_packet)
+    if fields_opt is .None {
+        return events
+    }
+    let fields = fields_opt ?? PacketBookFields { title: "", author: "" }
+    let existing = ctx.ui.books.get_cloned(serial)
+    let is_new = true
+    if existing is .Some(old_book) {
+        if !old_book.disposed {
+            is_new = false
+            let book = old_book
+            if count == book.page_count {
+                book.title = fields.title.clone()
+                book.author = fields.author.clone()
+                book.editable = editable
+                book.old_packet = old_packet
+            }
+            let _ = ctx.ui.books.insert(serial, book)
+            events.push(PacketAction2.RefreshBookHeader {
+                serial,
+                page_count: count.to_u16(),
+                title: fields.title.clone(),
+                author: fields.author.clone(),
+                editable,
+                old_packet,
+            })
+            events.push(PacketAction2.FocusBook { serial })
+        }
+    }
+    if is_new {
+        let book = p2_book_state(
+            serial,
+            count,
+            fields.title,
+            fields.author,
+            editable,
+            old_packet,
+        )
+        let _ = ctx.ui.books.insert(serial, book)
+        events.push(PacketAction2.OpenBook {
+            serial,
+            page_count: count.to_u16(),
+            title: fields.title,
+            author: fields.author,
+            editable,
+            old_packet,
+            x: 100,
+            y: 100,
+        })
+        events.push(PacketAction2.RequestVisiblePages { serial })
+    }
+    events
+}
+
+/// Port of `DyeData` (0x95).
+pub fn dye_data(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    p.skip(2)
+    let graphic = p.read_u16_be()
+    let gump_size = ctx.gump_sizes.get_cloned(0x0906) ?? PacketSize { width: 0, height: 0 }
+    let x = (ctx.client_width >> 1) - (gump_size.width.to_i32() >> 1)
+    let y = (ctx.client_height >> 1) - (gump_size.height.to_i32() >> 1)
+    if ctx.ui.color_pickers.get_cloned(serial) is .Some(old) {
+        if old.graphic == graphic {
+            return events
+        }
+        let _ = ctx.ui.color_pickers.remove(serial)
+        events.push(PacketAction2.DisposeColorPicker { serial })
+    }
+    let picker = PacketColorPickerState { serial, graphic, x, y }
+    let _ = ctx.ui.color_pickers.insert(serial, picker)
+    events.push(PacketAction2.OpenColorPicker { serial, graphic, x, y })
+    events
+}
+
+/// Port of `MovePlayer` (0x97).
+pub fn move_player(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let raw = p.read_u8()
+    let dir_code = raw & 0x07
+    let direction = classicuo.game.Direction.from_code(dir_code) ?? .North
+    let run = (raw & 0x80) != 0
+    if ctx.world.player_serial is .Some(ps) {
+        events.push(PacketAction2.PlayerWalk { serial: ps, direction, run })
+    }
+    events
+}
+
+/// Port of `UpdateName` (0x98).
+pub fn update_name(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let name = p.read_ascii(-1, false)
+    if ctx.wmap.get_entity(serial) is .Some(wme) {
+        if !name.is_empty() {
+            let entity = wme
+            entity.name = name.clone()
+            let _ = ctx.wmap.entities.insert(serial, entity)
+        }
+    }
+    if ctx.world.get_entity_kind(serial) is .Some(_) {
+        let _ = p2_set_entity_name(mut ctx, serial, name)
+        if ctx.world.player_serial == .Some(serial) && !name.is_empty() {
+            // Upstream assigns entity.Name before comparing with world.Player.Name, so
+            // this branch is unreachable for the player; preserved verbatim.
+            let current = p2_entity_name(ctx, serial) ?? ""
+            if name != current {
+                events.push(PacketAction2.SetWindowTitle { name: name.clone() })
+            }
+        }
+        if ctx.ui.name_overheads.contains(serial) {
+            events.push(PacketAction2.RefreshNameOverhead { serial, name: name.clone() })
+        }
+    }
+    events
+}
+
+/// Port of `MultiPlacement` (0x99).
+pub fn multi_placement(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if ctx.world.player_serial is .None {
+        return events
+    }
+    if ctx.world.player().is_none() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let _allow_ground = p.read_bool()
+    let targ_id = p.read_u32_be()
+    let _flags = p.read_u8()
+    p.seek(18)
+    let multi_id = p.read_u16_be()
+    let x_off = p.read_u16_be()
+    let y_off = p.read_u16_be()
+    let z_off = p.read_u16_be()
+    let hue = p.read_u16_be()
+    let cancel = ctx.world.target.set_targeting_multi(targ_id, multi_id, x_off, y_off, z_off, hue)
+    events.push(PacketAction2.SetTargetingMulti {
+        deed_serial: targ_id,
+        model: multi_id,
+        x_off,
+        y_off,
+        z_off,
+        hue,
+    })
+    if cancel is .Some(c) {
+        events.push(PacketAction2.SendTargetCancel {
+            state: c.state,
+            cursor_id: c.cursor_id,
+            target_type: c.target_type,
+        })
+    }
+    events
+}
+
+/// Port of `ASCIIPrompt` (0x9A).
+pub fn ascii_prompt(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let data = p.read_u64_be()
+    ctx.prompt.prompt_data = classicuo.game.PromptData.new(.Ascii, data)
+    events.push(PacketAction2.SetPrompt { prompt: .Ascii, data })
+    events
+}
+
+/// Port of `SellList` (0x9E).
+pub fn sell_list(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let vendor_serial = p.read_u32_be().to_u64()
+    if ctx.world.mobiles.get_view(vendor_serial) is .None {
+        return events
+    }
+    let count_items = p.read_u16_be()
+    if count_items == 0 {
+        return events
+    }
+    if p2_shop_remove(mut ctx, vendor_serial) {
+        events.push(PacketAction2.DisposeShopGump { serial: vendor_serial })
+    }
+    let shop = PacketShopState {
+        vendor: vendor_serial,
+        is_buy: false,
+        x: 100,
+        y: 0,
+        items: Vec.new(),
+    }
+    let _ = ctx.ui.shops.insert(vendor_serial, shop)
+    ctx.ui.shop_order.push(vendor_serial)
+
+    for _ in 0..count_items.to_u64() {
+        let serial = p.read_u32_be().to_u64()
+        let graphic = p.read_u16_be()
+        let hue = p.read_u16_be()
+        let amount = p.read_u16_be()
+        let price = p.read_u16_be()
+        let name_len = p.read_u16_be().to_i64()
+        let raw_name = p.read_ascii(name_len, false)
+        let name = raw_name.clone()
+        let from_cliloc = false
+        if p2_parse_i32_trimmed(raw_name) is .Some(clilocnum) {
+            name = ctx.clilocs.get_string(clilocnum)
+            from_cliloc = true
+        } else if raw_name.is_empty() {
+            let opl = ctx.opl.try_get_name_and_data(serial.to_u32())
+            if opl is .Some(pair) {
+                name = pair.0
+            } else {
+                name = ctx.tile_names.get_cloned(graphic) ?? ""
+            }
+        }
+        if ctx.ui.shops.get_cloned(vendor_serial) is .Some(s) {
+            s.items.push(PacketShopItem {
+                serial,
+                graphic,
+                hue,
+                amount,
+                price: price.to_u32(),
+                name: name.clone(),
+                from_cliloc,
+            })
+            let _ = ctx.ui.shops.insert(vendor_serial, s)
+        }
+        events.push(PacketAction2.ShopItemAdded {
+            serial,
+            graphic,
+            hue,
+            amount,
+            price: price.to_u32(),
+            name,
+            from_cliloc,
+        })
+    }
+    events.push(PacketAction2.OpenShopGump {
+        vendor: vendor_serial,
+        is_buy: false,
+        x: 100,
+        y: 0,
+    })
+    events
+}
+
+/// Port of `UpdateHitpoints` (0xA1).
+pub fn update_hitpoints(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    if ctx.world.get_entity_kind(serial) is .None {
+        return events
+    }
+    let hits_max = p.read_u16_be()
+    let hits = p.read_u16_be()
+    let _ = p2_update_entity_hits(mut ctx, serial, hits_max, hits)
+    if ctx.world.player_serial == .Some(serial) {
+        events.push(PacketAction2.SignalUoAssist { signal: .Hits })
+    }
+    events
+}
+
+/// Port of `UpdateMana` (0xA2).
+pub fn update_mana(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    if p2_get_mobile(ctx, serial) is .None {
+        return events
+    }
+    let mana_max = p.read_u16_be()
+    let mana = p.read_u16_be()
+    let _ = ctx.mobile_mana.insert(serial, PacketVitals { max: mana_max, value: mana })
+    if ctx.world.player_serial == .Some(serial) {
+        events.push(PacketAction2.SignalUoAssist { signal: .Mana })
+    }
+    events
+}
+
+/// Port of `UpdateStamina` (0xA3).
+pub fn update_stamina(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    if p2_get_mobile(ctx, serial) is .None {
+        return events
+    }
+    let stamina_max = p.read_u16_be()
+    let stamina = p.read_u16_be()
+    let _ = ctx.mobile_stamina.insert(serial, PacketVitals { max: stamina_max, value: stamina })
+    if ctx.world.player_serial == .Some(serial) {
+        events.push(PacketAction2.SignalUoAssist { signal: .Stamina })
+    }
+    events
+}
+
+/// Port of `OpenUrl` (0xA5).
+pub fn open_url(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let _ = ctx
+    let p = p2_reader(packet)
+    let url = p.read_ascii(-1, false)
+    if !url.is_empty() {
+        events.push(PacketAction2.LaunchBrowser { url })
+    }
+    events
+}
+
+/// Port of `TipWindow` (0xA6).
+pub fn tip_window(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let _ = ctx
+    let p = p2_reader(packet)
+    let flag = p.read_u8()
+    if flag == 1 {
+        return events
+    }
+    let tip = p.read_u32_be()
+    let len = p.read_u16_be().to_i64()
+    let text = p.read_ascii(len, false).replace("\r", "\n")
+    let x: i32 = 20
+    let y: i32 = 20
+    if flag == 0 {
+        x = 200
+        y = 100
+    }
+    events.push(PacketAction2.ShowTipNotice { tip, flag, text, x, y })
+    events
+}
+
+/// Port of `AttackCharacter` (0xAA).
+pub fn attack_character(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let last_attack = ctx.world.target.last_attack
+    let close_events = p2_send_close_status(mut ctx, last_attack, false)
+    for ev in move close_events {
+        events.push(ev)
+    }
+    ctx.world.target.last_attack = serial
+    let status_events = p2_request_mobile_status(mut ctx, serial, false)
+    for ev in move status_events {
+        events.push(ev)
+    }
+    events
+}
+
+/// Port of `TextEntryDialog` (0xAB).
+pub fn text_entry_dialog(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    let parent_id = p.read_u8()
+    let button_id = p.read_u8()
+    let text_len = p.read_u16_be().to_i64()
+    let text = p.read_ascii(text_len, false)
+    let have_cancel = p.read_bool()
+    let variant = p.read_u8()
+    let max_length = p.read_u32_be()
+    let desc_len = p.read_u16_be().to_i64()
+    let desc = p.read_ascii(desc_len, false)
+    events.push(PacketAction2.OpenTextEntryDialog {
+        serial,
+        x: 143,
+        y: 172,
+        variant,
+        max_length,
+        text,
+        description: desc,
+        button_id,
+        parent_id,
+        can_close_with_right_click: have_cancel,
+    })
+    events
+}
+
+/// Port of `UnicodeTalk` (0xAE).
+pub fn unicode_talk(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    if !ctx.world.in_game() {
+        if ctx.in_login_scene {
+            events.push(PacketAction2.LogWarning {
+                message: "UnicodeTalk received during LoginScene",
+            })
+            if p.length() > 48 {
+                p.seek(48)
+                events.push(PacketAction2.LogWarning {
+                    message: "Handled UnicodeTalk in LoginScene",
+                })
+            }
+        }
+        return events
+    }
+    let serial = p.read_u32_be().to_u64()
+    let entity_exists = ctx.world.get_entity_kind(serial) is .Some(_)
+    let graphic = p.read_u16_be()
+    let type_raw = p.read_u8()
+    let hue = p.read_u16_be()
+    let font = p.read_u16_be()
+    let lang = p.read_ascii(4, false)
+    let name = p.read_ascii(-1, false)
+
+    if serial == 0
+        && graphic == 0
+        && type_raw == classicuo.game.MessageType.Regular.code()
+        && font == 0xFFFF
+        && hue == 0xFFFF
+        && std.text.lower(name) == "system"
+    {
+        let bytes: Vec<u8> = Vec.with_capacity(40)
+        for i in 0..40 {
+            bytes.push(UNICODE_TALK_SYSTEM_REPLY[i])
+        }
+        events.push(PacketAction2.SendRawPacket { bytes })
+        return events
+    }
+
+    let text = ""
+    if p.length() > 48 {
+        p.seek(48)
+        text = p.read_unicode_be(-1, false)
+    }
+
+    let text_type: classicuo.game.TextType = .System
+    if type_raw == classicuo.game.MessageType.Alliance.code()
+        || type_raw == classicuo.game.MessageType.Guild.code()
+    {
+        text_type = .GuildAlly
+    } else if type_raw == classicuo.game.MessageType.System.code()
+        || serial == 0xFFFF_FFFF
+        || serial == 0
+        || (std.text.lower(name) == "system" && !entity_exists)
+    {
+        // System stays.
+    } else if entity_exists {
+        text_type = .Object
+        let entity_name = p2_entity_name(ctx, serial) ?? ""
+        if entity_name.is_empty() {
+            let new_name = if name.is_empty() { text.clone() } else { name.clone() }
+            let _ = p2_set_entity_name(mut ctx, serial, new_name)
+        }
+    }
+
+    let chat_font = ctx.profile.chat_font
+    let parent: Option<u64> = if entity_exists { .Some(serial) } else { .None }
+    ctx.messages.push(PacketMessage {
+        parent,
+        text: text.clone(),
+        name: name.clone(),
+        hue,
+        message_type_raw: type_raw,
+        packet_font: font,
+        font: chat_font,
+        text_type,
+        unicode: true,
+        language: lang.clone(),
+    })
+    events.push(PacketAction2.Message {
+        parent,
+        text,
+        name,
+        hue,
+        message_type_raw: type_raw,
+        packet_font: font,
+        font: chat_font,
+        text_type,
+        unicode: true,
+        language: lang,
+    })
+    events
+}

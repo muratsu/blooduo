@@ -1,0 +1,2160 @@
+namespace classicuo.packets
+
+// ---------------------------------------------------------------------------
+// Test helpers (prefixed packet2_)
+// ---------------------------------------------------------------------------
+
+priv fn packet2_packet(id: u8, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(body.len() + 1)
+    out.push(id)
+    for b in body {
+        out.push(b)
+    }
+    out
+}
+
+priv fn packet2_ctx() -> Packet2Context {
+    let ctx = Packet2Context.new()
+    let _ = ctx.world.create_player(1)
+    if ctx.world.mobiles.get_cloned(1) is .Some(p) {
+        p.x = 100
+        p.y = 100
+        p.z = 0
+        p.direction = .North
+        p.name = "Player"
+        p.hits = 50
+        p.hits_max = 100
+        let _ = ctx.world.mobiles.insert(1, p)
+    }
+    let _ = ctx.world.set_map_index(0, 5)
+    ctx
+}
+
+priv fn packet2_add_item(
+    mut ctx: Packet2Context,
+    serial: u64,
+    graphic: u16,
+    layer: classicuo.game.Layer,
+    container: u32,
+) -> classicuo.world.WorldItem {
+    let _ = ctx.world.ensure_item(serial)
+    let item = ctx.world.items.get_cloned(serial) ?? classicuo.world.WorldItem.new(serial)
+    item.graphic = graphic
+    item.layer = layer
+    item.container = container
+    let _ = ctx.world.items.insert(serial, item.clone())
+    item
+}
+
+priv fn packet2_add_mobile(
+    mut ctx: Packet2Context,
+    serial: u64,
+    graphic: u16,
+    x: u16,
+    y: u16,
+) -> classicuo.world.WorldMobile {
+    let _ = ctx.world.ensure_mobile(serial)
+    let m = ctx.world.mobiles.get_cloned(serial) ?? classicuo.world.WorldMobile.new(serial)
+    m.graphic = graphic
+    m.x = x
+    m.y = y
+    m.name = "Mob"
+    let _ = ctx.world.mobiles.insert(serial, m.clone())
+    m
+}
+
+priv fn packet2_cliloc_bytes() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u32_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(10)
+    out.push_byte(0)
+    out.push_u16_le(14)
+    out.push_str("Price: ~1_val~")
+    out
+}
+
+priv fn packet2_pad_to(mut out: Vec<u8>, length: u64) {
+    while out.len() < length {
+        out.push(0)
+    }
+}
+
+test "packet2_death_screen lights weather sound music and ping" {
+    let ctx = packet2_ctx()
+    ctx.tick = 1000
+    let actions = death_screen(mut ctx, packet2_packet(0x2C, [2]))
+    assert actions.len() == 5
+    assert actions[0] is .WeatherReset
+    match actions[1] {
+        .PlayMusic { index, looped } => {
+            assert index == 42 && looped
+        }
+        _ => assert false
+    }
+    match actions[2] {
+        .SetDeathScreenTimer { serial, timer } => {
+            assert serial == 1 && timer == 2500
+        }
+        _ => assert false
+    }
+    assert actions[3] is .StopWarMusic
+    match actions[4] {
+        .SendChangeWarMode { war } => assert !war
+        _ => assert false
+    }
+    assert ctx.death_screen_timer == 2500
+    let before = ctx.death_screen_timer
+    let skip = death_screen(mut ctx, packet2_packet(0x2C, [1]))
+    assert skip.len() == 0 && ctx.death_screen_timer == before
+
+    // Dead player suppresses StopWarMusic but still sends the war mode change.
+    if ctx.world.mobiles.get_cloned(1) is .Some(p) {
+        p.is_dead = true
+        let _ = ctx.world.mobiles.insert(1, p)
+    }
+    let dead_actions = death_screen(mut ctx, packet2_packet(0x2C, [0]))
+    assert dead_actions.len() == 4
+    match dead_actions[3] {
+        .SendChangeWarMode { war } => assert !war
+        _ => assert false
+    }
+
+    // Personal / overall light levels clamp to 0x1E and honour profile overrides.
+    let p1 = packet2_packet(0x4E, [0, 0, 0, 1, 50])
+    let la = personal_light_level(mut ctx, p1)
+    assert la.len() == 1 && ctx.light.real_personal() == 30 && ctx.light.personal() == 30
+    let p2 = packet2_packet(0x4E, [0, 0, 0, 2, 10])
+    let lb = personal_light_level(mut ctx, p2)
+    assert lb.len() == 0
+    let p3 = packet2_packet(0x4F, [40])
+    let lc = light_level(mut ctx, p3)
+    assert lc.len() == 1 && ctx.light.real_overall() == 30 && ctx.light.overall() == 30
+    ctx.profile.use_custom_light_level = true
+    ctx.profile.light_level = 12
+    ctx.profile.light_level_type = 1
+    let _ld = light_level(mut ctx, packet2_packet(0x4F, [5]))
+    assert ctx.light.real_overall() == 5 && ctx.light.overall() == 5
+    ctx.profile.light_level = 4
+    let le = light_level(mut ctx, packet2_packet(0x4F, [9]))
+    assert le.len() == 1 && ctx.light.real_overall() == 9 && ctx.light.overall() == 4
+    ctx.profile.light_level_type = 0
+    let lf = light_level(mut ctx, packet2_packet(0x4F, [9]))
+    assert lf.len() == 1 && ctx.light.real_overall() == 9 && ctx.light.overall() == 4
+    match lf[0] {
+        .SetOverallLight { real, overall } => {
+            assert real == 9 && overall is .None
+        }
+        _ => assert false
+    }
+    let lp = packet2_packet(0x4E, [0, 0, 0, 1, 7])
+    let lg = personal_light_level(mut ctx, lp)
+    assert ctx.light.real_personal() == 7 && ctx.light.personal() == 30
+    match lg[0] {
+        .SetPersonalLight { real, personal } => {
+            assert real == 7 && personal is .None
+        }
+        _ => assert false
+    }
+
+    // PlaySoundEffect: skip byte, index, audio, x, y, signed z from u16.
+    let sound = packet2_packet(0x54, [0, 0, 16, 0, 32, 0, 100, 0, 200, 0xFF, 0xFE])
+    let sa = play_sound_effect(mut ctx, sound)
+    assert sa.len() == 1
+    match sa[0] {
+        .PlaySound { index, audio, x, y, z } => {
+            assert index == 16 && audio == 32 && x == 100 && y == 200 && z == -2
+        }
+        _ => assert false
+    }
+
+    // PlayMusic: 3-byte legacy form vs 16-bit index form.
+    let m_stop = play_music(mut ctx, [0x6D, 0x1F, 0xFF])
+    assert m_stop.len() == 1 && m_stop[0] is .StopMusic
+    let m_legacy = play_music(mut ctx, [0x6D, 0x10, 0x07])
+    match m_legacy[0] {
+        .PlayMusic { index, looped } => assert index == 7 && !looped
+        _ => assert false
+    }
+    let m_long = play_music(mut ctx, packet2_packet(0x6D, [0x01, 0x02, 0x00]))
+    match m_long[0] {
+        .PlayMusic { index, looped } => assert index == 0x0102 && !looped
+        _ => assert false
+    }
+
+    // SetWeather: reads count/temp only when the type changes; missing scene skips all.
+    ctx.game_scene_present = true
+    let wa = set_weather(mut ctx, packet2_packet(0x65, [0, 3, 20]))
+    assert wa.len() == 1 && ctx.weather.current_weather == .Some(.Rain)
+    assert ctx.weather.count == 3 && ctx.weather.temperature == 20
+    let wb = set_weather(mut ctx, packet2_packet(0x65, [0]))
+    assert wb.len() == 0 && ctx.weather.count == 3
+    ctx.game_scene_present = false
+    let wc = set_weather(mut ctx, packet2_packet(0x65, [2, 5, 10]))
+    assert wc.len() == 0 && ctx.weather.current_weather == .Some(.Rain)
+    ctx.game_scene_present = true
+    let wd = set_weather(mut ctx, packet2_packet(0x65, [2, 5, 10]))
+    assert wd.len() == 1 && ctx.weather.current_weather == .Some(.Snow)
+
+    // Warmode toggles the player's in_war_mode flag.
+    assert warmode(mut ctx, packet2_packet(0x72, [1])).len() == 0
+    assert (ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)).in_war_mode
+    assert warmode(mut ctx, packet2_packet(0x72, [0])).len() == 0
+    assert !(ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)).in_war_mode
+    let warmode_out = Packet2Context.new()
+    assert warmode(mut warmode_out, packet2_packet(0x72, [1])).len() == 0
+
+    // Ping / ClientViewRange / unknown / SetTime.
+    ctx.tick = 123
+    let pa = ping(mut ctx, packet2_packet(0x73, [7]))
+    assert pa.len() == 1 && pa[0] is .PingReceived { index: 7 }
+    let va = client_view_range(mut ctx, packet2_packet(0x57, [19]))
+    assert ctx.world.view_range == 19 && va[0] is .ClientViewRangeChanged { range: 19 }
+    assert unknown_0x32(mut ctx, packet2_packet(0x32, [])).len() == 0
+    assert set_time(mut ctx, packet2_packet(0x5B, [])).len() == 0
+}
+
+test "packet2_mobile attributes hitpoints mana stamina and contained items" {
+    let ctx = packet2_ctx()
+    let _ = packet2_add_mobile(mut ctx, 0x20, 0x0190, 50, 60)
+    if ctx.world.mobiles.get_cloned(1) is .Some(p) {
+        p.hits_request = .Pending
+        let _ = ctx.world.mobiles.insert(1, p)
+    }
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(1)
+    body.push_u16_be(120)
+    body.push_u16_be(80)
+    body.push_u16_be(50)
+    body.push_u16_be(40)
+    body.push_u16_be(60)
+    body.push_u16_be(55)
+    let actions = mobile_attributes(mut ctx, packet2_packet(0x2D, body))
+    assert actions.len() == 3
+    match actions[0] {
+        .SignalUoAssist { signal } => assert signal is .Hits
+        _ => assert false
+    }
+    match actions[2] {
+        .SignalUoAssist { signal } => assert signal is .Mana
+        _ => assert false
+    }
+    let pl = ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)
+    assert pl.hits == 80 && pl.hits_max == 120 && pl.hits_request is .Received
+    match ctx.mobile_mana.get_cloned(1) {
+        .Some(v) => assert v.max == 50 && v.value == 40,
+        .None => assert false,
+    }
+    match ctx.mobile_stamina.get_cloned(1) {
+        .Some(v) => assert v.max == 60 && v.value == 55,
+        .None => assert false,
+    }
+
+    let nbody: Vec<u8> = Vec.new()
+    nbody.push_u32_be(0x20)
+    nbody.push_u16_be(70)
+    nbody.push_u16_be(10)
+    nbody.push_u16_be(5)
+    nbody.push_u16_be(4)
+    nbody.push_u16_be(6)
+    nbody.push_u16_be(3)
+    let na = mobile_attributes(mut ctx, packet2_packet(0x2D, nbody))
+    assert na.len() == 0
+    let mob = ctx.world.mobiles.get_cloned(0x20) ?? classicuo.world.WorldMobile.new(0)
+    assert mob.hits == 10 && mob.hits_max == 70
+
+    // Item hits live in the item_hits adapter map; MobileAttributes reads hit bytes only.
+    let _ = packet2_add_item(mut ctx, 0x4000_0001, 0x0EED, .Invalid, 0xFFFF_FFFF)
+    if ctx.world.items.get_cloned(0x4000_0001) is .Some(it) {
+        it.hits_request = .Pending
+        let _ = ctx.world.items.insert(0x4000_0001, it)
+    }
+    let ibody: Vec<u8> = Vec.new()
+    ibody.push_u32_be(0x4000_0001)
+    ibody.push_u16_be(55)
+    ibody.push_u16_be(22)
+    let ia = mobile_attributes(mut ctx, packet2_packet(0x2D, ibody))
+    assert ia.len() == 0
+    match ctx.item_hits.get_cloned(0x4000_0001) {
+        .Some(v) => assert v.max == 55 && v.value == 22,
+        .None => assert false,
+    }
+    let it = ctx.world.items.get_cloned(0x4000_0001) ?? classicuo.world.WorldItem.new(0)
+    assert it.hits_request is .Received
+
+    // UpdateHitpoints has no InGame guard and signals UoAssist for the player.
+    let hp_body: Vec<u8> = Vec.new()
+    hp_body.push_u32_be(1)
+    hp_body.push_u16_be(111)
+    hp_body.push_u16_be(44)
+    let ha = update_hitpoints(mut ctx, packet2_packet(0xA1, hp_body))
+    assert ha.len() == 1
+    let p2 = ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)
+    assert p2.hits == 44 && p2.hits_max == 111
+
+    let mana_body: Vec<u8> = Vec.new()
+    mana_body.push_u32_be(1)
+    mana_body.push_u16_be(90)
+    mana_body.push_u16_be(30)
+    let ma = update_mana(mut ctx, packet2_packet(0xA2, mana_body))
+    assert ma.len() == 1
+    match ctx.mobile_mana.get_cloned(1) {
+        .Some(v) => assert v.max == 90 && v.value == 30,
+        .None => assert false,
+    }
+    let st_body: Vec<u8> = Vec.new()
+    st_body.push_u32_be(0x20)
+    st_body.push_u16_be(80)
+    st_body.push_u16_be(70)
+    let sta = update_stamina(mut ctx, packet2_packet(0xA3, st_body))
+    assert sta.len() == 0
+    match ctx.mobile_stamina.get_cloned(0x20) {
+        .Some(v) => assert v.max == 80 && v.value == 70,
+        .None => assert false,
+    }
+    let missing: Vec<u8> = Vec.new()
+    missing.push_u32_be(0x9999)
+    assert update_mana(mut ctx, packet2_packet(0xA2, missing)).len() == 0
+
+    // UpdateContainedItems with version >= 6.0.1.7 skips the extra byte.
+    let container_serial: u64 = 0x4000_0002
+    let _ = packet2_add_item(mut ctx, container_serial, 0x2006, .Backpack, 1)
+    let body: Vec<u8> = Vec.new()
+    body.push_u16_be(2)
+    body.push_u32_be(0x4000_0010)
+    body.push_u16_be(0x0EEC)
+    body.push(1)
+    body.push_u16_be(0)
+    body.push_u16_be(10)
+    body.push_u16_be(20)
+    body.push(0xAA)
+    body.push_u32_be(0x4000_0002)
+    body.push_u16_be(0x1234)
+    body.push_u32_be(0x4000_0011)
+    body.push_u16_be(0x000E)
+    body.push(0)
+    body.push_u16_be(5)
+    body.push_u16_be(1)
+    body.push_u16_be(2)
+    body.push(0xBB)
+    body.push_u32_be(0x4000_0002)
+    body.push_u16_be(0x4321)
+    let ca = update_contained_items(mut ctx, packet2_packet(0x3C, body))
+    assert ca.len() == 3
+    match ca[0] {
+        .ClearContainerAndRemoveItems { container, remove_unequipped } => {
+            assert container == 0x4000_0002 && remove_unequipped
+        }
+        _ => assert false
+    }
+    match ca[1] {
+        .AddItemToContainer { serial, graphic, amount, x, y, hue, container } => {
+            assert serial == 0x4000_0010 && graphic == 0x0EED && amount == 1
+            assert x == 10 && y == 20 && hue == 0x1234 && container == 0x4000_0002
+        }
+        _ => assert false,
+    }
+    match ca[2] {
+        .AddItemToContainer { serial, graphic, amount, container, .. } => {
+            assert serial == 0x4000_0011 && graphic == 14 && amount == 5
+            assert container == 0x4000_0002
+        }
+        _ => assert false,
+    }
+
+    // Older clients do not skip the extra byte.
+    let old_ctx = packet2_ctx()
+    old_ctx.version = classicuo.utility.CV_6013
+    let _ = packet2_add_item(mut old_ctx, container_serial, 0x2006, .Backpack, 1)
+    let ob: Vec<u8> = Vec.new()
+    ob.push_u16_be(1)
+    ob.push_u32_be(0x4000_0012)
+    ob.push_u16_be(0x1000)
+    ob.push(2)
+    ob.push_u16_be(3)
+    ob.push_u16_be(4)
+    ob.push_u16_be(5)
+    ob.push_u32_be(0x4000_0002)
+    ob.push_u16_be(0x1111)
+    let oa = update_contained_items(mut old_ctx, packet2_packet(0x3C, ob))
+    assert oa.len() == 2
+    match oa[1] {
+        .AddItemToContainer { graphic, x, y, container, .. } => {
+            assert graphic == 0x1002 && x == 4 && y == 5 && container == 0x4000_0002
+        }
+        _ => assert false,
+    }
+}
+
+test "packet2_equip_item swing pathfinding movement and targeting" {
+    let ctx = packet2_ctx()
+    // Existing item in a container, equipped from layer OneHanded -> Backpack/one-hand.
+    let container_serial: u64 = 0x4000_0002
+    let _ = packet2_add_item(mut ctx, container_serial, 0x0E75, .Backpack, 1)
+    let item_serial: u64 = 0x4000_0010
+    let _ = packet2_add_item(mut ctx, item_serial, 0x0100, .OneHanded, 0x4000_0002)
+    ctx.ui.container_gumps.insert(0x4000_0002)
+    ctx.ui.paperdolls.insert(1, PacketPaperdollState {
+        serial: 1,
+        can_lift: false,
+        title: "",
+        x: 100,
+        y: 100,
+    })
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(0x4000_0010)
+    body.push_u16_be(0x0EEC)
+    body.push(1)
+    body.push(1)
+    body.push_u32_be(1)
+    body.push_u16_be(0x0BB8)
+    let ea = equip_item(mut ctx, packet2_packet(0x2E, body))
+    // container refresh from removal + player paperdoll refresh (layer < Mount) + abilities
+    assert ea.len() == 3
+    let it = ctx.world.items.get_cloned(item_serial) ?? classicuo.world.WorldItem.new(0)
+    assert it.graphic == 0x0EED && it.layer is .OneHanded && it.container == 1
+    assert it.hue == 1 && it.amount == 1
+    let pl = ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)
+    assert pl.children.contains(item_serial)
+    assert ea[0] is .RefreshContainerGump { serial: 0x4000_0002 }
+    match ea[1] {
+        .RefreshPaperdoll { serial } => assert serial == 1
+        _ => assert false,
+    }
+    match ea[2] {
+        .UpdatePlayerAbilities { serial } => assert serial == 1
+        _ => assert false,
+    }
+    // Not in game: no reads and no actions.
+    let out_ctx = Packet2Context.new()
+    assert equip_item(mut out_ctx, packet2_packet(0x2E, [])).len() == 0
+
+    // Swing: matching attacker, war mode, last attack, idle walker and walkable direction.
+    ctx.tick = 5000
+    ctx.player_walk.last_step_request_time = 0
+    ctx.player_walk.steps_count = 0
+    ctx.player_walk.can_walk = true
+    if ctx.world.mobiles.get_cloned(1) is .Some(p) {
+        p.direction = .North
+        p.in_war_mode = true
+        let _ = ctx.world.mobiles.insert(1, p)
+    }
+    let _ = packet2_add_mobile(mut ctx, 0x30, 0x0190, 102, 100)
+    ctx.world.target.last_attack = 0x30
+    let sbody: Vec<u8> = Vec.new()
+    sbody.push(0)
+    sbody.push_u32_be(1)
+    sbody.push_u32_be(0x30)
+    let sa = swing(mut ctx, packet2_packet(0x2F, sbody))
+    assert sa.len() == 1
+    match sa[0] {
+        .PlayerWalk { serial, direction, run } => {
+            assert serial == 1 && direction is .East && !run
+        }
+        _ => assert false,
+    }
+    ctx.player_walk.steps_count = 1
+    let sbody2: Vec<u8> = Vec.new()
+    sbody2.push(0)
+    sbody2.push_u32_be(1)
+    sbody2.push_u32_be(0x30)
+    assert swing(mut ctx, packet2_packet(0x2F, sbody2)).len() == 0
+    // Non-matching attacker stops before reading defenders.
+    assert swing(mut ctx, packet2_packet(0x2F, [0, 0, 0, 0, 2])).len() == 0
+
+    let pf = pathfinding(mut ctx, packet2_packet(0x38, [0, 10, 0, 20, 0, 30]))
+    assert pf.len() == 1
+    match pf[0] {
+        .WalkTo { serial, x, y, z, distance } => {
+            assert serial == 1 && x == 10 && y == 20 && z == 30 && distance == 0
+        }
+        _ => assert false,
+    }
+    let mv = move_player(mut ctx, packet2_packet(0x97, [0x82]))
+    assert mv.len() == 1
+    match mv[0] {
+        .PlayerWalk { serial, direction, run } => {
+            assert serial == 1 && direction is .East && run
+        }
+        _ => assert false,
+    }
+    let mv2 = move_player(mut ctx, packet2_packet(0x97, [0x07]))
+    match mv2[0] {
+        .PlayerWalk { direction, run, .. } => assert direction is .Up && !run
+        _ => assert false,
+    }
+
+    // MultiPlacement: seek(18) then 5 u16 fields; also verifies target cancel action.
+    ctx.world.target.set_targeting(.Object, 7, .Harmful)
+    let mb: Vec<u8> = Vec.with_capacity(27)
+    for _ in 0..27 {
+        mb.push(0)
+    }
+    mb[0] = 1
+    mb[1] = 0
+    mb[2] = 0
+    mb[3] = 0
+    mb[4] = 5
+    mb[5] = 2
+    mb[17] = 0
+    mb[18] = 0x13
+    mb[19] = 0
+    mb[20] = 1
+    mb[21] = 0
+    mb[22] = 2
+    mb[23] = 0
+    mb[24] = 3
+    mb[25] = 0
+    mb[26] = 0x44
+    let ma = multi_placement(mut ctx, packet2_packet(0x99, mb))
+    assert ma.len() == 1
+    match ma[0] {
+        .SetTargetingMulti { deed_serial, model, x_off, y_off, z_off, hue } => {
+            assert deed_serial == 5 && model == 0x13 && x_off == 1 && y_off == 2
+            assert z_off == 3 && hue == 0x44
+        }
+        _ => assert false,
+    }
+    assert ctx.world.target.targeting_state is .MultiPlacement && ctx.world.target.is_targeting
+    let info = ctx.world.target.multi_target_info ?? classicuo.game.MultiTargetInfo.new(0, 0, 0, 0, 0)
+    assert info.model == 0x13 && info.x_off == 1 && info.y_off == 2 && info.z_off == 3
+    assert info.hue == 0x44
+
+    let ap = ascii_prompt(mut ctx, packet2_packet(0x9A, [1, 2, 3, 4, 5, 6, 7, 8]))
+    assert ap.len() == 1 && ctx.prompt.prompt_data.prompt is .Ascii
+    assert ctx.prompt.prompt_data.data == 0x0102030405060708
+}
+
+test "packet2_update_skills definitions single and multi updates" {
+    let ctx = packet2_ctx()
+    let defs: Vec<u8> = Vec.new()
+    defs.push(0xFE)
+    defs.push_u16_be(2)
+    defs.push(1)
+    defs.push(3)
+    defs.push_str("Zed")
+    defs.push(0)
+    defs.push(5)
+    defs.push_str("Alpha")
+    let da = update_skills(mut ctx, packet2_packet(0x3A, defs))
+    assert da.len() == 1
+    assert ctx.skills.definitions.len() == 2
+    assert ctx.skills.definitions[0].name == "Zed" && ctx.skills.definitions[0].have_button
+    assert ctx.skills.definitions[1].name == "Alpha" && !ctx.skills.definitions[1].have_button
+    assert ctx.skills.sorted_indices.len() == 2
+    assert ctx.skills.sorted_indices[0] == 1 && ctx.skills.sorted_indices[1] == 0
+
+    // Single update (0xFF), no cap: real 125 = 12.5, old 0 -> message and cap 1000.
+    ctx.ui.standard_skills_gump_open = true
+    let single: Vec<u8> = Vec.new()
+    single.push(0xFF)
+    single.push_u16_be(0)
+    single.push_u16_be(125)
+    single.push_u16_be(100)
+    single.push(2)
+    let sa = update_skills(mut ctx, packet2_packet(0x3A, single))
+    assert sa.len() == 2
+    assert sa[1] is .UpdateStandardSkillsGump { skill_index: 0 }
+    match sa[0] {
+        .Message { text, hue, message_type_raw, font, unicode, .. } => {
+            assert text == "Your skill in Zed has increased by 12.5.  It is now 12.5."
+            assert hue == 0x58 && message_type_raw == 1 && font == 3 && !unicode
+        }
+        _ => assert false,
+    }
+    assert ctx.skills.player_skills[0].value_fixed == 125
+    assert ctx.skills.player_skills[0].base_fixed == 100
+    assert ctx.skills.player_skills[0].cap_fixed == 1000
+    assert ctx.skills.player_skills[0].lock is .Locked
+
+    // Single update with cap (0xDF), decreased from 12.5 to 5.0 -> -7.5.
+    let cap_body: Vec<u8> = Vec.new()
+    cap_body.push(0xDF)
+    cap_body.push_u16_be(1)
+    cap_body.push_u16_be(50)
+    cap_body.push_u16_be(40)
+    cap_body.push(1)
+    cap_body.push_u16_be(800)
+    let ca = update_skills(mut ctx, packet2_packet(0x3A, cap_body))
+    assert ca.len() == 2
+    match ca[0] {
+        .Message { text, .. } => {
+            assert text == "Your skill in Alpha has increased by 5.0.  It is now 5.0."
+        }
+        _ => assert false,
+    }
+    assert ctx.skills.player_skills[1].value_fixed == 50
+    assert ctx.skills.player_skills[1].cap_fixed == 800
+
+    // Below delta threshold suppresses the message.
+    ctx.profile.show_skills_changed_delta_value = 100
+    let small: Vec<u8> = Vec.new()
+    small.push(0xFF)
+    small.push_u16_be(1)
+    small.push_u16_be(52)
+    small.push_u16_be(40)
+    small.push(1)
+    let sma = update_skills(mut ctx, packet2_packet(0x3A, small))
+    assert sma.len() == 1 && sma[0] is .UpdateStandardSkillsGump { skill_index: 1 }
+    assert ctx.skills.player_skills[1].value_fixed == 52
+
+    // Multi update type 3 opens the standard gump and reads entries until the end.
+    ctx.profile.show_skills_changed_delta_value = 1
+    ctx.profile.standard_skills_gump = true
+    ctx.ui.standard_skills_gump_open = false
+    let multi: Vec<u8> = Vec.new()
+    multi.push(3)
+    multi.push_u16_be(0)
+    multi.push_u16_be(300)
+    multi.push_u16_be(200)
+    multi.push(0)
+    multi.push_u16_be(1000)
+    let ma = update_skills(mut ctx, packet2_packet(0x3A, multi))
+    assert ma.len() == 2
+    match ma[0] {
+        .OpenStandardSkillsGump { x, y } => assert x == 100 && y == 100
+        _ => assert false,
+    }
+    assert ma[1] is .UpdateStandardSkillsGump { skill_index: 0 }
+    assert ctx.ui.standard_skills_gump_open && !ctx.world.skills_requested
+    assert ctx.skills.player_skills[0].value_fixed == 300
+    assert ctx.skills.player_skills[0].base_fixed == 200
+
+    // Advanced gump profile; skills_requested triggers opening.
+    ctx.profile.standard_skills_gump = false
+    ctx.ui.advanced_skills_gump_open = false
+    ctx.world.skills_requested = true
+    let adv: Vec<u8> = Vec.new()
+    adv.push(1)
+    adv.push_u16_be(1)
+    adv.push_u16_be(400)
+    adv.push_u16_be(400)
+    adv.push(0)
+    adv.push_u16_be(1000)
+    let aa = update_skills(mut ctx, packet2_packet(0x3A, adv))
+    assert aa.len() == 2
+    assert aa[0] is .OpenAdvancedSkillsGump { x: 100, y: 100 }
+    assert aa[1] is .UpdateAdvancedSkillsGump
+    assert ctx.ui.advanced_skills_gump_open && !ctx.world.skills_requested
+    assert ctx.skills.player_skills[1].value_fixed == 400
+
+    // type 0 decrements the id and stops at id 0 without reading values.
+    ctx.profile.standard_skills_gump = true
+    ctx.ui.standard_skills_gump_open = false
+    ctx.ui.advanced_skills_gump_open = false
+    let zero: Vec<u8> = Vec.new()
+    zero.push(0)
+    zero.push_u16_be(1)
+    zero.push_u16_be(450)
+    zero.push_u16_be(425)
+    zero.push(0)
+    zero.push_u16_be(0)
+    let za = update_skills(mut ctx, packet2_packet(0x3A, zero))
+    assert za.len() == 0
+    assert ctx.skills.player_skills[0].value_fixed == 450
+    assert ctx.skills.player_skills[0].cap_fixed == 1000
+
+    let out_ctx = Packet2Context.new()
+    assert update_skills(mut out_ctx, packet2_packet(0x3A, [])).len() == 0
+}
+
+test "packet2_login_complete map data display map and dye data" {
+    let ctx = packet2_ctx()
+    ctx.in_login_scene = true
+    ctx.world.view_range = 24
+    let actions = login_complete(mut ctx, packet2_packet(0x55, []))
+    assert actions.len() == 8
+    assert actions[0] is .SwitchToGameScene
+    match actions[1] {
+        .SendStatusRequest { serial } => assert serial == 1
+        _ => assert false,
+    }
+    assert actions[2] is .OpenChat
+    match actions[3] {
+        .SendSkillsRequest { serial } => assert serial == 1
+        _ => assert false,
+    }
+    match actions[4] {
+        .DoubleClickDelayed { serial } => assert serial == 1
+        _ => assert false,
+    }
+    assert actions[5] is .SendClientType
+    match actions[6] {
+        .SendClientViewRange { range } => assert range == 24
+        _ => assert false,
+    }
+    assert actions[7] is .RestoreProfileGumps
+    let pl = ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)
+    assert pl.hits_request is .Pending
+
+    // Old client skips client type and view range; non-login scene does nothing.
+    let old_ctx = packet2_ctx()
+    old_ctx.in_login_scene = true
+    old_ctx.version = classicuo.utility.CV_300
+    let old_actions = login_complete(mut old_ctx, packet2_packet(0x55, []))
+    assert old_actions.len() == 6
+    let other = packet2_ctx()
+    assert login_complete(mut other, packet2_packet(0x55, [])).len() == 0
+
+    // MapData: map gump must exist before reading the message type byte.
+    let map_serial: u64 = 0x4000_0010
+    ctx.ui.map_gumps.insert(map_serial, PacketMapGumpState.new(map_serial, 0x139D, 100, 80))
+    let add_body: Vec<u8> = Vec.new()
+    add_body.push_u32_be(0x4000_0010)
+    add_body.push(1)
+    add_body.push(0)
+    add_body.push_u16_be(33)
+    add_body.push_u16_be(44)
+    let ma = map_data(mut ctx, packet2_packet(0x56, add_body))
+    assert ma.len() == 1
+    match ma[0] {
+        .MapAddPin { serial, x, y } => {
+            assert serial == map_serial && x == 33 && y == 44
+        }
+        _ => assert false,
+    }
+    match ctx.ui.map_gumps.get_cloned(map_serial) {
+        .Some(g) => assert g.pins.len() == 1 && g.pins[0].x == 33 && g.pins[0].y == 44,
+        .None => assert false,
+    }
+    // Insert/Move/Remove/Edit consume no extra bytes and emit nothing.
+    let no_op: Vec<u8> = Vec.new()
+    no_op.push_u32_be(0x4000_0010)
+    no_op.push(2)
+    assert map_data(mut ctx, packet2_packet(0x56, no_op)).len() == 0
+    let clear_body: Vec<u8> = Vec.new()
+    clear_body.push_u32_be(0x4000_0010)
+    clear_body.push(5)
+    let ca = map_data(mut ctx, packet2_packet(0x56, clear_body))
+    assert ca.len() == 1 && ca[0] is .MapClearPins { serial: 0x4000_0010 }
+    let plot_body: Vec<u8> = Vec.new()
+    plot_body.push_u32_be(0x4000_0010)
+    plot_body.push(7)
+    plot_body.push(1)
+    let pa = map_data(mut ctx, packet2_packet(0x56, plot_body))
+    assert pa.len() == 1
+    match pa[0] {
+        .MapSetPlotState { serial, state } => {
+            assert serial == map_serial && state == 1
+        }
+        _ => assert false,
+    }
+    match ctx.ui.map_gumps.get_cloned(map_serial) {
+        .Some(g) => assert g.pins.is_empty() && g.plot_state == 1,
+        .None => assert false,
+    }
+    // Missing gump: only serial is read, no actions.
+    let missing_body: Vec<u8> = Vec.new()
+    missing_body.push_u32_be(0x4000_0099)
+    assert map_data(mut ctx, packet2_packet(0x56, missing_body)).len() == 0
+
+    // DisplayMap: modern version without F5 uses facet 0.
+    let _ = packet2_add_item(mut ctx, 0x4000_0020, 0x0E75, .Invalid, 0xFFFF_FFFF)
+    ctx.multi_map_textures.insert(0, PacketSize { width: 200, height: 150 })
+    let dbody: Vec<u8> = Vec.new()
+    dbody.push_u32_be(0x4000_0020)
+    dbody.push_u16_be(0x139D)
+    dbody.push_u16_be(10)
+    dbody.push_u16_be(20)
+    dbody.push_u16_be(30)
+    dbody.push_u16_be(40)
+    dbody.push_u16_be(80)
+    dbody.push_u16_be(60)
+    let da = display_map(mut ctx, packet2_packet(0x90, dbody))
+    assert da.len() == 2
+    match da[0] {
+        .OpenMapGump { serial, gump_id, width, height, facet, start_x, start_y, end_x, end_y, has_texture, texture_width, texture_height } => {
+            assert serial == 0x4000_0020 && gump_id == 0x139D
+            assert width == 80 && height == 60
+            assert facet is .Some(0)
+            assert start_x == 10 && start_y == 20 && end_x == 30 && end_y == 40
+            assert has_texture && texture_width == 200 && texture_height == 150
+        }
+        _ => assert false,
+    }
+    assert da[1] is .SetItemOpened { serial: 0x4000_0020, opened: true }
+    assert ctx.opened_items.contains(0x4000_0020)
+    match ctx.ui.map_gumps.get_cloned(0x4000_0020) {
+        .Some(g) => assert g.has_texture && g.texture_width == 200,
+        .None => assert false,
+    }
+    // F5 packet reads a facet u16 and selects that texture.
+    ctx.multi_map_textures.insert(2, PacketSize { width: 300, height: 200 })
+    let fbody: Vec<u8> = Vec.new()
+    fbody.push_u32_be(0x4000_0020)
+    fbody.push_u16_be(0x139D)
+    fbody.push_u16_be(1)
+    fbody.push_u16_be(2)
+    fbody.push_u16_be(3)
+    fbody.push_u16_be(4)
+    fbody.push_u16_be(50)
+    fbody.push_u16_be(40)
+    fbody.push_u16_be(2)
+    let fa = display_map(mut ctx, packet2_packet(0xF5, fbody))
+    match fa[0] {
+        .OpenMapGump { facet, has_texture, texture_width, texture_height, .. } => {
+            assert facet is .Some(2) && has_texture && texture_width == 300 && texture_height == 200
+        }
+        _ => assert false,
+    }
+    // Old client without F5 uses null facet (sentinel 0xFFFF).
+    let old_map_ctx = packet2_ctx()
+    old_map_ctx.version = classicuo.utility.CV_300
+    old_map_ctx.multi_map_textures.insert(0xFFFF, PacketSize { width: 70, height: 71 })
+    let oa = display_map(mut old_map_ctx, packet2_packet(0x90, dbody))
+    match oa[0] {
+        .OpenMapGump { facet, has_texture, texture_width, .. } => {
+            assert facet is .None && has_texture && texture_width == 70
+        }
+        _ => assert false,
+    }
+
+    // DyeData opens/replaces colour picker and computes centered coordinates.
+    ctx.gump_sizes.insert(0x0906, PacketSize { width: 100, height: 50 })
+    let dye: Vec<u8> = Vec.new()
+    dye.push_u32_be(0x4000_0030)
+    dye.push(0)
+    dye.push(0)
+    dye.push_u16_be(0x0EED)
+    let dya = dye_data(mut ctx, packet2_packet(0x95, dye))
+    assert dya.len() == 1
+    match dya[0] {
+        .OpenColorPicker { serial, graphic, x, y } => {
+            assert serial == 0x4000_0030 && graphic == 0x0EED && x == 250 && y == 215
+        }
+        _ => assert false,
+    }
+    // Same graphic: no action.
+    assert dye_data(mut ctx, packet2_packet(0x95, dye)).len() == 0
+    // Different graphic: dispose old then open new.
+    let dye2: Vec<u8> = Vec.new()
+    dye2.push_u32_be(0x4000_0030)
+    dye2.push(0)
+    dye2.push(0)
+    dye2.push_u16_be(0x0EEF)
+    let dyb = dye_data(mut ctx, packet2_packet(0x95, dye2))
+    assert dyb.len() == 2
+    assert dyb[0] is .DisposeColorPicker { serial: 0x4000_0030 }
+    match dyb[1] {
+        .OpenColorPicker { graphic, .. } => assert graphic == 0x0EEF
+        _ => assert false,
+    }
+    // New serial only opens.
+    let dye3: Vec<u8> = Vec.new()
+    dye3.push_u32_be(0x4000_0031)
+    dye3.push(0)
+    dye3.push(0)
+    dye3.push_u16_be(0x0EED)
+    let dyc = dye_data(mut ctx, packet2_packet(0x95, dye3))
+    assert dyc.len() == 1
+}
+
+test "packet2_character animation graphic effect and bulletin board" {
+    let ctx = packet2_ctx()
+    let _ = packet2_add_mobile(mut ctx, 0x20, 400, 5, 6)
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(0x20)
+    body.push_u16_be(2)
+    body.push_u16_be(300)
+    body.push_u16_be(10)
+    body.push(0)
+    body.push(1)
+    body.push(5)
+    let aa = character_animation(mut ctx, packet2_packet(0x6E, body))
+    assert aa.len() == 1
+    match aa[0] {
+        .SetAnimation { serial, graphic, action, animation_id, delay, frame_count, repeat_count, repeat, forward, from_server } => {
+            assert serial == 0x20 && graphic == 400 && action == 2
+            assert animation_id == 2 && delay == 5
+            assert frame_count == 44 && repeat_count == 10
+            assert repeat && forward && from_server
+        }
+        _ => assert false,
+    }
+    // Replacement table for People group: action 2 -> 5.
+    ctx.animation_replaces_people = classicuo.assets.parse_group_replaces_def("2 {5}\n")
+    let ab = character_animation(mut ctx, packet2_packet(0x6E, body))
+    match ab[0] {
+        .SetAnimation { animation_id, .. } => assert animation_id == 5
+        _ => assert false,
+    }
+    // Low group (graphic 200 = animal low): 32 % 13 = 6; high (graphic 16): 30 % 22 = 8.
+    let _ = packet2_add_mobile(mut ctx, 0x21, 200, 1, 1)
+    let low_body: Vec<u8> = Vec.new()
+    low_body.push_u32_be(0x21)
+    low_body.push_u16_be(32)
+    low_body.push_u16_be(1)
+    low_body.push_u16_be(1)
+    low_body.push(0)
+    low_body.push(0)
+    low_body.push(0)
+    let la = character_animation(mut ctx, packet2_packet(0x6E, low_body))
+    match la[0] {
+        .SetAnimation { animation_id, forward, repeat, .. } => {
+            assert animation_id == 6 && forward && !repeat
+        }
+        _ => assert false,
+    }
+    let _ = packet2_add_mobile(mut ctx, 0x22, 16, 1, 1)
+    let high_body: Vec<u8> = Vec.new()
+    high_body.push_u32_be(0x22)
+    high_body.push_u16_be(30)
+    high_body.push_u16_be(1)
+    high_body.push_u16_be(1)
+    high_body.push(1)
+    high_body.push(0)
+    high_body.push(0)
+    let ha = character_animation(mut ctx, packet2_packet(0x6E, high_body))
+    match ha[0] {
+        .SetAnimation { animation_id, forward, .. } => assert animation_id == 8 && !forward
+        _ => assert false,
+    }
+    let missing: Vec<u8> = Vec.new()
+    missing.push_u32_be(0x9999)
+    assert character_animation(mut ctx, packet2_packet(0x6E, missing)).len() == 0
+
+    // GraphicEffect for packet 0x70 (no hue/blend fields).
+    let eb: Vec<u8> = Vec.new()
+    eb.push(0)
+    eb.push_u32_be(0x4000_0001)
+    eb.push_u32_be(0x4000_0002)
+    eb.push_u16_be(0x1234)
+    eb.push_u16_be(10)
+    eb.push_u16_be(20)
+    eb.push(0xFB)
+    eb.push_u16_be(30)
+    eb.push_u16_be(40)
+    eb.push(0xFE)
+    eb.push(9)
+    eb.push(7)
+    eb.push_u16_be(0xAAAA)
+    eb.push(1)
+    eb.push(0)
+    let ea = graphic_effect(mut ctx, packet2_packet(0x70, eb))
+    assert ea.len() == 1
+    match ea[0] {
+        .SpawnEffect { effect_type, source, target, graphic, hue, src_x, src_y, src_z, target_x, target_y, target_z, speed, duration, fixed_direction, does_explode, blend_mode, .. } => {
+            assert effect_type is .Moving
+            assert source == 0x4000_0001 && target == 0x4000_0002
+            assert graphic == 0x1234 && hue == 0
+            assert src_x == 10 && src_y == 20 && src_z == -5
+            assert target_x == 30 && target_y == 40 && target_z == -2
+            assert speed == 9 && duration == 7 && fixed_direction && !does_explode
+            assert blend_mode is .Normal
+        }
+        _ => assert false,
+    }
+    // ScreenFade on packet 0x70 skips 8 bytes and a u16, logs warning, no effect.
+    let fade: Vec<u8> = Vec.new()
+    fade.push(4)
+    for _ in 0..10 {
+        fade.push(0)
+    }
+    let fa = graphic_effect(mut ctx, packet2_packet(0x70, fade))
+    assert fa.len() == 1 && fa[0] is .LogWarning { message: "Effect not implemented" }
+    // 0xC7 variant reads hue, blend and extra explosion fields.
+    let cb: Vec<u8> = Vec.new()
+    cb.push(0)
+    cb.push_u32_be(11)
+    cb.push_u32_be(22)
+    cb.push_u16_be(33)
+    cb.push_u16_be(1)
+    cb.push_u16_be(2)
+    cb.push(0)
+    cb.push_u16_be(3)
+    cb.push_u16_be(4)
+    cb.push(0)
+    cb.push(1)
+    cb.push(2)
+    cb.push_u16_be(0)
+    cb.push(0)
+    cb.push(0)
+    cb.push_u32_be(0x0001_2234)
+    cb.push_u32_be(9)
+    cb.push_u16_be(0x5555)
+    cb.push_u16_be(0x6666)
+    cb.push_u16_be(0x7777)
+    cb.push_u32_be(0x4000_0099)
+    cb.push(3)
+    cb.push(0)
+    cb.push(0)
+    let ca = graphic_effect(mut ctx, packet2_packet(0xC7, cb))
+    assert ca.len() == 1
+    match ca[0] {
+        .SpawnEffect { effect_type, source, target, graphic, hue, blend_mode, tile_id, explode_effect, explode_sound, serial, layer, .. } => {
+            assert effect_type is .Moving && source == 11 && target == 22 && graphic == 33
+            assert hue == 0x2234
+            assert blend_mode is .Screen
+            assert tile_id == 0x5555 && explode_effect == 0x6666 && explode_sound == 0x7777
+            assert serial == 0x4000_0099 && layer == 3
+        }
+        _ => assert false,
+    }
+    // Missing player returns before reading type.
+    let no_player = Packet2Context.new()
+    assert graphic_effect(mut no_player, packet2_packet(0x70, [])).len() == 0
+
+    // BulletinBoardData case 0 open requires an existing item.
+    let board_serial: u64 = 0x4000_0040
+    let _ = packet2_add_item(mut ctx, board_serial, 0x0E75, .Invalid, 0xFFFF_FFFF)
+    let open_body: Vec<u8> = Vec.new()
+    open_body.push(0)
+    open_body.push_u32_be(0x4000_0040)
+    for i in 0..22 {
+        if i < 10 {
+            open_body.push("Board Name".byte(i))
+        } else {
+            open_body.push(0)
+        }
+    }
+    let ba = bulletin_board_data(mut ctx, packet2_packet(0x71, open_body))
+    assert ba.len() == 2
+    match ba[0] {
+        .OpenBulletinBoard { serial, x, y, name } => {
+            assert serial == board_serial && x == 55 && y == 35 && name == "Board Name"
+        }
+        _ => assert false,
+    }
+    match ba[1] {
+        .SetItemOpened { serial, opened } => {
+            assert serial == board_serial && opened
+        }
+        _ => assert false,
+    }
+    assert ctx.opened_items.contains(board_serial)
+    // Re-open disposes the old gump first.
+    let bb = bulletin_board_data(mut ctx, packet2_packet(0x71, open_body))
+    assert bb.len() == 3
+    match bb[0] {
+        .DisposeBulletinBoard { serial } => assert serial == board_serial
+        _ => assert false,
+    }
+    // Missing item stops after serial (no name bytes).
+    let missing_body: Vec<u8> = Vec.new()
+    missing_body.push(0)
+    missing_body.push_u32_be(0x4000_0099)
+    assert bulletin_board_data(mut ctx, packet2_packet(0x71, missing_body)).len() == 0
+
+    // Case 1 summary: poster - subject - datetime.
+    let sum_body: Vec<u8> = Vec.new()
+    sum_body.push(1)
+    sum_body.push_u32_be(0x4000_0040)
+    sum_body.push_u32_be(0x4000_0050)
+    sum_body.push_u32_be(0x4000_0051)
+    sum_body.push(3)
+    sum_body.push_str("Joe")
+    sum_body.push(4)
+    sum_body.push_str("Subj")
+    sum_body.push(5)
+    sum_body.push_str("Today")
+    let sa = bulletin_board_data(mut ctx, packet2_packet(0x71, sum_body))
+    assert sa.len() == 1
+    match sa[0] {
+        .BulletinBoardObjectAdded { board, serial, parent_id, text } => {
+            assert board == board_serial && serial == 0x4000_0050
+            assert parent_id == 0x4000_0051 && text == "Joe - Subj - Today"
+        }
+        _ => assert false,
+    }
+    match ctx.ui.bulletin_boards.get_cloned(board_serial) {
+        .Some(b) => assert b.objects.len() == 1 && b.objects[0].text == "Joe - Subj - Today",
+        .None => assert false,
+    }
+    // Summary for missing board reads only board serial.
+    let miss_sum: Vec<u8> = Vec.new()
+    miss_sum.push(1)
+    miss_sum.push_u32_be(0x4000_0098)
+    assert bulletin_board_data(mut ctx, packet2_packet(0x71, miss_sum)).len() == 0
+
+    // Case 2 message.
+    let msg_body: Vec<u8> = Vec.new()
+    msg_body.push(2)
+    msg_body.push_u32_be(0x4000_0040)
+    msg_body.push_u32_be(0x4000_0060)
+    msg_body.push(3)
+    msg_body.push_str("Joe")
+    msg_body.push(4)
+    msg_body.push_str("Subj")
+    msg_body.push(5)
+    msg_body.push_str("Today")
+    msg_body.push(0)
+    msg_body.push(0)
+    msg_body.push(0)
+    msg_body.push(0)
+    msg_body.push(2)
+    for _ in 0..8 {
+        msg_body.push(0)
+    }
+    msg_body.push(2)
+    msg_body.push(5)
+    msg_body.push_str("Hello")
+    msg_body.push(0)
+    let ma = bulletin_board_data(mut ctx, packet2_packet(0x71, msg_body))
+    assert ma.len() == 1
+    match ma[0] {
+        .BulletinBoardItemAdded { board, serial, poster, subject, datatime, message, variant, x, y } => {
+            assert board == board_serial && serial == 0x4000_0060
+            assert poster == "Joe" && subject == "Subj" && datatime == "Today"
+            assert message == "Hello\n" && variant == 1 && x == 40 && y == 40
+        }
+        _ => assert false,
+    }
+    // Poster equal to player name gets variant 2.
+    let self_body: Vec<u8> = Vec.new()
+    self_body.push(2)
+    self_body.push_u32_be(0x4000_0040)
+    self_body.push_u32_be(0x4000_0061)
+    self_body.push(6)
+    self_body.push_str("Player")
+    self_body.push(1)
+    self_body.push_str("S")
+    self_body.push(1)
+    self_body.push_str("T")
+    self_body.push(0)
+    self_body.push(0)
+    self_body.push(0)
+    self_body.push(0)
+    self_body.push(0)
+    self_body.push(0)
+    let selfa = bulletin_board_data(mut ctx, packet2_packet(0x71, self_body))
+    match selfa[0] {
+        .BulletinBoardItemAdded { variant, message, .. } => {
+            assert variant == 2 && message == ""
+        }
+        _ => assert false,
+    }
+}
+
+test "packet2_book data open and helpers" {
+    let ctx = packet2_ctx()
+    // ReadBookFields modern.
+    let fields: Vec<u8> = Vec.new()
+    fields.push_u16_be(5)
+    fields.push_str("Title")
+    fields.push_u16_be(6)
+    fields.push_str("Author")
+    let fr = classicuo.io.StackDataReader.new(fields)
+    let parsed = read_book_fields(mut fr, false) ?? PacketBookFields { title: "", author: "" }
+    assert parsed.title == "Title" && parsed.author == "Author"
+    // Legacy fixed 60 + 30.
+    let legacy: Vec<u8> = Vec.new()
+    legacy.push_str("Old")
+    packet2_pad_to(mut legacy, 60)
+    legacy.push_str("Me")
+    packet2_pad_to(mut legacy, 90)
+    let lr = classicuo.io.StackDataReader.new(legacy)
+    let lparsed = read_book_fields(mut lr, true) ?? PacketBookFields { title: "", author: "" }
+    assert lparsed.title == "Old" && lparsed.author == "Me"
+    // Failure cases.
+    let short = classicuo.io.StackDataReader.new(b"abc")
+    assert read_book_fields(mut short, false).is_none()
+    let short_legacy = classicuo.io.StackDataReader.new(b"abc")
+    assert read_book_fields(mut short_legacy, true).is_none()
+    let trunc: Vec<u8> = Vec.new()
+    trunc.push_u16_be(10)
+    trunc.push_str("abc")
+    let tr2 = classicuo.io.StackDataReader.new(trunc)
+    assert read_book_fields(mut tr2, false).is_none()
+    let no_author: Vec<u8> = Vec.new()
+    no_author.push_u16_be(3)
+    no_author.push_str("Tit")
+    no_author.push_u16_be(5)
+    no_author.push_str("ab")
+    let na = classicuo.io.StackDataReader.new(no_author)
+    assert read_book_fields(mut na, false).is_none()
+
+    // ReadBookPages ascii and unicode.
+    let pages_data: Vec<u8> = Vec.new()
+    pages_data.push_u16_be(1)
+    pages_data.push_u16_be(2)
+    pages_data.push_str("Line1")
+    pages_data.push(0)
+    pages_data.push_str("Line2")
+    pages_data.push(0)
+    let pr = classicuo.io.StackDataReader.new(pages_data)
+    let pages = read_book_pages(mut pr, 1, 2, false) ?? []
+    assert pages.len() == 1 && pages[0].index == 0 && pages[0].rows.len() == 2
+    assert pages[0].rows[0] == "Line1" && pages[0].rows[1] == "Line2"
+    let uni: Vec<u8> = Vec.new()
+    uni.push_u16_be(1)
+    uni.push_u16_be(1)
+    uni.push_str("Café")
+    uni.push(0)
+    let ur = classicuo.io.StackDataReader.new(uni)
+    let up = read_book_pages(mut ur, 1, 1, true) ?? []
+    assert up.len() == 1 && up[0].rows[0] == "Café"
+    // Failure cases: too many pages, page out of range, too many rows, no terminator.
+    let pr1 = classicuo.io.StackDataReader.new(pages_data)
+    assert read_book_pages(mut pr1, 3, 2, false).is_none()
+    let bad_page: Vec<u8> = Vec.new()
+    bad_page.push_u16_be(3)
+    bad_page.push_u16_be(0)
+    let bp = classicuo.io.StackDataReader.new(bad_page)
+    assert read_book_pages(mut bp, 1, 2, false).is_none()
+    let too_many: Vec<u8> = Vec.new()
+    too_many.push_u16_be(1)
+    too_many.push_u16_be(20)
+    let tm = classicuo.io.StackDataReader.new(too_many)
+    assert read_book_pages(mut tm, 1, 2, false).is_none()
+    let no_zero: Vec<u8> = Vec.new()
+    no_zero.push_u16_be(1)
+    no_zero.push_u16_be(1)
+    no_zero.push_str("ABC")
+    let nz = classicuo.io.StackDataReader.new(no_zero)
+    assert read_book_pages(mut nz, 1, 2, false).is_none()
+    let short_rem = classicuo.io.StackDataReader.new(b"abc")
+    assert read_book_pages(mut short_rem, 1, 2, false).is_none()
+
+    // OpenBook modern packet 0xD4.
+    let ob: Vec<u8> = Vec.new()
+    ob.push_u32_be(0x4000_0070)
+    ob.push(0)
+    ob.push(1)
+    ob.push_u16_be(3)
+    ob.push_u16_be(5)
+    ob.push_str("Title")
+    ob.push_u16_be(6)
+    ob.push_str("Author")
+    let oa = open_book(mut ctx, packet2_packet(0xD4, ob))
+    assert oa.len() == 2
+    match oa[0] {
+        .OpenBook { serial, page_count, title, author, editable, old_packet, x, y } => {
+            assert serial == 0x4000_0070 && page_count == 3
+            assert title == "Title" && author == "Author"
+            assert editable && !old_packet && x == 100 && y == 100
+        }
+        _ => assert false,
+    }
+    assert oa[1] is .RequestVisiblePages { serial: 0x4000_0070 }
+    match ctx.ui.books.get_cloned(0x4000_0070) {
+        .Some(b) => assert b.page_count == 3 && b.title == "Title" && b.author == "Author",
+        .None => assert false,
+    }
+    // BookData reads UTF-8 pages (version > CV_200).
+    let bd: Vec<u8> = Vec.new()
+    bd.push_u32_be(0x4000_0070)
+    bd.push_u16_be(1)
+    bd.push_u16_be(1)
+    bd.push_u16_be(2)
+    bd.push_str("Hello")
+    bd.push(0)
+    bd.push_str("World")
+    bd.push(0)
+    let ba = book_data(mut ctx, packet2_packet(0x66, bd))
+    assert ba.len() == 2
+    match ba[0] {
+        .BookPageReceived { serial, page, rows } => {
+            assert serial == 0x4000_0070 && page == 0 && rows.len() == 2
+            assert rows[0] == "Hello" && rows[1] == "World"
+        }
+        _ => assert false,
+    }
+    assert ba[1] is .BookRefreshPages { serial: 0x4000_0070 }
+    match ctx.ui.books.get_cloned(0x4000_0070) {
+        .Some(b) => {
+            let stored = b.pages.get_cloned(0) ?? []
+            assert stored.len() == 2 && stored[0] == "Hello"
+        }
+        .None => assert false,
+    }
+    // Missing gump, invalid page count and missing zero terminator emit nothing.
+    let miss: Vec<u8> = Vec.new()
+    miss.push_u32_be(0x4000_0099)
+    miss.push_u16_be(1)
+    assert book_data(mut ctx, packet2_packet(0x66, miss)).len() == 0
+    let bad_cnt: Vec<u8> = Vec.new()
+    bad_cnt.push_u32_be(0x4000_0070)
+    bad_cnt.push_u16_be(5)
+    bad_cnt.push_u16_be(1)
+    bad_cnt.push_u16_be(1)
+    assert book_data(mut ctx, packet2_packet(0x66, bad_cnt)).len() == 0
+    let bad_zero: Vec<u8> = Vec.new()
+    bad_zero.push_u32_be(0x4000_0070)
+    bad_zero.push_u16_be(1)
+    bad_zero.push_u16_be(1)
+    bad_zero.push_u16_be(1)
+    bad_zero.push_str("ABC")
+    assert book_data(mut ctx, packet2_packet(0x66, bad_zero)).len() == 0
+
+    // Legacy OpenBook 0x93 with fixed title/author fields.
+    let old: Vec<u8> = Vec.new()
+    old.push_u32_be(0x4000_0071)
+    old.push(1)
+    old.push(0)
+    old.push_u16_be(2)
+    old.push_str("Old")
+    packet2_pad_to(mut old, 8 + 60)
+    old.push_str("Me")
+    packet2_pad_to(mut old, 8 + 90)
+    let la = open_book(mut ctx, packet2_packet(0x93, old))
+    assert la.len() == 2
+    match la[0] {
+        .OpenBook { serial, page_count, title, author, editable, old_packet, .. } => {
+            assert serial == 0x4000_0071 && page_count == 2
+            assert title == "Old" && author == "Me" && editable && old_packet
+        }
+        _ => assert false,
+    }
+    // Existing book refresh updates header and focuses.
+    let refresh: Vec<u8> = Vec.new()
+    refresh.push_u32_be(0x4000_0071)
+    refresh.push(0)
+    refresh.push(1)
+    refresh.push_u16_be(2)
+    refresh.push_u16_be(3)
+    refresh.push_str("New")
+    refresh.push_u16_be(6)
+    refresh.push_str("Author")
+    let ra = open_book(mut ctx, packet2_packet(0xD4, refresh))
+    assert ra.len() == 2
+    match ra[0] {
+        .RefreshBookHeader { serial, page_count, title, author, editable, old_packet } => {
+            assert serial == 0x4000_0071 && page_count == 2
+            assert title == "New" && author == "Author" && editable && !old_packet
+        }
+        _ => assert false,
+    }
+    assert ra[1] is .FocusBook { serial: 0x4000_0071 }
+    match ctx.ui.books.get_cloned(0x4000_0071) {
+        .Some(b) => assert b.title == "New" && b.author == "Author" && !b.old_packet,
+        .None => assert false,
+    }
+    // Count > 1024 aborts after count.
+    let big: Vec<u8> = Vec.new()
+    big.push_u32_be(0x4000_0072)
+    big.push(0)
+    big.push(1)
+    big.push_u16_be(1025)
+    assert open_book(mut ctx, packet2_packet(0xD4, big)).len() == 0
+}
+
+test "packet2_buy list sell list and close vendor" {
+    let ctx = packet2_ctx()
+    let _ = packet2_add_mobile(mut ctx, 0x30, 0x0190, 1, 1)
+    let container_serial: u64 = 0x4000_0030
+    let _ = packet2_add_item(mut ctx, container_serial, 0x2000, .ShopBuy, 0x30)
+    // Children order 0x40 (x30), 0x41 (x10), 0x42 (x20).
+    let c40: u64 = 0x4000_0040
+    let c41: u64 = 0x4000_0041
+    let c42: u64 = 0x4000_0042
+    let _ = packet2_add_item(mut ctx, c40, 0x0EED, .Invalid, 0xFFFF_FFFF)
+    if ctx.world.items.get_cloned(c40) is .Some(i) {
+        i.x = 30
+        i.amount = 3
+        let _ = ctx.world.items.insert(c40, i)
+    }
+    let _ = packet2_add_item(mut ctx, c41, 0x0EED, .Invalid, 0xFFFF_FFFF)
+    if ctx.world.items.get_cloned(c41) is .Some(i) {
+        i.x = 10
+        i.amount = 4
+        let _ = ctx.world.items.insert(c41, i)
+    }
+    let _ = packet2_add_item(mut ctx, c42, 0x0EED, .Invalid, 0xFFFF_FFFF)
+    if ctx.world.items.get_cloned(c42) is .Some(i) {
+        i.x = 20
+        i.amount = 2
+        let _ = ctx.world.items.insert(c42, i)
+    }
+    let _ = ctx.world.attach_item_to_container(c40, container_serial)
+    let _ = ctx.world.attach_item_to_container(c41, container_serial)
+    let _ = ctx.world.attach_item_to_container(c42, container_serial)
+    ctx.tile_names.insert(0x0EED, "Sword")
+    ctx.clilocs = classicuo.assets.ClilocLoader.from_payload(packet2_cliloc_bytes())
+    ctx.opl.add(0x4000_0040, 1, "OPLName", "", 0, [])
+
+    // BuyList non-0x2AF8 reads children in reverse (42, 41, 40).
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(0x4000_0030)
+    body.push(3)
+    body.push_u32_be(111)
+    body.push(2)
+    body.push_str("10")
+    body.push_u32_be(222)
+    body.push(3)
+    body.push_str("Axe")
+    body.push_u32_be(333)
+    body.push(7)
+    body.push_str("ignored")
+    let ba = buy_list(mut ctx, packet2_packet(0x74, body))
+    assert ba.len() == 4
+    match ba[0] {
+        .OpenShopGump { vendor, is_buy, x, y } => {
+            assert vendor == 0x30 && is_buy && x == 150 && y == 5
+        }
+        _ => assert false,
+    }
+    match ba[1] {
+        .ShopItemAdded { serial, price, name, from_cliloc, amount, .. } => {
+            assert serial == c42 && price == 111 && amount == 2
+            assert name == "Price: Sword: " && from_cliloc
+        }
+        _ => assert false,
+    }
+    match ba[2] {
+        .ShopItemAdded { serial, price, name, from_cliloc, .. } => {
+            assert serial == c41 && price == 222 && name == "Axe" && !from_cliloc
+        }
+        _ => assert false,
+    }
+    match ba[3] {
+        .ShopItemAdded { serial, price, name, from_cliloc, .. } => {
+            assert serial == c40 && price == 333 && name == "OPLName" && !from_cliloc
+        }
+        _ => assert false,
+    }
+    assert ctx.item_prices.get_cloned(c42) == .Some(111)
+    assert ctx.item_names.get_cloned(c41) == .Some("Axe")
+    match ctx.ui.shops.get_cloned(0x30) {
+        .Some(s) => {
+            assert s.vendor == 0x30 && s.is_buy && s.x == 150 && s.y == 5
+            assert s.items.len() == 3 && s.items[0].serial == c42
+        }
+        .None => assert false,
+    }
+    // Re-opening the same buy gump reuses it (only item actions).
+    let re = buy_list(mut ctx, packet2_packet(0x74, body))
+    assert re.len() == 3
+    match re[0] {
+        .ShopItemAdded { serial, .. } => assert serial == c42
+        _ => assert false,
+    }
+
+    // graphic == 0x2AF8 sorts by X ascending (44 x10, 45 x20, 43 x30).
+    let sorted_ctx = packet2_ctx()
+    let _ = packet2_add_mobile(mut sorted_ctx, 0x30, 0x0190, 1, 1)
+    let cont2: u64 = 0x4000_0031
+    let _ = packet2_add_item(mut sorted_ctx, cont2, 0x2AF8, .ShopBuyRestock, 0x30)
+    let s43: u64 = 0x4000_0043
+    let s44: u64 = 0x4000_0044
+    let s45: u64 = 0x4000_0045
+    for (s, x) in [(s43, 30u16), (s44, 10u16), (s45, 20u16)] {
+        let _ = packet2_add_item(mut sorted_ctx, s, 0x0EED, .Invalid, 0xFFFF_FFFF)
+        if sorted_ctx.world.items.get_cloned(s) is .Some(i) {
+            i.x = x
+            let _ = sorted_ctx.world.items.insert(s, i)
+        }
+        let _ = sorted_ctx.world.attach_item_to_container(s, cont2)
+    }
+    let sbody: Vec<u8> = Vec.new()
+    sbody.push_u32_be(0x4000_0031)
+    sbody.push(3)
+    sbody.push_u32_be(1)
+    sbody.push(1)
+    sbody.push_str("A")
+    sbody.push_u32_be(2)
+    sbody.push(1)
+    sbody.push_str("B")
+    sbody.push_u32_be(3)
+    sbody.push(1)
+    sbody.push_str("C")
+    let sa = buy_list(mut sorted_ctx, packet2_packet(0x74, sbody))
+    assert sa.len() == 4
+    match sa[0] {
+        .ShopItemAdded { serial, price, name, .. } => {
+            assert serial == s44 && price == 1 && name == "A"
+        }
+        _ => {
+            // Action 0 is OpenShopGump for the new gump.
+            match sa[1] {
+                .ShopItemAdded { serial, price, name, .. } => {
+                    assert serial == s44 && price == 1 && name == "A"
+                }
+                _ => assert false,
+            }
+        }
+    }
+    if sorted_ctx.world.items.get_cloned(cont2) is .Some(c) {
+        assert c.children.len() == 3
+        assert c.children[0] == s44 && c.children[1] == s45 && c.children[2] == s43
+    } else {
+        assert false
+    }
+
+    // SellList: numeric cliloc, OPL name and tiledata fallback.
+    let sell_ctx = packet2_ctx()
+    let _ = packet2_add_mobile(mut sell_ctx, 0x30, 0x0190, 1, 1)
+    sell_ctx.clilocs = classicuo.assets.ClilocLoader.from_payload(packet2_cliloc_bytes())
+    sell_ctx.opl.add(0x4000_0080, 1, "Shield", "", 0, [])
+    sell_ctx.tile_names.insert(0x0EEE, "Helmet")
+    let sl: Vec<u8> = Vec.new()
+    sl.push_u32_be(0x30)
+    sl.push_u16_be(3)
+    // Item 1: cliloc "10".
+    sl.push_u32_be(0x4000_0070)
+    sl.push_u16_be(0x0EED)
+    sl.push_u16_be(1)
+    sl.push_u16_be(2)
+    sl.push_u16_be(3)
+    sl.push_u16_be(2)
+    sl.push_str("10")
+    // Item 2: empty -> OPL.
+    sl.push_u32_be(0x4000_0080)
+    sl.push_u16_be(0x0EEE)
+    sl.push_u16_be(2)
+    sl.push_u16_be(3)
+    sl.push_u16_be(4)
+    sl.push_u16_be(0)
+    // Item 3: empty -> tile name.
+    sl.push_u32_be(0x4000_0081)
+    sl.push_u16_be(0x0EEE)
+    sl.push_u16_be(3)
+    sl.push_u16_be(4)
+    sl.push_u16_be(5)
+    sl.push_u16_be(0)
+    let sla = sell_list(mut sell_ctx, packet2_packet(0x9E, sl))
+    assert sla.len() == 4
+    match sla[0] {
+        .ShopItemAdded { serial, graphic, hue, amount, price, name, from_cliloc } => {
+            assert serial == 0x4000_0070 && graphic == 0x0EED && hue == 1
+            assert amount == 2 && price == 3 && name == "Price: ~1_val~" && from_cliloc
+        }
+        _ => assert false,
+    }
+    match sla[1] {
+        .ShopItemAdded { serial, name, from_cliloc, .. } => {
+            assert serial == 0x4000_0080 && name == "Shield" && !from_cliloc
+        }
+        _ => assert false,
+    }
+    match sla[2] {
+        .ShopItemAdded { serial, graphic, name, from_cliloc, .. } => {
+            assert serial == 0x4000_0081 && graphic == 0x0EEE && name == "Helmet" && !from_cliloc
+        }
+        _ => assert false,
+    }
+    match sla[3] {
+        .OpenShopGump { vendor, is_buy, x, y } => {
+            assert vendor == 0x30 && !is_buy && x == 100 && y == 0
+        }
+        _ => assert false,
+    }
+    // Re-sell disposes old shop first.
+    let slb = sell_list(mut sell_ctx, packet2_packet(0x9E, sl))
+    assert slb.len() == 5
+    assert slb[0] is .DisposeShopGump { serial: 0x30 }
+    match sell_ctx.ui.shops.get_cloned(0x30) {
+        .Some(s) => assert !s.is_buy && s.items.len() == 3,
+        .None => assert false,
+    }
+    // Zero count returns before touching the existing gump; missing vendor too.
+    let zero: Vec<u8> = Vec.new()
+    zero.push_u32_be(0x30)
+    zero.push_u16_be(0)
+    assert sell_list(mut sell_ctx, packet2_packet(0x9E, zero)).len() == 0
+    let absent: Vec<u8> = Vec.new()
+    absent.push_u32_be(0x9999)
+    assert sell_list(mut sell_ctx, packet2_packet(0x9E, absent)).len() == 0
+
+    // BuyList swaps a sell gump for a buy gump (dispose then open).
+    let buy_after_sell: Vec<u8> = Vec.new()
+    buy_after_sell.push_u32_be(0x4000_0030)
+    buy_after_sell.push(0)
+    let _ = packet2_add_item(mut sell_ctx, 0x4000_0030, 0x2000, .ShopBuy, 0x30)
+    let bas = buy_list(mut sell_ctx, packet2_packet(0x74, buy_after_sell))
+    assert bas.len() == 2
+    assert bas[0] is .DisposeShopGump { serial: 0x30 }
+    match bas[1] {
+        .OpenShopGump { is_buy, .. } => assert is_buy
+        _ => assert false,
+    }
+    // CloseVendorInterface disposes only an existing shop.
+    let cls = close_vendor_interface(mut sell_ctx, packet2_packet(0x3B, [0, 0, 0, 0x30]))
+    assert cls.len() == 1 && cls[0] is .DisposeShopGump { serial: 0x30 }
+    assert sell_ctx.ui.shops.get_cloned(0x30).is_none()
+    assert close_vendor_interface(mut sell_ctx, packet2_packet(0x3B, [0, 0, 0, 0x30])).len() == 0
+}
+
+test "packet2_update character object and corpse equipment" {
+    let ctx = packet2_ctx()
+    // UpdateCharacter for the player applies graphic/flags/hue, ignores coordinates.
+    let pbody: Vec<u8> = Vec.new()
+    pbody.push_u32_be(1)
+    pbody.push_u16_be(0x0192)
+    pbody.push_u16_be(50)
+    pbody.push_u16_be(60)
+    pbody.push(0xFB)
+    pbody.push(4)
+    pbody.push_u16_be(0x0BB8)
+    pbody.push(0x40)
+    pbody.push(5)
+    let pa = update_character(mut ctx, packet2_packet(0x77, pbody))
+    assert pa.len() == 0
+    let pl = ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)
+    assert pl.graphic == 0x0192 && pl.hue == 1 && pl.flags == 0x40
+    assert pl.notoriety is .Enemy && pl.is_dead && pl.is_human
+    assert pl.x == 100 && pl.y == 100
+
+    // Non-player emits UpdateGameObject call values.
+    let _ = packet2_add_mobile(mut ctx, 0x20, 0x0190, 10, 20)
+    let nb: Vec<u8> = Vec.new()
+    nb.push_u32_be(0x20)
+    nb.push_u16_be(0x0191)
+    nb.push_u16_be(30)
+    nb.push_u16_be(40)
+    nb.push(3)
+    nb.push(2)
+    nb.push_u16_be(0x1111)
+    nb.push(0x02)
+    nb.push(2)
+    let na = update_character(mut ctx, packet2_packet(0x77, nb))
+    assert na.len() == 1
+    match na[0] {
+        .UpdateGameObject { serial, graphic, graphic_inc, count, x, y, z, direction, hue, flags, unk, kind, unk2 } => {
+            assert serial == 0x20 && graphic == 0x0191 && graphic_inc == 0 && count == 0
+            assert x == 30 && y == 40 && z == 3 && direction == 2 && hue == 0x1111
+            assert flags == 2 && unk == 0 && kind == 1 && unk2 == 1
+        }
+        _ => assert false,
+    }
+    let mob = ctx.world.mobiles.get_cloned(0x20) ?? classicuo.world.WorldMobile.new(0)
+    assert mob.notoriety is .Ally
+    let missing: Vec<u8> = Vec.new()
+    missing.push_u32_be(0x9999)
+    assert update_character(mut ctx, packet2_packet(0x77, missing)).len() == 0
+    let no_player = Packet2Context.new()
+    assert update_character(mut no_player, packet2_packet(0x77, [])).len() == 0
+
+    // UpdateObject: player death changes season and removes unopened children.
+    let obj_ctx = packet2_ctx()
+    let open_item: u64 = 0x4000_0001
+    let unopened_item: u64 = 0x4000_0002
+    let backpack: u64 = 0x4000_0003
+    let _ = packet2_add_item(mut obj_ctx, open_item, 0x0EED, .Invalid, 1)
+    let _ = packet2_add_item(mut obj_ctx, unopened_item, 0x0E21, .Invalid, 1)
+    let bag = packet2_add_item(mut obj_ctx, backpack, 0x0E75, .Backpack, 1)
+    let _ = bag
+    let _ = obj_ctx.world.attach_item_to_container(open_item, 1)
+    let _ = obj_ctx.world.attach_item_to_container(unopened_item, 1)
+    let _ = obj_ctx.world.attach_item_to_container(backpack, 1)
+    obj_ctx.opened_items.insert(open_item)
+
+    let ob: Vec<u8> = Vec.new()
+    ob.push_u32_be(1)
+    ob.push_u16_be(0x0192)
+    ob.push_u16_be(0)
+    ob.push_u16_be(0)
+    ob.push(0)
+    ob.push(0)
+    ob.push_u16_be(0)
+    ob.push(0)
+    ob.push(0)
+    ob.push_u32_be(0)
+    let oa = update_object(mut obj_ctx, packet2_packet(0x78, ob))
+    assert oa.len() == 2
+    match oa[0] {
+        .ChangeSeason { season, music_index } => {
+            assert season is .Desolation && music_index == 42
+        }
+        _ => assert false,
+    }
+    match oa[1] {
+        .UpdatePlayerAbilities { serial } => assert serial == 1
+        _ => assert false,
+    }
+    let dead_player = obj_ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)
+    assert dead_player.is_dead && obj_ctx.world.season is .Desolation
+    assert obj_ctx.world.items.get_cloned(open_item) is .Some(_)
+    assert obj_ctx.world.items.get_cloned(unopened_item).is_none()
+    assert obj_ctx.world.items.get_cloned(backpack) is .Some(_)
+
+    // Revive uses OldSeason/OldMusicIndex.
+    obj_ctx.world.old_season = .Winter
+    obj_ctx.world.old_music_index = 77
+    let rb: Vec<u8> = Vec.new()
+    rb.push_u32_be(1)
+    rb.push_u16_be(0x0190)
+    rb.push_u16_be(0)
+    rb.push_u16_be(0)
+    rb.push(0)
+    rb.push(0)
+    rb.push_u16_be(0)
+    rb.push(0)
+    rb.push(0)
+    rb.push_u32_be(0)
+    let ra = update_object(mut obj_ctx, packet2_packet(0x78, rb))
+    assert ra.len() == 2
+    match ra[0] {
+        .ChangeSeason { season, music_index } => {
+            assert season is .Winter && music_index == 77
+        }
+        _ => assert false,
+    }
+    let alive = obj_ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)
+    assert !alive.is_dead && obj_ctx.world.season is .Winter
+    // No death change -> only abilities update; open paperdoll adds a refresh first.
+    obj_ctx.ui.paperdolls.insert(1, PacketPaperdollState {
+        serial: 1,
+        can_lift: false,
+        title: "",
+        x: 100,
+        y: 100,
+    })
+    let ra2 = update_object(mut obj_ctx, packet2_packet(0x78, rb))
+    assert ra2.len() == 3
+    assert ra2[0] is .RefreshPaperdoll { serial: 1 }
+    assert ra2[1] is .RefreshPaperdoll { serial: 1 }
+    assert ra2[2] is .UpdatePlayerAbilities { serial: 1 }
+
+    // Equipment loop: version < CV_70331 strips the 0x8000 bit and reads hue.
+    let eq_ctx = packet2_ctx()
+    let item1: u64 = 0x4000_0050
+    let eb: Vec<u8> = Vec.new()
+    eb.push_u32_be(1)
+    eb.push_u16_be(0x0190)
+    eb.push_u16_be(0)
+    eb.push_u16_be(0)
+    eb.push(0)
+    eb.push(0)
+    eb.push_u16_be(0)
+    eb.push(0)
+    eb.push(0)
+    eb.push_u32_be(0x4000_0050)
+    eb.push_u16_be(0x8EED)
+    eb.push(0x15)
+    eb.push_u16_be(0x0222)
+    eb.push_u32_be(0)
+    let ea = update_object(mut eq_ctx, packet2_packet(0x78, eb))
+    assert ea.len() == 1
+    let it = eq_ctx.world.items.get_cloned(item1) ?? classicuo.world.WorldItem.new(0)
+    assert it.graphic == 0x0EED && it.hue == 0x0222 && it.layer is .Backpack
+    assert it.amount == 1 && it.container == 1
+    let eqp = eq_ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)
+    assert eqp.children.contains(item1)
+
+    // Version >= CV_70331 always reads hue; non-player new entity is created.
+    let ver_ctx = packet2_ctx()
+    ver_ctx.version = classicuo.utility.CV_70331
+    let vb: Vec<u8> = Vec.new()
+    vb.push_u32_be(1)
+    vb.push_u16_be(0x0190)
+    vb.push_u16_be(0)
+    vb.push_u16_be(0)
+    vb.push(0)
+    vb.push(0)
+    vb.push_u16_be(0)
+    vb.push(0)
+    vb.push(0)
+    vb.push_u32_be(0x4000_0051)
+    vb.push_u16_be(0x0EED)
+    vb.push(0x01)
+    vb.push_u16_be(0x0333)
+    vb.push_u32_be(0)
+    let _ = update_object(mut ver_ctx, packet2_packet(0x78, vb))
+    let vit = ver_ctx.world.items.get_cloned(0x4000_0051) ?? classicuo.world.WorldItem.new(0)
+    assert vit.graphic == 0x0EED && vit.hue == 0x0333 && vit.layer is .OneHanded
+
+    let np_ctx = packet2_ctx()
+    let npb: Vec<u8> = Vec.new()
+    npb.push_u32_be(0x21)
+    npb.push_u16_be(0x0190)
+    npb.push_u16_be(7)
+    npb.push_u16_be(8)
+    npb.push(0)
+    npb.push(2)
+    npb.push_u16_be(0x4444)
+    npb.push(0)
+    npb.push(6)
+    npb.push_u32_be(0)
+    let npa = update_object(mut np_ctx, packet2_packet(0x78, npb))
+    assert npa.len() == 1 && npa[0] is .UpdateGameObject { .. }
+    let nm = np_ctx.world.mobiles.get_cloned(0x21) ?? classicuo.world.WorldMobile.new(0)
+    assert nm.notoriety is .Murderer
+
+    // Packet id 0xF3 skips 6 bytes before the item serial list.
+    let f3_ctx = packet2_ctx()
+    let f3b: Vec<u8> = Vec.new()
+    f3b.push_u32_be(1)
+    f3b.push_u16_be(0x0190)
+    f3b.push_u16_be(0)
+    f3b.push_u16_be(0)
+    f3b.push(0)
+    f3b.push(0)
+    f3b.push_u16_be(0)
+    f3b.push(0)
+    f3b.push(0)
+    for _ in 0..6 {
+        f3b.push(0xAA)
+    }
+    f3b.push_u32_be(0x4000_0052)
+    f3b.push_u16_be(0x0EED)
+    f3b.push(0x01)
+    f3b.push_u32_be(0)
+    let f3a = update_object(mut f3_ctx, packet2_packet(0xF3, f3b))
+    assert f3a.len() == 1 && f3a[0] is .UpdatePlayerAbilities { serial: 1 }
+    let f3i = f3_ctx.world.items.get_cloned(0x4000_0052) ?? classicuo.world.WorldItem.new(0)
+    assert f3i.graphic == 0x0EED && f3i.layer is .OneHanded
+
+    // CorpseEquipment: layer-1 == Backpack is skipped; other layers attach to corpse.
+    let corpse_ctx = packet2_ctx()
+    let corpse: u64 = 0x4000_0060
+    let ci1: u64 = 0x4000_0061
+    let ci2: u64 = 0x4000_0062
+    let ci3: u64 = 0x4000_0063
+    let _ = packet2_add_item(mut corpse_ctx, corpse, 0x2006, .Invalid, 0xFFFF_FFFF)
+    let _ = packet2_add_item(mut corpse_ctx, ci1, 0x0EED, .Invalid, 1)
+    let _ = packet2_add_item(mut corpse_ctx, ci2, 0x0EED, .Invalid, 1)
+    let _ = packet2_add_item(mut corpse_ctx, ci3, 0x0EED, .Invalid, 1)
+    let cb: Vec<u8> = Vec.new()
+    cb.push_u32_be(0x4000_0060)
+    cb.push(2)
+    cb.push_u32_be(0x4000_0061)
+    cb.push(0x16)
+    cb.push_u32_be(0x4000_0062)
+    cb.push(1)
+    cb.push_u32_be(0x4000_0063)
+    cb.push(0)
+    let cba = corpse_equipment(mut corpse_ctx, packet2_packet(0x89, cb))
+    let _ = cba
+    let cp = corpse_ctx.world.items.get_cloned(corpse) ?? classicuo.world.WorldItem.new(0)
+    assert cp.children.len() == 2 && cp.children[0] == ci1 && cp.children[1] == ci3
+    let i1 = corpse_ctx.world.items.get_cloned(ci1) ?? classicuo.world.WorldItem.new(0)
+    let i2 = corpse_ctx.world.items.get_cloned(ci2) ?? classicuo.world.WorldItem.new(0)
+    let i3 = corpse_ctx.world.items.get_cloned(ci3) ?? classicuo.world.WorldItem.new(0)
+    assert i1.layer is .OneHanded && i1.container == 0x4000_0060
+    assert i2.container == 1
+    assert i3.layer is .Invalid && i3.container == 0x4000_0060
+    // Non-corpse item stops after serial.
+    let not_corpse: Vec<u8> = Vec.new()
+    not_corpse.push_u32_be(0x4000_0061)
+    assert corpse_equipment(mut corpse_ctx, packet2_packet(0x89, not_corpse)).len() == 0
+    let no_corpse: Vec<u8> = Vec.new()
+    no_corpse.push_u32_be(0x4000_0099)
+    assert corpse_equipment(mut corpse_ctx, packet2_packet(0x89, no_corpse)).len() == 0
+}
+
+test "packet2_open menu paperdoll update name url tip attack dialog talk" {
+    let ctx = packet2_ctx()
+    // OpenMenu: menuid peeks the first item graphic and rewinds 2.
+    ctx.art_sizes.insert(0x1000, PacketSize { width: 40, height: 50 })
+    ctx.art_sizes.insert(0x1001, PacketSize { width: 20, height: 20 })
+    ctx.art_sizes.insert(0x1002, PacketSize { width: 0, height: 10 })
+    let mb: Vec<u8> = Vec.new()
+    mb.push_u32_be(0x4000_0100)
+    mb.push_u16_be(0x55)
+    mb.push(4)
+    mb.push_str("Menu")
+    mb.push(3)
+    mb.push_u16_be(0x1000)
+    mb.push_u16_be(1)
+    mb.push(3)
+    mb.push_str("One")
+    mb.push_u16_be(0x1001)
+    mb.push_u16_be(2)
+    mb.push(3)
+    mb.push_str("Two")
+    mb.push_u16_be(0x1002)
+    mb.push_u16_be(0)
+    mb.push(4)
+    mb.push_str("Skip")
+    let ma = open_menu(mut ctx, packet2_packet(0x7C, mb))
+    assert ma.len() == 1
+    match ma[0] {
+        .OpenMenuGump { serial, server_id, name, x, y, items } => {
+            assert serial == 0x4000_0100 && server_id == 0x55 && name == "Menu"
+            assert x == 100 && y == 100 && items.len() == 2
+            assert items[0].graphic == 0x1000 && items[0].x == 0 && items[0].y == 0 && items[0].index == 1
+            assert items[0].name == "One"
+            assert items[1].graphic == 0x1001 && items[1].x == 40 && items[1].y == 13 && items[1].index == 2
+        }
+        _ => assert false,
+    }
+    // GrayMenu when the peeked menuid is 0.
+    let gb: Vec<u8> = Vec.new()
+    gb.push_u32_be(0x4000_0101)
+    gb.push_u16_be(0x56)
+    gb.push(4)
+    gb.push_str("Gray")
+    gb.push(2)
+    gb.push_u16_be(0)
+    gb.push_u16_be(0x22)
+    gb.push(2)
+    gb.push_str("No")
+    gb.push_u16_be(0)
+    gb.push_u16_be(0)
+    gb.push(3)
+    gb.push_str("Yes")
+    let ga = open_menu(mut ctx, packet2_packet(0x7C, gb))
+    assert ga.len() == 1
+    match ga[0] {
+        .OpenGrayMenuGump { serial, server_id, name, x, y, height, items, button_y } => {
+            assert serial == 0x4000_0101 && server_id == 0x56 && name == "Gray"
+            assert x == 100 && y == 159 && height == 165 && button_y == 98
+            assert items.len() == 2 && items[0].name == "No" && items[0].y == 53
+            assert items[1].name == "Yes" && items[1].y == 73
+        }
+        _ => assert false,
+    }
+    let menu_out = Packet2Context.new()
+    assert open_menu(mut menu_out, packet2_packet(0x7C, [])).len() == 0
+
+    // OpenPaperdoll creates, updates and focuses.
+    let _ = packet2_add_mobile(mut ctx, 0x30, 0x0190, 1, 1)
+    let pd: Vec<u8> = Vec.new()
+    pd.push_u32_be(0x30)
+    pd.push_str("Duke")
+    while pd.len() < 4 + 60 {
+        pd.push(0)
+    }
+    pd.push(0x02)
+    let pda = open_paperdoll(mut ctx, packet2_packet(0x88, pd))
+    assert pda.len() == 1
+    match pda[0] {
+        .OpenPaperdoll { serial, can_lift, x, y, title, flags } => {
+            assert serial == 0x30 && can_lift && x == 100 && y == 100
+            assert title == "Duke" && flags == 2
+        }
+        _ => assert false,
+    }
+    assert ctx.mobile_titles.get_cloned(0x30) == .Some("Duke")
+    let pd2: Vec<u8> = Vec.new()
+    pd2.push_u32_be(0x30)
+    pd2.push_str("Boss")
+    while pd2.len() < 4 + 60 {
+        pd2.push(0)
+    }
+    pd2.push(0)
+    let pd2a = open_paperdoll(mut ctx, packet2_packet(0x88, pd2))
+    assert pd2a.len() == 2
+    match pd2a[0] {
+        .UpdatePaperdoll { serial, can_lift, title, request_contents } => {
+            assert serial == 0x30 && !can_lift && title == "Boss" && request_contents
+        }
+        _ => assert false,
+    }
+    assert pd2a[1] is .FocusPaperdoll { serial: 0x30 }
+    let pd3a = open_paperdoll(mut ctx, packet2_packet(0x88, pd2))
+    match pd3a[0] {
+        .UpdatePaperdoll { request_contents, .. } => assert !request_contents
+        _ => assert false,
+    }
+    // Saved position is used for new paperdolls; missing mobile stops after serial.
+    ctx.ui.saved_positions.insert(0x31, PacketPosition { x: 222, y: 333 })
+    let _ = packet2_add_mobile(mut ctx, 0x31, 0x0190, 1, 1)
+    let pd_missing: Vec<u8> = Vec.new()
+    pd_missing.push_u32_be(0x9999)
+    let pd4a = open_paperdoll(mut ctx, packet2_packet(0x88, pd_missing))
+    assert pd4a.len() == 0
+    let pd4: Vec<u8> = Vec.new()
+    pd4.push_u32_be(0x31)
+    pd4.push_str("Saved")
+    while pd4.len() < 4 + 60 {
+        pd4.push(0)
+    }
+    pd4.push(0)
+    match (open_paperdoll(mut ctx, packet2_packet(0x88, pd4)))[0] {
+        .OpenPaperdoll { x, y, .. } => assert x == 222 && y == 333
+        _ => assert false,
+    }
+    let miss_pd: Vec<u8> = Vec.new()
+    miss_pd.push_u32_be(0x9999)
+    assert open_paperdoll(mut ctx, packet2_packet(0x88, miss_pd)).len() == 0
+
+    // UpdateName updates world map entry, mobile name and name overhead action.
+    let _ = packet2_add_mobile(mut ctx, 0x32, 0x0190, 1, 1)
+    let wme = classicuo.game.WMapEntity.new(0x32)
+    wme.name = "OldMap"
+    let _ = ctx.wmap.entities.insert(0x32, wme)
+    ctx.ui.name_overheads.insert(0x32)
+    let nb: Vec<u8> = Vec.new()
+    nb.push_u32_be(0x32)
+    nb.push_str("NewName")
+    nb.push(0)
+    let na = update_name(mut ctx, packet2_packet(0x98, nb))
+    assert na.len() == 1
+    match na[0] {
+        .RefreshNameOverhead { serial, name } => {
+            assert serial == 0x32 && name == "NewName"
+        }
+        _ => assert false,
+    }
+    assert (ctx.world.mobiles.get_cloned(0x32) ?? classicuo.world.WorldMobile.new(0)).name == "NewName"
+    match ctx.wmap.get_entity(0x32) {
+        .Some(e) => assert e.name == "NewName",
+        .None => assert false,
+    }
+    // Player rename keeps upstream dead SetWindowTitle branch (no action).
+    let pnb: Vec<u8> = Vec.new()
+    pnb.push_u32_be(1)
+    pnb.push_str("Hero")
+    pnb.push(0)
+    let pna = update_name(mut ctx, packet2_packet(0x98, pnb))
+    assert pna.len() == 0
+    assert (ctx.world.mobiles.get_cloned(1) ?? classicuo.world.WorldMobile.new(0)).name == "Hero"
+    let miss_name: Vec<u8> = Vec.new()
+    miss_name.push_u32_be(0x9999)
+    miss_name.push_str("Ghost")
+    miss_name.push(0)
+    assert update_name(mut ctx, packet2_packet(0x98, miss_name)).len() == 0
+    let name_out = Packet2Context.new()
+    assert update_name(mut name_out, packet2_packet(0x98, [])).len() == 0
+
+    // OpenUrl (no InGame check), empty ignored.
+    let ub: Vec<u8> = Vec.new()
+    ub.push_str("https://example.test")
+    ub.push(0)
+    let ua = open_url(mut ctx, packet2_packet(0xA5, ub))
+    assert ua.len() == 1
+    match ua[0] {
+        .LaunchBrowser { url } => assert url == "https://example.test"
+        _ => assert false,
+    }
+    assert open_url(mut ctx, packet2_packet(0xA5, [0])).len() == 0
+
+    // TipWindow flag 0 centers at 200/100 and replaces CR with LF.
+    let tb: Vec<u8> = Vec.new()
+    tb.push(0)
+    tb.push_u32_be(0x1234_5678)
+    tb.push_u16_be(11)
+    tb.push_str("line1\rline2")
+    let ta = tip_window(mut ctx, packet2_packet(0xA6, tb))
+    assert ta.len() == 1
+    match ta[0] {
+        .ShowTipNotice { tip, flag, text, x, y } => {
+            assert tip == 0x1234_5678 && flag == 0 && text == "line1\nline2"
+            assert x == 200 && y == 100
+        }
+        _ => assert false,
+    }
+    // flag 1 returns immediately; other flags use 20/20.
+    assert tip_window(mut ctx, packet2_packet(0xA6, [1])).len() == 0
+    let tb2: Vec<u8> = Vec.new()
+    tb2.push(2)
+    tb2.push_u32_be(7)
+    tb2.push_u16_be(1)
+    tb2.push_str("x")
+    let t2 = tip_window(mut ctx, packet2_packet(0xA6, tb2))
+    match t2[0] {
+        .ShowTipNotice { flag, x, y, .. } => assert flag == 2 && x == 20 && y == 20
+        _ => assert false,
+    }
+
+    // AttackCharacter closes previous target status then requests the new one.
+    let _ = packet2_add_mobile(mut ctx, 0x33, 0x0190, 1, 1)
+    let _ = packet2_add_mobile(mut ctx, 0x34, 0x0190, 1, 1)
+    let _ = ctx.world.set_hits_request(0x33, .Pending)
+    ctx.world.target.last_attack = 0x33
+    let aa = attack_character(mut ctx, packet2_packet(0xAA, [0, 0, 0, 0x34]))
+    assert aa.len() == 2
+    match aa[0] {
+        .SendCloseStatus { serial } => assert serial == 0x33
+        _ => assert false,
+    }
+    match aa[1] {
+        .SendStatusRequest { serial } => assert serial == 0x34
+        _ => assert false,
+    }
+    assert ctx.world.target.last_attack == 0x34
+    assert ctx.world.hits_request(0x33) is .None
+
+    // TextEntryDialog.
+    let te: Vec<u8> = Vec.new()
+    te.push_u32_be(0x4000_0200)
+    te.push(9)
+    te.push(11)
+    te.push_u16_be(5)
+    te.push_str("Hello")
+    te.push(1)
+    te.push(2)
+    te.push_u32_be(100)
+    te.push_u16_be(4)
+    te.push_str("Desc")
+    let tea = text_entry_dialog(mut ctx, packet2_packet(0xAB, te))
+    assert tea.len() == 1
+    match tea[0] {
+        .OpenTextEntryDialog { serial, x, y, variant, max_length, text, description, button_id, parent_id, can_close_with_right_click } => {
+            assert serial == 0x4000_0200 && x == 143 && y == 172
+            assert variant == 2 && max_length == 100
+            assert text == "Hello" && description == "Desc"
+            assert button_id == 11 && parent_id == 9 && can_close_with_right_click
+        }
+        _ => assert false,
+    }
+    let no_game_te = Packet2Context.new()
+    assert text_entry_dialog(mut no_game_te, packet2_packet(0xAB, [])).len() == 0
+
+    // UnicodeTalk during login scene: warnings only when scene present.
+    let login_ctx = Packet2Context.new()
+    login_ctx.in_login_scene = true
+    let mut_body: Vec<u8> = Vec.new()
+    for _ in 0..48 {
+        mut_body.push(0)
+    }
+    let lta = unicode_talk(mut login_ctx, packet2_packet(0xAE, mut_body))
+    assert lta.len() == 2
+    let mut_body2: Vec<u8> = Vec.new()
+    for _ in 0..10 {
+        mut_body2.push(0)
+    }
+    let ltb = unicode_talk(mut login_ctx, packet2_packet(0xAE, mut_body2))
+    assert ltb.len() == 1
+    let not_login = Packet2Context.new()
+    assert unicode_talk(mut not_login, packet2_packet(0xAE, mut_body)).len() == 0
+
+    // UnicodeTalk system hack returns raw 40-byte packet.
+    let ub_body: Vec<u8> = Vec.new()
+    ub_body.push_u32_be(0)
+    ub_body.push_u16_be(0)
+    ub_body.push(0)
+    ub_body.push_u16_be(0xFFFF)
+    ub_body.push_u16_be(0xFFFF)
+    ub_body.push_str("ENU")
+    ub_body.push(0)
+    ub_body.push_str("System")
+    ub_body.push(0)
+    let ua2 = unicode_talk(mut ctx, packet2_packet(0xAE, ub_body))
+    assert ua2.len() == 1
+    match ua2[0] {
+        .SendRawPacket { bytes } => {
+            assert bytes.len() == 40
+            assert bytes[0] == 0x03 && bytes[1] == 0x00 && bytes[2] == 0x28
+            assert bytes[39] == 0x00
+        }
+        _ => assert false,
+    }
+
+    // UnicodeTalk normal message at absolute offset 48 (UTF-16BE text).
+    let _ = packet2_add_mobile(mut ctx, 0x35, 0x0190, 1, 1)
+    if ctx.world.mobiles.get_cloned(0x35) is .Some(m) {
+        m.name = ""
+        let _ = ctx.world.mobiles.insert(0x35, m)
+    }
+    ctx.profile.chat_font = 5
+    let tb3: Vec<u8> = Vec.new()
+    tb3.push_u32_be(0x35)
+    tb3.push_u16_be(0x0190)
+    tb3.push(0)
+    tb3.push_u16_be(0x1234)
+    tb3.push_u16_be(0xFFFF)
+    tb3.push_str("ENU")
+    tb3.push(0)
+    tb3.push_str("Speaker")
+    tb3.push(0)
+    packet2_pad_to(mut tb3, 47)
+    tb3.push_u16_be(0x0048)
+    tb3.push_u16_be(0x0069)
+    tb3.push_u16_be(0)
+    let ta3 = unicode_talk(mut ctx, packet2_packet(0xAE, tb3))
+    assert ta3.len() == 1
+    match ta3[0] {
+        .Message { parent, text, name, hue, message_type_raw, packet_font, font, text_type, unicode, language } => {
+            assert parent is .Some(0x35)
+            assert text == "Hi" && name == "Speaker" && hue == 0x1234
+            assert message_type_raw == 0 && packet_font == 0xFFFF
+            assert font == 5 && text_type is .Object && unicode && language == "ENU"
+        }
+        _ => assert false,
+    }
+    assert (ctx.world.mobiles.get_cloned(0x35) ?? classicuo.world.WorldMobile.new(0)).name == "Speaker"
+    assert ctx.messages.len() == 1
+    // Guild message sets GuildAlly without touching the entity name.
+    tb3[6] = 14
+    let ta4 = unicode_talk(mut ctx, packet2_packet(0xAE, tb3))
+    assert ta4.len() == 1
+    match ta4[0] {
+        .Message { message_type_raw, text_type, .. } => {
+            assert message_type_raw == 14 && text_type is .GuildAlly
+        }
+        _ => assert false,
+    }
+    assert ctx.messages.len() == 2
+}

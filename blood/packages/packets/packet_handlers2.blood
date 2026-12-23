@@ -1,0 +1,923 @@
+// Headless port of ClassicUO.Client/Network/PacketHandlers.cs lines 1745-3704
+// (DeathScreen through UnicodeTalk). Packet bytes include the packet id at index 0;
+// parsing starts at offset 1, matching `AnalyzePacket`'s `buffer.Seek(1)`.
+
+namespace classicuo.packets
+
+// ---------------------------------------------------------------------------
+// Private helpers (all prefixed p2_)
+// ---------------------------------------------------------------------------
+
+priv fn p2_reader(packet: [u8]) -> classicuo.io.StackDataReader {
+    let p = classicuo.io.StackDataReader.new(packet)
+    p.seek(1)
+    p
+}
+
+/// C# `p[0]` is the absolute first byte of the packet buffer.
+priv fn p2_first_byte(p: classicuo.io.StackDataReader) -> u8 {
+    let b = p.buffer()
+    if b.len() > 0 {
+        return b[0]
+    }
+    0
+}
+
+priv fn p2_clamp_light(level: u8) -> u8 {
+    if level > MAX_LIGHT_LEVEL {
+        return MAX_LIGHT_LEVEL
+    }
+    level
+}
+
+priv fn p2_lock_from_code(code: u8) -> classicuo.game.Lock {
+    match code {
+        1 => .Down,
+        2 => .Locked,
+        _ => .Up,
+    }
+}
+
+priv fn p2_mobile_graphic_is_dead(graphic: u16) -> bool {
+    graphic == 0x0192
+        || graphic == 0x0193
+        || (graphic >= 0x025F && graphic <= 0x0260)
+        || graphic == 0x2B6
+        || graphic == 0x02B7
+}
+
+priv fn p2_set_mobile_graphic(mut m: classicuo.world.WorldMobile, graphic: u16) {
+    m.graphic = graphic
+    m.is_human = classicuo.game.mobile_graphic_is_human(graphic)
+    m.is_dead = p2_mobile_graphic_is_dead(graphic)
+}
+
+priv fn p2_parse_i32_trimmed(s: str) -> Option<i32> {
+    let text = s.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let v = std.num.parse_i32(text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+priv fn p2_update_entity_hits(
+    mut ctx: Packet2Context,
+    serial: u64,
+    hits_max: u16,
+    hits: u16,
+) -> bool {
+    match ctx.world.get_entity_kind(serial) {
+        .Some(.Item) => {
+            if ctx.world.items.get_cloned(serial) is .Some(item) {
+                let _ = ctx.item_hits.insert(serial, PacketVitals { max: hits_max, value: hits })
+                if item.hits_request is .Pending {
+                    item.hits_request = .Received
+                }
+                let _ = ctx.world.items.insert(serial, item)
+                return true
+            }
+        }
+        .Some(.Mobile) => {
+            if ctx.world.mobiles.get_cloned(serial) is .Some(m) {
+                m.hits_max = hits_max
+                m.hits = hits
+                if m.hits_request is .Pending {
+                    m.hits_request = .Received
+                }
+                let _ = ctx.world.mobiles.insert(serial, m)
+                return true
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn p2_update_mobile(mut ctx: Packet2Context, move m: classicuo.world.WorldMobile) {
+    let _ = ctx.world.mobiles.insert(m.serial, m)
+}
+
+priv fn p2_update_item(mut ctx: Packet2Context, move item: classicuo.world.WorldItem) {
+    let _ = ctx.world.items.insert(item.serial, item)
+}
+
+priv fn p2_get_mobile(ctx: Packet2Context, serial: u64) -> Option<classicuo.world.WorldMobile> {
+    ctx.world.mobiles.get_cloned(serial)
+}
+
+priv fn p2_get_item(ctx: Packet2Context, serial: u64) -> Option<classicuo.world.WorldItem> {
+    ctx.world.items.get_cloned(serial)
+}
+
+priv fn p2_entity_graphic(ctx: Packet2Context, serial: u64) -> Option<u16> {
+    match ctx.world.get_entity_kind(serial) {
+        .Some(.Item) => {
+            if ctx.world.items.get_view(serial) is .Some(i) {
+                return .Some(i.graphic)
+            }
+        }
+        .Some(.Mobile) => {
+            if ctx.world.mobiles.get_view(serial) is .Some(m) {
+                return .Some(m.graphic)
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn p2_entity_name(ctx: Packet2Context, serial: u64) -> Option<str> {
+    match ctx.world.get_entity_kind(serial) {
+        .Some(.Item) => {
+            return .Some(ctx.item_names.get_cloned(serial) ?? "")
+        }
+        .Some(.Mobile) => {
+            if ctx.world.mobiles.get_view(serial) is .Some(m) {
+                return .Some(m.name.clone())
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn p2_set_entity_name(mut ctx: Packet2Context, serial: u64, name: str) -> bool {
+    match ctx.world.get_entity_kind(serial) {
+        .Some(.Item) => {
+            let _ = ctx.item_names.insert(serial, name.clone())
+            return true
+        }
+        .Some(.Mobile) => {
+            if ctx.world.mobiles.get_cloned(serial) is .Some(m) {
+                m.name = name.clone()
+                let _ = ctx.world.mobiles.insert(serial, m)
+                return true
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn p2_push_world_events(
+    mut out: Vec<PacketAction2>,
+    move events: Vec<classicuo.world.WorldEvent>,
+) {
+    for ev in move events {
+        match ev {
+            .ContainerRefresh { serial, kind } => {
+                match kind {
+                    .Mobile => out.push(PacketAction2.RefreshPaperdoll { serial }),
+                    .Item => out.push(PacketAction2.RefreshContainerGump { serial }),
+                }
+            }
+            .GridLootRefresh { serial } => out.push(PacketAction2.RefreshGridLoot { serial }),
+            .PlayerAbilitiesRefresh => {
+                // The serial of the player is filled by the caller when known.
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn p2_refresh_container_if_open(
+    ctx: Packet2Context,
+    serial: u64,
+    mut out: Vec<PacketAction2>,
+) {
+    if ctx.ui.container_gumps.contains(serial) {
+        out.push(PacketAction2.RefreshContainerGump { serial })
+    }
+}
+
+priv fn p2_refresh_paperdoll_if_open(
+    ctx: Packet2Context,
+    serial: u64,
+    mut out: Vec<PacketAction2>,
+) {
+    if ctx.ui.paperdolls.contains(serial) {
+        out.push(PacketAction2.RefreshPaperdoll { serial })
+    }
+}
+
+priv fn p2_hits_status_code(status: classicuo.game.HitsRequestStatus) -> u8 {
+    match status {
+        .None => 0,
+        .Pending => 1,
+        .Received => 2,
+    }
+}
+
+/// Mirrors `GameActions.SendCloseStatus` and returns the socket action it emits.
+priv fn p2_send_close_status(
+    mut ctx: Packet2Context,
+    serial: u64,
+    force_in: bool,
+) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if ctx.version >= classicuo.utility.CV_200 && ctx.world.in_game() {
+        let mut_force = force_in
+        if ctx.world.get_entity_kind(serial) is .Some(_) {
+            if p2_hits_status_code(ctx.world.hits_request(serial)) >= 1 {
+                let _ = ctx.world.set_hits_request(serial, .None)
+                mut_force = true
+            }
+        }
+        if mut_force && classicuo.game.is_valid(serial.to_u32()) {
+            events.push(PacketAction2.SendCloseStatus { serial })
+        }
+    }
+    events
+}
+
+/// Mirrors `GameActions.RequestMobileStatus` and returns the socket action it emits.
+priv fn p2_request_mobile_status(
+    mut ctx: Packet2Context,
+    serial: u64,
+    force_in: bool,
+) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let mut_force = force_in
+    if ctx.world.get_entity_kind(serial) is .Some(_) {
+        if mut_force && p2_hits_status_code(ctx.world.hits_request(serial)) >= 1 {
+            let close_events = p2_send_close_status(mut ctx, serial, false)
+            for ev in move close_events {
+                events.push(ev)
+            }
+        }
+        if p2_hits_status_code(ctx.world.hits_request(serial)) < 2 {
+            let _ = ctx.world.set_hits_request(serial, .Pending)
+            mut_force = true
+        }
+    }
+    if mut_force && classicuo.game.is_valid(serial.to_u32()) {
+        events.push(PacketAction2.SendStatusRequest { serial })
+    }
+    events
+}
+
+priv fn p2_replace_lookup(replaces: Vec<classicuo.assets.GroupReplace>, index: u16) -> Option<u8> {
+    for r in replaces {
+        if r.group() == index {
+            return .Some(r.replace())
+        }
+    }
+    .None
+}
+
+priv fn p2_replaced_object_animation(
+    ctx: Packet2Context,
+    graphic: u16,
+    index: u16,
+) -> u8 {
+    let group = ctx.animation_groups.get_cloned(graphic) ?? classicuo.assets.get_group_index(
+        graphic,
+        classicuo.assets.calculate_type_by_graphic(graphic),
+    )
+    match group {
+        .Low => {
+            let effective = match p2_replace_lookup(ctx.animation_replaces_low, index) {
+                .Some(r) => if r == 0xFF { 0u16 } else { r.to_u16() },
+                .None => index,
+            }
+            (effective % classicuo.assets.LOW_ANIMATION_COUNT.to_u16()).to_u8()
+        }
+        .People => {
+            let effective = match p2_replace_lookup(ctx.animation_replaces_people, index) {
+                .Some(r) => if r == 0xFF { 0u16 } else { r.to_u16() },
+                .None => index,
+            }
+            (effective % classicuo.assets.PEOPLE_ANIMATION_COUNT.to_u16()).to_u8()
+        }
+        _ => (index % classicuo.assets.HIGH_ANIMATION_COUNT.to_u16()).to_u8(),
+    }
+}
+
+priv fn p2_translate_cliloc(
+    ctx: Packet2Context,
+    cliloc_num: i32,
+    arg: str,
+    capitalize: bool,
+) -> str {
+    ctx.clilocs.translate(cliloc_num, arg, capitalize)
+}
+
+priv fn p2_format_fixed1(value: f32) -> str {
+    let negative = value < 0.0_f32
+    let abs_v = if negative { -value } else { value }
+    let scaled = (abs_v * 10.0_f32 + 0.5_f32).to_i64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    let sign = if negative && scaled != 0 { "-" } else { "" }
+    "${sign}${whole}.${frac}"
+}
+
+priv fn p2_shop_first(ctx: Packet2Context) -> Option<u64> {
+    for vendor in ctx.ui.shop_order {
+        if ctx.ui.shops.get_view(vendor) is .Some(_) {
+            return .Some(vendor)
+        }
+    }
+    .None
+}
+
+priv fn p2_shop_remove(mut ctx: Packet2Context, vendor: u64) -> bool {
+    if ctx.ui.shops.remove(vendor) is .None {
+        return false
+    }
+    let kept: Vec<u64> = Vec.new()
+    for v in ctx.ui.shop_order {
+        if v != vendor {
+            kept.push(v)
+        }
+    }
+    ctx.ui.shop_order = kept
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Handlers (lines 1745-2350)
+// ---------------------------------------------------------------------------
+
+/// Port of `DeathScreen` (0x2C).
+pub fn death_screen(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let action = p.read_u8()
+    if action != 1 {
+        ctx.weather.reset()
+        events.push(PacketAction2.WeatherReset)
+        events.push(PacketAction2.PlayMusic { index: DEATH_MUSIC_INDEX, looped: true })
+        if ctx.profile.enable_death_screen {
+            let timer = ctx.tick + DEATH_SCREEN_TIMER_MS
+            ctx.death_screen_timer = timer
+            if ctx.world.player_serial is .Some(ps) {
+                events.push(PacketAction2.SetDeathScreenTimer { serial: ps, timer })
+            }
+        }
+        let player_dead = false
+        let player_ok = false
+        if ctx.world.player_serial is .Some(ps) {
+            if ctx.world.mobiles.get_view(ps) is .Some(pl) {
+                player_ok = true
+                player_dead = pl.is_dead
+            }
+        }
+        if player_ok {
+            if !player_dead {
+                events.push(PacketAction2.StopWarMusic)
+            }
+            events.push(PacketAction2.SendChangeWarMode { war: false })
+        }
+    }
+    events
+}
+
+/// Port of `MobileAttributes` (0x2D).
+pub fn mobile_attributes(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be()
+    let serial64 = serial.to_u64()
+    if ctx.world.get_entity_kind(serial64) is .None {
+        return events
+    }
+    let hits_max = p.read_u16_be()
+    let hits = p.read_u16_be()
+    let _ = p2_update_entity_hits(mut ctx, serial64, hits_max, hits)
+    if classicuo.game.is_mobile(serial) {
+        let mobile = p2_get_mobile(ctx, serial64)
+        if mobile is .None {
+            return events
+        }
+        let m = mobile ?? classicuo.world.WorldMobile.new(serial64)
+        let mana_max = p.read_u16_be()
+        let mana = p.read_u16_be()
+        let stamina_max = p.read_u16_be()
+        let stamina = p.read_u16_be()
+        let _ = ctx.mobile_mana.insert(serial64, PacketVitals { max: mana_max, value: mana })
+        let _ = ctx.mobile_stamina.insert(serial64, PacketVitals { max: stamina_max, value: stamina })
+        let _ = m
+        if ctx.world.player_serial == .Some(serial64) {
+            events.push(PacketAction2.SignalUoAssist { signal: .Hits })
+            events.push(PacketAction2.SignalUoAssist { signal: .Stamina })
+            events.push(PacketAction2.SignalUoAssist { signal: .Mana })
+        }
+    }
+    events
+}
+
+/// Port of `EquipItem` (0x2E).
+pub fn equip_item(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be()
+    let serial64 = serial.to_u64()
+    let _ = ctx.world.ensure_item(serial64)
+    let item = p2_get_item(ctx, serial64) ?? classicuo.world.WorldItem.new(serial64)
+
+    if item.graphic != 0 && item.layer != .Backpack {
+        let world_events = ctx.world.remove_item_from_container(serial64)
+        p2_push_world_events(mut events, move world_events)
+        item = p2_get_item(ctx, serial64) ?? item
+    }
+
+    if classicuo.game.is_valid(item.container) {
+        let container64 = item.container.to_u64()
+        p2_refresh_container_if_open(ctx, container64, mut events)
+        p2_refresh_paperdoll_if_open(ctx, container64, mut events)
+    }
+
+    let graphic_add = p.read_u16_be().to_i32() + p.read_i8().to_i32()
+    item.graphic = graphic_add.to_u16()
+    let layer_code = p.read_u8()
+    item.layer = classicuo.game.Layer.from_code(layer_code) ?? .Invalid
+    let container = p.read_u32_be()
+    item.container = container
+    item.hue = classicuo.game.fix_entity_hue(p.read_u16_be())
+    item.amount = 1
+
+    let container64 = container.to_u64()
+    let entity_kind = ctx.world.get_entity_kind(container64)
+    p2_update_item(mut ctx, item)
+    if entity_kind is .Some(_) {
+        let _ = ctx.world.attach_item_to_container(serial64, container64)
+    }
+
+    if layer_code >= 0x1A && layer_code <= 0x1C {
+        // Shop layers: item stays as-is in C#.
+    } else if classicuo.game.is_valid(container) && layer_code < 0x19 {
+        p2_refresh_paperdoll_if_open(ctx, container64, mut events)
+    }
+
+    if entity_kind is .Some(.Mobile)
+        && ctx.world.player_serial == .Some(container64)
+        && (layer_code == 0x01 || layer_code == 0x02)
+    {
+        events.push(PacketAction2.UpdatePlayerAbilities { serial: container64 })
+    }
+    events
+}
+
+/// Port of `Swing` (0x2F).
+pub fn swing(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    p.skip(1)
+    let attackers = p.read_u32_be().to_u64()
+    if ctx.world.player_serial != .Some(attackers) {
+        return events
+    }
+    let defenders = p.read_u32_be().to_u64()
+    let last_attack = ctx.world.target.last_attack
+    if last_attack != defenders {
+        return events
+    }
+    let player = ctx.world.player() ?? classicuo.world.WorldMobile.new(0)
+    if !player.in_war_mode {
+        return events
+    }
+    if !(ctx.player_walk.last_step_request_time + TIME_TURN_TO_LASTTARGET_MS < ctx.tick) {
+        return events
+    }
+    if ctx.player_walk.steps_count != 0 {
+        return events
+    }
+    if p2_get_mobile(ctx, defenders) is .Some(enemy) {
+        let pdir = classicuo.game.get_direction_ab(
+            player.x.to_i32(),
+            player.y.to_i32(),
+            enemy.x.to_i32(),
+            enemy.y.to_i32(),
+        )
+        if ctx.player_walk.can_walk && player.direction != pdir {
+            events.push(PacketAction2.PlayerWalk {
+                serial: player.serial,
+                direction: pdir,
+                run: false,
+            })
+        }
+    }
+    events
+}
+
+/// Port of `Unknown_0x32`.
+pub fn unknown_0x32(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let _ = ctx
+    let _ = packet
+    []
+}
+
+/// Port of `UpdateSkills` (0x3A).
+pub fn update_skills(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let type_byte = p.read_u8()
+    let have_cap = (type_byte != 0 && type_byte <= 0x03) || type_byte == 0xDF
+    let is_single_update = type_byte == 0xFF || type_byte == 0xDF
+
+    if type_byte == 0xFE {
+        let count = p.read_u16_be().to_u64()
+        ctx.skills.definitions = Vec.new()
+        ctx.skills.sorted_indices = Vec.new()
+        for i in 0..count {
+            let have_button = p.read_bool()
+            let name_length = p.read_u8().to_i64()
+            let name = p.read_ascii(name_length)
+            ctx.skills.definitions.push(PacketSkillEntry {
+                index: i,
+                name,
+                have_button,
+            })
+        }
+        let count_defs = ctx.skills.definitions.len()
+        let order: Vec<u64> = Vec.with_capacity(count_defs)
+        for i in 0..count_defs {
+            order.push(i)
+        }
+        // Stable insertion sort by skill name, mirroring the sorted skills list.
+        let n = order.len()
+        let i: u64 = 1
+        while i < n {
+            let key = order[i]
+            let key_name = ctx.skills.definitions[key].name
+            let j = i
+            while j > 0 {
+                let prev = order[j - 1]
+                let prev_name = ctx.skills.definitions[prev].name
+                if std.text.cmp(prev_name, key_name) is .Greater {
+                    order[j] = prev
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            order[j] = key
+            i += 1
+        }
+        ctx.skills.sorted_indices = order
+        events.push(PacketAction2.SkillsLoaded { count: count_defs })
+        return events
+    }
+
+    if !is_single_update && (type_byte == 1 || type_byte == 3 || ctx.world.skills_requested) {
+        ctx.world.skills_requested = false
+        if ctx.profile.standard_skills_gump {
+            if !ctx.ui.standard_skills_gump_open {
+                ctx.ui.standard_skills_gump_open = true
+                events.push(PacketAction2.OpenStandardSkillsGump { x: 100, y: 100 })
+            }
+        } else {
+            if !ctx.ui.advanced_skills_gump_open {
+                ctx.ui.advanced_skills_gump_open = true
+                events.push(PacketAction2.OpenAdvancedSkillsGump { x: 100, y: 100 })
+            }
+        }
+    }
+
+    while p.position() < p.length() {
+        let id = p.read_u16_be()
+        if p.position() >= p.length() {
+            break
+        }
+        if id == 0 && type_byte == 0 {
+            break
+        }
+        if type_byte == 0 || type_byte == 0x02 {
+            id = (id.to_i32() - 1).to_u16()
+        }
+        let real_val = p.read_u16_be()
+        let base_val = p.read_u16_be()
+        let locked = p2_lock_from_code(p.read_u8())
+        let cap: u16 = 1000
+        if have_cap {
+            cap = p.read_u16_be()
+        }
+        let id64 = id.to_u64()
+        if id64 < ctx.skills.player_skills.len() {
+            let slot = ctx.skills.player_skills[id64]
+            let old_value = slot.value_fixed.to_f32() / 10.0_f32
+            let new_value = real_val.to_f32() / 10.0_f32
+            let change = new_value - old_value
+            if is_single_update {
+                let abs_change10 = (change * 10.0_f32).abs()
+                if change != 0.0_f32
+                    && !std.f32.is_nan(change)
+                    && ctx.profile.show_skills_changed_message
+                    && abs_change10 >= ctx.profile.show_skills_changed_delta_value.to_f32()
+                {
+                    let skill_name = if id64 < ctx.skills.definitions.len() {
+                        ctx.skills.definitions[id64].name
+                    } else {
+                        ""
+                    }
+                    let direction = if change < 0.0_f32 { "decreased" } else { "increased" }
+                    let abs_change = if change < 0.0_f32 { -change } else { change }
+                    let now_value = old_value + change
+                    let message = "Your skill in ${skill_name} has ${direction} by ${p2_format_fixed1(abs_change)}.  It is now ${p2_format_fixed1(now_value)}."
+                    events.push(PacketAction2.Message {
+                        parent: .None,
+                        text: message,
+                        name: "System",
+                        hue: 0x58,
+                        message_type_raw: classicuo.game.MessageType.System.code(),
+                        packet_font: 0,
+                        font: 3,
+                        text_type: .System,
+                        unicode: false,
+                        language: ctx.language.clone(),
+                    })
+                }
+            }
+            ctx.skills.player_skills[id64] = PacketSkillSlot {
+                base_fixed: base_val,
+                value_fixed: real_val,
+                cap_fixed: cap,
+                lock: locked,
+            }
+            if ctx.profile.standard_skills_gump {
+                if ctx.ui.standard_skills_gump_open {
+                    events.push(PacketAction2.UpdateStandardSkillsGump { skill_index: id })
+                }
+            } else {
+                if ctx.ui.advanced_skills_gump_open {
+                    events.push(PacketAction2.UpdateAdvancedSkillsGump)
+                }
+            }
+        }
+        if is_single_update {
+            break
+        }
+    }
+    events
+}
+
+/// Port of `Pathfinding` (0x38).
+pub fn pathfinding(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let z = p.read_u16_be()
+    if ctx.world.player_serial is .Some(ps) {
+        events.push(PacketAction2.WalkTo { serial: ps, x, y, z, distance: 0 })
+    }
+    events
+}
+
+/// Port of `UpdateContainedItems` (0x3C).
+pub fn update_contained_items(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let count = p.read_u16_be().to_u64()
+    for i in 0..count {
+        let serial = p.read_u32_be().to_u64()
+        let graphic = (p.read_u16_be().to_i32() + p.read_u8().to_i32()).to_u16()
+        let amount_read = p.read_u16_be()
+        let amount = if amount_read < 1 { 1 } else { amount_read }
+        let x = p.read_u16_be()
+        let y = p.read_u16_be()
+        if ctx.version >= classicuo.utility.CV_6017 {
+            p.skip(1)
+        }
+        let container_serial = p.read_u32_be()
+        let hue = p.read_u16_be()
+        let container64 = container_serial.to_u64()
+        if i == 0 {
+            if ctx.world.get_entity_kind(container64) is .Some(_) {
+                let is_corpse = p2_entity_graphic(ctx, container64) == .Some(0x2006)
+                events.push(PacketAction2.ClearContainerAndRemoveItems {
+                    container: container64,
+                    remove_unequipped: is_corpse,
+                })
+            }
+        }
+        events.push(PacketAction2.AddItemToContainer {
+            serial,
+            graphic,
+            amount,
+            x,
+            y,
+            hue,
+            container: container64,
+        })
+    }
+    events
+}
+
+/// Port of `CloseVendorInterface` (0x3B).
+pub fn close_vendor_interface(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    if p2_shop_remove(mut ctx, serial) {
+        events.push(PacketAction2.DisposeShopGump { serial })
+    }
+    events
+}
+
+/// Port of `PersonalLightLevel` (0x4E).
+pub fn personal_light_level(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    if ctx.world.player_serial == .Some(serial) {
+        let level = p.read_u8()
+        level = p2_clamp_light(level)
+        ctx.light.set_real_personal(level.to_i32())
+        if !ctx.profile.use_custom_light_level {
+            ctx.light.set_personal(level.to_i32())
+            events.push(PacketAction2.SetPersonalLight { real: level, personal: .Some(level) })
+        } else {
+            events.push(PacketAction2.SetPersonalLight { real: level, personal: .None })
+        }
+    }
+    events
+}
+
+/// Port of `LightLevel` (0x4F).
+pub fn light_level(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let level = p2_clamp_light(p.read_u8())
+    ctx.light.set_real_overall(level.to_i32())
+    if !ctx.profile.use_custom_light_level || ctx.profile.light_level_type == 1 {
+        let overall = if ctx.profile.light_level_type == 1 {
+            let custom = ctx.profile.light_level
+            if level < custom { level } else { custom }
+        } else {
+            level
+        }
+        ctx.light.set_overall(overall.to_i32())
+        events.push(PacketAction2.SetOverallLight { real: level, overall: .Some(overall) })
+    } else {
+        events.push(PacketAction2.SetOverallLight { real: level, overall: .None })
+    }
+    events
+}
+
+/// Port of `PlaySoundEffect` (0x54).
+pub fn play_sound_effect(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if ctx.world.player_serial is .None {
+        return events
+    }
+    let p = p2_reader(packet)
+    p.skip(1)
+    let index = p.read_u16_be()
+    let audio = p.read_u16_be()
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let z = p.read_u16_be().to_i16()
+    events.push(PacketAction2.PlaySound { index, audio, x, y, z })
+    events
+}
+
+/// Port of `PlayMusic` (0x6D).
+pub fn play_music(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let _ = ctx
+    let p = p2_reader(packet)
+    if p.length() == 3 {
+        let cmd = p.read_u8()
+        let index = p.read_u8()
+        if cmd == 0x1F && index == 0xFF {
+            events.push(PacketAction2.StopMusic)
+        } else {
+            events.push(PacketAction2.PlayMusic { index: index.to_u16(), looped: false })
+        }
+    } else {
+        let index = p.read_u16_be()
+        events.push(PacketAction2.PlayMusic { index, looped: false })
+    }
+    events
+}
+
+/// Port of `LoginComplete` (0x55).
+pub fn login_complete(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    let _ = packet
+    if ctx.world.player_serial is .Some(ps) && ctx.world.player().is_some() && ctx.in_login_scene {
+        events.push(PacketAction2.SwitchToGameScene)
+        let status_events = p2_request_mobile_status(mut ctx, ps, false)
+        for ev in move status_events {
+            events.push(ev)
+        }
+        events.push(PacketAction2.OpenChat)
+        events.push(PacketAction2.SendSkillsRequest { serial: ps })
+        events.push(PacketAction2.DoubleClickDelayed { serial: ps })
+        if ctx.version >= classicuo.utility.CV_306E {
+            events.push(PacketAction2.SendClientType)
+        }
+        if ctx.version >= classicuo.utility.CV_305D {
+            events.push(PacketAction2.SendClientViewRange { range: ctx.world.view_range })
+        }
+        events.push(PacketAction2.RestoreProfileGumps)
+    }
+    events
+}
+
+/// Port of `MapData` (0x56).
+pub fn map_data(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.world.in_game() {
+        return events
+    }
+    let p = p2_reader(packet)
+    let serial = p.read_u32_be().to_u64()
+    if ctx.ui.map_gumps.get_view(serial) is .None {
+        return events
+    }
+    let msg_type = p.read_u8()
+    // MapMessageType codes: Add=1, Insert=2, Move=3, Remove=4, Clear=5, Edit=6,
+    // EditResponse=7.
+    if msg_type == 1 {
+        p.skip(1)
+        let x = p.read_u16_be()
+        let y = p.read_u16_be()
+        if ctx.ui.map_gumps.get_cloned(serial) is .Some(g) {
+            g.pins.push(PacketMapPin { x, y })
+            let _ = ctx.ui.map_gumps.insert(serial, g)
+        }
+        events.push(PacketAction2.MapAddPin { serial, x, y })
+    } else if msg_type == 5 {
+        if ctx.ui.map_gumps.get_cloned(serial) is .Some(g) {
+            g.pins = Vec.new()
+            let _ = ctx.ui.map_gumps.insert(serial, g)
+        }
+        events.push(PacketAction2.MapClearPins { serial })
+    } else if msg_type == 7 {
+        let state = p.read_u8()
+        if ctx.ui.map_gumps.get_cloned(serial) is .Some(g) {
+            g.plot_state = state
+            let _ = ctx.ui.map_gumps.insert(serial, g)
+        }
+        events.push(PacketAction2.MapSetPlotState { serial, state })
+    }
+    events
+}
+
+/// Port of `SetTime` (0x5B).
+pub fn set_time(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let _ = ctx
+    let _ = packet
+    []
+}
+
+/// Port of `SetWeather` (0x65).
+pub fn set_weather(mut ctx: Packet2Context, packet: [u8]) -> Vec<PacketAction2> {
+    let events: Vec<PacketAction2> = Vec.new()
+    if !ctx.game_scene_present {
+        return events
+    }
+    let p = p2_reader(packet)
+    let raw_type = p.read_u8()
+    let weather_type = classicuo.game.WeatherType.from_code(raw_type) ?? .Invalid1
+    let same = ctx.weather.current_weather == .Some(weather_type)
+    if !same {
+        let count = p.read_u8()
+        let temperature = p.read_u8()
+        let _ = ctx.weather.generate(
+            weather_type,
+            count,
+            temperature,
+            ctx.tick.to_u64(),
+            ctx.viewport_width,
+            ctx.viewport_height,
+            mut ctx.weather_rng,
+        )
+        events.push(PacketAction2.GenerateWeather { weather_type, count, temperature })
+    }
+    events
+}
