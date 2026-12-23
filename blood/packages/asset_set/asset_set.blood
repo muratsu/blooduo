@@ -1,0 +1,774 @@
+// Unified headless UO data set loader.
+//
+// `UODataSet` combines the classicuo.assets byte decoders with classicuo.io file/index
+// helpers (FileBacked/MUL/UOP/DefReader/override map) and applies verdata, art.def,
+// gump.def, Sound.def and TexTerr.def overrides where the headless APIs allow. Every
+// accessor is pure; only `UODataSet.load` (and `AssetSetOptions.from_settings`) reads
+// through `std.sys.Fs`.
+
+namespace classicuo.asset_set
+
+priv struct AssetMapSource {
+    data: Vec<u8>
+    statics: Vec<u8>
+    entries: Vec<classicuo.io.UOFileIndex>
+    staidx: Vec<u8>
+    is_uop: bool
+}
+
+priv struct AssetMapLoad {
+    data: Vec<u8>
+    statics: Vec<u8>
+    entries: Vec<classicuo.io.UOFileIndex>
+    staidx: Vec<u8>
+    is_uop: bool
+    present: bool
+}
+
+/// Loaded UO data set. Fields are private; use the typed accessors (or diagnostics and
+/// loaded/missing file lists) from application code.
+pub struct UODataSet {
+    priv version: u32
+    priv base_path: str
+    priv language: str
+    priv layouts: str
+    priv is_uop: bool
+    priv use_verdata: bool
+    priv preload: Map<str, Vec<u8>>
+    priv override_map: Map<str, str>
+    priv diagnostics: Vec<Diagnostic>
+    priv loaded_files: Vec<str>
+    priv missing_files: Vec<str>
+    priv verdata_applied: u64
+
+    priv verdata: classicuo.assets.VerdataLoader
+    priv verdata_data: Vec<u8>
+
+    priv tiledata_loaded: bool
+    priv land_tiles: Vec<classicuo.assets.LandTiles>
+    priv static_tiles: Vec<classicuo.assets.StaticTiles>
+
+    priv art: Option<classicuo.assets.ArtLoader>
+    priv art_def_loaded: bool
+    priv art_def_rules: Vec<classicuo.assets.ArtDefRule>
+
+    priv hues: Option<classicuo.assets.HuesLoader>
+
+    priv maps: classicuo.assets.MapLoader
+    priv map_sources: Vec<AssetMapSource>
+    priv maps_loaded: bool
+
+    priv light_data: Vec<u8>
+    priv light_entries: Vec<classicuo.io.UOFileIndex>
+    priv lights_loaded: bool
+
+    priv tex_data: Vec<u8>
+    priv tex_entries: Vec<classicuo.io.UOFileIndex>
+    priv tex_loaded: bool
+
+    priv gump_data: Vec<u8>
+    priv gump_entries: Vec<classicuo.io.UOFileIndex>
+    priv gump_is_uop: bool
+    priv gump_ours: Map<u64, Vec<u8>>
+    priv gumps_loaded: bool
+
+    priv clilocs: Map<i32, str>
+    priv cliloc_loaded: bool
+
+    priv skills: Option<classicuo.assets.SkillsLoader>
+    priv speeches: Option<classicuo.assets.SpeechesLoader>
+
+    priv multi_data: Vec<u8>
+    priv multi_entries: Vec<classicuo.io.UOFileIndex>
+    priv multi_is_uop: bool
+    priv multi_loaded: bool
+
+    priv rle_data: Vec<u8>
+    priv rle_loaded: bool
+    priv facet_data: Vec<Vec<u8>>
+
+    priv anim_mul: Vec<Vec<u8>>
+    priv anim_idx: Vec<Vec<u8>>
+    priv anim_uop_data: Vec<Vec<u8>>
+    priv anim_uop_indices: Vec<Option<classicuo.io.UopIndex>>
+    priv anim_sequences: Vec<classicuo.assets.AnimationSequenceInfo>
+    priv anim_group_replaces: Vec<Vec<classicuo.assets.GroupReplace>>
+    priv equip_conv: Option<classicuo.assets.EquipConversions>
+    priv body_defs: Option<classicuo.assets.BodyReplacements>
+    priv corpse_defs: Option<classicuo.assets.BodyReplacements>
+    priv body_conv: Map<u16, classicuo.assets.BodyConvInfo>
+    priv mob_types: Map<i32, classicuo.assets.MobTypeInfo>
+    priv anim_data: Option<classicuo.assets.AnimDataLoader>
+
+    priv sound_data: Vec<u8>
+    priv sound_entries: Vec<classicuo.io.UOFileIndex>
+    priv sound_is_uop: bool
+    priv sound_ours: Map<u64, Vec<u8>>
+    priv sound_loaded: bool
+    priv music: classicuo.assets.MusicLibrary
+
+    priv fonts: Option<classicuo.assets.FontsLoader>
+    priv professions: Option<classicuo.assets.Professions>
+    priv string_dict: Option<classicuo.assets.StringDictionaryLoader>
+
+    priv tile_art_data: Vec<u8>
+    priv tile_art_entries: Vec<classicuo.io.UOFileIndex>
+    priv tile_art_loaded: bool
+}
+
+priv fn aset_empty_dataset(options: AssetSetOptions) -> UODataSet {
+    let maps = classicuo.assets.MapLoader.new(options.maps_layouts)
+    let map_count = maps.maps_count()
+    let map_sources: Vec<AssetMapSource> = Vec.with_capacity(map_count)
+    for _ in 0..map_count {
+        map_sources.push(AssetMapSource {
+            data: [],
+            statics: [],
+            entries: [],
+            staidx: [],
+            is_uop: false,
+        })
+    }
+    let anim_mul: Vec<Vec<u8>> = Vec.with_capacity(10)
+    let anim_idx: Vec<Vec<u8>> = Vec.with_capacity(10)
+    let anim_uop_data: Vec<Vec<u8>> = Vec.with_capacity(10)
+    let anim_uop_indices: Vec<Option<classicuo.io.UopIndex>> = Vec.with_capacity(10)
+    for _ in 0..10 {
+        anim_mul.push([])
+        anim_idx.push([])
+        anim_uop_data.push([])
+        anim_uop_indices.push(.None)
+    }
+    let group_replaces: Vec<Vec<classicuo.assets.GroupReplace>> = []
+    group_replaces.push(Vec.new())
+    group_replaces.push(Vec.new())
+    UODataSet {
+        version: options.version,
+        base_path: options.base_path.clone(),
+        language: options.language.clone(),
+        layouts: options.maps_layouts.clone(),
+        is_uop: false,
+        use_verdata: false,
+        preload: options.preload.clone(),
+        override_map: options.override_map.clone(),
+        diagnostics: [],
+        loaded_files: [],
+        missing_files: [],
+        verdata_applied: 0,
+        verdata: classicuo.assets.VerdataLoader.from_bytes([]),
+        verdata_data: [],
+        tiledata_loaded: false,
+        land_tiles: [],
+        static_tiles: [],
+        art: .None,
+        art_def_loaded: false,
+        art_def_rules: [],
+        hues: .None,
+        maps,
+        map_sources,
+        maps_loaded: false,
+        light_data: [],
+        light_entries: [],
+        lights_loaded: false,
+        tex_data: [],
+        tex_entries: [],
+        tex_loaded: false,
+        gump_data: [],
+        gump_entries: [],
+        gump_is_uop: false,
+        gump_ours: Map.new(),
+        gumps_loaded: false,
+        clilocs: Map.new(),
+        cliloc_loaded: false,
+        skills: .None,
+        speeches: .None,
+        multi_data: [],
+        multi_entries: [],
+        multi_is_uop: false,
+        multi_loaded: false,
+        rle_data: [],
+        rle_loaded: false,
+        facet_data: [],
+        anim_mul,
+        anim_idx,
+        anim_uop_data,
+        anim_uop_indices,
+        anim_sequences: [],
+        anim_group_replaces: group_replaces,
+        equip_conv: .None,
+        body_defs: .None,
+        corpse_defs: .None,
+        body_conv: Map.new(),
+        mob_types: Map.new(),
+        anim_data: .None,
+        sound_data: [],
+        sound_entries: [],
+        sound_is_uop: false,
+        sound_ours: Map.new(),
+        sound_loaded: false,
+        music: classicuo.assets.MusicLibrary.default_tracks(),
+        fonts: .None,
+        professions: .None,
+        string_dict: .None,
+        tile_art_data: [],
+        tile_art_entries: [],
+        tile_art_loaded: false,
+    }
+}
+
+priv fn aset_merge_overrides(options: AssetSetOptions) -> Map<str, str> {
+    let merged = options.override_map.clone()
+    if !options.overrides_text.is_empty() {
+        let parsed = classicuo.io.parse_override_map(options.overrides_text)
+        let keys = parsed.keys_view()
+        for key in keys {
+            if parsed.lookup(key) is .Some(value) {
+                merged.insert(key.clone(), value.clone())
+            }
+        }
+    }
+    merged
+}
+
+/// Loads a UO directory (or the preloaded synthetic files). Never fails: missing or
+/// malformed files are recorded as diagnostics and the corresponding accessors return
+/// empty/default values.
+pub fn UODataSet.load(options: AssetSetOptions) -> UODataSet needs { std.sys.Fs } {
+    let merged = aset_merge_overrides(options)
+    let with_overrides = AssetSetOptions {
+        override_map: merged,
+        ..options.clone()
+    }
+    let manager = classicuo.assets.UOFileManager.new(
+        with_overrides.version,
+        with_overrides.base_path,
+        with_overrides.override_map,
+    )
+    let set = aset_empty_dataset(with_overrides)
+    set.is_uop = manager.is_uop_installation()
+        || (set.version >= classicuo.utility.CV_7000 && set.preload.contains("mainmisc.uop"))
+    aset_load_verdata(mut set, manager)
+    aset_load_tiledata(mut set, manager)
+    aset_load_art_def(mut set, manager)
+    aset_apply_art_def_to_tiles(mut set)
+    aset_load_art(mut set, manager)
+    aset_load_maps(mut set, manager)
+    aset_load_hues(mut set, manager)
+    aset_load_lights(mut set, manager)
+    aset_load_texmaps(mut set, manager)
+    aset_load_gumps(mut set, manager)
+    aset_load_clilocs(mut set, manager)
+    aset_load_skills(mut set, manager)
+    aset_load_speeches(mut set, manager)
+    aset_load_multi(mut set, manager)
+    aset_load_multimap(mut set, manager)
+    aset_load_animations(mut set, manager)
+    aset_load_sounds(mut set, manager)
+    aset_load_fonts(mut set, manager)
+    aset_load_professions(mut set, manager)
+    aset_load_string_dictionary(mut set, manager)
+    aset_load_tile_art(mut set, manager)
+    set
+}
+
+priv fn aset_mul_index_entries(idx_data: [u8]) -> Vec<classicuo.io.UOFileIndex> {
+    let m = classicuo.io.UOFileMul.from_bytes_with_idx(b"", idx_data)
+    m.fill_entries()
+    m.file.entries_view().to_vec()
+}
+
+priv fn aset_uop_entries(
+    data: [u8],
+    pattern: str,
+    has_extra: bool,
+) -> Option<Vec<classicuo.io.UOFileIndex>> {
+    let u = classicuo.io.UOFileUop.from_bytes(data, pattern, has_extra)
+    let parsed = try {
+        u.fill_entries()?
+        true
+    } catch {
+        classicuo.io.UopError.BadMagic => false,
+        classicuo.io.UopError.Truncated => false,
+        classicuo.io.UopError.BadBlock => false,
+        classicuo.io.UopError.BadOffset => false,
+        classicuo.io.UopError.DuplicateHash => false,
+    }
+    if parsed {
+        return .Some(u.file.entries_view().to_vec())
+    }
+    .None
+}
+
+priv fn aset_mark_loaded(mut set: UODataSet, name: str) {
+    if !set.loaded_files.contains(name) {
+        set.loaded_files.push(name.clone())
+    }
+}
+
+priv fn aset_mark_missing(mut set: UODataSet, name: str) {
+    if !set.missing_files.contains(name) {
+        set.missing_files.push(name.clone())
+    }
+}
+
+priv fn aset_read_impl(
+    mut set: UODataSet,
+    manager: classicuo.assets.UOFileManager,
+    name: str,
+    record_missing: bool,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let key = std.text.lower(name)
+    let preloaded = set.preload.get_cloned(key)
+    if preloaded.is_some() {
+        aset_mark_loaded(mut set, key)
+        return preloaded
+    }
+    let loaded_file: Option<classicuo.io.FileBacked> = try {
+        manager.open_file_backed(name)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if loaded_file is .Some(backed) {
+        aset_mark_loaded(mut set, key)
+        return .Some(backed.bytes().to_vec())
+    }
+    if record_missing {
+        aset_mark_missing(mut set, key)
+    }
+    .None
+}
+
+/// Reads a primary/expected asset file through preload or the UO directory.
+priv fn aset_read(
+    mut set: UODataSet,
+    manager: classicuo.assets.UOFileManager,
+    name: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    aset_read_impl(mut set, manager, name, true)
+}
+
+/// Reads an optional definition file; absence is not recorded as a missing file.
+priv fn aset_read_optional(
+    mut set: UODataSet,
+    manager: classicuo.assets.UOFileManager,
+    name: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    aset_read_impl(mut set, manager, name, false)
+}
+
+priv fn aset_text_of(data: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn aset_verdata_applied_to(mut set: UODataSet, count: u64) {
+    if count > 0 {
+        set.verdata_applied += count
+    }
+}
+
+priv fn aset_load_verdata(mut set: UODataSet, manager: classicuo.assets.UOFileManager) needs { std.sys.Fs } {
+    if aset_read(mut set, manager, "verdata.mul") is .Some(data) {
+        set.verdata = classicuo.assets.VerdataLoader.from_bytes(data.view_of())
+        set.verdata_data = data
+    }
+    let use_vd = manager.resolve_use_verdata(
+        set.use_verdata,
+        set.verdata_data.len(),
+        set.verdata.len(),
+    )
+    set.use_verdata = use_vd
+}
+
+priv fn aset_load_tiledata(mut set: UODataSet, manager: classicuo.assets.UOFileManager) needs { std.sys.Fs } {
+    let data = aset_read(mut set, manager, "tiledata.mul")
+    if data is .Some(raw) {
+        let is_old = manager.uses_old_tiledata()
+        let loader = classicuo.assets.TileDataLoader.from_bytes(raw.view_of(), is_old)
+        for tile in loader.land_tiles() {
+            set.land_tiles.push(tile.clone())
+        }
+        for tile in loader.static_tiles() {
+            set.static_tiles.push(tile.clone())
+        }
+        set.tiledata_loaded = true
+        if set.use_verdata {
+            aset_apply_verdata_tiledata(mut set)
+        }
+    } else {
+        aset_warn_missing(mut set, "tiledata.mul")
+    }
+}
+
+priv fn aset_group_is_land_patch(length: u32) -> bool {
+    length == classicuo.assets.OLD_LAND_GROUP_SIZE.to_u32()
+        || length == classicuo.assets.NEW_LAND_GROUP_SIZE.to_u32()
+}
+
+priv fn aset_group_is_static_patch(length: u32) -> bool {
+    length == classicuo.assets.OLD_STATIC_GROUP_SIZE.to_u32()
+        || length == classicuo.assets.NEW_STATIC_GROUP_SIZE.to_u32()
+}
+
+priv fn aset_apply_verdata_tiledata(mut set: UODataSet) {
+    let patches = set.verdata.patches().to_vec()
+    for patch in patches {
+        if patch.file_id != classicuo.assets.VERDATA_FILE_TILEDATA {
+            continue
+        }
+        let payload_opt = classicuo.assets.read_patch(set.verdata_data.view_of(), patch)
+        if payload_opt is .None {
+            set.diagnostics.push(Diagnostic.warning(
+                "verdata.mul",
+                "tiledata patch payload is out of range",
+            ))
+            continue
+        }
+        let payload = payload_opt ?? []
+        if aset_group_is_land_patch(patch.length) {
+            if patch.block_id.to_u64() * 32 >= set.land_tiles.len() {
+                continue
+            }
+            let old_layout = patch.length == classicuo.assets.OLD_LAND_GROUP_SIZE.to_u32()
+            let parsed = classicuo.assets.parse_land_group(payload.view_of(), old_layout)
+            let base = patch.block_id.to_u64() * 32
+            for j in 0..parsed.len() {
+                if base + j < set.land_tiles.len() {
+                    set.land_tiles[base + j] = parsed[j].clone()
+                }
+            }
+            aset_verdata_applied_to(mut set, 1)
+        } else if aset_group_is_static_patch(patch.length) {
+            if patch.block_id < 0x0200 {
+                continue
+            }
+            let block = (patch.block_id - 0x0200).to_u64()
+            if block * 32 >= set.static_tiles.len() {
+                continue
+            }
+            let old_layout = patch.length == classicuo.assets.OLD_STATIC_GROUP_SIZE.to_u32()
+            let parsed = classicuo.assets.parse_static_group(payload.view_of(), old_layout)
+            let base = block * 32
+            for j in 0..parsed.len() {
+                if base + j < set.static_tiles.len() {
+                    set.static_tiles[base + j] = parsed[j].clone()
+                }
+            }
+            aset_verdata_applied_to(mut set, 1)
+        }
+    }
+}
+
+priv fn aset_load_art_def(mut set: UODataSet, manager: classicuo.assets.UOFileManager) needs { std.sys.Fs } {
+    let data = aset_read_optional(mut set, manager, "art.def")
+    if data is .Some(bytes) {
+        let text = aset_text_of(bytes)
+        set.art_def_rules = classicuo.assets.parse_art_def(text, set.static_tiles.len())
+        set.art_def_loaded = true
+    }
+}
+
+priv fn aset_land_is_default(tile: classicuo.assets.LandTiles) -> bool {
+    tile.flags() == 0 && tile.tex_id() == 0 && tile.name().is_empty()
+}
+
+priv fn aset_static_is_default(tile: classicuo.assets.StaticTiles) -> bool {
+    tile.flags() == 0
+        && tile.weight() == 0
+        && tile.layer() == 0
+        && tile.count() == 0
+        && tile.anim_id() == 0
+        && tile.hue() == 0
+        && tile.light_index() == 0
+        && tile.height() == 0
+        && tile.name().is_empty()
+}
+
+priv fn aset_apply_art_def_to_tiles(mut set: UODataSet) {
+    if !set.art_def_loaded {
+        return
+    }
+    let land_limit = classicuo.assets.MAX_LAND_DATA_INDEX_COUNT.to_i64()
+    for rule_index in 0..set.art_def_rules.len() {
+        let index = set.art_def_rules[rule_index].index()
+        let group = set.art_def_rules[rule_index].group().to_vec()
+        for raw_check in group {
+            let check = raw_check.to_i64()
+            if index < 0 || check < 0 {
+                continue
+            }
+            if index < land_limit && check < land_limit {
+                let i = index.to_u64()
+                let ci = check.to_u64()
+                if i < set.land_tiles.len() && ci < set.land_tiles.len() {
+                    if aset_land_is_default(set.land_tiles[i]) && !aset_land_is_default(set.land_tiles[ci]) {
+                        let copied = set.land_tiles[ci].clone()
+                        set.land_tiles[i] = copied
+                        break
+                    }
+                }
+            }
+            if index >= land_limit && check >= land_limit {
+                let i = (index - land_limit).to_u64()
+                let ci = (check - land_limit).to_u64()
+                if i < set.static_tiles.len() && ci < set.static_tiles.len() {
+                    if aset_static_is_default(set.static_tiles[i]) && !aset_static_is_default(set.static_tiles[ci]) {
+                        let copied = set.static_tiles[ci].clone()
+                        set.static_tiles[i] = copied
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn aset_encode_idx(entries: [classicuo.io.UOFileIndex]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(entries.len() * 12)
+    for entry in entries {
+        out.push_u32_le(entry.offset.to_u32())
+        out.push_u32_le(entry.length.to_u32())
+        out.push_u32_le(0)
+    }
+    out
+}
+
+priv fn aset_load_art(mut set: UODataSet, manager: classicuo.assets.UOFileManager) needs { std.sys.Fs } {
+    let data: Vec<u8> = []
+    let entries: Vec<classicuo.io.UOFileIndex> = []
+    let loaded = false
+    if set.is_uop {
+        if aset_read_optional(mut set, manager, "artLegacyMUL.uop") is .Some(uop) {
+            let parsed = aset_uop_entries(uop.view_of(), classicuo.assets.ART_UOP_PATTERN, false)
+            if parsed is .Some(list) {
+                data = uop.clone()
+                entries = list.clone()
+                loaded = true
+            } else {
+                set.diagnostics.push(Diagnostic.error(
+                    "artlegacymul.uop",
+                    "failed to parse art UOP entry table",
+                ))
+            }
+        }
+    }
+    if !loaded {
+        if aset_read(mut set, manager, "art.mul") is .Some(mul) {
+            if aset_read(mut set, manager, "artidx.mul") is .Some(idx) {
+                data = mul.clone()
+                entries = aset_mul_index_entries(idx.view_of())
+                loaded = true
+            } else {
+                aset_warn_missing(mut set, "artidx.mul")
+            }
+        } else {
+            aset_warn_missing(mut set, "art.mul")
+        }
+    }
+    if !loaded {
+        return
+    }
+    if set.use_verdata {
+        let patches = set.verdata.patches()
+        for patch in patches {
+            if patch.file_id != classicuo.assets.VERDATA_FILE_ART {
+                continue
+            }
+            let block = patch.block_id.to_u64()
+            if block >= entries.len() {
+                continue
+            }
+            if patch.length == 0 {
+                entries[block] = classicuo.io.UOFileIndex.invalid()
+                aset_verdata_applied_to(mut set, 1)
+                continue
+            }
+            if classicuo.assets.read_patch(set.verdata_data.view_of(), patch) is .Some(payload) {
+                let at = data.len()
+                let len = payload.len().to_i32()
+                for b in payload {
+                    data.push(b)
+                }
+                entries[block] = classicuo.io.UOFileIndex.new(0, at.to_i64(), len, 0)
+                aset_verdata_applied_to(mut set, 1)
+            } else {
+                set.diagnostics.push(Diagnostic.warning(
+                    "verdata.mul",
+                    "art patch payload is out of range",
+                ))
+            }
+        }
+    }
+    let patched = classicuo.assets.apply_art_def_entries(
+        entries,
+        set.art_def_rules.view_of(),
+        set.static_tiles.len(),
+    )
+    entries = patched
+    let idx_bytes = aset_encode_idx(entries.view_of())
+    let loader = classicuo.assets.ArtLoader.from_mul(data, idx_bytes.view_of())
+    let ours_ok = try {
+        loader.load_ours(set.base_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ours_ok {
+        set.diagnostics.push(Diagnostic.warning(
+            "art",
+            "could not scan loose Art/Land or Art/Statics overrides",
+        ))
+    }
+    let keys: Vec<str> = []
+    for key in set.preload.keys_view() {
+        keys.push(key.clone())
+    }
+    for key in keys {
+        if key.starts_with("art/land/") && key.ends_with(".art") {
+            let id_text = key[9..key.len() - 4]
+            let id = try {
+                std.num.parse_i64(id_text)?
+            } catch {
+                std.Malformed { .. } => continue,
+                std.Overflow { .. } => continue,
+            }
+            if set.preload.get_view(key) is .Some(raw) {
+                let _ = loader.set_our_land(id, raw.view_of())
+            }
+        } else if key.starts_with("art/statics/") && key.ends_with(".art") {
+            let id_text = key[12..key.len() - 4]
+            let id = try {
+                std.num.parse_i64(id_text)?
+            } catch {
+                std.Malformed { .. } => continue,
+                std.Overflow { .. } => continue,
+            }
+            if set.preload.get_view(key) is .Some(raw) {
+                let _ = loader.set_our_static(id, raw.view_of())
+            }
+        }
+    }
+    set.art = .Some(loader)
+}
+
+priv fn aset_empty_map_load() -> AssetMapLoad {
+    AssetMapLoad {
+        data: [],
+        statics: [],
+        entries: [],
+        staidx: [],
+        is_uop: false,
+        present: false,
+    }
+}
+
+priv fn aset_load_maps(mut set: UODataSet, manager: classicuo.assets.UOFileManager) needs { std.sys.Fs } {
+    let count = set.maps.maps_count()
+    let loads: Vec<AssetMapLoad> = Vec.with_capacity(count)
+    for _ in 0..count {
+        loads.push(aset_empty_map_load())
+    }
+    for i in 0..count {
+        let map_uop_name = "map${i}LegacyMUL.uop"
+        let loaded_map = false
+        if set.is_uop {
+            if aset_read_optional(mut set, manager, map_uop_name) is .Some(uop) {
+                let pattern = "build/map${i}legacymul/{0:D8}.dat"
+                let parsed = aset_uop_entries(uop.view_of(), pattern, false)
+                if parsed is .Some(list) {
+                    loads[i].data = uop.clone()
+                    loads[i].entries = list.clone()
+                    loads[i].is_uop = true
+                    loads[i].present = true
+                    loaded_map = true
+                } else {
+                    set.diagnostics.push(Diagnostic.error(
+                        map_uop_name,
+                        "failed to parse map UOP entry table",
+                    ))
+                }
+            }
+        }
+        if !loaded_map {
+            let map_name = "map${i}.mul"
+            if aset_read(mut set, manager, map_name) is .Some(mul) {
+                loads[i].data = mul.clone()
+                loads[i].is_uop = false
+                loads[i].present = true
+            }
+        }
+        if aset_read_optional(mut set, manager, "staidx${i}.mul") is .Some(idx) {
+            loads[i].staidx = idx
+        }
+        if aset_read_optional(mut set, manager, "statics${i}.mul") is .Some(st) {
+            loads[i].statics = st
+        }
+    }
+    if count > 1 && !loads[1].present && loads[0].present {
+        loads[1] = AssetMapLoad {
+            data: loads[0].data.clone(),
+            statics: loads[0].statics.clone(),
+            entries: loads[0].entries.clone(),
+            staidx: loads[0].staidx.clone(),
+            is_uop: loads[0].is_uop,
+            present: true,
+        }
+    }
+    if count > 0 && loads[0].present {
+        let _ = set.maps.apply_legacy_map_size(loads[0].data.len(), set.version)
+    }
+    for i in 0..count {
+        if loads[i].present && !loads[i].data.is_empty() {
+            let ok = set.maps.build_map_blocks(
+                i,
+                loads[i].is_uop,
+                loads[i].data.len(),
+                loads[i].entries.view_of(),
+                i.to_i64(),
+                loads[i].staidx.view_of(),
+                i.to_i64(),
+                loads[i].statics.len(),
+            )
+            if ok {
+                set.maps_loaded = true
+            }
+        }
+    }
+    if !set.maps_loaded {
+        set.diagnostics.push(Diagnostic.warning("map", "no maps found"))
+    }
+    for i in 0..count {
+        let source = AssetMapSource {
+            data: loads[i].data.clone(),
+            statics: loads[i].statics.clone(),
+            entries: loads[i].entries.clone(),
+            staidx: loads[i].staidx.clone(),
+            is_uop: loads[i].is_uop,
+        }
+        if i < set.map_sources.len() {
+            set.map_sources[i] = source
+        }
+    }
+    if set.use_verdata {
+        let patches = set.verdata.patches()
+        for patch in patches {
+            if patch.file_id == classicuo.assets.VERDATA_FILE_MAP0 {
+                if set.maps.patch_map_block(
+                    patch.block_id.to_u64(),
+                    classicuo.assets.VERDATA_PATCH_FILE_ID,
+                    patch.position.to_u64(),
+                ) {
+                    aset_verdata_applied_to(mut set, 1)
+                }
+            } else if patch.file_id == classicuo.assets.VERDATA_FILE_STATICS0 {
+                if set.maps.patch_static_block(
+                    patch.block_id.to_u64(),
+                    classicuo.assets.VERDATA_PATCH_FILE_ID,
+                    patch.position.to_u64(),
+                    patch.length,
+                ) {
+                    aset_verdata_applied_to(mut set, 1)
+                }
+            }
+        }
+    }
+}
