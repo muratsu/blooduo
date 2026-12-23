@@ -1,0 +1,382 @@
+// Headless port of ClassicUO.Game.GameObjects.BaseGameObject / GameObject and the
+// pure parts of Views/View.cs.
+//
+// Adapter boundaries:
+// - `average` mirrors the private AverageOverTime helper; timestamps are caller-supplied
+//   `u32` ticks (C# `Time.Ticks`).
+// - Tile chunk links are represented by `t_next` / `t_previous` Option<u64> handles;
+//   `remove_from_tile` returns the old neighbours so a chunk adapter can patch them.
+// - `can_be_drawn_graphic` takes a `CanBeDrawnTile` snapshot instead of reading
+//   `Client.Game.UO.FileManager.TileData`, and the player race/version as arguments.
+// - Text-container/camera/RenderText work lives in `text_object.blood`; world/manager
+//   references (message manager, tile map) are intentionally omitted.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub enum ObjectHandlesStatus {
+    None
+    Open
+    Closed
+    Displaying
+}
+
+/// One sample in `AverageOverTime`.
+@derive(Copy)
+pub struct AverageSample {
+    pub timestamp: u32
+    pub value: f64
+}
+
+/// Port of ClassicUO.Utility.AverageOverTime (rolling millisecond window).
+pub struct AverageOverTime {
+    window_ms: f64
+    samples: Vec<AverageSample>
+    head: u64
+    sum: f64
+    pub last_average: f64
+    pub last_average_per_second: f64
+}
+
+pub fn AverageOverTime.new(window_ms: f64) -> AverageOverTime {
+    AverageOverTime {
+        window_ms,
+        samples: Vec.new(),
+        head: 0,
+        sum: 0.0,
+        last_average: 0.0,
+        last_average_per_second: 0.0,
+    }
+}
+
+pub fn AverageOverTime.len(a: AverageOverTime) -> u64 {
+    a.samples.len() - a.head
+}
+
+priv fn AverageOverTime.remove_old(mut a: AverageOverTime, current_ticks: u32) {
+    while a.head < a.samples.len() {
+        let sample = a.samples[a.head]
+        let elapsed = current_ticks.wrapping_sub(sample.timestamp).to_f64()
+        if elapsed > a.window_ms {
+            a.sum -= sample.value
+            a.head += 1
+        } else {
+            break
+        }
+    }
+    if a.head >= a.samples.len() {
+        a.samples.clear()
+        a.head = 0
+    } else if a.head >= 64 {
+        let kept: Vec<AverageSample> = Vec.new()
+        for i in a.head..a.samples.len() {
+            kept.push(a.samples[i])
+        }
+        a.samples = kept
+        a.head = 0
+    }
+}
+
+pub fn AverageOverTime.add_value(mut a: AverageOverTime, current_ticks: u32, value: f64) {
+    a.samples.push(AverageSample { timestamp: current_ticks, value })
+    a.sum += value
+    a.remove_old(current_ticks)
+    let count = a.len()
+    a.last_average = if count > 0 { a.sum / count.to_f64() } else { 0.0 }
+    a.last_average_per_second = a.average_per_second(current_ticks)
+}
+
+pub fn AverageOverTime.average(mut a: AverageOverTime, current_ticks: u32) -> f64 {
+    a.remove_old(current_ticks)
+    let count = a.len()
+    if count > 0 { a.sum / count.to_f64() } else { 0.0 }
+}
+
+pub fn AverageOverTime.average_per_second(a: AverageOverTime, current_ticks: u32) -> f64 {
+    if a.head >= a.samples.len() {
+        return 0.0
+    }
+    let oldest = a.samples[a.head].timestamp
+    let elapsed_ms0 = current_ticks.wrapping_sub(oldest).to_f64()
+    let elapsed_ms = if elapsed_ms0 > 1000.0 { elapsed_ms0 } else { 1000.0 }
+    a.sum / (elapsed_ms / 1000.0)
+}
+
+/// Tile-list links returned to a chunk adapter before they are cleared.
+@derive(Copy, Eq)
+pub struct TileLinks {
+    pub previous: Option<u64>
+    pub next: Option<u64>
+}
+
+/// Subset of `StaticTiles` / `LandTiles` read by `GameObject.CanBeDrawn`.
+@derive(Copy, Eq)
+pub struct CanBeDrawnTile {
+    pub in_bounds: bool
+    pub name_is_nodraw: bool
+    pub is_no_diagonal: bool
+    pub is_animated: bool
+    pub is_background: bool
+    pub is_surface: bool
+}
+
+/// Mirrors `GameObject.CanBeDrawn` with the client/global dependencies supplied explicitly.
+pub fn can_be_drawn_graphic(
+    g: u16,
+    data: CanBeDrawnTile,
+    version: u32,
+    player_is_gargoyle: bool,
+) -> bool {
+    if g == 0x0001 || g == 0x21BC || g == 0xA1FE || g == 0xA1FF || g == 0xA200 || g == 0xA201 {
+        return false
+    }
+    if g == 0x9E4C || g == 0x9E64 || g == 0x9E65 || g == 0x9E7D {
+        return !data.is_background && !data.is_surface
+    }
+    if g != 0x63D3 {
+        if g >= 0x2198 && g <= 0x21A4 {
+            return false
+        }
+        if g == 0x0F65 && version < CV_60144 {
+            return true
+        }
+        if data.in_bounds {
+            if data.name_is_nodraw {
+                return false
+            }
+            if !data.is_no_diagonal || (data.is_animated && player_is_gargoyle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Base state of every drawable game object (`BaseGameObject` + `GameObject`).
+pub struct GameObjectState {
+    pub is_destroyed: bool
+    pub is_position_changed: bool
+    pub graphic: u16
+    pub hue: u16
+    pub offset_x: f32
+    pub offset_y: f32
+    pub offset_z: f32
+    pub priority_z: i16
+    pub x: u16
+    pub y: u16
+    pub z: i8
+    pub real_screen_x: i32
+    pub real_screen_y: i32
+    pub alpha_hue: u8
+    pub allowed_to_draw: bool
+    pub in_chunk_mesh: bool
+    pub mesh_sprite_index: i32
+    pub object_handles_status: ObjectHandlesStatus
+    pub frame_x: i32
+    pub frame_y: i32
+    pub frame_width: i32
+    pub frame_height: i32
+    pub is_flipped: bool
+    pub foliage_index: i8
+    pub t_next: Option<u64>
+    pub t_previous: Option<u64>
+    average: AverageOverTime
+}
+
+pub fn GameObjectState.new() -> GameObjectState {
+    GameObjectState {
+        is_destroyed: false,
+        is_position_changed: false,
+        graphic: 0,
+        hue: 0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        offset_z: 0.0,
+        priority_z: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        real_screen_x: 0,
+        real_screen_y: 0,
+        alpha_hue: 0,
+        allowed_to_draw: true,
+        in_chunk_mesh: false,
+        mesh_sprite_index: -1,
+        object_handles_status: .None,
+        frame_x: 0,
+        frame_y: 0,
+        frame_width: 0,
+        frame_height: 0,
+        is_flipped: false,
+        foliage_index: -1,
+        t_next: .None,
+        t_previous: .None,
+        average: AverageOverTime.new(15000.0),
+    }
+}
+
+@derive(Copy)
+pub struct DistanceContext {
+    pub has_player: bool
+    pub is_self_player: bool
+    pub range_x: i32
+    pub range_y: i32
+    pub steps_end: Option<Point>
+}
+
+/// C# `GameObject.Distance` for an explicit range centre (normally the player tile).
+/// `steps_end` is `(x, y)` of a mobile's last queued step when present.
+pub fn game_object_distance(s: GameObjectState, ctx: DistanceContext) -> i32 {
+    if !ctx.has_player {
+        return 65535
+    }
+    if ctx.is_self_player {
+        return 0
+    }
+    let x = if ctx.steps_end is .Some(p) { p.x } else { s.x.to_i32() }
+    let y = if ctx.steps_end is .Some(p) { p.y } else { s.y.to_i32() }
+    let dx = (x - ctx.range_x).abs()
+    let dy = (y - ctx.range_y).abs()
+    if dx > dy { dx } else { dy }
+}
+
+/// Mirrors `GameObject.AddDamage` / `GetCurrentDPS`.
+pub fn GameObjectState.add_damage(mut s: GameObjectState, now: u32, damage: i32) {
+    s.average.add_value(now, damage.to_f64())
+}
+
+pub fn GameObjectState.get_current_dps(s: GameObjectState) -> f64 {
+    let value = s.average.last_average_per_second
+    let scaled = value * 10.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+    rounded.to_f64() / 10.0
+}
+
+/// Mirrors `GameObject.GetScreenPosition` (Y is offset by `Offset.Y - Offset.Z`).
+pub fn GameObjectState.get_screen_position(s: GameObjectState) -> (f32, f32) {
+    (
+        s.real_screen_x.to_f32() + s.offset_x,
+        s.real_screen_y.to_f32() + (s.offset_y - s.offset_z),
+    )
+}
+
+pub fn GameObjectState.update_screen_position(mut s: GameObjectState) {
+    s.is_position_changed = true
+}
+
+/// Mirrors `GameObject.UpdateRealScreenPosition`.
+pub fn GameObjectState.update_real_screen_position(mut s: GameObjectState, offset_x: i32, offset_y: i32) {
+    let xi = s.x.to_i32()
+    let yi = s.y.to_i32()
+    let zi = s.z.to_i32()
+    s.real_screen_x = ((xi - yi) * 22) - offset_x - 22
+    s.real_screen_y = ((xi + yi) * 22 - (zi << 2)) - offset_y - 22
+    s.is_position_changed = false
+}
+
+pub fn GameObjectState.set_in_world_tile(mut s: GameObjectState, x: u16, y: u16, z: i8) {
+    s.x = x
+    s.y = y
+    s.z = z
+    s.update_screen_position()
+}
+
+/// Clears this object's tile links and returns the old neighbours for the chunk adapter.
+pub fn GameObjectState.remove_from_tile(mut s: GameObjectState) -> TileLinks {
+    let links = TileLinks { previous: s.t_previous, next: s.t_next }
+    s.t_next = .None
+    s.t_previous = .None
+    links
+}
+
+/// Mirrors `GameObject.Destroy` (text container clearing and tile removal are adapter steps).
+pub fn GameObjectState.destroy(mut s: GameObjectState) {
+    if s.is_destroyed {
+        return
+    }
+    s.t_next = .None
+    s.t_previous = .None
+    s.average = AverageOverTime.new(15000.0)
+    s.is_destroyed = true
+    s.priority_z = 0
+    s.is_position_changed = false
+    s.hue = 0
+    s.offset_x = 0.0
+    s.offset_y = 0.0
+    s.offset_z = 0.0
+    s.real_screen_x = 0
+    s.real_screen_y = 0
+    s.is_flipped = false
+    s.graphic = 0
+    s.object_handles_status = .None
+    s.frame_x = 0
+    s.frame_y = 0
+    s.frame_width = 0
+    s.frame_height = 0
+}
+
+/// Mirrors `GameObject.CalculateDepthZ` from Views/View.cs.
+pub fn game_object_calculate_depth_z(s: GameObjectState) -> f32 {
+    let x = s.x.to_i32()
+    let y = s.y.to_i32()
+    let z = s.priority_z.to_i32()
+    let ox = s.offset_x
+    let oy = s.offset_y
+    // The C# branch order: N, NE, E, SE, S, SW, (unreachable W), NW.
+    if ox > 0.0 && oy < 0.0 {
+        return game_depth_value(x, y, z)
+    }
+    if ox > 0.0 && oy == 0.0 {
+        return game_depth_value(x + 1, y, z)
+    }
+    if ox > 0.0 && oy > 0.0 {
+        let nz = z + max_zero_i32(s.offset_z.to_i32())
+        return game_depth_value(x + 1, y, nz)
+    }
+    if ox == 0.0 && oy > 0.0 {
+        return game_depth_value(x + 1, y + 1, z)
+    }
+    if ox < 0.0 && oy > 0.0 {
+        let nz = z + max_zero_i32(s.offset_z.to_i32())
+        return game_depth_value(x, y + 1, nz)
+    }
+    if ox < 0.0 && oy == 0.0 {
+        return game_depth_value(x, y + 1, z)
+    }
+    game_depth_value(x, y, z)
+}
+
+priv fn max_zero_i32(v: i32) -> i32 {
+    if v > 0 { v } else { 0 }
+}
+
+priv fn game_depth_value(x: i32, y: i32, z: i32) -> f32 {
+    (x + y).to_f32() + (127 + z).to_f32() * 0.01
+}
+
+/// Mirrors `GameObject.GetOnScreenRectangle`.
+pub fn game_object_on_screen_rect(s: GameObjectState) -> GameRect {
+    GameRect {
+        x: (s.real_screen_x.to_f32() - s.frame_x.to_f32() + 22.0 + s.offset_x).to_i32(),
+        y: (s.real_screen_y.to_f32() - s.frame_y.to_f32() + 22.0 + (s.offset_y - s.offset_z)).to_i32(),
+        width: s.frame_width,
+        height: s.frame_height,
+    }
+}
+
+/// Integer rectangle mirroring XNA `Rectangle` usage in the game objects.
+@derive(Copy, Eq)
+pub struct GameRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub fn GameRect.contains(r: GameRect, px: i32, py: i32) -> bool {
+    px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height
+}

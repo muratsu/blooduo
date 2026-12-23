@@ -1,0 +1,328 @@
+// Headless port of ClassicUO.Game.GameObjects.Item (state and pure helpers).
+//
+// Adapter boundaries:
+// - `ItemData` is passed as a `TileDataInfo` snapshot by callers.
+// - Container hierarchy lookups use explicit serial callbacks (`item_container_of`).
+// - House loading / gump disposal / world managers are adapter callbacks; only the
+//   multi-bounds math (`compute_multi_bounds`) and state flags live here.
+
+namespace classicuo.game
+
+pub const CONTAINER_NONE: u32 = 0xFFFF_FFFF
+
+pub struct ItemState {
+    pub base: EntityState
+    pub displayed_graphic_override: Option<u16>
+    pub is_multi_flag: bool
+    pub multi_graphic: u16
+    pub multi_distance_bonus: i32
+    pub amount: u16
+    pub container: u32
+    pub is_damageable: bool
+    pub layer: Layer
+    pub light_id: u8
+    pub multi_info: Option<GameRect>
+    pub opened: bool
+    pub price: u32
+    pub used_layer: bool
+    pub want_update_multi: bool
+}
+
+pub fn ItemState.new() -> ItemState {
+    ItemState {
+        base: EntityState.new(0),
+        displayed_graphic_override: .None,
+        is_multi_flag: false,
+        multi_graphic: 0,
+        multi_distance_bonus: 0,
+        amount: 0,
+        container: CONTAINER_NONE,
+        is_damageable: false,
+        layer: .Invalid,
+        light_id: 0,
+        multi_info: .None,
+        opened: false,
+        price: 0,
+        used_layer: false,
+        want_update_multi: true,
+    }
+}
+
+pub fn ItemState.create(serial: u32) -> ItemState {
+    let item = ItemState.new()
+    item.base.serial = serial
+    item
+}
+
+pub fn ItemState.is_coin(s: ItemState) -> bool {
+    let g = s.base.base.graphic
+    g == 0x0EEA || g == 0x0EED || g == 0x0EF0
+}
+
+/// Mirrors the `Item.DisplayedGraphic` getter.
+pub fn ItemState.displayed_graphic(s: ItemState) -> u16 {
+    if s.displayed_graphic_override is .Some(g) {
+        return g
+    }
+    let graphic = s.base.base.graphic
+    if s.is_coin() {
+        if s.amount > 5 {
+            return graphic.wrapping_add(2)
+        }
+        if s.amount > 1 {
+            return graphic.wrapping_add(1)
+        }
+    } else if s.is_multi_flag {
+        return s.multi_graphic
+    }
+    graphic
+}
+
+pub fn ItemState.set_displayed_graphic(mut s: ItemState, value: u16) {
+    s.displayed_graphic_override = .Some(value)
+}
+
+/// Mirrors `Item.IsLocked`.
+pub fn ItemState.is_locked(s: ItemState, data: TileDataInfo) -> bool {
+    (s.base.flags & FLAG_MOVABLE) == 0 && data.weight > 90
+}
+
+/// Mirrors `Item.IsMulti` setter.
+pub fn ItemState.set_is_multi(mut s: ItemState, value: bool) {
+    s.is_multi_flag = value
+    if !value {
+        s.multi_distance_bonus = 0
+        s.multi_info = .None
+    }
+}
+
+pub fn ItemState.is_corpse(s: ItemState) -> bool {
+    s.base.base.graphic == 0x2006
+}
+
+pub fn ItemState.on_ground(s: ItemState) -> bool {
+    !classicuo.game.is_valid(s.container)
+}
+
+/// Mirrors `Item.RootContainer`. `item_container_of` resolves an item serial to its
+/// container serial, returning None when the item is missing.
+pub fn item_root_container(
+    start_serial: u32,
+    container: u32,
+    item_container_of: (u32) -> Option<u32>,
+) -> u32 {
+    let item_serial = start_serial
+    let current = container
+    loop {
+        if classicuo.game.is_item(current) {
+            match item_container_of(current) {
+                .Some(next_container) => {
+                    item_serial = current
+                    current = next_container
+                }
+                .None => return 0,
+            }
+        } else {
+            break
+        }
+    }
+    if classicuo.game.is_mobile(current) {
+        current
+    } else {
+        item_serial
+    }
+}
+
+/// Mirrors `Item.IsLootable`.
+pub fn ItemState.is_lootable(s: ItemState, data: TileDataInfo) -> bool {
+    let layer = data.layer
+    layer != Layer.Hair.code() && layer != Layer.Beard.code() && layer != Layer.Face.code()
+        && s.base.base.graphic != 0
+}
+
+/// Mirrors `Item.GetGraphicForAnimation`.
+pub fn ItemState.graphic_for_animation(s: ItemState, data: TileDataInfo) -> u16 {
+    let graphic = s.base.base.graphic
+    if s.layer == .Mount {
+        if graphic == 0x3E9B || graphic == 0x3E9D {
+            return 0x00C0
+        }
+        if graphic == 0x3E9C {
+            return 0x00BF
+        }
+        let mapped = if try_get(graphic) is .Some(info) { info.graphic } else { graphic }
+        // ItemData.AnimID overrides the mount lookup when present.
+        if data.anim_id != 0 {
+            data.anim_id
+        } else {
+            mapped
+        }
+    } else if s.is_corpse() {
+        s.amount
+    } else {
+        graphic
+    }
+}
+
+/// Mirrors `Item.UpdateTextCoordsV` on-ground anchor offset (`22`) vs container (`0`).
+pub fn item_text_vertical_offset(on_ground: bool) -> i32 {
+    if on_ground { 22 } else { 0 }
+}
+
+/// Mirrors `Item.CheckGraphicChange` non-multi branches. Returns the `AllowedToDraw`
+/// value for a non-corpse item; corpse direction/layer state is handled separately.
+pub fn ItemState.check_graphic_change(mut s: ItemState, can_be_drawn: bool) {
+    if !s.is_multi_flag && !s.is_corpse() {
+        s.base.base.allowed_to_draw = can_be_drawn
+    } else if s.is_multi_flag && s.want_update_multi {
+        // LoadMulti is an adapter step; want_update_multi is cleared there.
+    }
+}
+
+/// Mirrors the corpse branch of `Item.CheckGraphicChange`. `direction_code` is the
+/// raw C# `Direction` byte (may carry `Running`/0x80).
+pub fn ItemState.apply_corpse_direction(mut s: ItemState, direction_code: u8) {
+    s.base.anim_index = 99
+    let code = direction_code
+    if (code & 0x80) != 0 {
+        s.used_layer = true
+        s.layer = Layer.from_code(code & 0x7F).unwrap_or(.Invalid)
+    } else {
+        s.used_layer = false
+        s.layer = Layer.from_code(code & 0x7F).unwrap_or(.Invalid)
+    }
+    s.base.base.allowed_to_draw = true
+}
+
+/// Mirrors `Item.ProcessAnimation` timing/step. Returns true when `AnimIndex` or
+/// `LastAnimationChangeTime` changed; asset frame lookup is an adapter input.
+pub fn ItemState.process_corpse_animation(
+    mut s: ItemState,
+    now: i64,
+    frames_len: u64,
+    animation_valid: bool,
+) -> bool {
+    if !s.is_corpse() {
+        return false
+    }
+    if s.base.last_animation_change_time < now {
+        let idx = s.base.anim_index
+        if animation_valid && frames_len > 0 {
+            let advance: u64 = if s.base.execute_animation { 1 } else { 0 }
+            let frame_index = idx.to_u64() + advance
+            if frame_index >= frames_len {
+                frame_index = frames_len - 1
+            }
+            idx = (frame_index % frames_len).to_u8()
+            s.base.anim_index = idx
+        }
+        s.base.last_animation_change_time = now + CHARACTER_ANIMATION_DELAY.to_i64()
+        true
+    } else {
+        false
+    }
+}
+
+/// Multi block data used by `Item.LoadMulti` (mirrors `MultiBlock` fields read there).
+@derive(Copy, Eq)
+pub struct MultiBlockInfo {
+    pub id: u16
+    pub x: i16
+    pub y: i16
+    pub z: i16
+    pub is_visible: bool
+    pub is_multi_movable: bool
+}
+
+@derive(Copy, Eq)
+pub struct MultiBoundsInfo {
+    pub min_x: i16
+    pub min_y: i16
+    pub max_x: i16
+    pub max_y: i16
+    pub multi_graphic: u16
+    pub distance_bonus: i32
+    pub any_movable: bool
+    pub has_bounds: bool
+}
+
+/// Pure bounds calculation of `Item.LoadMulti`: min/max offsets, the first invisible
+/// block becomes `MultiGraphic`, and `MultiDistanceBonus` is the max absolute extent.
+pub fn compute_multi_bounds(blocks: [MultiBlockInfo]) -> MultiBoundsInfo {
+    let min_x: i16 = 0
+    let min_y: i16 = 0
+    let max_x: i16 = 0
+    let max_y: i16 = 0
+    let multi_graphic: u16 = 0
+    let any_movable = false
+    let has_bounds = false
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        if block.x < min_x {
+            min_x = block.x
+        }
+        if block.x > max_x {
+            max_x = block.x
+        }
+        if block.y < min_y {
+            min_y = block.y
+        }
+        if block.y > max_y {
+            max_y = block.y
+        }
+        if block.is_visible {
+            has_bounds = true
+            if block.is_multi_movable {
+                any_movable = true
+            }
+        } else if i == 0 {
+            multi_graphic = block.id
+        }
+    }
+    let ax = min_x.to_i32().abs()
+    let bx = max_x.to_i32().abs()
+    let ay = min_y.to_i32().abs()
+    let by = max_y.to_i32().abs()
+    let mx = if ax > bx { ax } else { bx }
+    let my = if ay > by { ay } else { by }
+    let distance_bonus = if mx > my { mx } else { my }
+    MultiBoundsInfo {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        multi_graphic,
+        distance_bonus,
+        any_movable,
+        has_bounds,
+    }
+}
+
+/// Mirrors `ItemView.Draw` field-replacement option (`FieldsType == 2`). Returns
+/// `(graphic, hue)` when the animated item is one of the classic fields.
+pub fn item_field_replacement(graphic: u16, fields_type: i32) -> Option<(u16, u16)> {
+    if fields_type != 2 {
+        return .None
+    }
+    if is_fire_field(graphic) {
+        .Some((FIELD_REPLACE_GRAPHIC, 0x0020))
+    } else if is_paralyze_field(graphic) {
+        .Some((FIELD_REPLACE_GRAPHIC, 0x0058))
+    } else if is_energy_field(graphic) {
+        .Some((FIELD_REPLACE_GRAPHIC, 0x0070))
+    } else if is_poison_field(graphic) {
+        .Some((FIELD_REPLACE_GRAPHIC, 0x0044))
+    } else if is_wall_of_stone(graphic) {
+        .Some((FIELD_REPLACE_GRAPHIC, 0x038A))
+    } else {
+        .None
+    }
+}
+
+pub fn ItemState.destroy(mut s: ItemState) {
+    if s.base.base.is_destroyed {
+        return
+    }
+    s.opened = false
+    s.base.destroy()
+}

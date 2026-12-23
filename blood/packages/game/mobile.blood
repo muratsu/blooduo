@@ -1,0 +1,565 @@
+// Headless port of ClassicUO.Game.GameObjects.Mobile: flags, identity predicates,
+// movement step queue/interpolation (`ProcessSteps`, `EnqueueStep`), animation state,
+// footstep timing and the state parts of Views/MobileView.cs.
+//
+// Adapter boundaries:
+// - Mounted/driving-boat state is derived from an explicit `MobileMountSlot` snapshot
+//   (the adapter resolves `FindItemByLayer(Layer.Mount)`).
+// - `ProcessSteps` returns walker-sync facts (`is_player`, `ouch`) instead of touching
+//   `PlayerMobile.Walker`; the adapter advances/consumes walk steps.
+// - Animation frame lookups (`AnimationsLoader`), sound playback, text layout, sitting
+//   tile chains (`ChairTable`/tile links) and gump/socket side effects are omitted.
+//   Frame-index progression is driven by `set_animation` state; `ProcessSteps` and
+//   footstep timing are fully ported.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub struct MobileStep {
+    pub x: i32
+    pub y: i32
+    pub z: i8
+    pub direction: u8
+    pub run: bool
+}
+
+@derive(Copy, Eq)
+pub struct MobileMountSlot {
+    pub graphic: u16
+    pub graphic_for_animation: u16
+}
+
+@derive(Copy, Eq)
+pub struct StepProcessResult {
+    pub dir: u8
+    pub removed_step: bool
+    pub direction_change: bool
+    pub ouch: bool
+}
+
+@derive(Copy, Eq)
+pub struct FootstepSound {
+    pub sound_id: i32
+    pub delay: i32
+    pub x: i32
+    pub y: i32
+}
+
+@derive(Copy)
+pub struct EnqueueStepOptions {
+    pub run: bool
+    pub is_walking: bool
+}
+
+@derive(Copy)
+pub struct FootstepContext {
+    pub enable_footsteps_sound: bool
+    pub is_human: bool
+    pub is_hidden: bool
+    pub is_dead: bool
+    pub is_flying: bool
+    pub is_mounted: bool
+}
+
+@derive(Copy)
+pub struct ProcessStepsOptions {
+    pub evaluate: bool
+    pub mounted_or_flying: bool
+    pub is_player: bool
+}
+
+@derive(Copy)
+pub struct AnimationSetOptions {
+    pub repeat: bool
+    pub forward: bool
+    pub from_server: bool
+}
+
+pub struct MobileState {
+    pub base: EntityState
+    pub steps: Vec<MobileStep>
+    pub is_dead_flag: bool
+    pub is_sa_poisoned: bool
+    pub animation_frame_count: u8
+    pub animation_from_server: bool
+    pub is_female: bool
+    pub is_renamable: bool
+    pub is_running: bool
+    pub last_step_sound_time: i64
+    pub notoriety_flag: NotorietyFlag
+    pub race: RaceType
+    pub speed_mode: CharacterSpeedType
+    pub stamina: u16
+    pub stamina_max: u16
+    pub mana: u16
+    pub mana_max: u16
+    pub step_sound_offset: i32
+    pub title: str
+    animation_group: u8
+    animation_interval: u8
+    animation_repeat: bool
+    animation_repeat_mode: u16
+    animation_repeat_mode_count: u16
+    animation_forward: bool
+    last_animation_idle_delay: i64
+    pub surface_overhead_cache: bool
+    pub surface_overhead_cache_x: u16
+    pub surface_overhead_cache_y: u16
+    pub surface_overhead_cache_max_z: i32
+}
+
+pub fn MobileState.new(serial: u32, now: i64, idle_random: i32) -> MobileState {
+    let m = MobileState {
+        base: EntityState.new(serial),
+        steps: Vec.new(),
+        is_dead_flag: false,
+        is_sa_poisoned: false,
+        animation_frame_count: 0,
+        animation_from_server: false,
+        is_female: false,
+        is_renamable: false,
+        is_running: false,
+        last_step_sound_time: 0,
+        notoriety_flag: .Unknown,
+        race: .Human,
+        speed_mode: .Normal,
+        stamina: 0,
+        stamina_max: 0,
+        mana: 0,
+        mana_max: 0,
+        step_sound_offset: 0,
+        title: "",
+        animation_group: 0xFF,
+        animation_interval: 0,
+        animation_repeat: false,
+        animation_repeat_mode: 1,
+        animation_repeat_mode_count: 1,
+        animation_forward: false,
+        last_animation_idle_delay: 0,
+        surface_overhead_cache: false,
+        surface_overhead_cache_x: 0xFFFF,
+        surface_overhead_cache_y: 0xFFFF,
+        surface_overhead_cache_max_z: -2_147_483_648,
+    }
+    m.base.last_animation_change_time = now
+    m.calculate_random_idle_time(now, idle_random)
+    m
+}
+
+pub fn MobileState.calculate_random_idle_time(mut s: MobileState, now: i64, idle_random: i32) {
+    let time: i64 = 30000
+    s.last_animation_idle_delay = now + time + idle_random.to_i64()
+}
+
+pub fn MobileState.last_animation_idle_delay(s: MobileState) -> i64 {
+    s.last_animation_idle_delay
+}
+
+pub fn MobileState.animation_group(s: MobileState) -> u8 {
+    s.animation_group
+}
+
+pub fn MobileState.animation_interval(s: MobileState) -> u8 {
+    s.animation_interval
+}
+
+pub fn MobileState.animation_repeat(s: MobileState) -> bool {
+    s.animation_repeat
+}
+
+pub fn MobileState.animation_repeat_mode(s: MobileState) -> u16 {
+    s.animation_repeat_mode
+}
+
+pub fn MobileState.animation_repeat_mode_count(s: MobileState) -> u16 {
+    s.animation_repeat_mode_count
+}
+
+pub fn MobileState.animation_forward(s: MobileState) -> bool {
+    s.animation_forward
+}
+
+pub fn MobileState.is_paralyzed(s: MobileState) -> bool {
+    (s.base.flags & FLAG_FROZEN) != 0
+}
+
+pub fn MobileState.is_yellow_hits(s: MobileState) -> bool {
+    (s.base.flags & FLAG_YELLOW_BAR) != 0
+}
+
+pub fn MobileState.is_poisoned(s: MobileState, version_ge_7000: bool) -> bool {
+    if version_ge_7000 {
+        s.is_sa_poisoned
+    } else {
+        (s.base.flags & FLAG_POISONED) != 0
+    }
+}
+
+pub fn MobileState.set_sa_poisoned(mut s: MobileState, value: bool) {
+    s.is_sa_poisoned = value
+}
+
+pub fn MobileState.ignore_characters(s: MobileState) -> bool {
+    (s.base.flags & FLAG_IGNORE_MOBILES) != 0
+}
+
+/// Mirrors `Mobile.IsDead` getter.
+pub fn MobileState.is_dead(s: MobileState) -> bool {
+    let g = s.base.base.graphic
+    g == 0x0192
+        || g == 0x0193
+        || (g >= 0x025F && g <= 0x0260)
+        || g == 0x2B6
+        || g == 0x02B7
+        || s.is_dead_flag
+}
+
+pub fn MobileState.set_dead_flag(mut s: MobileState, value: bool) {
+    s.is_dead_flag = value
+}
+
+/// Mirrors `Mobile.IsFlying` (gated on 7.0.0 and the Poisoned flag in C#).
+pub fn MobileState.is_flying(s: MobileState, version_ge_7000: bool) -> bool {
+    version_ge_7000 && (s.base.flags & FLAG_POISONED) != 0
+}
+
+pub fn MobileState.in_war_mode(s: MobileState) -> bool {
+    (s.base.flags & FLAG_WAR_MODE) != 0
+}
+
+/// Mirrors the pure graphic range of `Mobile.IsHuman`.
+pub fn mobile_graphic_is_human(graphic: u16) -> bool {
+    (graphic >= 0x0190 && graphic <= 0x0193)
+        || (graphic >= 0x00B7 && graphic <= 0x00BA)
+        || (graphic >= 0x025D && graphic <= 0x0260)
+        || graphic == 0x029A
+        || graphic == 0x029B
+        || graphic == 0x02B6
+        || graphic == 0x02B7
+        || graphic == 0x03DB
+        || graphic == 0x03DF
+        || graphic == 0x03E2
+        || graphic == 0x02E8
+        || graphic == 0x02E9
+        || graphic == 0x04E5
+}
+
+pub fn MobileState.is_human(s: MobileState) -> bool {
+    mobile_graphic_is_human(s.base.base.graphic)
+}
+
+/// Mirrors `Mobile.IsGargoyle` including C# operator precedence.
+pub fn MobileState.is_gargoyle(s: MobileState, version_ge_7000: bool) -> bool {
+    let g = s.base.base.graphic
+    (version_ge_7000 && g == 0x029A) || g == 0x029B
+}
+
+pub fn mobile_is_driving_boat(slot: Option<MobileMountSlot>) -> bool {
+    match slot {
+        .Some(m) => m.graphic == 0x3E96,
+        .None => false,
+    }
+}
+
+pub fn mobile_is_mounted(slot: Option<MobileMountSlot>) -> bool {
+    match slot {
+        .Some(m) => !mobile_is_driving_boat(.Some(m)) && m.graphic_for_animation != 0xFFFF,
+        .None => false,
+    }
+}
+
+pub fn MobileState.is_walking(s: MobileState, now: i64) -> bool {
+    s.base.last_step_time.to_i64() > now - WALKING_DELAY.to_i64()
+}
+
+pub fn MobileState.clear_steps(mut s: MobileState) {
+    s.steps.clear()
+    s.base.base.offset_x = 0.0
+    s.base.base.offset_y = 0.0
+    s.base.base.offset_z = 0.0
+}
+
+pub fn MobileState.get_end_position(s: MobileState) -> (i32, i32, i8, Direction) {
+    if s.steps.is_empty() {
+        (
+            s.base.base.x.to_i32(),
+            s.base.base.y.to_i32(),
+            s.base.base.z,
+            s.base.direction,
+        )
+    } else {
+        let step = s.steps[s.steps.len() - 1]
+        let dir = Direction.from_code(step.direction & 7).unwrap_or(.None)
+        (step.x, step.y, step.z, dir)
+    }
+}
+
+/// Mirrors `Mobile.EnqueueStep`. `is_walking` and `idle_random` supply the Time/random
+/// adapter inputs used by the inline `SetAnimation(0xFF)` call.
+pub fn MobileState.enqueue_step(
+    mut s: MobileState,
+    x: i32,
+    y: i32,
+    z: i8,
+    direction: Direction,
+    options: EnqueueStepOptions,
+    now: i64,
+    idle_random: i32,
+) -> bool {
+    if s.steps.len() >= MAX_STEP_COUNT.to_u64() {
+        return false
+    }
+    let (end_x, end_y, end_z, end_dir) = s.get_end_position()
+    if end_x == x && end_y == y && end_z == z && end_dir == direction {
+        return true
+    }
+    if s.steps.is_empty() {
+        if !options.is_walking {
+            s.set_animation(0xFF, 0, 0, 0, AnimationSetOptions { repeat: false, forward: false, from_server: false }, now, idle_random)
+        }
+        s.base.last_step_time = now.to_u32()
+    }
+    let move_dir = calculate_direction(end_x, end_y, x, y)
+    if move_dir != .None {
+        if move_dir != end_dir {
+            s.steps.push(MobileStep {
+                x: end_x,
+                y: end_y,
+                z: end_z,
+                direction: move_dir.code(),
+                run: options.run,
+            })
+        }
+        s.steps.push(MobileStep { x, y, z, direction: move_dir.code(), run: options.run })
+    }
+    if move_dir != direction {
+        s.steps.push(MobileStep { x, y, z, direction: direction.code(), run: options.run })
+    }
+    true
+}
+
+/// Mirrors `Mobile.SetAnimation` defaults.
+pub fn MobileState.set_animation(
+    mut s: MobileState,
+    id: u8,
+    interval: u8,
+    frame_count: u8,
+    repeat_count: u16,
+    options: AnimationSetOptions,
+    now: i64,
+    idle_random: i32,
+) {
+    s.animation_group = id
+    s.base.anim_index = if options.forward { 0 } else { frame_count }
+    s.animation_interval = interval
+    s.animation_frame_count = if options.forward { 0 } else { frame_count }
+    s.animation_repeat_mode = repeat_count
+    s.animation_repeat_mode_count = repeat_count
+    s.animation_repeat = options.repeat
+    s.animation_forward = options.forward
+    s.animation_from_server = options.from_server
+    s.base.last_animation_change_time = now
+    s.calculate_random_idle_time(now, idle_random)
+}
+
+/// Mirrors `Mobile.NoIterateAnimIndex`.
+pub fn MobileState.no_iterate_anim_index(s: MobileState, now: i64) -> bool {
+    !s.base.execute_animation
+        || (s.base.last_step_time.to_i64() > now - WALKING_DELAY.to_i64()
+            && s.steps.is_empty())
+}
+
+/// Mirrors `Mobile.ProcessFootstepsSound` decision and bookkeeping. Playback and
+/// distance attenuation are adapter steps.
+pub fn MobileState.process_footsteps_sound(
+    mut s: MobileState,
+    now: i64,
+    ctx: FootstepContext,
+) -> Option<FootstepSound> {
+    if ctx.enable_footsteps_sound
+        && ctx.is_human
+        && !ctx.is_hidden
+        && !ctx.is_dead
+        && !ctx.is_flying
+        && !s.steps.is_empty()
+        && s.last_step_sound_time < now
+    {
+        let step = s.steps[s.steps.len() - 1]
+        let inc_id = s.step_sound_offset
+        let sound_id0: i32 = 0x012B
+        let delay0: i32 = 400
+        let sound_id = sound_id0
+        let delay = delay0
+        let inc = inc_id
+        if ctx.is_mounted {
+            if step.run {
+                sound_id = 0x0129
+                delay = 150
+            } else {
+                inc = 0
+                delay = 350
+            }
+        }
+        delay = delay * 13 / 10
+        sound_id += inc
+        s.step_sound_offset = (inc + 1) % 2
+        s.last_step_sound_time = now + delay.to_i64()
+        .Some(FootstepSound { sound_id, delay, x: step.x, y: step.y })
+    } else {
+        .None
+    }
+}
+
+/// Mirrors `Mobile.ProcessSteps` (evaluation side) with walker sync left to the caller.
+pub fn MobileState.process_steps(
+    mut s: MobileState,
+    now: i64,
+    options: ProcessStepsOptions,
+    frame_delay: i32,
+    idle_random: i32,
+) -> StepProcessResult {
+    let dir0 = s.base.direction.code() & 7
+    if s.steps.is_empty() || s.base.base.is_destroyed {
+        return StepProcessResult {
+            dir: dir0,
+            removed_step: false,
+            direction_change: false,
+            ouch: false,
+        }
+    }
+    let step = s.steps[0]
+    let dir = step.direction
+    if !options.evaluate {
+        return StepProcessResult {
+            dir,
+            removed_step: false,
+            direction_change: false,
+            ouch: false,
+        }
+    }
+    if s.animation_from_server {
+        s.set_animation(0xFF, 0, 0, 0, AnimationSetOptions { repeat: false, forward: false, from_server: false }, now, idle_random)
+    }
+    let delay = now.to_i32() - s.base.last_step_time.to_i32()
+    let mounted = options.mounted_or_flying
+        || s.speed_mode == .FastUnmount
+        || s.speed_mode == .FastUnmountAndCantRun
+    let run = step.run
+    let mut_mounted = mounted
+    if !mounted && !options.is_player && s.steps.len() > 1 && delay > 0 {
+        mut_mounted = delay
+            <= (if run { STEP_DELAY_MOUNT_RUN } else { STEP_DELAY_MOUNT_WALK })
+    }
+    let max_delay = time_to_complete_movement(MovementMode { run, mounted: mut_mounted })
+        - frame_delay
+    let remove_step = delay >= max_delay
+    let direction_change = false
+    let xi = s.base.base.x.to_i32()
+    let yi = s.base.base.y.to_i32()
+    let zi = s.base.base.z.to_i32()
+
+    if xi != step.x || yi != step.y {
+        let bad_step = false
+        if s.base.base.offset_x == 0.0 && s.base.base.offset_y == 0.0 {
+            let abs_x = (xi - step.x).abs()
+            let abs_y = (yi - step.y).abs()
+            bad_step = abs_x > 1 || abs_y > 1 || abs_x + abs_y == 0
+            if !bad_step {
+                let (nx, ny) = get_new_xy(step.direction & 7, xi, yi)
+                bad_step = nx != step.x || ny != step.y
+            }
+        }
+        if bad_step {
+            remove_step = true
+        } else {
+            let steps_f = max_delay.to_f32() / CHARACTER_ANIMATION_DELAY.to_f32()
+            let x_f = delay.to_f32() / CHARACTER_ANIMATION_DELAY.to_f32()
+            let y_f = x_f
+            s.base.base.offset_z = ((step.z.to_i32() - zi).to_f32() * x_f * (4.0 / steps_f)).to_i8().to_f32()
+            let (px, py) = pixel_offset(step.direction, x_f, y_f, steps_f)
+            s.base.base.offset_x = px.to_i8().to_f32()
+            s.base.base.offset_y = py.to_i8().to_f32()
+        }
+    } else {
+        direction_change = true
+        remove_step = true
+    }
+
+    if !remove_step {
+        return StepProcessResult {
+            dir,
+            removed_step: false,
+            direction_change: false,
+            ouch: false,
+        }
+    }
+
+    let ouch = options.is_player && (zi - step.z.to_i32() >= 22)
+    s.base.base.x = step.x.to_u16()
+    s.base.base.y = step.y.to_u16()
+    s.base.base.z = step.z
+    s.base.direction = Direction.from_code(step.direction & 7).unwrap_or(s.base.direction)
+    s.is_running = step.run
+    s.base.base.offset_x = 0.0
+    s.base.base.offset_y = 0.0
+    s.base.base.offset_z = 0.0
+    let fallback = s.steps[0]
+    let _ = s.steps.remove(0) ?? fallback
+    s.calculate_random_idle_time(now, idle_random)
+
+    if direction_change {
+        let rec = s.process_steps(now, options, frame_delay, idle_random)
+        return StepProcessResult {
+            dir: rec.dir,
+            removed_step: true,
+            direction_change: true,
+            ouch: ouch || rec.ouch,
+        }
+    }
+    s.base.base.update_screen_position()
+    s.base.last_step_time = now.to_u32()
+    StepProcessResult {
+        dir,
+        removed_step: true,
+        direction_change: false,
+        ouch,
+    }
+}
+
+/// Mirrors `Mobile.CheckGraphicChange` (graphic-based female/race update).
+pub fn MobileState.apply_graphic_change(mut s: MobileState, graphic: u16) {
+    if graphic == 0x0190 || graphic == 0x0192 {
+        s.is_female = false
+        s.race = .Human
+    } else if graphic == 0x0191 || graphic == 0x0193 {
+        s.is_female = true
+        s.race = .Human
+    } else if graphic == 0x025D {
+        s.is_female = false
+        s.race = .Elf
+    } else if graphic == 0x025E {
+        s.is_female = true
+        s.race = .Elf
+    } else if graphic == 0x029A {
+        s.is_female = false
+        s.race = .Gargoyle
+    } else if graphic == 0x029B {
+        s.is_female = true
+        s.race = .Gargoyle
+    }
+}
+
+/// Mirrors `Mobile.GetSecureTradeBox`.
+pub fn mobile_secure_trade_box(items: [EntityItemNode]) -> Option<u64> {
+    for it in items {
+        if it.graphic == 0x1E5E && it.layer == .Invalid {
+            return .Some(it.serial)
+        }
+    }
+    .None
+}
+
+pub fn MobileState.destroy(mut s: MobileState) {
+    s.clear_steps()
+    s.base.destroy()
+}

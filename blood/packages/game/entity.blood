@@ -1,0 +1,225 @@
+// Headless port of ClassicUO.Game.GameObjects.Entity (state and helper lookups).
+//
+// Adapter boundaries:
+// - `Exists` needs `World.Contains`; callers pass that predicate/state externally.
+// - `_hitsPercText` is a shared RenderedText cache; only `hits_text_color` and the
+//   cached `hits_percentage` are kept here.
+// - Item children are adapted to `EntityItemNode` snapshots keyed by serial, replacing
+//   intrusive `LinkedObject.Items` pointers.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub enum HitsRequestStatus {
+    None
+    Pending
+    Received
+}
+
+pub struct EntityState {
+    pub base: GameObjectState
+    pub serial: u32
+    pub name: str
+    pub anim_index: u8
+    pub execute_animation: bool
+    pub last_animation_change_time: i64
+    pub flags: u8
+    pub hits: u16
+    pub hits_max: u16
+    pub hits_percentage: u8
+    pub is_clicked: bool
+    pub last_step_time: u32
+    pub hits_request: HitsRequestStatus
+    pub direction: Direction
+}
+
+pub fn EntityState.new(serial: u32) -> EntityState {
+    EntityState {
+        base: GameObjectState.new(),
+        serial,
+        name: "",
+        anim_index: 0,
+        execute_animation: true,
+        last_animation_change_time: 0,
+        flags: FLAG_NONE,
+        hits: 0,
+        hits_max: 0,
+        hits_percentage: 0,
+        is_clicked: false,
+        last_step_time: 0,
+        hits_request: .None,
+        direction: .North,
+    }
+}
+
+pub fn EntityState.is_hidden(e: EntityState) -> bool {
+    (e.flags & FLAG_HIDDEN) != 0
+}
+
+/// Port of `Entity.Direction` setter: returns true when the direction changed so the
+/// adapter can fire `OnDirectionChanged`.
+pub fn EntityState.set_direction(mut e: EntityState, value: Direction) -> bool {
+    if e.direction != value {
+        e.direction = value
+        true
+    } else {
+        false
+    }
+}
+
+/// Mirrors `Entity.FixHue`.
+pub fn fix_entity_hue(hue: u16) -> u16 {
+    let fixed_color0 = hue & 0x3FFF
+    if fixed_color0 != 0 {
+        let fixed_color = if fixed_color0 >= 0x0BB8 { 1 } else { fixed_color0 }
+        fixed_color | (hue & 0xC000)
+    } else {
+        hue & 0x8000
+    }
+}
+
+pub fn EntityState.fix_hue(mut e: EntityState, hue: u16) {
+    e.base.hue = fix_entity_hue(hue)
+}
+
+/// Mirrors `Entity.UpdateHits`: returns true when `hits_percentage` changed.
+pub fn EntityState.update_hits(mut e: EntityState, percentage: u8) -> bool {
+    if percentage == e.hits_percentage {
+        return false
+    }
+    e.hits_percentage = percentage
+    true
+}
+
+/// Color of the cached `[perc%]` hits texture (`Entity.UpdateHits`).
+pub fn hits_text_color(percentage: u8) -> u16 {
+    if percentage < 30 {
+        0x0021
+    } else if percentage < 50 {
+        0x0030
+    } else if percentage < 80 {
+        0x0058
+    } else {
+        0x0044
+    }
+}
+
+/// Mirrors `MathHelper.PercetangeOf(Hits, HitsMax)` clamped to 0..100.
+pub fn hits_percentage(hits: u16, hits_max: u16) -> u8 {
+    if hits == 0 || hits_max == 0 {
+        return 0
+    }
+    let value = hits.to_i32() * 100 / hits_max.to_i32()
+    if value > 100 {
+        100
+    } else if value < 0 {
+        0
+    } else {
+        value.to_u8()
+    }
+}
+
+/// Mirrors `Entity.Destroy` tail (the close-status packet is an adapter callback).
+pub fn EntityState.destroy(mut e: EntityState) {
+    e.base.destroy()
+    e.anim_index = 0
+    e.last_animation_change_time = 0
+}
+
+/// Headless item-tree node replacing intrusive `LinkedObject.Items` links.
+pub struct EntityItemNode {
+    pub serial: u64
+    pub graphic: u16
+    pub hue: u16
+    pub layer: Layer
+    pub amount: u16
+    pub container: u32
+    pub is_container: bool
+    pub is_destroyed: bool
+    pub items: Vec<EntityItemNode>
+}
+
+pub fn EntityItemNode.new(serial: u64, graphic: u16) -> EntityItemNode {
+    EntityItemNode {
+        serial,
+        graphic,
+        hue: 0,
+        layer: .Invalid,
+        amount: 1,
+        container: 0xFFFF_FFFF,
+        is_container: false,
+        is_destroyed: false,
+        items: Vec.new(),
+    }
+}
+
+/// Mirrors `Entity.FindItemByLayer`.
+pub fn find_item_serial_by_layer(items: [EntityItemNode], layer: Layer) -> Option<u64> {
+    for it in items {
+        if !it.is_destroyed && it.layer == layer {
+            return .Some(it.serial)
+        }
+    }
+    .None
+}
+
+/// Mirrors `Entity.FindItem` / `GetItemByGraphic`. `hue` None corresponds to `0xFFFF`
+/// (lowest hue wins); with a hue, the last match in traversal order wins as in C#.
+pub fn find_item_serial_by_graphic(
+    items: [EntityItemNode],
+    graphic: u16,
+    hue: Option<u16>,
+    deep: bool,
+) -> Option<u64> {
+    if hue is .None {
+        return find_lowest_hue_recursive(items, graphic, deep).0
+    }
+    let target_hue = hue ?? 0
+    let found: Option<u64> = .None
+    for it in items {
+        if it.graphic == graphic && it.hue == target_hue {
+            found = .Some(it.serial)
+        }
+        if deep && it.container != 0xFFFF_FFFF && !it.items.is_empty() {
+            if find_item_serial_by_graphic(it.items.view_of(), graphic, .Some(target_hue), deep) is .Some(serial) {
+                found = .Some(serial)
+            }
+        }
+    }
+    found
+}
+
+priv fn find_lowest_hue_recursive(
+    items: [EntityItemNode],
+    graphic: u16,
+    deep: bool,
+) -> (Option<u64>, i32) {
+    let best_serial: Option<u64> = .None
+    let best_hue: i32 = 0x7FFF_FFFF
+    for it in items {
+        if it.graphic == graphic && it.hue.to_i32() < best_hue {
+            best_serial = .Some(it.serial)
+            best_hue = it.hue.to_i32()
+        }
+        if deep && it.container != 0xFFFF_FFFF && !it.items.is_empty() {
+            let (cs, ch) = find_lowest_hue_recursive(it.items.view_of(), graphic, deep)
+            if cs is .Some(serial) && ch < best_hue {
+                best_serial = .Some(serial)
+                best_hue = ch
+            }
+        }
+    }
+    (best_serial, best_hue)
+}
+
+/// Mirrors `Entity.FindItem` / `Item.GetTotalAmount`.
+pub fn sum_item_amount(items: [EntityItemNode], graphic: u16, hue: Option<u16>) -> u32 {
+    let total: u32 = 0
+    for it in items {
+        total += sum_item_amount(it.items.view_of(), graphic, hue)
+        if it.graphic == graphic && (hue is .None || it.hue == (hue ?? 0)) {
+            total += it.amount.to_u32()
+        }
+    }
+    total
+}

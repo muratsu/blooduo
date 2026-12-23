@@ -1,0 +1,191 @@
+// Headless port of ClassicUO.Game.GameObjects.House.
+//
+// The C# house holds `List<Multi>` and resolves the owning item through
+// `World.Items.Get(Serial)`. Here the owner is an explicit `HouseOwnerItem` snapshot;
+// `ClearComponents`/`Generate` return flags so the adapter can update the real item and
+// call `CustomHouseManager.GenerateFloorPlace`, which are outside this state model.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub struct HouseOwnerItem {
+    pub x: u16
+    pub y: u16
+    pub z: i8
+    pub hue: u16
+    pub is_destroyed: bool
+}
+
+@derive(Copy)
+pub struct HouseAddFlags {
+    pub iscustom: bool
+    pub ismovable: bool
+}
+
+@derive(Copy)
+pub struct HouseGenerateOptions {
+    pub recalculate: bool
+    pub pushtotile: bool
+    pub remove_preview: bool
+}
+
+@derive(Copy, Eq)
+pub struct ClearComponentsOutcome {
+    pub owner_needs_multi_update: bool
+    pub removed_count: u64
+}
+
+pub struct HouseState {
+    pub serial: u32
+    pub revision: u32
+    pub is_custom: bool
+    pub components: Vec<MultiState>
+    pub bounds: GameRect
+}
+
+pub fn HouseState.new(serial: u32, revision: u32, is_custom: bool) -> HouseState {
+    HouseState {
+        serial,
+        revision,
+        is_custom,
+        components: Vec.new(),
+        bounds: GameRect { x: 0, y: 0, width: 0, height: 0 },
+    }
+}
+
+pub fn HouseState.equals_serial(s: HouseState, other: u32) -> bool {
+    s.serial == other
+}
+
+/// Mirrors `House.GetMultiAt`: returns component indices (handles) at `(x, y)`.
+pub fn HouseState.get_multi_indices_at(s: HouseState, x: i32, y: i32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..s.components.len() {
+        let comp = s.components[i]
+        if !comp.base.is_destroyed && comp.base.x.to_i32() == x && comp.base.y.to_i32() == y {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Mirrors `House.Add` (component index replaces the returned `Multi` reference).
+pub fn HouseState.add(
+    mut s: HouseState,
+    graphic: u16,
+    hue: u16,
+    x: u16,
+    y: u16,
+    z: i8,
+    flags: HouseAddFlags,
+    data: TileDataInfo,
+) -> u64 {
+    let comp = MultiState.create(graphic, data)
+    comp.base.hue = hue
+    comp.is_custom = flags.iscustom
+    comp.is_movable = flags.ismovable
+    comp.base.set_in_world_tile(x, y, z)
+    let idx = s.components.len()
+    s.components.push(comp)
+    idx
+}
+
+/// Mirrors `House.ClearCustomHouseComponents`. Returns the number of removed pieces.
+pub fn HouseState.clear_custom_house_components(
+    mut s: HouseState,
+    owner: Option<HouseOwnerItem>,
+    state: u32,
+) -> u64 {
+    if owner is .None {
+        return 0
+    }
+    let item = owner ?? HouseOwnerItem { x: 0, y: 0, z: 0, hue: 0, is_destroyed: true }
+    let check_z = item.z.to_i32() + 7
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.components.len() {
+        let comp = s.components[i].clone()
+        let mut_comp = comp
+        mut_comp.state = mut_comp.state
+            & ~(CHMOF_TRANSPARENT | CHMOF_IGNORE_IN_RENDER | CHMOF_VALIDATED_PLACE | CHMOF_INCORRECT_PLACE)
+        if mut_comp.is_custom {
+            if mut_comp.base.z <= item.z {
+                if (mut_comp.state & CHMOF_STAIR) == 0 {
+                    mut_comp.state |= CHMOF_DONT_REMOVE
+                }
+            }
+            if state == 0 || (mut_comp.state & state) != 0 {
+                mut_comp.destroy()
+            }
+        } else if mut_comp.base.z.to_i32() <= check_z {
+            mut_comp.state = mut_comp.state | CHMOF_FLOOR | CHMOF_IGNORE_IN_RENDER
+        }
+        if mut_comp.base.is_destroyed {
+            let fallback = mut_comp.clone()
+            let _ = s.components.remove(i) ?? fallback
+            removed += 1
+        } else {
+            s.components[i] = mut_comp
+            i += 1
+        }
+    }
+    removed
+}
+
+/// Mirrors `House.Generate`; the CustomHouseManager floor-place refresh is adapter work.
+pub fn HouseState.generate(
+    mut s: HouseState,
+    owner: Option<HouseOwnerItem>,
+    options: HouseGenerateOptions,
+) {
+    for comp in mut s.components {
+        if owner is .Some(item) {
+            if options.recalculate {
+                let nx = (item.x.to_i32() + comp.multi_offset_x).to_u16()
+                let ny = (item.y.to_i32() + comp.multi_offset_y).to_u16()
+                let nz = (item.z.to_i32() + comp.multi_offset_z).to_i8()
+                comp.base.set_in_world_tile(nx, ny, nz)
+                comp.base.offset_x = 0.0
+                comp.base.offset_y = 0.0
+                comp.base.offset_z = 0.0
+            }
+            if options.remove_preview {
+                comp.state &= ~CHMOF_PREVIEW
+            }
+            comp.base.hue = item.hue
+        }
+        if !options.pushtotile {
+            let _ = comp.base.remove_from_tile()
+        }
+    }
+}
+
+/// Mirrors `House.ClearComponents`; the owner item's `WantUpdateMulti` flag and the
+/// component removals are reported to the adapter.
+pub fn HouseState.clear_components(
+    mut s: HouseState,
+    owner: Option<HouseOwnerItem>,
+    remove_custom_only: bool,
+) -> ClearComponentsOutcome {
+    let needs_update = false
+    if owner is .Some(item) {
+        if !item.is_destroyed {
+            needs_update = true
+        }
+    }
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.components.len() {
+        let comp = s.components[i].clone()
+        if !comp.is_custom && remove_custom_only {
+            i += 1
+            continue
+        }
+        let mut_comp = comp
+        mut_comp.destroy()
+        let fallback = mut_comp.clone()
+        let _ = s.components.remove(i) ?? fallback
+        removed += 1
+    }
+    ClearComponentsOutcome { owner_needs_multi_update: needs_update, removed_count: removed }
+}

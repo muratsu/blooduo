@@ -1,0 +1,321 @@
+// Headless port of ClassicUO.Game.GameObjects.TextObject, TextContainer
+// (EntityTextContainer.cs) and the damage-number state of OverheadDamage.
+//
+// Adapter boundaries:
+// - RenderedText (font atlas, GPU upload/draw) is reduced to cached metrics fields
+//   (`rendered_width`, `rendered_height`, `rendered_destroyed`, `rendered_has_content`)
+//   filled by the renderer adapter.
+// - Camera `WorldToScreen` translation and message-manager creation are caller steps;
+//   layout helpers work in pre-camera or final screen coordinates as marked.
+// - `TextObject.ToTopD` manipulates the renderer's TextRenderer list and is skipped.
+
+namespace classicuo.game
+
+@derive(Eq)
+pub struct TextObjectState {
+    pub alpha: u8
+    pub hue: u16
+    pub is_destroyed: bool
+    pub is_text_gump: bool
+    pub is_transparent: bool
+    pub owner: Option<u64>
+    pub time: i64
+    pub second_time: i64
+    pub msg_type: MessageType
+    pub x: i32
+    pub y: i32
+    pub offset_y: i32
+    pub real_screen_x: i32
+    pub real_screen_y: i32
+    pub rendered_width: i32
+    pub rendered_height: i32
+    pub rendered_destroyed: bool
+    pub rendered_has_content: bool
+    pub rendered_present: bool
+}
+
+pub fn TextObjectState.create() -> TextObjectState {
+    TextObjectState {
+        alpha: 0xFF,
+        hue: 0,
+        is_destroyed: false,
+        is_text_gump: false,
+        is_transparent: false,
+        owner: .None,
+        time: 0,
+        second_time: 0,
+        msg_type: .Regular,
+        x: 0,
+        y: 0,
+        offset_y: 0,
+        real_screen_x: 0,
+        real_screen_y: 0,
+        rendered_width: 0,
+        rendered_height: 0,
+        rendered_destroyed: false,
+        rendered_has_content: false,
+        rendered_present: false,
+    }
+}
+
+pub fn TextObjectState.destroy(mut t: TextObjectState) {
+    if t.is_destroyed {
+        return
+    }
+    t.real_screen_x = 0
+    t.real_screen_y = 0
+    t.is_destroyed = true
+    t.rendered_destroyed = true
+    t.rendered_present = false
+    t.owner = .None
+}
+
+/// Linked intrusive text list replaced by an insertion-ordered `Vec`.
+pub struct TextContainerState {
+    items: Vec<TextObjectState>
+    pub size: i32
+    pub max_size: i32
+}
+
+pub fn TextContainerState.new() -> TextContainerState {
+    TextContainerState { items: Vec.new(), size: 0, max_size: 5 }
+}
+
+pub fn TextContainerState.len(c: TextContainerState) -> u64 {
+    c.items.len()
+}
+
+pub fn TextContainerState.items_view(c: TextContainerState) -> [TextObjectState] {
+    c.items.view_of()
+}
+
+pub fn TextContainerState.add(mut c: TextContainerState, obj: TextObjectState) -> Option<TextObjectState> {
+    c.items.push(obj.clone())
+    if c.size >= c.max_size {
+        if c.items.len() > 0 {
+            let fallback = c.items[0]
+            let removed = c.items.remove(0) ?? fallback
+            let destroyed = removed
+            destroyed.destroy()
+            // C# destroys the front item; the container size is not decremented.
+            .Some(destroyed)
+        } else {
+            .None
+        }
+    } else {
+        c.size += 1
+        .None
+    }
+}
+
+/// Mirrors `TextContainer.Clear` (destroys every item and resets `Size`).
+pub fn TextContainerState.clear(mut c: TextContainerState) {
+    for item in mut c.items {
+        item.destroy()
+    }
+    c.items.clear()
+    c.size = 0
+}
+
+/// Text layout loop shared by GameObject/Item/Mobile UpdateTextCoordsV:
+/// walks newest-to-oldest, skips a stale newest item only while `offY == 0`, and
+/// stacks items upward from `(anchor_x, anchor_y)`.
+pub fn TextContainerState.layout_vertical(
+    mut c: TextContainerState,
+    anchor_x: i32,
+    anchor_y: i32,
+    now: i64,
+) {
+    let len = c.items.len()
+    let off_y: i32 = 0
+    for step in 0..len {
+        let idx = len - 1 - step
+        let item = c.items[idx].clone()
+        if item.rendered_present && !item.rendered_destroyed {
+            if off_y == 0 && item.time < now {
+                continue
+            }
+            let updated = item
+            updated.offset_y = off_y
+            off_y += updated.rendered_height
+            updated.real_screen_x = anchor_x - (updated.rendered_width >> 1)
+            updated.real_screen_y = anchor_y - off_y
+            c.items[idx] = updated
+        }
+    }
+}
+
+/// Mirrors `GameObject.FixTextCoordinatesInScreen`. `skip_for_container_item` is true
+/// when the owner is an Item with a valid Container serial.
+pub fn TextContainerState.fix_screen_coordinates(
+    mut c: TextContainerState,
+    now: i64,
+    bounds_x: i32,
+    bounds_y: i32,
+    bounds_width: i32,
+    bounds_height: i32,
+    system_chat_height: i32,
+    skip_for_container_item: bool,
+) {
+    if skip_for_container_item {
+        return
+    }
+    let top_left_x = bounds_x + 4
+    let top_left_y = bounds_y
+    let bottom_right_x = bounds_x + bounds_width
+    let bottom_right_y = bounds_y + bounds_height - system_chat_height
+    let len = c.items.len()
+    for i in 0..len {
+        let item = c.items[i].clone()
+        if item.rendered_present == false
+            || item.rendered_destroyed
+            || !item.rendered_has_content
+            || item.time < now
+        {
+            continue
+        }
+        let updated = item
+        let start_x = updated.real_screen_x
+        let end_x = start_x + updated.rendered_width
+        if start_x < top_left_x {
+            updated.real_screen_x += top_left_x - start_x
+        }
+        if end_x > bottom_right_x {
+            updated.real_screen_x -= end_x - bottom_right_x
+        }
+        let start_y = updated.real_screen_y
+        let end_y = start_y + updated.rendered_height
+        if start_y < top_left_y {
+            updated.real_screen_y += top_left_y - start_y
+        }
+        if end_y > bottom_right_y {
+            updated.real_screen_y -= end_y - bottom_right_y
+        }
+        c.items[i] = updated
+    }
+}
+
+/// Pre-camera anchor used by `GameObject.UpdateTextCoordsV` / `Item.UpdateTextCoordsV`.
+/// `extra_y` is 44 for generic objects and mobile text, 22 for on-ground items.
+pub fn text_anchor_point(
+    real_x: i32,
+    real_y: i32,
+    art_bounds_half_height: i32,
+    offset_x: f32,
+    offset_y: f32,
+    offset_z: f32,
+    extra_y: i32,
+) -> (i32, i32) {
+    let px = real_x + offset_x.to_i32() + 22
+    let py = real_y - art_bounds_half_height + (offset_y - offset_z).to_i32() + extra_y
+    (px, py)
+}
+
+/// Mirrors `Item.UpdateTextCoordsV` choice of screen anchor.
+pub fn item_text_anchor_y_extra(on_ground: bool) -> i32 {
+    if on_ground { 22 } else { 0 }
+}
+
+pub const DAMAGE_Y_MOVING_TIME: i64 = 25
+pub const MAX_OVERHEAD_DAMAGE: u64 = 10
+
+/// Mirrors `OverheadDamage` state. Messages are newest-first like C# `AddToFront`.
+pub struct OverheadDamageState {
+    messages: Vec<TextObjectState>
+    pub rect_x: i32
+    pub rect_y: i32
+    pub rect_width: i32
+    pub rect_height: i32
+    pub parent_serial: Option<u64>
+    pub is_destroyed: bool
+}
+
+pub fn OverheadDamageState.new(parent_serial: Option<u64>) -> OverheadDamageState {
+    OverheadDamageState {
+        messages: Vec.new(),
+        rect_x: 0,
+        rect_y: 0,
+        rect_width: 0,
+        rect_height: 0,
+        parent_serial,
+        is_destroyed: false,
+    }
+}
+
+pub fn OverheadDamageState.len(o: OverheadDamageState) -> u64 {
+    o.messages.len()
+}
+
+pub fn OverheadDamageState.message_view(o: OverheadDamageState, index: u64) -> Option<view TextObjectState> {
+    o.messages.get_view(index)
+}
+
+/// Mirrors `OverheadDamage.Add` list side after the caller has created the text object.
+pub fn OverheadDamageState.add(mut o: OverheadDamageState, obj: TextObjectState, now: i64) {
+    let msg = obj.clone()
+    msg.time = now + 1500
+    msg.second_time = 0
+    msg.offset_y = 0
+    let _ = o.messages.insert(0, msg) ?? ()
+    if o.messages.len() > MAX_OVERHEAD_DAMAGE {
+        let last_idx = o.messages.len() - 1
+        let fallback = o.messages[last_idx]
+        let removed = o.messages.remove(last_idx) ?? fallback
+        let d = removed
+        d.destroy()
+    }
+}
+
+/// Mirrors `OverheadDamage.Update` (including the rectangle width/height bookkeeping).
+pub fn OverheadDamageState.update(mut o: OverheadDamageState, now: i64) {
+    if o.is_destroyed {
+        return
+    }
+    o.rect_width = 0
+    let i: u64 = 0
+    while i < o.messages.len() {
+        let item = o.messages[i].clone()
+        let msg = item
+        let delta = msg.time - now
+        if msg.second_time < now {
+            msg.offset_y += 1
+            msg.second_time = now + DAMAGE_Y_MOVING_TIME
+        }
+        if delta <= 0 {
+            let height = if msg.rendered_present { msg.rendered_height } else { 0 }
+            o.rect_height -= height
+            let fallback = msg
+            let removed = o.messages.remove(i) ?? fallback
+            let d = removed
+            d.destroy()
+        } else {
+            let rp = msg.rendered_present
+            let rw = msg.rendered_width
+            o.messages[i] = msg
+            if rp && rw > o.rect_width {
+                o.rect_width = rw
+            }
+            i += 1
+        }
+    }
+}
+
+pub fn OverheadDamageState.set_parent(mut o: OverheadDamageState, parent_serial: Option<u64>) {
+    o.parent_serial = parent_serial
+}
+
+/// Hue choice in `OverheadDamage.Add`.
+pub fn overhead_damage_color(parent_is_player: bool) -> u16 {
+    if parent_is_player { 0x0034 } else { 0x0021 }
+}
+
+pub fn OverheadDamageState.destroy(mut o: OverheadDamageState) {
+    if o.is_destroyed {
+        return
+    }
+    o.is_destroyed = true
+    for item in mut o.messages {
+        item.destroy()
+    }
+    o.messages.clear()
+}

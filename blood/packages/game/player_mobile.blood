@@ -1,0 +1,532 @@
+// Headless port of ClassicUO.Game.GameObjects.PlayerMobile: player stat/flag state,
+// buff icons, abilities placeholders, item-search helpers and the pure walk-planning
+// logic (`Walk` minus network/walker mutation/animation side effects).
+//
+// Adapter boundaries:
+// - `WalkerManager` and `Pathfinder` are represented by `WalkContext` counters and a
+//   `can_walk` callback returning a `WalkCheck`.
+// - `Skills`/`AbilityData.GraphicToAbilitiesMap`/OPL cliloc lookups are adapters; the
+//   ability pair is stored as raw u16 codes (`0xFFFF` = C# Ability.Invalid = 255).
+// - Gump disposal, door/corpse auto-open, plugin position updates and item containers
+//   are omitted; container helpers take `EntityItemNode` snapshots.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub enum Lock {
+    Up
+    Down
+    Locked
+}
+
+@derive(Eq)
+pub struct BuffIconEntry {
+    pub kind: BuffIconType
+    pub graphic: u16
+    pub timer: i64
+    pub text: str
+}
+
+@derive(Copy)
+pub struct WalkCheck {
+    pub direction: Direction
+    pub x: i32
+    pub y: i32
+    pub z: i8
+    pub ok: bool
+}
+
+@derive(Copy)
+pub struct WalkContext {
+    pub direction: Direction
+    pub run_requested: bool
+    pub now: i64
+    pub walking_failed: bool
+    pub last_step_request_time: i64
+    pub walker_steps_count: i32
+    pub unaccepted_packets_count: i32
+    pub always_run: bool
+    pub always_run_unless_hidden: bool
+    pub version_ge_60142: bool
+    pub is_paralyzed: bool
+    pub is_dead: bool
+    pub is_hidden: bool
+    pub is_mounted_or_flying: bool
+}
+
+@derive(Copy, Eq)
+pub struct WalkPlan {
+    pub allowed: bool,
+    pub direction: Direction,
+    pub x: i32,
+    pub y: i32,
+    pub z: i8,
+    pub run: bool,
+    pub walk_time: u16,
+    pub empty_stack: bool,
+    pub old_direction: Direction,
+    pub coalesced: bool,
+    pub should_send_packet: bool,
+    pub no_rotation: bool,
+    pub reset_animation: bool,
+    pub set_last_step_time: bool,
+}
+
+pub struct PlayerMobileState {
+    pub base: MobileState,
+    pub abilities_primary: u16
+    pub abilities_secondary: u16
+    pub skill_count: i32
+    pub cold_resistance: i16
+    pub damage_increase: i16
+    pub damage_max: i16
+    pub damage_min: i16
+    pub death_screen_timer: i64
+    pub defense_chance_increase: i16
+    pub dex_lock: Lock
+    pub dexterity: u16
+    pub dexterity_increase: i16
+    pub energy_resistance: i16
+    pub enhance_potions: i16
+    pub faster_casting: i16
+    pub faster_cast_recovery: i16
+    pub fire_resistance: i16
+    pub followers: u8
+    pub followers_max: u8
+    pub gold: u32
+    pub hit_chance_increase: i16
+    pub hit_points_increase: i16
+    pub hit_points_regeneration: i16
+    pub intelligence: u16
+    pub intelligence_increase: i16
+    pub int_lock: Lock
+    pub lower_mana_cost: i16
+    pub lower_reagent_cost: i16
+    pub luck: u16
+    pub mana_increase: i16
+    pub mana_regeneration: i16
+    pub max_cold_resistance: i16
+    pub max_defense_chance_increase: i16
+    pub max_energy_resistance: i16
+    pub max_fire_resistance: i16
+    pub max_hit_points_increase: i16
+    pub max_mana_increase: i16
+    pub max_physical_resistance: i16
+    pub max_poison_resistance: i16
+    pub max_stamina_increase: i16
+    pub physical_resistance: i16
+    pub poison_resistance: i16
+    pub reflect_physical_damage: i16
+    pub spell_damage_increase: i16
+    pub stamina_increase: i16
+    pub stamina_regeneration: i16
+    pub stats_cap: i16
+    pub strength: u16
+    pub strength_increase: i16
+    pub str_lock: Lock
+    pub swing_speed_increase: i16
+    pub tithing_points: u32
+    pub weight: u16
+    pub weight_max: u16
+    server_direction: Direction
+    server_direction_initialized: bool
+    buffs: Vec<BuffIconEntry>
+    pub in_war_mode_override: bool
+}
+
+pub fn PlayerMobileState.new(serial: u32, now: i64, idle_random: i32) -> PlayerMobileState {
+    PlayerMobileState {
+        base: MobileState.new(serial, now, idle_random),
+        abilities_primary: 0xFF,
+        abilities_secondary: 0xFF,
+        skill_count: 0,
+        cold_resistance: 0,
+        damage_increase: 0,
+        damage_max: 0,
+        damage_min: 0,
+        death_screen_timer: 0,
+        defense_chance_increase: 0,
+        dex_lock: .Up,
+        dexterity: 0,
+        dexterity_increase: 0,
+        energy_resistance: 0,
+        enhance_potions: 0,
+        faster_casting: 0,
+        faster_cast_recovery: 0,
+        fire_resistance: 0,
+        followers: 0,
+        followers_max: 0,
+        gold: 0,
+        hit_chance_increase: 0,
+        hit_points_increase: 0,
+        hit_points_regeneration: 0,
+        intelligence: 0,
+        intelligence_increase: 0,
+        int_lock: .Up,
+        lower_mana_cost: 0,
+        lower_reagent_cost: 0,
+        luck: 0,
+        mana_increase: 0,
+        mana_regeneration: 0,
+        max_cold_resistance: 0,
+        max_defense_chance_increase: 0,
+        max_energy_resistance: 0,
+        max_fire_resistance: 0,
+        max_hit_points_increase: 0,
+        max_mana_increase: 0,
+        max_physical_resistance: 0,
+        max_poison_resistance: 0,
+        max_stamina_increase: 0,
+        physical_resistance: 0,
+        poison_resistance: 0,
+        reflect_physical_damage: 0,
+        spell_damage_increase: 0,
+        stamina_increase: 0,
+        stamina_regeneration: 0,
+        stats_cap: 0,
+        strength: 0,
+        strength_increase: 0,
+        str_lock: .Up,
+        swing_speed_increase: 0,
+        tithing_points: 0,
+        weight: 0,
+        weight_max: 0,
+        server_direction: .North,
+        server_direction_initialized: false,
+        buffs: Vec.new(),
+        in_war_mode_override: false,
+    }
+}
+
+/// Mirrors `PlayerMobile.SyncServerDirection`.
+pub fn PlayerMobileState.sync_server_direction(mut s: PlayerMobileState) {
+    s.server_direction = s.base.base.direction
+}
+
+pub fn PlayerMobileState.server_direction(s: PlayerMobileState) -> Direction {
+    s.server_direction
+}
+
+pub fn PlayerMobileState.server_direction_initialized(s: PlayerMobileState) -> bool {
+    s.server_direction_initialized
+}
+
+pub fn PlayerMobileState.set_server_direction(mut s: PlayerMobileState, direction: Direction) {
+    s.server_direction = direction
+    s.server_direction_initialized = true
+}
+
+/// Mirrors `PlayerMobile.InWarMode` (the PlayerMobile property is an auto-property).
+pub fn PlayerMobileState.in_war_mode(s: PlayerMobileState) -> bool {
+    if s.in_war_mode_override {
+        true
+    } else {
+        (s.base.base.flags & FLAG_WAR_MODE) != 0
+    }
+}
+
+pub fn PlayerMobileState.set_in_war_mode(mut s: PlayerMobileState, value: bool) {
+    s.in_war_mode_override = value
+}
+
+/// Mirrors `PlayerMobile.IsWalking` (player uses `PLAYER_WALKING_DELAY`).
+pub fn PlayerMobileState.is_walking(s: PlayerMobileState, now: i64) -> bool {
+    s.base.base.last_step_time.to_i64() > now - PLAYER_WALKING_DELAY.to_i64()
+}
+
+/// Mirrors `PlayerMobile.AddBuff(BuffIconType, ushort, uint, string)`.
+pub fn PlayerMobileState.add_buff(
+    mut s: PlayerMobileState,
+    kind: BuffIconType,
+    graphic: u16,
+    time: u32,
+    text: str,
+    now: i64,
+) {
+    let timer: i64 = if time == 0 {
+        0xFFFF_FFFF
+    } else {
+        now + time.to_i64() * 1000
+    }
+    let entry = BuffIconEntry { kind, graphic, timer, text: text.clone() }
+    for i in 0..s.buffs.len() {
+        if s.buffs[i].kind == kind {
+            s.buffs[i] = entry
+            return
+        }
+    }
+    s.buffs.push(entry)
+}
+
+pub fn PlayerMobileState.is_buff_icon_exists(s: PlayerMobileState, kind: BuffIconType) -> bool {
+    for b in s.buffs {
+        if b.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PlayerMobileState.buff_count(s: PlayerMobileState) -> u64 {
+    s.buffs.len()
+}
+
+pub fn PlayerMobileState.buff_view(s: PlayerMobileState, index: u64) -> Option<view BuffIconEntry> {
+    s.buffs.get_view(index)
+}
+
+pub fn PlayerMobileState.remove_buff(mut s: PlayerMobileState, kind: BuffIconType) {
+    let i: u64 = 0
+    while i < s.buffs.len() {
+        if s.buffs[i].kind == kind {
+            let _ = s.buffs.try_remove(i)
+            return
+        }
+        i += 1
+    }
+}
+
+/// Mirrors `PlayerMobile.FindBandage` via a backpack snapshot search.
+pub fn player_find_bandage(items: [EntityItemNode]) -> Option<u64> {
+    for it in items {
+        if !it.is_destroyed && it.layer == .Backpack {
+            return find_item_serial_by_graphic(it.items.view_of(), 0x0E21, .None, true)
+        }
+    }
+    .None
+}
+
+/// Depth-first graphic search mirroring `FindItemInContainerRecursive`.
+pub fn player_find_in_container_serial(items: [EntityItemNode], graphic: u16) -> Option<u64> {
+    for it in items {
+        if it.graphic == graphic {
+            return .Some(it.serial)
+        }
+        if !it.items.is_empty() {
+            if player_find_in_container_serial(it.items.view_of(), graphic) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+/// Mirrors `PlayerMobile.FindItemByGraphic` (search starts in the backpack).
+pub fn player_find_backpack_item(items: [EntityItemNode], graphic: u16) -> Option<u64> {
+    for it in items {
+        if !it.is_destroyed && it.layer == .Backpack {
+            return player_find_in_container_serial(it.items.view_of(), graphic)
+        }
+    }
+    .None
+}
+
+/// Mirrors `FindItemByClilocInContainerRecursive` with an OPL cliloc callback.
+pub fn player_find_by_cliloc(
+    items: [EntityItemNode],
+    cliloc: i32,
+    name_cliloc_of: (u32) -> i32,
+) -> Option<u64> {
+    for it in items {
+        if name_cliloc_of(it.serial.to_u32()) == cliloc {
+            return .Some(it.serial)
+        }
+        if !it.items.is_empty() {
+            if player_find_by_cliloc(it.items.view_of(), cliloc, name_cliloc_of) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+pub fn player_find_preferred_by_cliloc(
+    items: [EntityItemNode],
+    clilocs: [i32],
+    name_cliloc_of: (u32) -> i32,
+) -> Option<u64> {
+    for it in items {
+        if !it.is_destroyed && it.layer == .Backpack {
+            for c in clilocs {
+                if player_find_by_cliloc(it.items.view_of(), c, name_cliloc_of) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Mirrors `PlayerMobile.GetTotalAmountOfItem`: only layers OneHanded..=Legs are read;
+/// containers are recursively summed with `Item.GetTotalAmount`.
+pub fn player_total_amount_of_item(
+    items: [EntityItemNode],
+    graphic: u16,
+    hue: Option<u16>,
+) -> u32 {
+    let total: u32 = 0
+    let min_layer = Layer.OneHanded.code()
+    let max_layer = Layer.Legs.code()
+    for it in items {
+        let layer_code = Layer.code(it.layer)
+        if layer_code < min_layer || layer_code > max_layer {
+            continue
+        }
+        if it.is_container && !it.items.is_empty() {
+            total += sum_item_amount(it.items.view_of(), graphic, hue)
+        } else if it.graphic == graphic && (hue is .None || it.hue == (hue ?? 0)) {
+            total += it.amount.to_u32()
+        }
+    }
+    total
+}
+
+/// Next walk sequence byte (`Walker.WalkSequence` increment with 0xFF -> 1 wrap).
+pub fn next_walk_sequence(sequence: u8) -> u8 {
+    if sequence == 0xFF { 1 } else { sequence + 1 }
+}
+
+/// Mirrors the decision logic of `PlayerMobile.Walk` up to (but not including) packet
+/// send/walker writes. `can_walk` models `Pathfinder.CanWalk` in-out parameters.
+pub fn PlayerMobileState.walk_plan(
+    mut s: PlayerMobileState,
+    ctx: WalkContext,
+    can_walk: (Direction, i32, i32, i8) -> WalkCheck,
+) -> WalkPlan {
+    let denied = WalkPlan {
+        allowed: false,
+        direction: ctx.direction,
+        x: s.base.base.base.x.to_i32(),
+        y: s.base.base.base.y.to_i32(),
+        z: s.base.base.base.z,
+        run: false,
+        walk_time: 0,
+        empty_stack: false,
+        old_direction: s.server_direction,
+        coalesced: false,
+        should_send_packet: false,
+        no_rotation: false,
+        reset_animation: false,
+        set_last_step_time: false,
+    }
+    if ctx.walking_failed
+        || ctx.last_step_request_time > ctx.now
+        || ctx.walker_steps_count >= MAX_STEP_COUNT
+        || (ctx.version_ge_60142 && ctx.is_paralyzed)
+    {
+        return denied
+    }
+
+    let mut_run = ctx.run_requested || ctx.always_run
+    if s.base.speed_mode.code() >= CharacterSpeedType.CantRun.code()
+        || (s.base.stamina <= 1 && !ctx.is_dead)
+        || (ctx.is_hidden && ctx.always_run_unless_hidden)
+    {
+        mut_run = false
+    }
+
+    let x = s.base.base.base.x.to_i32()
+    let y = s.base.base.base.y.to_i32()
+    let z = s.base.base.base.z
+    if !s.server_direction_initialized {
+        s.server_direction = s.base.base.direction
+        s.server_direction_initialized = true
+    }
+    let old_direction0 = s.server_direction
+    let old_direction = old_direction0
+    let empty_stack = s.base.steps.is_empty()
+    let mut_x = x
+    let mut_y = y
+    let mut_z = z
+    let mut_old_direction = old_direction
+    if !empty_stack {
+        let walk_step = s.base.steps[s.base.steps.len() - 1]
+        mut_x = walk_step.x
+        mut_y = walk_step.y
+        mut_z = walk_step.z
+        mut_old_direction = Direction.from_code(walk_step.direction & 7).unwrap_or(old_direction)
+    }
+    let old_z = mut_z
+    let turn_delay_u16 = TURN_DELAY.to_u16()
+    let walk_time = turn_delay_u16
+    let direction_in = ctx.direction
+    let direction_out = direction_in
+    let mounted_or_flying = ctx.is_mounted_or_flying
+
+    if (mut_old_direction.code() & 7) == (direction_in.code() & 7) {
+        let check = can_walk(direction_in, mut_x, mut_y, mut_z)
+        if !check.ok {
+            return denied
+        }
+        if (direction_in.code() & 7) != check.direction.code() {
+            direction_out = check.direction
+        } else {
+            direction_out = check.direction
+            mut_x = check.x
+            mut_y = check.y
+            mut_z = check.z
+            walk_time = time_to_complete_movement(MovementMode { run: mut_run, mounted: mounted_or_flying }).to_u16()
+        }
+    } else {
+        let check = can_walk(direction_in, mut_x, mut_y, mut_z)
+        if !check.ok {
+            if (mut_old_direction.code() & 7) == check.direction.code() {
+                return denied
+            }
+        }
+        if (mut_old_direction.code() & 7) == check.direction.code() {
+            mut_x = check.x
+            mut_y = check.y
+            mut_z = check.z
+            walk_time = time_to_complete_movement(MovementMode { run: mut_run, mounted: mounted_or_flying }).to_u16()
+        }
+        direction_out = check.direction
+    }
+
+    if walk_time == turn_delay_u16 && ctx.unaccepted_packets_count >= 3 {
+        s.base.base.direction = direction_out
+        return WalkPlan {
+            allowed: true,
+            direction: direction_out,
+            x: mut_x,
+            y: mut_y,
+            z: mut_z,
+            run: mut_run,
+            walk_time,
+            empty_stack,
+            old_direction: mut_old_direction,
+            coalesced: true,
+            should_send_packet: false,
+            no_rotation: false,
+            reset_animation: false,
+            set_last_step_time: false,
+        }
+    }
+
+    let no_rotation = (mut_old_direction.code() & 7) == (direction_out.code() & 7)
+        && old_z.to_i32() - mut_z.to_i32() >= 11
+    WalkPlan {
+        allowed: true,
+        direction: direction_out,
+        x: mut_x,
+        y: mut_y,
+        z: mut_z,
+        run: mut_run,
+        walk_time,
+        empty_stack,
+        old_direction: mut_old_direction,
+        coalesced: false,
+        should_send_packet: true,
+        no_rotation,
+        reset_animation: empty_stack && !s.is_walking(ctx.now),
+        set_last_step_time: empty_stack,
+    }
+}
+
+pub fn PlayerMobileState.destroy(mut s: PlayerMobileState) {
+    if s.base.base.base.is_destroyed {
+        return
+    }
+    s.death_screen_timer = 0
+    s.base.destroy()
+}

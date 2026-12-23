@@ -1,0 +1,274 @@
+// Headless port of ClassicUO.Game.GameObjects.GameEffect and the non-GPU state parts
+// of Views/GameEffectView.cs.
+//
+// Adapter boundaries:
+// - `AnimDataFrame` comes from the animation-data loader; `EffectFrameData` is a
+//   snapshot (`frame_interval`, `frame_count`, signed `frame_deltas`).
+// - Source/target objects are represented either by serial (with a coordinate snapshot)
+//   or explicit tile coordinates; `tick` takes a `source_destroyed` flag and the
+//   effect manager add/remove and explosion push are adapter callbacks.
+// - XNA BlendState objects are not ported; `blend` is the existing
+//   `GraphicEffectBlendMode` enum plus `effect_draw_blend_group` classification.
+
+namespace classicuo.game
+
+pub struct EffectFrameData {
+    pub frame_interval: u8
+    pub frame_count: u8
+    pub frame_deltas: Vec<i8>
+}
+
+pub fn EffectFrameData.new() -> EffectFrameData {
+    EffectFrameData { frame_interval: 0, frame_count: 0, frame_deltas: Vec.new() }
+}
+
+pub fn EffectFrameData.with_frames(frame_interval: u8, frame_deltas: [i8]) -> EffectFrameData {
+    EffectFrameData {
+        frame_interval,
+        frame_count: frame_deltas.len().to_u8(),
+        frame_deltas: frame_deltas.to_vec(),
+    }
+}
+
+/// Effect endpoint adapter: serial references carry a coordinate snapshot so the pure
+/// state logic never needs World lookups.
+@derive(Copy, Eq)
+pub enum EffectEndpoint {
+    Tile { x: u16, y: u16, z: i8 }
+    Serial { serial: u64, x: u16, y: u16, z: i8 }
+}
+
+/// Adapter request emitted when a moving effect reaches its target and the effect had
+/// `can_create_explosion_effect` set (`FixedEffect(0x36CB, hue, 400, 0)`).
+@derive(Copy, Eq)
+pub struct ExplosionRequest {
+    pub graphic: u16
+    pub hue: u16
+    pub duration: i32
+    pub speed: u8
+    pub blend: GraphicEffectBlendMode
+    pub x: u16
+    pub y: u16
+    pub z: i8
+}
+
+pub struct GameEffectState {
+    pub base: GameObjectState
+    pub source_serial: Option<u64>
+    pub target_serial: Option<u64>
+    pub source_x: u16
+    pub source_y: u16
+    pub source_z: i8
+    pub target_x: u16
+    pub target_y: u16
+    pub target_z: i8
+    pub can_create_explosion_effect: bool
+    pub animation_graphic: u16
+    pub anim_frame: EffectFrameData
+    pub anim_index: u8
+    pub angle_to_target: f32
+    pub blend: GraphicEffectBlendMode
+    pub duration: i64
+    pub interval_ms: u32
+    pub is_enabled: bool
+    pub next_change_frame_time: i64
+}
+
+/// Mirrors the `GameEffect` constructor. `now` is C# `Time.Ticks`.
+pub fn GameEffectState.new(
+    graphic: u16,
+    hue: u16,
+    duration: i32,
+    speed: u8,
+    now: i64,
+    anim_frame: EffectFrameData,
+) -> GameEffectState {
+    let base = GameObjectState.new()
+    base.graphic = graphic
+    base.hue = hue
+    base.alpha_hue = 0xFF
+    let speed_ms = speed.to_u32() * 10
+    let delay = if speed_ms == 0 { ITEM_EFFECT_ANIMATION_DELAY.to_u32() } else { speed_ms }
+    let interval = if anim_frame.frame_interval == 0 {
+        delay
+    } else {
+        anim_frame.frame_interval.to_u32() * delay
+    }
+    GameEffectState {
+        base,
+        source_serial: .None,
+        target_serial: .None,
+        source_x: 0,
+        source_y: 0,
+        source_z: 0,
+        target_x: 0,
+        target_y: 0,
+        target_z: 0,
+        can_create_explosion_effect: false,
+        animation_graphic: 0xFFFF,
+        anim_frame: anim_frame.clone(),
+        anim_index: 0,
+        angle_to_target: 0.0,
+        blend: .Normal,
+        duration: if duration > 0 { now + duration.to_i64() } else { -1 },
+        interval_ms: interval,
+        is_enabled: true,
+        next_change_frame_time: 0,
+    }
+}
+
+pub fn GameEffectState.is_moving(s: GameEffectState) -> bool {
+    s.target_serial.is_some() || (s.target_x != 0 && s.target_y != 0)
+}
+
+pub fn GameEffectState.set_source_serial(mut s: GameEffectState, serial: u64, x: u16, y: u16, z: i8) {
+    s.source_serial = .Some(serial)
+    s.source_x = x
+    s.source_y = y
+    s.source_z = z
+    s.base.set_in_world_tile(x, y, z)
+}
+
+pub fn GameEffectState.set_source_tile(mut s: GameEffectState, x: u16, y: u16, z: i8) {
+    s.source_serial = .None
+    s.source_x = x
+    s.source_y = y
+    s.source_z = z
+    s.base.set_in_world_tile(x, y, z)
+}
+
+pub fn GameEffectState.source_position(s: GameEffectState) -> (u16, u16, i8) {
+    (s.source_x, s.source_y, s.source_z)
+}
+
+/// Updates the source snapshot/tile while preserving a serial source reference
+/// (C# `GameObject.SetInWorldTile` does not clear `Source`).
+pub fn GameEffectState.sync_source_position(mut s: GameEffectState, x: u16, y: u16, z: i8) {
+    s.source_x = x
+    s.source_y = y
+    s.source_z = z
+    s.base.set_in_world_tile(x, y, z)
+}
+
+pub fn GameEffectState.set_target_serial(mut s: GameEffectState, serial: u64, x: u16, y: u16, z: i8) {
+    s.target_serial = .Some(serial)
+    s.target_x = x
+    s.target_y = y
+    s.target_z = z
+}
+
+pub fn GameEffectState.set_target_tile(mut s: GameEffectState, x: u16, y: u16, z: i8) {
+    s.target_serial = .None
+    s.target_x = x
+    s.target_y = y
+    s.target_z = z
+}
+
+pub fn GameEffectState.target_position(s: GameEffectState) -> (u16, u16, i8) {
+    (s.target_x, s.target_y, s.target_z)
+}
+
+pub fn GameEffectState.apply_endpoint_source(mut s: GameEffectState, ep: EffectEndpoint) {
+    match ep {
+        .Tile { x, y, z } => s.set_source_tile(x, y, z),
+        .Serial { serial, x, y, z } => s.set_source_serial(serial, x, y, z),
+    }
+}
+
+pub fn GameEffectState.apply_endpoint_target(mut s: GameEffectState, ep: EffectEndpoint) {
+    match ep {
+        .Tile { x, y, z } => s.set_target_tile(x, y, z),
+        .Serial { serial, x, y, z } => s.set_target_serial(serial, x, y, z),
+    }
+}
+
+/// Mirrors `GameEffect.Update`. Returns true when the effect is destroyed.
+pub fn GameEffectState.tick(mut s: GameEffectState, now: i64, source_destroyed: bool) -> bool {
+    if s.source_serial.is_some() && source_destroyed {
+        s.destroy()
+        return true
+    }
+    if s.base.is_destroyed {
+        return true
+    }
+    if s.is_enabled {
+        if s.duration < now && s.duration >= 0 {
+            s.destroy()
+            true
+        } else if s.next_change_frame_time < now {
+            if s.anim_frame.frame_count != 0 {
+                let delta = if s.anim_index.to_u64() < s.anim_frame.frame_deltas.len() {
+                    s.anim_frame.frame_deltas[s.anim_index.to_u64()].to_i32()
+                } else {
+                    0
+                }
+                let g = s.base.graphic.to_i32() + delta
+                s.animation_graphic = g.to_u16()
+                s.anim_index += 1
+                if s.anim_index >= s.anim_frame.frame_count {
+                    s.anim_index = 0
+                }
+            } else {
+                s.animation_graphic = s.base.graphic
+            }
+            s.next_change_frame_time = now + s.interval_ms.to_i64()
+            false
+        } else {
+            false
+        }
+    } else {
+        s.animation_graphic = s.base.graphic
+        false
+    }
+}
+
+/// Mirrors the explosion creation before `RemoveMe` destroys a moving effect.
+pub fn GameEffectState.explosion_request(s: GameEffectState) -> Option<ExplosionRequest> {
+    if s.can_create_explosion_effect {
+        .Some(ExplosionRequest {
+            graphic: 0x36CB,
+            hue: s.base.hue,
+            duration: 400,
+            speed: 0,
+            blend: s.blend,
+            x: s.target_x,
+            y: s.target_y,
+            z: s.target_z,
+        })
+    } else {
+        .None
+    }
+}
+
+/// Mirrors `GameEffect.Destroy` (manager removal is the caller's adapter hook).
+pub fn GameEffectState.destroy(mut s: GameEffectState) {
+    s.anim_index = 0
+    s.source_serial = .None
+    s.target_serial = .None
+    s.base.destroy()
+}
+
+/// Classification of `GameEffectView.Draw` blend modes (the GPU BlendState itself is
+/// renderer-owned).
+@derive(Copy, Eq)
+pub enum EffectBlendGroup {
+    Multiply
+    Screen
+    ScreenLess
+    NormalHalf
+    ShadowBlue
+    Default
+}
+
+pub fn effect_draw_blend_group(blend: GraphicEffectBlendMode) -> EffectBlendGroup {
+    match blend {
+        .Multiply => .Multiply,
+        .Screen => .Screen,
+        .ScreenMore => .Screen,
+        .ScreenLess => .ScreenLess,
+        .NormalHalfTransparent => .NormalHalf,
+        .ShadowBlue => .ShadowBlue,
+        .Normal => .Default,
+        .ScreenRed => .Default,
+    }
+}
