@@ -1,0 +1,290 @@
+// Lazy asset decode and GPU texture cache for UO art, gumps, texmaps, lights and text.
+//
+// Decoded pixels come from `classicuo.assets` (through `UODataSet`), are converted
+// from ClassicUO's packed ABGR (`0xAABBGGRR`) layout to straight RGBA8, and uploaded
+// through `classicuo.renderer.GpuBatcher2D`/`GpuTextureManager` so every texture has
+// a normal `Command.CreateTexture` lifetime in the frame stream.
+
+namespace classicuo.uo_renderer
+
+pub struct UorAssetCache {
+    priv art: Map<u64, UorCachedTexture>
+    priv gumps: Map<u64, UorCachedTexture>
+    priv texmaps: Map<u64, UorCachedTexture>
+    priv lights: Map<u64, UorCachedTexture>
+    priv texts: Map<str, UorCachedTexture>
+    priv hits: u64
+    priv misses: u64
+    priv textures_created: u64
+    priv art_decoded: u64
+    priv gumps_decoded: u64
+    priv texmaps_decoded: u64
+    priv lights_decoded: u64
+    priv texts_decoded: u64
+}
+
+pub fn UorAssetCache.new() -> UorAssetCache {
+    UorAssetCache {
+        art: Map.new(),
+        gumps: Map.new(),
+        texmaps: Map.new(),
+        lights: Map.new(),
+        texts: Map.new(),
+        hits: 0,
+        misses: 0,
+        textures_created: 0,
+        art_decoded: 0,
+        gumps_decoded: 0,
+        texmaps_decoded: 0,
+        lights_decoded: 0,
+        texts_decoded: 0,
+    }
+}
+
+pub fn UorAssetCache.entries(c: UorAssetCache) -> u64 {
+    c.art.len() + c.gumps.len() + c.texmaps.len() + c.lights.len() + c.texts.len()
+}
+
+pub fn UorAssetCache.stats(c: UorAssetCache) -> UorCacheStats {
+    UorCacheStats {
+        entries: c.entries(),
+        hits: c.hits,
+        misses: c.misses,
+        textures_created: c.textures_created,
+        art_decoded: c.art_decoded,
+        gumps_decoded: c.gumps_decoded,
+        texmaps_decoded: c.texmaps_decoded,
+        lights_decoded: c.lights_decoded,
+        texts_decoded: c.texts_decoded,
+    }
+}
+
+pub fn UorAssetCache.clear(mut c: UorAssetCache) {
+    c.art.clear()
+    c.gumps.clear()
+    c.texmaps.clear()
+    c.lights.clear()
+    c.texts.clear()
+}
+
+/// Converts ClassicUO packed pixels (`0xAABBGGRR`: R in the low byte, matching
+/// `HuesHelper.color16_to_32`) into tightly packed straight RGBA8 bytes.
+pub fn pixels_to_rgba8(pixels: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity(pixels.len() * 4u64)
+    for p in pixels {
+        out.push((p & 255u32).to_u8())
+        out.push(((p >> 8) & 255u32).to_u8())
+        out.push(((p >> 16) & 255u32).to_u8())
+        out.push(((p >> 24) & 255u32).to_u8())
+    }
+    out
+}
+
+priv fn uor_upload(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    width: u64,
+    height: u64,
+    move pixels: Vec<u32>,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if width == 0 || height == 0 || pixels.is_empty() {
+        return .None
+    }
+    let rgba = pixels_to_rgba8(pixels.view_of())
+    let tex = b.create_texture(width.to_u32(), height.to_u32(), move rgba)?
+    c.textures_created += 1
+    .Some(UorCachedTexture { texture: tex, width: width.to_u32(), height: height.to_u32() })
+}
+
+/// Caches land art by land tile id (`art.mul`/`artidx.mul` or loose `Art/Land`).
+pub fn UorAssetCache.art_land(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    set: classicuo.asset_set.UODataSet,
+    id: u64,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    let key = id & 0x3FFF_FFFFu64
+    if c.art.lookup(key) is .Some(found) {
+        c.hits += 1
+        return .Some(found)
+    }
+    let info = set.art_land(id)
+    if info.is_empty() {
+        c.misses += 1
+        return .None
+    }
+    let w = info.width()
+    let h = info.height()
+    let pixels = info.pixels().to_vec()
+    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let .Some(entry) = uploaded else {
+        c.misses += 1
+        return .None
+    }
+    c.art.insert(key, entry)
+    c.art_decoded += 1
+    .Some(entry)
+}
+
+/// Caches static/item/mobile art by graphic id (`0x4000 + graphic` archive index).
+pub fn UorAssetCache.art_static(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    set: classicuo.asset_set.UODataSet,
+    id: u64,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    let key = 0x4000u64 + (id & 0x3FFF_FFFFu64)
+    if c.art.lookup(key) is .Some(found) {
+        c.hits += 1
+        return .Some(found)
+    }
+    let info = set.art_static(id)
+    if info.is_empty() {
+        c.misses += 1
+        return .None
+    }
+    let w = info.width()
+    let h = info.height()
+    let pixels = info.pixels().to_vec()
+    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let .Some(entry) = uploaded else {
+        c.misses += 1
+        return .None
+    }
+    c.art.insert(key, entry)
+    c.art_decoded += 1
+    .Some(entry)
+}
+
+/// Caches a HUD gump texture (gump archive, `gump.def` remap or loose `Gumps/*.gump`).
+pub fn UorAssetCache.gump(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    set: classicuo.asset_set.UODataSet,
+    id: u64,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if c.gumps.lookup(id) is .Some(found) {
+        c.hits += 1
+        return .Some(found)
+    }
+    let .Some(info) = set.gump(id) else {
+        c.misses += 1
+        return .None
+    }
+    if info.is_empty() {
+        c.misses += 1
+        return .None
+    }
+    let w = info.width()
+    let h = info.height()
+    let pixels = info.pixels().to_vec()
+    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let .Some(entry) = uploaded else {
+        c.misses += 1
+        return .None
+    }
+    c.gumps.insert(id, entry)
+    c.gumps_decoded += 1
+    .Some(entry)
+}
+
+/// Caches a land texmap (64x64 or 128x128 `texmaps.mul` entry).
+pub fn UorAssetCache.texmap(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    set: classicuo.asset_set.UODataSet,
+    id: u64,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if c.texmaps.lookup(id) is .Some(found) {
+        c.hits += 1
+        return .Some(found)
+    }
+    let info = set.texmap(id)
+    if info.is_empty() {
+        c.misses += 1
+        return .None
+    }
+    let w = info.width()
+    let h = info.height()
+    let pixels = info.pixels().to_vec()
+    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let .Some(entry) = uploaded else {
+        c.misses += 1
+        return .None
+    }
+    c.texmaps.insert(id, entry)
+    c.texmaps_decoded += 1
+    .Some(entry)
+}
+
+/// Caches a light bitmap (`light.mul`/`lightidx.mul` entry).
+pub fn UorAssetCache.light(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    set: classicuo.asset_set.UODataSet,
+    id: u64,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if c.lights.lookup(id) is .Some(found) {
+        c.hits += 1
+        return .Some(found)
+    }
+    let info = set.light(id)
+    if info.is_empty() {
+        c.misses += 1
+        return .None
+    }
+    let w = info.width()
+    let h = info.height()
+    let pixels = info.pixels().to_vec()
+    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let .Some(entry) = uploaded else {
+        c.misses += 1
+        return .None
+    }
+    c.lights.insert(id, entry)
+    c.lights_decoded += 1
+    .Some(entry)
+}
+
+/// Caches a rendered bitmap text run via `FontsLoader.generate_ascii` (hue baked in).
+pub fn UorAssetCache.text(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    set: classicuo.asset_set.UODataSet,
+    font: u8,
+    text: str,
+    hue: u16,
+    flags: u16,
+    width: i64,
+    align: classicuo.assets.TextAlignType,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    let key = "${font}|${hue}|${flags}|${width}|${text}"
+    if c.texts.lookup(key) is .Some(found) {
+        c.hits += 1
+        return .Some(found)
+    }
+    let .Some(fonts) = set.fonts_loader() else {
+        c.misses += 1
+        return .None
+    }
+    let hues = match set.hues_loader() {
+        .Some(loader) => loader,
+        .None => classicuo.assets.HuesLoader.from_bytes([], []),
+    }
+    let info = fonts.generate_ascii(font, text, hue, width, align, flags, false, 0, hues)
+    if info.is_empty() || info.width() <= 0 || info.height() <= 0 {
+        c.misses += 1
+        return .None
+    }
+    let w = info.width().to_u64()
+    let h = info.height().to_u64()
+    let pixels = info.data().to_vec()
+    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let .Some(entry) = uploaded else {
+        c.misses += 1
+        return .None
+    }
+    c.texts.insert(key.clone(), entry)
+    c.texts_decoded += 1
+    .Some(entry)
+}
