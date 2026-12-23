@@ -22,6 +22,7 @@ blood lint          # finish gate
 | `packages/io` | `src/ClassicUO.IO` | Started: StackDataReader/Writer, UOFileIndex, UOP hash/index/fill, DefReader, UOFilesOverrideMap, file-backed FileReader/FileBacked/UOFile/UOFileMul |
 | `packages/assets` | `src/ClassicUO.Assets` | Started: headless decoders for URL cache, string dictionary, hues, lights, texmaps, skills, speeches |
 | `packages/network` | `src/ClassicUO.Client/Network` | Started: CircularBuffer, Huffman, NetStatistics, PacketsTable, LoginCrypt, encryption calibration |
+| `packages/game` | `src/ClassicUO.Client/Game` | Started: SerialHelper, game data enums/flags/tables (Direction, Layers, StaticFilters, Mounts, Sextant, BuffTable, etc.) |
 
 ## Ported modules
 
