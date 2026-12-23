@@ -1,0 +1,152 @@
+// Port of ClassicUO.Utility.UnsafeMemoryManager (UnmanagedMemoryPool free-list allocator).
+//
+// Ported headlessly: block-size alignment, pool construction validation, the sequential
+// FreeAll free-list order, LIFO Alloc/Free, Calloc's zeroed marker, and FreePool release state
+// are modeled with block indexes instead of unmanaged pointers.
+//
+// Skipped (raw pointer/Marshal pieces): `Memset(void*, ...)`, `Alloc(int) -> IntPtr`,
+// `Calloc(int) -> IntPtr`, `Alloc(ref pool) -> void*`, `Free(IntPtr)`, and pointer-typed
+// overloads that write the next-pointer into block memory. Actual byte clearing for
+// `calloc` is delegated to the caller's backing storage; `PoolBlock.zeroed` records the
+// contract. `SizeOfPointer` is 8, matching the 64-bit host targets Blood supports here.
+
+namespace classicuo.utility
+
+pub const SIZE_OF_POINTER: i32 = 8
+pub const MINIMUM_POOL_BLOCK_SIZE: i32 = 8
+
+@derive(Copy, Eq)
+pub enum MemoryError {
+    BlockTooSmall
+    InvalidNumBlocks
+}
+
+/// One block handed out by the pool: its zero-based index and whether `calloc` requested zeroing.
+@derive(Copy, Eq)
+pub struct PoolBlock {
+    pub index: u64
+    pub zeroed: bool
+}
+
+/// Headless `UnmanagedMemoryPool` free-list state.
+pub struct Pool {
+    priv block_size: i32
+    priv num_blocks: i32
+    priv free_list: Vec<u64>
+    priv in_use: Vec<u8>
+    priv allocated_count: u64
+    priv released: bool
+}
+
+/// Rounds `size` up to an 8-byte block: `(size + 7) & (-8)`.
+pub fn align_pool_block_size(size: i32) -> i32 {
+    (size + 7) & -8
+}
+
+/// `AllocPool` / `UnmanagedMemoryPool` constructor. Fails on C#'s debug-assert preconditions.
+pub fn Pool.new(block_size: i32, num_blocks: i32) -> Pool fails { MemoryError } {
+    if block_size < MINIMUM_POOL_BLOCK_SIZE {
+        fail MemoryError.BlockTooSmall
+    }
+    if num_blocks <= 0 {
+        fail MemoryError.InvalidNumBlocks
+    }
+    let aligned = align_pool_block_size(block_size)
+    let free_list: Vec<u64> = []
+    let in_use: Vec<u8> = []
+    let i = num_blocks
+    while i > 0 {
+        i -= 1
+        free_list.push(i.to_u64())
+        in_use.push(0)
+    }
+    Pool {
+        block_size: aligned,
+        num_blocks,
+        free_list,
+        in_use,
+        allocated_count: 0,
+        released: false,
+    }
+}
+
+pub fn Pool.block_size(p: Pool) -> i32 {
+    p.block_size
+}
+
+pub fn Pool.num_blocks(p: Pool) -> i32 {
+    p.num_blocks
+}
+
+pub fn Pool.is_released(p: Pool) -> bool {
+    p.released
+}
+
+pub fn Pool.allocated_blocks(p: Pool) -> u64 {
+    p.allocated_count
+}
+
+pub fn Pool.free_blocks_count(p: Pool) -> u64 {
+    if p.released { 0 } else { p.free_list.len() }
+}
+
+/// `Alloc(ref UnmanagedMemoryPool)`: pops the free-list head (block 0 first after init/FreeAll).
+pub fn Pool.alloc(mut p: Pool) -> Option<PoolBlock> {
+    if p.released || p.free_list.is_empty() {
+        return .None
+    }
+    let index = p.free_list.pop() ?? 0
+    p.in_use[index] = 1
+    p.allocated_count += 1
+    .Some(PoolBlock { index, zeroed: false })
+}
+
+/// `Calloc(ref UnmanagedMemoryPool)`: same block selection, marked as zeroed.
+pub fn Pool.calloc(mut p: Pool) -> Option<PoolBlock> {
+    let .Some(block) = p.alloc() else { return .None }
+    .Some(PoolBlock { index: block.index, zeroed: true })
+}
+
+/// `Free(ref UnmanagedMemoryPool, ptr)`: returns `block_index` to the free-list head.
+pub fn Pool.free(mut p: Pool, block_index: u64) -> bool {
+    if p.released || block_index >= p.num_blocks.to_u64() {
+        return false
+    }
+    let at = block_index
+    if p.in_use[at] == 0 {
+        return false
+    }
+    p.in_use[at] = 0
+    p.allocated_count -= 1
+    p.free_list.push(block_index)
+    true
+}
+
+/// `FreeAll`: rebuilds the free list in ascending block order and clears allocations.
+pub fn Pool.free_all(mut p: Pool) -> bool {
+    if p.released {
+        return false
+    }
+    p.free_list.clear()
+    let i = p.num_blocks
+    while i > 0 {
+        i -= 1
+        let index = i.to_u64()
+        p.free_list.push(index)
+        p.in_use[index] = 0
+    }
+    p.allocated_count = 0
+    true
+}
+
+/// `FreePool`: releases the backing storage (idempotent) and drops all free blocks.
+pub fn Pool.free_pool(mut p: Pool) {
+    p.released = true
+    p.free_list.clear()
+    p.allocated_count = 0
+    let i: u64 = 0
+    while i < p.in_use.len() {
+        p.in_use[i] = 0
+        i += 1
+    }
+}

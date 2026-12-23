@@ -1,0 +1,859 @@
+// Port of ClassicUO.IO.Audio.{Sound,UOSound,UOMusic}.
+//
+// Headless port: metadata, volume/factor rules and playback state transitions are kept,
+// while the XNA `DynamicSoundEffectInstance` and `MP3Stream` are replaced by explicit
+// adapters:
+//   - `AudioDevice` is the audio-output adapter (`MemoryAudioDevice` is a deterministic
+//     in-memory implementation for tests/headless use).
+//   - `MusicStream` is the decoder + file-discovery adapter (`MemoryMusicStream` serves
+//     bytes only for the path it was constructed with).
+// SDL/FAudio device creation, MP3 decoding and filesystem probing are intentionally absent.
+//
+// Notes on fidelity:
+//   - `UOSound.Delay = (uint)((Length - 32) / 88.2f)` uses saturating float-to-u32
+//     conversion for buffers shorter than 32 bytes (negative values clamp to 0).
+//   - Sample duration uses the XNA 16-bit PCM formula: bytes / (freq * channels * 2) * 1000.
+//   - `cur_time + delay` wraps like C# unchecked `uint` arithmetic.
+//   - `spam_check` is accepted and ignored, as in the C# base `Sound.Play`.
+//   - UOMusic keeps the C# quirk where a short read on repeat refills the buffer but still
+//     reports the original short byte count.
+
+namespace classicuo.io
+
+/// Output channel layout (`AudioChannels` in XNA).
+@derive(Copy, Eq, Hash)
+pub enum AudioChannels {
+    Mono
+    Stereo
+}
+
+pub fn AudioChannels.channel_count(c: AudioChannels) -> u64 {
+    match c {
+        .Mono => 1,
+        .Stereo => 2,
+    }
+}
+
+/// Playback state of an audio device instance (XNA `SoundState`).
+@derive(Copy, Eq, Hash)
+pub enum SoundState {
+    Stopped
+    Playing
+    Paused
+}
+
+/// Adapter for the XNA `DynamicSoundEffectInstance` surface used by `Sound`.
+pub trait AudioDevice {
+    fn create(frequency: i32, channels: AudioChannels) -> Self
+    fn state(d: Self) -> SoundState
+    fn is_disposed(d: Self) -> bool
+    fn volume(d: Self) -> f32
+    fn pending_buffer_count(d: Self) -> u64
+    fn set_volume(mut d: Self, volume: f32)
+    fn submit_buffer(mut d: Self, buffer: [u8])
+    fn play(mut d: Self)
+    fn stop(mut d: Self)
+    fn complete_buffers(mut d: Self, count: u64)
+    fn dispose(mut d: Self)
+    fn sample_duration_ms(d: Self, bytes: u64) -> f64
+}
+
+/// Deterministic in-memory `AudioDevice` adapter used by headless callers and tests.
+pub struct MemoryAudioDevice {
+    priv frequency: i32
+    priv channels: AudioChannels
+    priv state: SoundState
+    priv disposed: bool
+    priv volume_value: f32
+    priv pending: u64
+    priv submitted: Vec<Vec<u8>>
+    priv submitted_bytes_total: u64
+    priv play_calls: u64
+    priv stop_calls: u64
+}
+
+pub fn MemoryAudioDevice.new(frequency: i32, channels: AudioChannels) -> MemoryAudioDevice {
+    MemoryAudioDevice {
+        frequency,
+        channels,
+        state: .Stopped,
+        disposed: false,
+        volume_value: 1.0f32,
+        pending: 0,
+        submitted: [],
+        submitted_bytes_total: 0,
+        play_calls: 0,
+        stop_calls: 0,
+    }
+}
+
+pub fn MemoryAudioDevice.frequency(d: MemoryAudioDevice) -> i32 {
+    d.frequency
+}
+
+pub fn MemoryAudioDevice.channels(d: MemoryAudioDevice) -> AudioChannels {
+    d.channels
+}
+
+pub fn MemoryAudioDevice.state(d: MemoryAudioDevice) -> SoundState {
+    d.state
+}
+
+pub fn MemoryAudioDevice.is_disposed(d: MemoryAudioDevice) -> bool {
+    d.disposed
+}
+
+pub fn MemoryAudioDevice.volume(d: MemoryAudioDevice) -> f32 {
+    d.volume_value
+}
+
+pub fn MemoryAudioDevice.pending_buffer_count(d: MemoryAudioDevice) -> u64 {
+    d.pending
+}
+
+pub fn MemoryAudioDevice.submitted_count(d: MemoryAudioDevice) -> u64 {
+    d.submitted.len()
+}
+
+pub fn MemoryAudioDevice.submitted_bytes(d: MemoryAudioDevice) -> u64 {
+    d.submitted_bytes_total
+}
+
+pub fn MemoryAudioDevice.play_calls(d: MemoryAudioDevice) -> u64 {
+    d.play_calls
+}
+
+pub fn MemoryAudioDevice.stop_calls(d: MemoryAudioDevice) -> u64 {
+    d.stop_calls
+}
+
+/// Returns a copy of the submitted buffer at `index`, or `.None` when out of range.
+pub fn MemoryAudioDevice.submitted_chunk(d: MemoryAudioDevice, index: u64) -> Option<Vec<u8>> {
+    if d.submitted.get_view(index) is .Some(chunk) {
+        let out: Vec<u8> = []
+        out.push_bytes(chunk.view_of())
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Test-adapter helper: simulates playback consuming `count` pending buffers.
+pub fn MemoryAudioDevice.complete_buffers(mut d: MemoryAudioDevice, count: u64) {
+    if count >= d.pending {
+        d.pending = 0
+    } else {
+        d.pending -= count
+    }
+}
+
+/// Test-adapter helper: directs the adapter to forget a queued buffer count without inmixing.
+pub fn MemoryAudioDevice.set_pending_buffer_count(mut d: MemoryAudioDevice, count: u64) {
+    d.pending = count
+}
+
+impl AudioDevice for MemoryAudioDevice {
+    fn create(frequency: i32, channels: AudioChannels) -> Self {
+        MemoryAudioDevice.new(frequency, channels)
+    }
+
+    fn state(d: Self) -> SoundState {
+        d.state
+    }
+
+    fn is_disposed(d: Self) -> bool {
+        d.disposed
+    }
+
+    fn volume(d: Self) -> f32 {
+        d.volume_value
+    }
+
+    fn pending_buffer_count(d: Self) -> u64 {
+        d.pending
+    }
+
+    fn set_volume(mut d: Self, volume: f32) {
+        d.volume_value = volume
+    }
+
+    fn submit_buffer(mut d: Self, buffer: [u8]) {
+        d.submitted.push(buffer.to_vec())
+        d.submitted_bytes_total += buffer.len()
+        d.pending += 1
+    }
+
+    fn play(mut d: Self) {
+        d.state = .Playing
+        d.play_calls += 1
+    }
+
+    fn stop(mut d: Self) {
+        d.state = .Stopped
+        d.stop_calls += 1
+    }
+
+    fn complete_buffers(mut d: Self, count: u64) {
+        if count >= d.pending {
+            d.pending = 0
+        } else {
+            d.pending -= count
+        }
+    }
+
+    fn dispose(mut d: Self) {
+        d.disposed = true
+        d.state = .Stopped
+        d.pending = 0
+    }
+
+    fn sample_duration_ms(d: Self, bytes: u64) -> f64 {
+        let bytes_per_second = d.frequency.to_f64()
+            * d.channels.channel_count().to_f64()
+            * 2.0
+        if bytes_per_second <= 0.0 {
+            0.0
+        } else {
+            bytes.to_f64() / bytes_per_second * 1000.0
+        }
+    }
+}
+
+/// Adapter for `MP3Stream` plus music file discovery (`new MP3Stream(Path, chunk)`).
+pub trait MusicStream {
+    /// Opens/loads `path`. Returns false when the file cannot be used; the stream then has no data.
+    fn open(mut s: Self, path: str) -> bool
+    fn frequency(s: Self) -> i32
+    /// Reads up to `count` bytes into `buffer[offset..offset+count]`; returns bytes read.
+    fn read(mut s: Self, mut buffer: [u8], offset: u64, count: u64) -> u64
+    /// Sets the stream position to 0 (`m_Stream.Position = 0`).
+    fn rewind(mut s: Self)
+    fn close(mut s: Self)
+}
+
+/// Deterministic file-discovery + PCM reader adapter. Only `path` supplied at construction opens.
+pub struct MemoryMusicStream {
+    priv path: str
+    priv data: Vec<u8>
+    priv frequency_value: i32
+    priv position: u64
+    priv opened: bool
+    priv open_calls: u64
+    priv read_calls: u64
+}
+
+pub fn MemoryMusicStream.new(path: str, move data: Vec<u8>, frequency: i32) -> MemoryMusicStream {
+    MemoryMusicStream {
+        path: path.clone(),
+        data,
+        frequency_value: frequency,
+        position: 0,
+        opened: false,
+        open_calls: 0,
+        read_calls: 0,
+    }
+}
+
+pub fn MemoryMusicStream.is_open(s: MemoryMusicStream) -> bool {
+    s.opened
+}
+
+pub fn MemoryMusicStream.position(s: MemoryMusicStream) -> u64 {
+    s.position
+}
+
+pub fn MemoryMusicStream.open_calls(s: MemoryMusicStream) -> u64 {
+    s.open_calls
+}
+
+pub fn MemoryMusicStream.read_calls(s: MemoryMusicStream) -> u64 {
+    s.read_calls
+}
+
+impl MusicStream for MemoryMusicStream {
+    fn open(mut s: Self, path: str) -> bool {
+        s.open_calls += 1
+        s.opened = false
+        s.position = 0
+        if path == s.path {
+            s.opened = true
+            true
+        } else {
+            false
+        }
+    }
+
+    fn frequency(s: Self) -> i32 {
+        s.frequency_value
+    }
+
+    fn read(mut s: Self, mut buffer: [u8], offset: u64, count: u64) -> u64 {
+        s.read_calls += 1
+        if !s.opened || offset >= buffer.len() || s.position >= s.data.len() {
+            return 0
+        }
+        let available_source = s.data.len() - s.position
+        let available_dest = buffer.len() - offset
+        let want = if count < available_source { count } else { available_source }
+        let n = if want < available_dest { want } else { available_dest }
+        let i: u64 = 0
+        while i < n {
+            buffer[offset + i] = s.data[s.position + i]
+            i += 1
+        }
+        s.position += n
+        n
+    }
+
+    fn rewind(mut s: Self) {
+        s.position = 0
+    }
+
+    fn close(mut s: Self) {
+        s.opened = false
+        s.position = 0
+    }
+}
+
+pub const SOUND_DEFAULT_FREQUENCY: i32 = 22050
+pub const SOUND_DEFAULT_DELAY: u32 = 250
+pub const SOUND_DEFAULT_VOLUME: f32 = 1.0f32
+pub const MUSIC_CHUNK_BYTES: u64 = 0x8000
+pub const MUSIC_PENDING_BUFFER_LIMIT: u64 = 3
+
+/// Headless port of the abstract `Sound` base state (device instance + metadata).
+pub struct Sound<D: AudioDevice> {
+    priv name: str
+    priv index: i32
+    priv duration_time: f64
+    priv volume_value: f32
+    priv volume_factor: f32
+    priv last_played_time: u32
+    priv channels: AudioChannels
+    priv delay: u32
+    priv frequency: i32
+    priv device: D
+    priv has_instance: bool
+}
+
+pub fn Sound.new<D: AudioDevice>(name: str, index: i32) -> Sound<D> {
+    au11_sound_init(name, index, .Mono, SOUND_DEFAULT_DELAY, SOUND_DEFAULT_FREQUENCY)
+}
+
+priv fn au11_sound_init<D: AudioDevice>(
+    name: str,
+    index: i32,
+    channels: AudioChannels,
+    delay: u32,
+    frequency: i32,
+) -> Sound<D> {
+    Sound {
+        name: au11_clean_sound_name(name),
+        index,
+        duration_time: 0.0,
+        volume_value: SOUND_DEFAULT_VOLUME,
+        volume_factor: 0.0f32,
+        last_played_time: 0,
+        channels,
+        delay,
+        frequency,
+        device: D.create(frequency, channels),
+        has_instance: false,
+    }
+}
+
+priv fn au11_clean_sound_name(value: str) -> str {
+    if value.len() == 0 {
+        return ""
+    }
+    value.replace(".mp3", "")
+}
+
+pub fn Sound.name<D: AudioDevice>(s: Sound<D>) -> str {
+    s.name.clone()
+}
+
+pub fn Sound.index<D: AudioDevice>(s: Sound<D>) -> i32 {
+    s.index
+}
+
+pub fn Sound.duration_time<D: AudioDevice>(s: Sound<D>) -> f64 {
+    s.duration_time
+}
+
+pub fn Sound.volume<D: AudioDevice>(s: Sound<D>) -> f32 {
+    s.volume_value
+}
+
+/// Clamps to `[0, 1]`, stores it, and pushes `max(volume - volume_factor, 0)` to the device.
+pub fn Sound.set_volume<D: AudioDevice>(mut s: Sound<D>, value: f32) {
+    let clamped = au11_clamp_volume(value)
+    s.volume_value = clamped
+    let instance_volume = au11_clamp_min_zero(clamped - s.volume_factor)
+    if s.has_instance && !s.device.is_disposed() {
+        s.device.set_volume(instance_volume)
+    }
+}
+
+pub fn Sound.volume_factor<D: AudioDevice>(s: Sound<D>) -> f32 {
+    s.volume_factor
+}
+
+/// Sets the factor and re-applies the stored volume (C# `Volume = m_volume`).
+pub fn Sound.set_volume_factor<D: AudioDevice>(mut s: Sound<D>, value: f32) {
+    s.volume_factor = value
+    s.set_volume(s.volume_value)
+}
+
+pub fn Sound.is_playing<D: AudioDevice>(s: Sound<D>, cur_time: u32) -> bool {
+    s.has_instance
+        && s.device.state() is .Playing
+        && s.duration_time > cur_time.to_f64()
+}
+
+pub fn Sound.compare_to<D: AudioDevice>(a: Sound<D>, b: Sound<D>) -> i32 {
+    au11_compare_i32(a.index, b.index)
+}
+
+pub fn Sound.compare_to_none<D: AudioDevice>(s: Sound<D>) -> i32 {
+    let _unused = s.index
+    -1
+}
+
+/// Read-only view of the active output adapter (for headless inspection/tests).
+pub fn Sound.device<D: AudioDevice>(s: Sound<D>) -> view D {
+    s.device
+}
+
+priv fn au11_clamp_volume(value: f32) -> f32 {
+    if value < 0.0f32 {
+        0.0f32
+    } else if value > 1.0f32 {
+        1.0f32
+    } else {
+        value
+    }
+}
+
+priv fn au11_clamp_min_zero(value: f32) -> f32 {
+    if value < 0.0f32 { 0.0f32 } else { value }
+}
+
+priv fn au11_compare_i32(a: i32, b: i32) -> i32 {
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+/// Stops the device and lets the concrete sound run its `AfterStop` hook.
+pub fn Sound.stop<D: AudioDevice>(mut s: Sound<D>) {
+    if s.has_instance {
+        s.device.stop()
+    }
+}
+
+/// Unhooks/stops/disposes the device instance, matching `Sound.Dispose`.
+pub fn Sound.dispose<D: AudioDevice>(mut s: Sound<D>) {
+    if s.has_instance {
+        if !s.device.is_disposed() {
+            s.device.stop()
+            s.device.dispose()
+        }
+        s.has_instance = false
+    }
+}
+
+/// Shared `Sound.Play` body after the subclass has produced artifact bytes in `buffer`.
+pub fn Sound.play_buffer<D: AudioDevice>(
+    mut s: Sound<D>,
+    cur_time: u32,
+    buffer: [u8],
+    volume: f32,
+    volume_factor: f32,
+    spam_check: bool,
+) -> bool {
+    let _unused = spam_check
+    if s.last_played_time > cur_time {
+        return false
+    }
+    au11_sound_prepare_instance(mut s)
+    if buffer.len() == 0 {
+        return false
+    }
+    s.last_played_time = cur_time.wrapping_add(s.delay)
+    s.device.submit_buffer(buffer)
+    s.set_volume_factor(volume_factor)
+    s.set_volume(volume)
+    s.duration_time = cur_time.to_f64() + s.device.sample_duration_ms(buffer.len())
+    s.device.play()
+    true
+}
+
+priv fn au11_sound_prepare_instance<D: AudioDevice>(mut s: Sound<D>) {
+    if s.has_instance && !s.device.is_disposed() {
+        s.device.stop()
+    } else {
+        s.device = D.create(s.frequency, s.channels)
+        s.has_instance = true
+    }
+}
+
+/// Port of `ClassicUO.IO.Audio.UOSound`.
+pub struct UOSound<D: AudioDevice> {
+    priv sound: Sound<D>
+    priv wave_buffer: Vec<u8>
+    pub calculate_by_distance: bool
+    pub x: i32
+    pub y: i32
+}
+
+pub fn UOSound.new<D: AudioDevice>(
+    name: str,
+    index: i32,
+    move buffer: Vec<u8>,
+) -> UOSound<D> {
+    let delay = au11_sound_delay(buffer.len())
+    let sound = au11_sound_init(name, index, .Mono, delay, SOUND_DEFAULT_FREQUENCY)
+    UOSound {
+        sound,
+        wave_buffer: buffer,
+        calculate_by_distance: false,
+        x: 0,
+        y: 0,
+    }
+}
+
+priv fn au11_sound_delay(buffer_len: u64) -> u32 {
+    if buffer_len < 32 {
+        0
+    } else {
+        ((buffer_len - 32).to_f32() / 88.2f32).to_u32()
+    }
+}
+
+pub fn UOSound.name<D: AudioDevice>(u: UOSound<D>) -> str {
+    u.sound.name()
+}
+
+pub fn UOSound.index<D: AudioDevice>(u: UOSound<D>) -> i32 {
+    u.sound.index()
+}
+
+pub fn UOSound.duration_time<D: AudioDevice>(u: UOSound<D>) -> f64 {
+    u.sound.duration_time()
+}
+
+pub fn UOSound.volume<D: AudioDevice>(u: UOSound<D>) -> f32 {
+    u.sound.volume()
+}
+
+pub fn UOSound.set_volume<D: AudioDevice>(mut u: UOSound<D>, value: f32) {
+    u.sound.set_volume(value)
+}
+
+pub fn UOSound.volume_factor<D: AudioDevice>(u: UOSound<D>) -> f32 {
+    u.sound.volume_factor()
+}
+
+pub fn UOSound.set_volume_factor<D: AudioDevice>(mut u: UOSound<D>, value: f32) {
+    u.sound.set_volume_factor(value)
+}
+
+pub fn UOSound.is_playing<D: AudioDevice>(u: UOSound<D>, cur_time: u32) -> bool {
+    u.sound.is_playing(cur_time)
+}
+
+pub fn UOSound.compare_to<D: AudioDevice>(a: UOSound<D>, b: UOSound<D>) -> i32 {
+    a.sound.compare_to(b.sound)
+}
+
+pub fn UOSound.delay<D: AudioDevice>(u: UOSound<D>) -> u32 {
+    u.sound.delay
+}
+
+pub fn UOSound.frequency<D: AudioDevice>(u: UOSound<D>) -> i32 {
+    u.sound.frequency
+}
+
+pub fn UOSound.channels<D: AudioDevice>(u: UOSound<D>) -> AudioChannels {
+    u.sound.channels
+}
+
+pub fn UOSound.wave_buffer<D: AudioDevice>(u: UOSound<D>) -> [u8] {
+    u.wave_buffer
+}
+
+/// Read-only view of the active output adapter (for headless inspection/tests).
+pub fn UOSound.device<D: AudioDevice>(u: UOSound<D>) -> view D {
+    u.sound.device
+}
+
+pub fn UOSound.play<D: AudioDevice>(
+    mut u: UOSound<D>,
+    cur_time: u32,
+    volume: f32,
+    volume_factor: f32,
+    spam_check: bool,
+) -> bool {
+    if u.sound.last_played_time > cur_time {
+        return false
+    }
+    au11_sound_prepare_instance(mut u.sound)
+    au11_sound_submit_buffer(mut u.sound, cur_time, u.wave_buffer, volume, volume_factor, spam_check)
+}
+
+pub fn UOSound.stop<D: AudioDevice>(mut u: UOSound<D>) {
+    u.sound.stop()
+}
+
+pub fn UOSound.dispose<D: AudioDevice>(mut u: UOSound<D>) {
+    u.sound.dispose()
+}
+
+priv fn au11_sound_submit_buffer<D: AudioDevice>(
+    mut s: Sound<D>,
+    cur_time: u32,
+    buffer: [u8],
+    volume: f32,
+    volume_factor: f32,
+    spam_check: bool,
+) -> bool {
+    let _unused = spam_check
+    if s.last_played_time > cur_time {
+        return false
+    }
+    if buffer.len() == 0 {
+        return false
+    }
+    s.last_played_time = cur_time.wrapping_add(s.delay)
+    s.device.submit_buffer(buffer)
+    s.set_volume_factor(volume_factor)
+    s.set_volume(volume)
+    s.duration_time = cur_time.to_f64() + s.device.sample_duration_ms(buffer.len())
+    s.device.play()
+    true
+}
+
+/// Port of `ClassicUO.IO.Audio.UOMusic`.
+pub struct UOMusic<D: AudioDevice, S: MusicStream> {
+    priv sound: Sound<D>
+    priv stream: S
+    priv playing: bool
+    priv repeat: bool
+    priv path: str
+    priv wave_buffer: Vec<u8>
+    priv stream_open: bool
+}
+
+pub fn UOMusic.new<D: AudioDevice, S: MusicStream>(
+    index: i32,
+    name: str,
+    loop_music: bool,
+    file_name: str,
+    move stream: S,
+) -> UOMusic<D, S> {
+    let sound = au11_sound_init(name, index, .Stereo, 0, SOUND_DEFAULT_FREQUENCY)
+    UOMusic {
+        sound,
+        stream,
+        playing: false,
+        repeat: loop_music,
+        path: file_name.clone(),
+        wave_buffer: Vec.zeroed_u8(MUSIC_CHUNK_BYTES),
+        stream_open: false,
+    }
+}
+
+pub fn UOMusic.name<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> str {
+    m.sound.name()
+}
+
+pub fn UOMusic.index<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> i32 {
+    m.sound.index()
+}
+
+pub fn UOMusic.duration_time<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> f64 {
+    m.sound.duration_time()
+}
+
+pub fn UOMusic.volume<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> f32 {
+    m.sound.volume()
+}
+
+pub fn UOMusic.set_volume<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>, value: f32) {
+    m.sound.set_volume(value)
+}
+
+pub fn UOMusic.volume_factor<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> f32 {
+    m.sound.volume_factor()
+}
+
+pub fn UOMusic.set_volume_factor<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>, value: f32) {
+    m.sound.set_volume_factor(value)
+}
+
+pub fn UOMusic.is_playing<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>, cur_time: u32) -> bool {
+    m.sound.is_playing(cur_time)
+}
+
+pub fn UOMusic.compare_to<D: AudioDevice, S: MusicStream>(
+    a: UOMusic<D, S>,
+    b: UOMusic<D, S>,
+) -> i32 {
+    a.sound.compare_to(b.sound)
+}
+
+pub fn UOMusic.path<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> str {
+    m.path.clone()
+}
+
+pub fn UOMusic.is_loop<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> bool {
+    m.repeat
+}
+
+pub fn UOMusic.frequency<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> i32 {
+    m.sound.frequency
+}
+
+pub fn UOMusic.channels<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> AudioChannels {
+    m.sound.channels
+}
+
+pub fn UOMusic.chunk_bytes<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> u64 {
+    let _unused = m
+    MUSIC_CHUNK_BYTES
+}
+
+pub fn UOMusic.device<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> view D {
+    m.sound.device
+}
+
+pub fn UOMusic.stream<D: AudioDevice, S: MusicStream>(m: UOMusic<D, S>) -> view S {
+    m.stream
+}
+
+/// `UOMusic.Update` — drives the buffer-needed pump.
+pub fn UOMusic.update<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>) {
+    au11_music_on_buffer_needed(mut m)
+}
+
+/// Headless playback-progress hook: tells the device that `count` queued buffers finished.
+pub fn UOMusic.complete_buffers<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>, count: u64) {
+    m.sound.device.complete_buffers(count)
+}
+
+/// `UOMusic.Play` — BeforePlay, device selection, GetBuffer and submission.
+pub fn UOMusic.play<D: AudioDevice, S: MusicStream>(
+    mut m: UOMusic<D, S>,
+    cur_time: u32,
+    volume: f32,
+    volume_factor: f32,
+    spam_check: bool,
+) -> bool {
+    let _unused = spam_check
+    if m.sound.last_played_time > cur_time {
+        return false
+    }
+    au11_music_before_play(mut m)
+    if m.sound.has_instance && !m.sound.device.is_disposed() {
+        m.sound.device.stop()
+    } else {
+        m.sound.device = D.create(m.sound.frequency, m.sound.channels)
+        m.sound.has_instance = true
+    }
+    let bytes = au11_music_get_buffer(mut m)
+    if bytes == 0 {
+        return false
+    }
+    m.sound.last_played_time = cur_time.wrapping_add(m.sound.delay)
+    let start = 0u64
+    let end = bytes
+    m.sound.device.submit_buffer(m.wave_buffer[start..end])
+    m.sound.set_volume_factor(volume_factor)
+    m.sound.set_volume(volume)
+    m.sound.duration_time = cur_time.to_f64() + m.sound.device.sample_duration_ms(bytes)
+    m.sound.device.play()
+    true
+}
+
+pub fn UOMusic.stop<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>) {
+    if m.sound.has_instance {
+        m.sound.device.stop()
+    }
+    au11_music_after_stop(mut m)
+}
+
+pub fn UOMusic.dispose<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>) {
+    m.sound.dispose()
+}
+
+priv fn au11_music_before_play<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>) {
+    if m.playing {
+        au11_music_stop_internal(mut m)
+    }
+    if m.stream_open {
+        m.stream.close()
+        m.stream_open = false
+    }
+    if m.stream.open(m.path) {
+        m.sound.frequency = m.stream.frequency()
+        m.stream_open = true
+        m.playing = true
+    } else {
+        m.playing = false
+    }
+}
+
+priv fn au11_music_after_stop<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>) {
+    if m.playing {
+        m.playing = false
+        m.stream.close()
+        m.stream_open = false
+    }
+}
+
+priv fn au11_music_stop_internal<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>) {
+    if m.sound.has_instance {
+        m.sound.device.stop()
+    }
+    au11_music_after_stop(mut m)
+}
+
+priv fn au11_music_get_buffer<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>) -> u64 {
+    if m.playing && m.sound.has_instance {
+        let bytes_returned = m.stream.read(mut m.wave_buffer, 0, MUSIC_CHUNK_BYTES)
+        if bytes_returned != MUSIC_CHUNK_BYTES {
+            if m.repeat {
+                m.stream.rewind()
+                let remaining = MUSIC_CHUNK_BYTES - bytes_returned
+                let _filled = m.stream.read(mut m.wave_buffer, bytes_returned, remaining)
+            } else if bytes_returned == 0 {
+                au11_music_stop_internal(mut m)
+            }
+        }
+        return bytes_returned
+    }
+    au11_music_stop_internal(mut m)
+    0
+}
+
+priv fn au11_music_on_buffer_needed<D: AudioDevice, S: MusicStream>(mut m: UOMusic<D, S>) {
+    if !m.playing {
+        return
+    }
+    if !m.sound.has_instance {
+        au11_music_stop_internal(mut m)
+        return
+    }
+    while m.sound.device.pending_buffer_count() < MUSIC_PENDING_BUFFER_LIMIT {
+        let bytes = au11_music_get_buffer(mut m)
+        if m.sound.device.is_disposed() || bytes == 0 {
+            break
+        }
+        m.sound.device.submit_buffer(m.wave_buffer[0..bytes])
+    }
+}

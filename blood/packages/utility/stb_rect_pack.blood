@@ -1,0 +1,515 @@
+// Port of ClassicUO.Utility.StbRectPack
+// ({StbRectPack,Packer,CRuntime,StbRectPack.Generated}.cs).
+//
+// The C# port uses raw pointers for the stbrp linked lists (`stbrp_node* next`,
+// `stbrp_node** prev_link`) and CRuntime.malloc/free/qsort. This headless port keeps the exact
+// skyline packing algorithm and state machine on index-based arena nodes: node indexes are
+// `i32`, `-1` (`NONE`) is a null pointer and find-result links encode the `stbrp_node**` target
+// as `PREV_LINK_NONE` (null), `PREV_LINK_ACTIVE_HEAD` (`&context->active_head`) or a node
+// index (`&node->next`). `CRuntime.qsort` is replaced with a deterministic stable insertion
+// sort using the same `rect_height_compare` / `rect_original_order` comparators.
+//
+// Omitted: raw `malloc`/`free`/`qsort` pointer APIs and the 4th `CRuntime.cs` qsort helper;
+// `Packer` owns its node arena directly and needs no Dispose.
+
+namespace classicuo.utility
+
+pub const STBRP_HEURISTIC_SKYLINE_DEFAULT: i32 = 0
+pub const STBRP_HEURISTIC_SKYLINE_BL_SORT_HEIGHT: i32 = 0
+pub const STBRP_HEURISTIC_SKYLINE_BF_SORT_HEIGHT: i32 = 2
+pub const STBRP_INIT_SKYLINE: i32 = 1
+pub const STBRP_NONE: i32 = -1
+pub const PREV_LINK_ACTIVE_HEAD: i32 = -2
+pub const PREV_LINK_NONE: i32 = -1
+
+@derive(Copy, Eq)
+pub enum PackError {
+    InvalidNodesCount
+    InvalidSize
+    UnsupportedMode { mode: i32 }
+}
+
+/// `stbrp_rect`: one rectangle request/result.
+@derive(Copy, Eq)
+pub struct StbrpRect {
+    pub id: i32
+    pub w: i32
+    pub h: i32
+    pub x: i32
+    pub y: i32
+    pub was_packed: i32
+}
+
+pub fn StbrpRect.new(id: i32, w: i32, h: i32) -> StbrpRect {
+    StbrpRect { id, w, h, x: 0, y: 0, was_packed: 0 }
+}
+
+/// `stbrp_node`: one skyline node. `next` is a node index or `STBRP_NONE`.
+@derive(Copy, Eq)
+pub struct StbrpNode {
+    pub x: i32
+    pub y: i32
+    pub next: i32
+}
+
+/// `stbrp__findresult`: result of a skyline placement search.
+@derive(Copy, Eq)
+pub struct StbrpFindResult {
+    pub x: i32
+    pub y: i32
+    pub prev_link: i32
+}
+
+/// `stbrp__skyline_find_min_y` result (the C# `int* pwaste` out parameter).
+@derive(Copy, Eq)
+pub struct StbrpMinYResult {
+    pub min_y: i32
+    pub waste: i32
+}
+
+/// `stbrp_context` with its node + two-extra-node arena allocated up front.
+pub struct StbrpContext {
+    pub width: i32
+    pub height: i32
+    pub align: i32
+    pub init_mode: i32
+    pub heuristic: i32
+    pub num_nodes: i32
+    pub active_head: i32
+    pub free_head: i32
+    priv extra_start: i32
+    priv nodes: Vec<StbrpNode>
+}
+
+pub fn StbrpContext.new(nodes_count: i32) -> StbrpContext fails { PackError } {
+    if nodes_count <= 0 {
+        fail PackError.InvalidNodesCount
+    }
+    let total = nodes_count.to_u64() + 2
+    StbrpContext {
+        width: 0,
+        height: 0,
+        align: 0,
+        init_mode: 0,
+        heuristic: 0,
+        num_nodes: 0,
+        active_head: STBRP_NONE,
+        free_head: STBRP_NONE,
+        extra_start: nodes_count,
+        nodes: Vec.filled(total, StbrpNode { x: 0, y: 0, next: STBRP_NONE }),
+    }
+}
+
+pub fn StbrpContext.nodes_len(c: StbrpContext) -> u64 {
+    c.nodes.len()
+}
+
+pub fn StbrpContext.node_at(c: StbrpContext, index: u64) -> Option<StbrpNode> {
+    if c.nodes.get_view(index) is .Some(n) {
+        .Some(n.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn StbrpContext.extra_index(c: StbrpContext) -> i32 {
+    c.extra_start
+}
+
+priv fn au11_node_get(c: StbrpContext, index: i32) -> StbrpNode {
+    c.nodes[index.to_u64()]
+}
+
+priv fn au11_node_set_x(mut c: StbrpContext, index: i32, value: i32) {
+    c.nodes[index.to_u64()].x = value
+}
+
+priv fn au11_node_set_y(mut c: StbrpContext, index: i32, value: i32) {
+    c.nodes[index.to_u64()].y = value
+}
+
+priv fn au11_node_set_next(mut c: StbrpContext, index: i32, value: i32) {
+    c.nodes[index.to_u64()].next = value
+}
+
+priv fn au11_link_target(c: StbrpContext, link: i32) -> i32 {
+    if link == PREV_LINK_ACTIVE_HEAD {
+        c.active_head
+    } else {
+        c.nodes[link.to_u64()].next
+    }
+}
+
+priv fn au11_link_set(mut c: StbrpContext, link: i32, target: i32) {
+    if link == PREV_LINK_ACTIVE_HEAD {
+        c.active_head = target
+    } else {
+        c.nodes[link.to_u64()].next = target
+    }
+}
+
+pub fn stbrp_setup_heuristic(mut c: StbrpContext, heuristic: i32) fails { PackError } {
+    match c.init_mode {
+        STBRP_INIT_SKYLINE => {
+            c.heuristic = heuristic
+        }
+        other => {
+            fail PackError.UnsupportedMode { mode: other }
+        }
+    }
+}
+
+pub fn stbrp_setup_allow_out_of_mem(mut c: StbrpContext, allow_out_of_mem: i32) {
+    if allow_out_of_mem != 0 {
+        c.align = 1
+    } else {
+        c.align = (c.width + c.num_nodes - 1) / c.num_nodes
+    }
+}
+
+pub fn stbrp_init_target(mut c: StbrpContext, width: i32, height: i32) {
+    let num_nodes = c.extra_start
+    c.num_nodes = num_nodes
+    let i: i32 = 0
+    while i < num_nodes - 1 {
+        au11_node_set_next(mut c, i, i + 1)
+        i += 1
+    }
+    au11_node_set_next(mut c, num_nodes - 1, STBRP_NONE)
+    c.init_mode = STBRP_INIT_SKYLINE
+    c.heuristic = STBRP_HEURISTIC_SKYLINE_DEFAULT
+    c.free_head = 0
+    c.active_head = num_nodes
+    c.width = width
+    c.height = height
+    stbrp_setup_allow_out_of_mem(mut c, 0)
+    let e0 = c.extra_start
+    let e1 = e0 + 1
+    au11_node_set_x(mut c, e0, 0)
+    au11_node_set_y(mut c, e0, 0)
+    au11_node_set_next(mut c, e0, e1)
+    au11_node_set_x(mut c, e1, width)
+    au11_node_set_y(mut c, e1, 65535)
+    au11_node_set_next(mut c, e1, STBRP_NONE)
+}
+
+pub fn stbrp_skyline_find_min_y(
+    c: StbrpContext,
+    first: i32,
+    x0: i32,
+    width: i32,
+) -> StbrpMinYResult {
+    let node = first
+    let x1 = x0 + width
+    let min_y: i32 = 0
+    let visited_width: i32 = 0
+    let waste_area: i32 = 0
+    while au11_node_get(c, node).x < x1 {
+        let cur = au11_node_get(c, node)
+        let next = au11_node_get(c, cur.next)
+        if cur.y > min_y {
+            waste_area += visited_width * (cur.y - min_y)
+            min_y = cur.y
+            if cur.x < x0 {
+                visited_width += next.x - x0
+            } else {
+                visited_width += next.x - cur.x
+            }
+        } else {
+            let under_width = next.x - cur.x
+            let under = if under_width + visited_width > width {
+                width - visited_width
+            } else {
+                under_width
+            }
+            waste_area += under * (min_y - cur.y)
+            visited_width += under
+        }
+        node = cur.next
+    }
+    StbrpMinYResult { min_y, waste: waste_area }
+}
+
+pub fn stbrp_skyline_find_best_pos(c: StbrpContext, width_in: i32, height: i32) -> StbrpFindResult {
+    let best_waste: i32 = 1 << 30
+    let best_y: i32 = 1 << 30
+    let best: i32 = PREV_LINK_NONE
+    let width = width_in + c.align - 1
+    let width = width - width % c.align
+    if width > c.width || height > c.height {
+        return StbrpFindResult { x: 0, y: 0, prev_link: PREV_LINK_NONE }
+    }
+
+    let node = c.active_head
+    let prev = PREV_LINK_ACTIVE_HEAD
+    while au11_node_get(c, node).x + width <= c.width {
+        let node_x = au11_node_get(c, node).x
+        let res = stbrp_skyline_find_min_y(c, node, node_x, width)
+        let y = res.min_y
+        let waste = res.waste
+        if c.heuristic == STBRP_HEURISTIC_SKYLINE_BL_SORT_HEIGHT {
+            if y < best_y {
+                best_y = y
+                best = prev
+            }
+        } else {
+            if y + height <= c.height {
+                if y < best_y || (y == best_y && waste < best_waste) {
+                    best_y = y
+                    best_waste = waste
+                    best = prev
+                }
+            }
+        }
+        prev = node
+        node = au11_node_get(c, node).next
+    }
+
+    let best_x = if best == PREV_LINK_NONE {
+        0
+    } else {
+        au11_node_get(c, au11_link_target(c, best)).x
+    }
+    if c.heuristic == STBRP_HEURISTIC_SKYLINE_BF_SORT_HEIGHT {
+        let tail = c.active_head
+        let node2 = c.active_head
+        let prev2 = PREV_LINK_ACTIVE_HEAD
+        while au11_node_get(c, tail).x < width {
+            tail = au11_node_get(c, tail).next
+        }
+        while tail != STBRP_NONE {
+            let xpos = au11_node_get(c, tail).x - width
+            while au11_node_get(c, au11_node_get(c, node2).next).x <= xpos {
+                prev2 = node2
+                node2 = au11_node_get(c, node2).next
+            }
+            let res = stbrp_skyline_find_min_y(c, node2, xpos, width)
+            let y = res.min_y
+            let waste = res.waste
+            if y + height <= c.height {
+                if y <= best_y {
+                    if y < best_y || waste < best_waste || (waste == best_waste && xpos < best_x) {
+                        best_x = xpos
+                        best_y = y
+                        best_waste = waste
+                        best = prev2
+                    }
+                }
+            }
+            tail = au11_node_get(c, tail).next
+        }
+    }
+
+    StbrpFindResult { x: best_x, y: best_y, prev_link: best }
+}
+
+pub fn stbrp_skyline_pack_rectangle(mut c: StbrpContext, width: i32, height: i32) -> StbrpFindResult {
+    let res = stbrp_skyline_find_best_pos(c, width, height)
+    if res.prev_link == PREV_LINK_NONE || res.y + height > c.height || c.free_head == STBRP_NONE {
+        return StbrpFindResult { x: res.x, y: res.y, prev_link: PREV_LINK_NONE }
+    }
+
+    let node_idx = c.free_head
+    let node = au11_node_get(c, node_idx)
+    au11_node_set_x(mut c, node_idx, res.x)
+    au11_node_set_y(mut c, node_idx, res.y + height)
+    c.free_head = node.next
+    let cur_idx = au11_link_target(c, res.prev_link)
+    let cur = au11_node_get(c, cur_idx)
+    let link_cur = if cur.x < res.x {
+        let next = cur.next
+        au11_node_set_next(mut c, cur_idx, node_idx)
+        next
+    } else {
+        au11_link_set(mut c, res.prev_link, node_idx)
+        cur_idx
+    }
+    let scan = link_cur
+    while au11_node_get(c, scan).next != STBRP_NONE
+        && au11_node_get(c, au11_node_get(c, scan).next).x <= res.x + width {
+        let next = au11_node_get(c, scan).next
+        au11_node_set_next(mut c, scan, c.free_head)
+        c.free_head = scan
+        scan = next
+    }
+    au11_node_set_next(mut c, node_idx, scan)
+    if au11_node_get(c, scan).x < res.x + width {
+        au11_node_set_x(mut c, scan, res.x + width)
+    }
+    res
+}
+
+pub fn rect_height_compare(a: StbrpRect, b: StbrpRect) -> i32 {
+    if a.h > b.h {
+        return -1
+    }
+    if a.h < b.h {
+        return 1
+    }
+    if a.w > b.w {
+        -1
+    } else if a.w < b.w {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn rect_original_order(a: StbrpRect, b: StbrpRect) -> i32 {
+    if a.was_packed < b.was_packed {
+        -1
+    } else if a.was_packed > b.was_packed {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn stbrp_pack_rects(mut c: StbrpContext, mut rects: [StbrpRect]) -> i32 {
+    let n = rects.len()
+    stbrp_pack_rects_n(mut c, mut rects, n)
+}
+
+pub fn stbrp_pack_rects_n(
+    mut c: StbrpContext,
+    mut rects: [StbrpRect],
+    num_rects: u64,
+) -> i32 {
+    let n = if num_rects > rects.len() { rects.len() } else { num_rects }
+    let all_rects_packed: i32 = 1
+    let i: u64 = 0
+    while i < n {
+        rects[i].was_packed = i.to_i32()
+        i += 1
+    }
+    au11_sort_rects(mut rects, n, 0)
+    let i2: u64 = 0
+    while i2 < n {
+        if rects[i2].w == 0 || rects[i2].h == 0 {
+            rects[i2].x = 0
+            rects[i2].y = 0
+        } else {
+            let fr = stbrp_skyline_pack_rectangle(mut c, rects[i2].w, rects[i2].h)
+            if fr.prev_link != PREV_LINK_NONE {
+                rects[i2].x = fr.x
+                rects[i2].y = fr.y
+            } else {
+                rects[i2].x = 0xffff
+                rects[i2].y = 0xffff
+            }
+        }
+        i2 += 1
+    }
+    au11_sort_rects(mut rects, n, 1)
+    let i3: u64 = 0
+    while i3 < n {
+        if rects[i3].x == 0xffff && rects[i3].y == 0xffff {
+            rects[i3].was_packed = 0
+            all_rects_packed = 0
+        } else {
+            rects[i3].was_packed = 1
+        }
+        i3 += 1
+    }
+    all_rects_packed
+}
+
+priv fn au11_sort_rects(mut rects: [StbrpRect], n: u64, mode: i32) {
+    let i: u64 = 1
+    while i < n {
+        let key = rects[i]
+        let j: i64 = i.to_i64() - 1
+        let moving = true
+        while moving && j >= 0 {
+            let ju = j.to_u64()
+            let order = if mode == 0 {
+                rect_height_compare(rects[ju], key)
+            } else {
+                rect_original_order(rects[ju], key)
+            }
+            if order > 0 {
+                rects[ju + 1] = rects[ju]
+                j -= 1
+            } else {
+                moving = false
+            }
+        }
+        rects[(j + 1).to_u64()] = key
+        i += 1
+    }
+}
+
+/// A placed rectangle in the same coordinate/offset convention as XNA `Rectangle`.
+@derive(Copy, Eq)
+pub struct PackRectangle {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub fn PackRectangle.is_empty(r: PackRectangle) -> bool {
+    r.x == 0 && r.y == 0 && r.width == 0 && r.height == 0
+}
+
+/// Port of `StbRectPackSharp.Packer` — grows-by-retry single-rectangle packer.
+pub struct Packer {
+    priv context: StbrpContext
+    priv packed_rects: i32
+}
+
+pub fn Packer.new(width: i32 = 256, height: i32 = 256) -> Packer fails { PackError } {
+    if width <= 0 || height <= 0 {
+        fail PackError.InvalidSize
+    }
+    let ctx = StbrpContext.new(width)?
+    stbrp_init_target(mut ctx, width, height)
+    Packer { context: ctx, packed_rects: 0 }
+}
+
+pub fn Packer.width(p: Packer) -> i32 {
+    p.context.width
+}
+
+pub fn Packer.height(p: Packer) -> i32 {
+    p.context.height
+}
+
+pub fn Packer.packed_rectangles_count(p: Packer) -> i32 {
+    p.packed_rects
+}
+
+/// Packs one `width x height` rect with `offset` padding. Returns `.None` when it does not fit
+/// (matching the C# `out Rectangle.Empty` + `false` result).
+pub fn Packer.pack_rect(
+    mut p: Packer,
+    width: i32,
+    height: i32,
+    offset: i32 = 2,
+) -> Option<PackRectangle> {
+    let muts: [StbrpRect; 1] = [StbrpRect {
+        id: p.packed_rects,
+        w: width + offset,
+        h: height + offset,
+        x: 0,
+        y: 0,
+        was_packed: 0,
+    }]
+    let result = stbrp_pack_rects(mut p.context, mut muts)
+    if result == 0 {
+        return .None
+    }
+    let r = muts[0]
+    let half = offset / 2
+    p.packed_rects += 1
+    .Some(PackRectangle {
+        x: r.x + half,
+        y: r.y + half,
+        width: r.w - offset,
+        height: r.h - offset,
+    })
+}
+
+pub fn Packer.dispose(p: Packer) {
+    let _unused = p.packed_rects
+}
