@@ -1,0 +1,140 @@
+namespace classicuo.utility
+
+priv fn profiler_near(a: f64, b: f64) -> bool {
+    let d = a - b
+    let abs_d = if d < 0.0 { -d } else { d }
+    abs_d < 0.000_001
+}
+
+test "profile data window and c# last-time slot quirk" {
+    let d = ProfileData.new([ProfilerContext.UpdateWorld], 5.0)
+    assert profiler_near(d.time_in_context(), 5.0)
+    assert profiler_near(d.average_time(), 5.0 / 60.0)
+    // C# LastTime reads times[last_index % 60] after last_index was incremented,
+    // so right after construction that slot is still zero.
+    assert profiler_near(d.last_time(), 0.0)
+    assert d.matches_context([ProfilerContext.UpdateWorld])
+    assert !d.matches_context([ProfilerContext.RenderFrame])
+    assert !d.matches_context([ProfilerContext.UpdateWorld, ProfilerContext.RenderFrame])
+    let ctx = d.context()
+    assert ctx.len() == 1 && ctx[0] == ProfilerContext.UpdateWorld
+    assert d.format() == "UPDATE_WORLD - 5.0ms"
+}
+
+test "disabled profiler ignores all recording calls" {
+    let p = Profiler.new(1000)
+    assert !p.enabled()
+    p.begin_frame(0)
+    p.enter_context(ProfilerContext.UpdateWorld, 0)
+    assert !p.in_context(ProfilerContext.UpdateWorld)
+    p.exit_context(ProfilerContext.UpdateWorld, 10)
+    p.end_frame(20)
+    assert profiler_near(p.last_frame_time_ms(), 0.0)
+    assert profiler_near(p.tracked_time(), 0.0)
+    assert p.get_context(ProfilerContext.UpdateWorld).is_none()
+    assert profiler_near(p.context_time(ProfilerContext.UpdateWorld), 0.0)
+    assert p.mismatched_exits() == 0
+}
+
+test "frame and context timing flush at next begin frame" {
+    let p = Profiler.new(1000)
+    p.set_enabled(true)
+    assert p.enabled()
+    p.begin_frame(0)
+    p.enter_context(ProfilerContext.UpdateWorld, 0)
+    assert p.in_context(ProfilerContext.UpdateWorld)
+    assert !p.in_context(ProfilerContext.RenderFrame)
+    p.exit_context(ProfilerContext.UpdateWorld, 10)
+    assert !p.in_context(ProfilerContext.UpdateWorld)
+    p.enter_context(ProfilerContext.UpdateWorld, 10)
+    p.exit_context(ProfilerContext.UpdateWorld, 20)
+    p.end_frame(50)
+
+    assert profiler_near(p.last_frame_time_ms(), 50.0)
+    assert profiler_near(p.tracked_time(), 50.0)
+    // Samples from the previous frame are not visible until begin_frame flushes them.
+    assert p.get_context(ProfilerContext.UpdateWorld).is_none()
+
+    p.begin_frame(50)
+    let data = p.get_context(ProfilerContext.UpdateWorld)
+    assert data.is_some()
+    if data is .Some(d) {
+        assert profiler_near(d.time_in_context(), 20.0)
+        assert profiler_near(d.average_time(), 20.0 / 60.0)
+        assert d.matches_context([ProfilerContext.UpdateWorld])
+    }
+    assert profiler_near(p.context_time(ProfilerContext.UpdateWorld), 20.0)
+    assert profiler_near(p.context_average_time(ProfilerContext.UpdateWorld), 20.0 / 60.0)
+    assert profiler_near(p.context_time(ProfilerContext.RenderFrame), 0.0)
+    assert profiler_near(p.context_average_time(ProfilerContext.RenderFrame), 0.0)
+}
+
+test "nested contexts record full paths and outer elapsed" {
+    let p = Profiler.new(1000)
+    p.set_enabled(true)
+    p.begin_frame(0)
+    p.enter_context(ProfilerContext.RenderFrame, 0)
+    p.enter_context(ProfilerContext.RenderFrameWorld, 2)
+    assert p.in_context(ProfilerContext.RenderFrameWorld)
+    p.exit_context(ProfilerContext.RenderFrameWorld, 5)
+    assert p.in_context(ProfilerContext.RenderFrame)
+    p.exit_context(ProfilerContext.RenderFrame, 8)
+    p.end_frame(10)
+
+    p.begin_frame(10)
+    let world = p.get_context(ProfilerContext.RenderFrameWorld)
+    assert world.is_some()
+    if world is .Some(d) {
+        assert profiler_near(d.time_in_context(), 3.0)
+        assert d.format() == "RENDER_FRAME:RENDER_FRAME_WORLD - 3.0ms"
+    }
+    let frame = p.get_context(ProfilerContext.RenderFrame)
+    assert frame.is_some()
+    if frame is .Some(d) {
+        assert profiler_near(d.time_in_context(), 8.0)
+    }
+}
+
+test "mismatched and empty exits are counted" {
+    let p = Profiler.new(1000)
+    p.set_enabled(true)
+    p.begin_frame(0)
+    p.enter_context(ProfilerContext.UpdateWorld, 0)
+    p.exit_context(ProfilerContext.RenderFrame, 5)
+    assert p.mismatched_exits() == 1
+    assert !p.in_context(ProfilerContext.UpdateWorld)
+    p.exit_context(ProfilerContext.UpdateWorld, 6)
+    assert p.mismatched_exits() == 2
+    p.end_frame(10)
+    p.begin_frame(10)
+    let d = p.get_context(ProfilerContext.UpdateWorld)
+    assert d.is_some()
+    if d is .Some(data) {
+        // The recorded path uses the actual stack name, and timing uses its start tick.
+        assert data.matches_context([ProfilerContext.UpdateWorld])
+        assert profiler_near(data.time_in_context(), 5.0)
+    }
+}
+
+test "tick frequency scales milliseconds and total window rolls over 60 frames" {
+    let scaled = Profiler.new(100)
+    scaled.set_enabled(true)
+    scaled.begin_frame(0)
+    scaled.end_frame(5)
+    // 5 ticks at 100 ticks/second = 50 ms.
+    assert profiler_near(scaled.last_frame_time_ms(), 50.0)
+    assert profiler_near(scaled.tracked_time(), 50.0)
+
+    let p = Profiler.new(1000)
+    p.set_enabled(true)
+    let frame: u64 = 0
+    while frame < 61 {
+        let start = frame * 10
+        p.begin_frame(start)
+        p.end_frame(start + 10)
+        frame += 1
+    }
+    assert profiler_near(p.last_frame_time_ms(), 10.0)
+    // 61 frames of 10 ms but only 60 slots are retained.
+    assert profiler_near(p.tracked_time(), 600.0)
+}

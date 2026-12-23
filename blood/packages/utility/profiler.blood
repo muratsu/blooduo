@@ -1,0 +1,295 @@
+// Port of ClassicUO.Utility.Profiler.
+//
+// The C# static Profiler reads `Stopwatch.ElapsedTicks` and logs a message through `Log`
+// when an exit context mismatches. This port is an instance value whose frame/context
+// methods take explicit monotonic `ticks: u64` and whose `tick_frequency` is given to
+// `new` (ticks per second, like `Stopwatch.Frequency`). Context mismatches increment a
+// counter instead of touching the logger. Timings and windowing match the C# behavior:
+// per-frame samples are flushed at `begin_frame`, `ProfileData` keeps the last 60 hits,
+// and `LastTime` reads the slot after the newest write (the C# off-by-one is preserved).
+
+namespace classicuo.utility
+
+pub const PROFILE_TIME_COUNT: u64 = 60
+
+/// Context stack labels, matching `Profiler.ProfilerContext`.
+@derive(Copy, Eq)
+pub enum ProfilerContext {
+    UpdateWorld
+    RenderFrame
+    RenderFrameWorld
+    RenderFrameWorldPrepare
+    RenderFrameUi
+    OutOfContext
+}
+
+priv fn profiler_context_name(c: ProfilerContext) -> str {
+    match c {
+        .UpdateWorld => "UPDATE_WORLD"
+        .RenderFrame => "RENDER_FRAME"
+        .RenderFrameWorld => "RENDER_FRAME_WORLD"
+        .RenderFrameWorldPrepare => "RENDER_FRAME_WORLD_PREPARE"
+        .RenderFrameUi => "RENDER_FRAME_UI"
+        .OutOfContext => "OUT_OF_CONTEXT"
+    }
+}
+
+/// Sliding 60-hit timing window for one context path.
+pub struct ProfileData {
+    priv context: Vec<ProfilerContext>
+    priv times: Vec<f64>
+    priv last_index: u64
+}
+
+pub fn ProfileData.new(context: [ProfilerContext], time: f64) -> ProfileData {
+    let ctx: Vec<ProfilerContext> = []
+    for c in context {
+        ctx.push(c)
+    }
+    let times: Vec<f64> = Vec.filled(PROFILE_TIME_COUNT, 0.0)
+    let d = ProfileData { context: ctx, times, last_index: 0 }
+    d.add_new_hit_length(time)
+    d
+}
+
+/// Value at `last_index % 60`, preserving the C# property's post-increment read position.
+pub fn ProfileData.last_time(d: ProfileData) -> f64 {
+    d.times[d.last_index % PROFILE_TIME_COUNT]
+}
+
+/// Sum of the 60 ring-buffer slots.
+pub fn ProfileData.time_in_context(d: ProfileData) -> f64 {
+    let time = 0.0
+    for i in 0..PROFILE_TIME_COUNT {
+        time += d.times[i]
+    }
+    time
+}
+
+/// `time_in_context / 60`, matching C# `AverageTime`.
+pub fn ProfileData.average_time(d: ProfileData) -> f64 {
+    d.time_in_context() / PROFILE_TIME_COUNT.to_f64()
+}
+
+/// Stores `time` in the next ring slot and advances the write cursor.
+pub fn ProfileData.add_new_hit_length(mut d: ProfileData, time: f64) {
+    d.times[d.last_index % PROFILE_TIME_COUNT] = time
+    d.last_index += 1
+}
+
+pub fn ProfileData.matches_context(d: ProfileData, context: [ProfilerContext]) -> bool {
+    if d.context.len() != context.len() {
+        return false
+    }
+    for i in 0..d.context.len() {
+        if d.context[i] != context[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn profile_data_ends_with(d: ProfileData, name: ProfilerContext) -> bool {
+    if d.context.is_empty() {
+        return false
+    }
+    d.context[d.context.len() - 1] == name
+}
+
+/// Context path of this entry.
+pub fn ProfileData.context(d: ProfileData) -> Vec<ProfilerContext> {
+    d.context.clone()
+}
+
+/// Formats like C# `ProfileData.ToString()`: `A:B - 12.3ms`.
+pub fn ProfileData.format(d: ProfileData) -> str {
+    let name = ""
+    for c in d.context {
+        if !name.is_empty() {
+            name.push(":")
+        }
+        name.push(profiler_context_name(c))
+    }
+    "${name} - ${std.text.fmt_f64_fixed(d.time_in_context(), 1)}ms"
+}
+
+@derive(Copy)
+priv struct ContextAndTick {
+    name: ProfilerContext
+    tick: u64
+}
+
+priv struct ContextSample {
+    context: Vec<ProfilerContext>
+    ms: f64
+}
+
+/// Pure frame/context profiler driven by explicit monotonic ticks.
+pub struct Profiler {
+    priv enabled_flag: bool
+    priv tick_frequency: u64
+    priv contexts: Vec<ContextAndTick>
+    priv this_frame: Vec<ContextSample>
+    priv all_frame: Vec<ProfileData>
+    priv total: ProfileData
+    priv begin_frame_ticks: u64
+    priv last_frame_ms: f64
+    priv mismatched: u64
+}
+
+/// Creates a disabled profiler; `tick_frequency` is ticks per second (must be non-zero).
+pub fn Profiler.new(tick_frequency: u64) -> Profiler requires tick_frequency > 0 {
+    Profiler {
+        enabled_flag: false,
+        tick_frequency,
+        contexts: [],
+        this_frame: [],
+        all_frame: [],
+        total: ProfileData.new([], 0.0),
+        begin_frame_ticks: 0,
+        last_frame_ms: 0.0,
+        mismatched: 0,
+    }
+}
+
+pub fn Profiler.enabled(p: Profiler) -> bool {
+    p.enabled_flag
+}
+
+pub fn Profiler.set_enabled(mut p: Profiler, on: bool) {
+    p.enabled_flag = on
+}
+
+/// Duration of the last completed frame in milliseconds.
+pub fn Profiler.last_frame_time_ms(p: Profiler) -> f64 {
+    p.last_frame_ms
+}
+
+/// Sum of the rolling 60-frame total window (C# `TrackedTime`).
+pub fn Profiler.tracked_time(p: Profiler) -> f64 {
+    p.total.time_in_context()
+}
+
+/// Number of mismatched or empty-stack exit_context calls observed.
+pub fn Profiler.mismatched_exits(p: Profiler) -> u64 {
+    p.mismatched
+}
+
+/// Flushes the previous frame's context samples into `all_frame` data and marks frame start.
+pub fn Profiler.begin_frame(mut p: Profiler, ticks: u64) {
+    if !p.enabled_flag {
+        return
+    }
+    if p.this_frame.len() > 0 {
+        let count = p.this_frame.len()
+        let i: u64 = 0
+        while i < count {
+            let ctx = p.this_frame[i].context.clone()
+            let ms = p.this_frame[i].ms
+            let added = false
+            let j: u64 = 0
+            while j < p.all_frame.len() {
+                if p.all_frame[j].matches_context(ctx) {
+                    p.all_frame[j].add_new_hit_length(ms)
+                    added = true
+                    break
+                }
+                j += 1
+            }
+            if !added {
+                p.all_frame.push(ProfileData.new(ctx, ms))
+            }
+            i += 1
+        }
+        p.this_frame.clear()
+    }
+    p.begin_frame_ticks = ticks
+}
+
+/// Computes the frame duration from `ticks` and records it in the total window.
+pub fn Profiler.end_frame(mut p: Profiler, ticks: u64) {
+    if !p.enabled_flag {
+        return
+    }
+    let elapsed = ticks - p.begin_frame_ticks
+    p.last_frame_ms = elapsed.to_f64() * 1000.0 / p.tick_frequency.to_f64()
+    let ms = p.last_frame_ms
+    p.total.add_new_hit_length(ms)
+}
+
+pub fn Profiler.enter_context(mut p: Profiler, name: ProfilerContext, ticks: u64) {
+    if !p.enabled_flag {
+        return
+    }
+    p.contexts.push(ContextAndTick { name, tick: ticks })
+}
+
+/// Pops the current context and records its elapsed time.
+///
+/// A mismatched name still records the actual stack path (and increments `mismatched`),
+/// matching C# which logs the mismatch and continues. An empty stack is ignored.
+pub fn Profiler.exit_context(mut p: Profiler, name: ProfilerContext, ticks: u64) {
+    if !p.enabled_flag {
+        return
+    }
+    if p.contexts.is_empty() {
+        p.mismatched += 1
+        return
+    }
+    let last = p.contexts.len() - 1
+    let top = p.contexts[last]
+    if top.name != name {
+        p.mismatched += 1
+    }
+    let context: Vec<ProfilerContext> = []
+    for i in 0..p.contexts.len() {
+        context.push(p.contexts[i].name)
+    }
+    let ms = (ticks - top.tick).to_f64() * 1000.0 / p.tick_frequency.to_f64()
+    p.this_frame.push(ContextSample { context, ms })
+    p.contexts.truncate(last)
+}
+
+/// True when enabled and the top of the context stack is `name`.
+pub fn Profiler.in_context(p: Profiler, name: ProfilerContext) -> bool {
+    if !p.enabled_flag {
+        return false
+    }
+    if p.contexts.is_empty() {
+        return false
+    }
+    p.contexts[p.contexts.len() - 1].name == name
+}
+
+/// Returns a copy of the recorded data whose path ends with `name`, if any.
+///
+/// C# returns the shared `ProfileData.Empty` when disabled or missing; this returns `.None`.
+pub fn Profiler.get_context(p: Profiler, name: ProfilerContext) -> Option<ProfileData> {
+    if !p.enabled_flag {
+        return .None
+    }
+    for i in 0..p.all_frame.len() {
+        if profile_data_ends_with(p.all_frame[i], name) {
+            return .Some(p.all_frame[i].clone())
+        }
+    }
+    .None
+}
+
+/// Convenience accessor for `get_context(name).time_in_context()`, or 0.0 when absent.
+pub fn Profiler.context_time(p: Profiler, name: ProfilerContext) -> f64 {
+    if p.get_context(name) is .Some(d) {
+        d.time_in_context()
+    } else {
+        0.0
+    }
+}
+
+/// Convenience accessor for `get_context(name).average_time()`, or 0.0 when absent.
+pub fn Profiler.context_average_time(p: Profiler, name: ProfilerContext) -> f64 {
+    if p.get_context(name) is .Some(d) {
+        d.average_time()
+    } else {
+        0.0
+    }
+}
