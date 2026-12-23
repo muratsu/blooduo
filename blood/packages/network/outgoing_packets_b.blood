@@ -1,0 +1,1214 @@
+// Port of the second half of ClassicUO.Network.OutgoingPackets (methods #61-#120,
+// Send_BulletinBoardPostMessage through Send_ToPlugins_AllSkills, plus the non-void
+// book methods and internal helpers that sit between them).
+//
+// Each builder is pure and returns the bytes the C# code would pass to
+// `socket.Send(writer.BufferWritten)`. Callers pass the packet length explicitly
+// (`PacketsTable.new(version).get_packet_length(id)`): -1 selects the variable-length
+// header path (zero length placeholder patched at offset 1 with the big-endian total)
+// and a non-negative length selects the fixed-length path (zero padded to `length`).
+//
+// Parameter mappings for C# values that need client state:
+// - `World world`: `player_serial` is `world.Player.Serial`.
+// - `Direction`: pass `Direction.code(dir)` (0x00..0x07; 0x80 is Running).
+// - `Layer`: pass `Layer.code(layer)` (0x00..0x1D).
+// - `Lock`: pass the byte value (0 = Up, 1 = Down, 2 = Locked).
+// - `Settings.GlobalSettings.Language`: pass `language: str` explicitly.
+// - `Client.Game.UO.Protocol`: pass the numeric `ClientFlags` value as `protocol: u32`.
+// - `Send_MegaClilocRequest` mutates the C# `List<uint>` by removing the sent entries;
+//   callers here remove `min(15, serials.len())` entries themselves.
+// - `Send_BookHeaderChanged_Old`/`Send_BookHeaderChanged`/`Send_BookPageData` return the
+//   bytes (Option on the legacy validation failure) instead of the `socket.TrySend` bool.
+// - `Send_ToPlugins_AllSpells`/`Send_ToPlugins_AllSkills` take explicit spell/skill rows
+//   (the client's spell tables and sorted skills are not in this package) and return the
+//   packet bytes instead of invoking `Plugin.ProcessRecvPacket` internally.
+
+namespace classicuo.network
+
+/// One spell row for `build_to_plugins_all_spells`.
+pub struct PluginSpell {
+    pub id: u16
+    pub mana_cost: u16
+    pub min_skill: u16
+    pub target_type: u8
+    pub name: str
+    pub power_words: str
+    pub regs: Vec<u8>
+}
+
+/// One sorted skill row for `build_to_plugins_all_skills`.
+pub struct PluginSkill {
+    pub index: u16
+    pub has_action: bool
+    pub name: str
+}
+
+priv fn b_begin_packet(mut out: Vec<u8>, id: u8, length: i16) {
+    out.push_byte(id)
+    if length < 0 {
+        out.push_u16_be(0)
+    }
+}
+
+priv fn b_finish(mut out: Vec<u8>, length: i16) {
+    if length < 0 {
+        let total = out.len().to_u16()
+        std.bytes.set_byte(mut out, 1, ((total >> 8) & 0xFF).to_u8())
+        std.bytes.set_byte(mut out, 2, (total & 0xFF).to_u8())
+    } else {
+        let target = length.to_u64()
+        if out.len() < target {
+            b_write_zero(mut out, target - out.len())
+        }
+    }
+}
+
+priv fn b_write_zero(mut out: Vec<u8>, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(0)
+        i += 1
+    }
+}
+
+priv fn b_write_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        out.push_byte(bytes[i])
+        i += 1
+    }
+}
+
+priv fn b_cp1252_byte(codepoint: u32) -> u8 {
+    if codepoint >= 0x80 && codepoint <= 0x9f {
+        return '?'
+    }
+    if codepoint <= 0xff {
+        return codepoint.to_u8()
+    }
+    match codepoint {
+        0x20AC => 128
+        0x201A => 130
+        0x0192 => 131
+        0x201E => 132
+        0x2026 => 133
+        0x2020 => 134
+        0x2021 => 135
+        0x02C6 => 136
+        0x2030 => 137
+        0x0160 => 138
+        0x2039 => 139
+        0x0152 => 140
+        0x017D => 142
+        0x2018 => 145
+        0x2019 => 146
+        0x201C => 147
+        0x201D => 148
+        0x2022 => 149
+        0x2013 => 150
+        0x2014 => 151
+        0x02DC => 152
+        0x2122 => 153
+        0x0161 => 154
+        0x203A => 155
+        0x0153 => 156
+        0x017E => 158
+        0x0178 => 159
+        _ => '?'
+    }
+}
+
+priv fn b_cp1252_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        out.push_byte(b_cp1252_byte(c))
+    }
+    out
+}
+
+priv fn b_cp1252_bytes_len(s: str, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if length > 0 {
+        let used: u64 = 0
+        for c in s.chars() {
+            if used >= length {
+                break
+            }
+            out.push_byte(b_cp1252_byte(c))
+            used += if c > 0xFFFF { 2 } else { 1 }
+        }
+    } else {
+        for c in s.chars() {
+            out.push_byte(b_cp1252_byte(c))
+        }
+    }
+    out
+}
+
+priv fn b_write_ascii(mut out: Vec<u8>, s: str) {
+    if !s.is_empty() {
+        let bytes = b_cp1252_bytes(s)
+        b_write_bytes(mut out, bytes)
+    }
+    out.push_byte(0)
+}
+
+priv fn b_write_ascii_len(mut out: Vec<u8>, s: str, length: u64) {
+    let start = out.len()
+    if s.is_empty() {
+        b_write_zero(mut out, 1)
+    } else {
+        let bytes = b_cp1252_bytes_len(s, length)
+        b_write_bytes(mut out, bytes)
+    }
+    let written = out.len() - start
+    if written < length {
+        b_write_zero(mut out, length - written)
+    }
+}
+
+priv fn b_write_unicode_be_len(mut out: Vec<u8>, s: str, length: u64) {
+    let units = std.utf16.utf8_to_utf16(s)
+    let take = if length < units.len() { length } else { units.len() }
+    let i: u64 = 0
+    while i < take {
+        out.push_u16_be(units[i])
+        i += 1
+    }
+    if take < length {
+        b_write_zero(mut out, (length - take) * 2)
+    }
+}
+
+priv fn b_write_unicode_be(mut out: Vec<u8>, s: str) {
+    for u in std.utf16.utf8_to_utf16(s) {
+        out.push_u16_be(u)
+    }
+    out.push_u16_be(0)
+}
+
+priv fn b_write_utf8_len(mut out: Vec<u8>, s: str, length: u64) {
+    let bytes = std.bytes.of_str(s)
+    let take = if bytes.len() > length { length } else { bytes.len() }
+    let i: u64 = 0
+    while i < take {
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    if take < length {
+        b_write_zero(mut out, length - take)
+    }
+}
+
+priv fn b_utf8_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn b_utf16_len(s: str) -> u64 {
+    std.utf16.utf8_to_utf16(s).len()
+}
+
+priv fn b_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+priv fn b_client_flag(protocol: u32) -> u32 {
+    if protocol >= 32 {
+        return 0xFFFF_FFFF
+    }
+    if protocol == 0 {
+        return 0
+    }
+    (1 << protocol) - 1
+}
+
+priv fn b_clamp_view_range(range: u8) -> u8 {
+    if range < 5 {
+        5
+    } else if range > 24 {
+        24
+    } else {
+        range
+    }
+}
+
+priv fn b_write_legacy_book_fields(mut out: Vec<u8>, title: str, author: str) -> bool {
+    if title.len() > 60 || author.len() > 30 {
+        return false
+    }
+    b_write_utf8_len(mut out, title, 60)
+    b_write_utf8_len(mut out, author, 30)
+    true
+}
+
+priv fn b_write_book_page(mut out: Vec<u8>, page: i32, lines: [str]) {
+    out.push_u16_be(0x01)
+    out.push_u16_be(page.to_u16())
+    out.push_u16_be(lines.len().to_u16())
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if !line.is_empty() {
+            b_write_utf8_len(mut out, line, line.len())
+        }
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_byte(0)
+}
+
+priv fn b_write_spell_def(mut out: Vec<u8>, spells: [PluginSpell]) {
+    out.push_u16_be(spells.len().to_u16())
+    for s in spells {
+        out.push_u16_be(s.id)
+        out.push_u16_be(s.mana_cost)
+        out.push_u16_be(s.min_skill)
+        out.push_byte(s.target_type)
+        let name_len = b_utf16_len(s.name)
+        out.push_u16_be(name_len.to_u16())
+        b_write_unicode_be_len(mut out, s.name, name_len)
+        let pw_len = b_utf16_len(s.power_words)
+        out.push_u16_be(pw_len.to_u16())
+        b_write_unicode_be_len(mut out, s.power_words, pw_len)
+        out.push_u16_be(s.regs.len().to_u16())
+        let i: u64 = 0
+        while i < s.regs.len() {
+            out.push_byte(s.regs[i])
+            i += 1
+        }
+    }
+}
+
+/// Port of `Send_BulletinBoardPostMessage` (id 0x71).
+pub fn build_bulletin_board_post_message(
+    length: i16,
+    serial: u32,
+    msg_serial: u32,
+    subject: str,
+    text: str,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x71, length)
+    let title = subject.replace("\r\n", "\n")
+    let body = text.replace("\r\n", "\n")
+    out.push_byte(0x05)
+    out.push_u32_be(serial)
+    out.push_u32_be(msg_serial)
+    out.push_byte((b_utf16_len(title) + 1).to_u8())
+    let title_bytes = b_utf8_bytes(title)
+    b_write_bytes(mut out, title_bytes)
+    out.push_byte(0x00)
+    let lines = b_split_lines(body)
+    out.push_byte(lines.len().to_u8())
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let line_bytes = b_utf8_bytes(line)
+        out.push_byte((line_bytes.len() + 1).to_u8())
+        b_write_bytes(mut out, line_bytes)
+        out.push_byte(0x00)
+        i += 1
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_BulletinBoardRemoveMessage` (id 0x71).
+pub fn build_bulletin_board_remove_message(
+    length: i16,
+    serial: u32,
+    msg_serial: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x71, length)
+    out.push_byte(0x06)
+    out.push_u32_be(serial)
+    out.push_u32_be(msg_serial)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_RazorACK` (id 0xF0).
+pub fn build_razor_ack(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xF0, length)
+    out.push_byte(0xFF)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_QueryGuildPosition` (id 0xF0).
+pub fn build_query_guild_position(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xF0, length)
+    out.push_byte(0x01)
+    out.push_byte(0x01)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_QueryPartyPosition` (id 0xF0).
+pub fn build_query_party_position(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xF0, length)
+    out.push_byte(0x00)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_Language` (id 0xBF, subcommand 0x0B).
+pub fn build_language(length: i16, lang: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x0B)
+    b_write_ascii_len(mut out, lang, 3)
+    out.push_byte(0x00)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ClientType` (id 0xBF, subcommand 0x0F); `protocol` is `ClientFlags`.
+pub fn build_client_type(length: i16, protocol: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x0F)
+    out.push_byte(0x0A)
+    out.push_u32_be(b_client_flag(protocol))
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_RequestPopupMenu` (id 0xBF, subcommand 0x13).
+pub fn build_request_popup_menu(length: i16, serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x13)
+    out.push_u32_be(serial)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_PopupMenuSelection` (id 0xBF, subcommand 0x15).
+pub fn build_popup_menu_selection(length: i16, serial: u32, menu_id: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x15)
+    out.push_u32_be(serial)
+    out.push_u16_be(menu_id)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ChatJoinCommand` (id 0xB3); empty `password` omits the password field.
+pub fn build_chat_join_command(
+    length: i16,
+    language: str,
+    name: str,
+    password: str,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xB3, length)
+    b_write_ascii_len(mut out, language, 4)
+    out.push_u16_be(0x62)
+    out.push_u16_be(0x22)
+    b_write_unicode_be(mut out, name)
+    out.push_u16_be(0x22)
+    out.push_u16_be(0x020)
+    if !password.is_empty() {
+        b_write_unicode_be(mut out, password)
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ChatCreateChannelCommand` (id 0xB3); empty `password` omits password.
+pub fn build_chat_create_channel_command(
+    length: i16,
+    language: str,
+    name: str,
+    password: str,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xB3, length)
+    b_write_ascii_len(mut out, language, 4)
+    out.push_u16_be(0x63)
+    b_write_unicode_be(mut out, name)
+    if !password.is_empty() {
+        out.push_u16_be(0x7B)
+        b_write_unicode_be(mut out, password)
+        out.push_u16_be(0x07D)
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ChatLeaveChannelCommand` (id 0xB3).
+pub fn build_chat_leave_channel_command(length: i16, language: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xB3, length)
+    b_write_ascii_len(mut out, language, 4)
+    out.push_u16_be(0x43)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ChatMessageCommand` (id 0xB3).
+pub fn build_chat_message_command(length: i16, language: str, msg: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xB3, length)
+    b_write_ascii_len(mut out, language, 4)
+    out.push_u16_be(0x61)
+    b_write_unicode_be(mut out, msg)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_OpenChat` (id 0xB5); keeps at most 30 UTF-16 code units of `name`.
+pub fn build_open_chat(length: i16, name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xB5, length)
+    out.push_byte(0x00)
+    let units_len = b_utf16_len(name)
+    let len = if units_len < 30 { units_len } else { 30 }
+    if len > 0 {
+        b_write_unicode_be_len(mut out, name, len)
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_MapMessage` (id 0x56).
+pub fn build_map_message(
+    length: i16,
+    serial: u32,
+    action: u8,
+    pin: u8,
+    x: u16,
+    y: u16,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x56, length)
+    out.push_u32_be(serial)
+    out.push_byte(action)
+    out.push_byte(pin)
+    out.push_u16_be(x)
+    out.push_u16_be(y)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_GuildMenuRequest` (id 0xD7); `player_serial` is `world.Player.Serial`.
+pub fn build_guild_menu_request(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x28)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_QuestMenuRequest` (id 0xD7); `player_serial` is `world.Player.Serial`.
+pub fn build_quest_menu_request(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x32)
+    out.push_byte(0x00)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_EquipLastWeapon` (id 0xD7); `player_serial` is `world.Player.Serial`.
+pub fn build_equip_last_weapon(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x1E)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_InvokeVirtueRequest` (id 0x12); `id` is sent as decimal ASCII.
+pub fn build_invoke_virtue_request(length: i16, id: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x12, length)
+    out.push_byte(0xF4)
+    let digits: str = "$id"
+    b_write_ascii(mut out, digits)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_MegaClilocRequest_Old` (id 0xBF, subcommand 0x10).
+pub fn build_mega_cliloc_request_old(length: i16, serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x10)
+    out.push_u32_be(serial)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_MegaClilocRequest` (id 0xD6); encodes the first `min(15, len)` serials.
+/// The C# method removes those entries from its list; callers here do the same.
+pub fn build_mega_cliloc_request(length: i16, serials: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD6, length)
+    let count = if serials.len() < 15 { serials.len() } else { 15 }
+    let i: u64 = 0
+    while i < count {
+        out.push_u32_be(serials[i])
+        i += 1
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_StatLockStateRequest` (id 0xBF, subcommand 0x1A);
+/// `state` is the C# `Lock` byte value (0 = Up, 1 = Down, 2 = Locked).
+pub fn build_stat_lock_state_request(length: i16, stat: u8, state: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x1A)
+    out.push_byte(stat)
+    out.push_byte(state)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_SkillStatusChangeRequest` (id 0x3A).
+pub fn build_skill_status_change_request(
+    length: i16,
+    skill_index: u16,
+    lock_state: u8,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x3A, length)
+    out.push_u16_be(skill_index)
+    out.push_byte(lock_state)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_BookHeaderChanged_Old` (id 0x93, also `WriteLegacyBookFields`).
+/// Returns `None` when the UTF-8 title exceeds 60 bytes or the author exceeds 30 bytes.
+pub fn build_book_header_changed_old(
+    length: i16,
+    serial: u32,
+    title: str,
+    author: str,
+) -> Option<Vec<u8>> {
+    if title.len() > 60 || author.len() > 30 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x93, length)
+    out.push_u32_be(serial)
+    out.push_byte(0x00)
+    out.push_byte(0x01)
+    out.push_u16_be(0)
+    if !b_write_legacy_book_fields(mut out, title, author) {
+        return .None
+    }
+    b_finish(mut out, length)
+    .Some(out)
+}
+
+/// Port of `Send_BookHeaderChanged` (id 0xD4); returns packet bytes on success.
+pub fn build_book_header_changed(
+    length: i16,
+    serial: u32,
+    title: str,
+    author: str,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD4, length)
+    out.push_u32_be(serial)
+    out.push_byte(0x00)
+    out.push_byte(0x00)
+    out.push_u16_be(0)
+    let title_len = title.len()
+    out.push_u16_be(title_len.to_u16())
+    b_write_utf8_len(mut out, title, title_len)
+    let author_len = author.len()
+    out.push_u16_be(author_len.to_u16())
+    b_write_utf8_len(mut out, author, author_len)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_BookPageData` (id 0x66, also `WriteBookPage`).
+pub fn build_book_page_data(
+    length: i16,
+    serial: u32,
+    lines: [str],
+    page: i32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x66, length)
+    out.push_u32_be(serial)
+    b_write_book_page(mut out, page, lines)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_BookPageDataRequest` (id 0x66).
+pub fn build_book_page_data_request(length: i16, serial: u32, page: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x66, length)
+    out.push_u32_be(serial)
+    out.push_u16_be(0x01)
+    out.push_u16_be(page)
+    out.push_u16_be(0xFFFF)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_BuyRequest` (id 0x3B); items are `(item_serial, quantity/amount)`.
+pub fn build_buy_request(
+    length: i16,
+    serial: u32,
+    items: [(u32, u16)],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x3B, length)
+    out.push_u32_be(serial)
+    if items.len() > 0 {
+        out.push_byte(0x02)
+        for item in items {
+            out.push_byte(0x1A)
+            out.push_u32_be(item.0)
+            out.push_u16_be(item.1)
+        }
+    } else {
+        out.push_byte(0x00)
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_SellRequest` (id 0x9F); items are `(item_serial, amount)`.
+pub fn build_sell_request(
+    length: i16,
+    serial: u32,
+    items: [(u32, u16)],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x9F, length)
+    out.push_u32_be(serial)
+    out.push_u16_be(items.len().to_u16())
+    for item in items {
+        out.push_u32_be(item.0)
+        out.push_u16_be(item.1)
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_UseCombatAbility` (id 0xD7); `player_serial` is `world.Player.Serial`.
+pub fn build_use_combat_ability(length: i16, player_serial: u32, idx: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x19)
+    out.push_u32_be(0)
+    out.push_byte(idx)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_TargetSelectedObject` (id 0xBF, subcommand 0x2C).
+pub fn build_target_selected_object(
+    length: i16,
+    serial: u32,
+    target_serial: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x2C)
+    out.push_u32_be(serial)
+    out.push_u32_be(target_serial)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ToggleGargoyleFlying` (id 0xBF, subcommand 0x32).
+pub fn build_toggle_gargoyle_flying(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x32)
+    out.push_u16_be(0x01)
+    out.push_u32_be(0)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseDataRequest` (id 0xBF, subcommand 0x1E).
+pub fn build_custom_house_data_request(length: i16, serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x1E)
+    out.push_u32_be(serial)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_StunRequest` (id 0xBF, subcommand 0x09).
+pub fn build_stun_request(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x09)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_DisarmRequest` (id 0xBF, subcommand 0x0A).
+pub fn build_disarm_request(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ChangeRaceRequest` (id 0xBF, subcommand 0x2A).
+pub fn build_change_race_request(
+    length: i16,
+    skin_hue: u16,
+    hair_style: u16,
+    hair_hue: u16,
+    beard_style: u16,
+    beard_hue: u16,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x2A)
+    out.push_u16_be(skin_hue)
+    out.push_u16_be(hair_style)
+    out.push_u16_be(hair_hue)
+    out.push_u16_be(beard_style)
+    out.push_u16_be(beard_hue)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_MultiBoatMoveRequest` (id 0xBF, subcommand 0x33);
+/// `dir` is `Direction.code(direction)` and is written twice.
+pub fn build_multi_boat_move_request(
+    length: i16,
+    serial: u32,
+    dir: u8,
+    speed: u8,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0x33)
+    out.push_u32_be(serial)
+    out.push_byte(dir)
+    out.push_byte(dir)
+    out.push_byte(speed)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_Resync` (id 0x22).
+pub fn build_resync(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x22, length)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_WalkRequest` (id 0x02); `direction` is `Direction.code(direction)`
+/// and `run` ORs in `Direction.Running` (0x80).
+pub fn build_walk_request(
+    length: i16,
+    direction: u8,
+    seq: u8,
+    run: bool,
+    fast_walk: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x02, length)
+    let dir = if run { direction | 0x80 } else { direction }
+    out.push_byte(dir)
+    out.push_byte(seq)
+    out.push_u32_be(fast_walk)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseBackup` (id 0xD7, subcommand 0x02).
+pub fn build_custom_house_backup(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x02)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseRestore` (id 0xD7, subcommand 0x03).
+pub fn build_custom_house_restore(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x03)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseCommit` (id 0xD7, subcommand 0x04).
+pub fn build_custom_house_commit(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x04)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseBuildingExit` (id 0xD7, subcommand 0x0C).
+pub fn build_custom_house_building_exit(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x0C)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseGoToFloor` (id 0xD7, subcommand 0x12).
+pub fn build_custom_house_go_to_floor(
+    length: i16,
+    player_serial: u32,
+    floor: u8,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x12)
+    out.push_u32_be(0)
+    out.push_byte(floor)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseSync` (id 0xD7, subcommand 0x0E).
+pub fn build_custom_house_sync(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x0E)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseClear` (id 0xD7, subcommand 0x10).
+pub fn build_custom_house_clear(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x10)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseRevert` (id 0xD7, subcommand 0x1A).
+pub fn build_custom_house_revert(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x1A)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseResponse` (id 0xD7, subcommand 0x0A).
+pub fn build_custom_house_response(length: i16, player_serial: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x0A)
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseAddItem` (id 0xD7, subcommand 0x06).
+pub fn build_custom_house_add_item(
+    length: i16,
+    player_serial: u32,
+    graphic: u16,
+    x: i32,
+    y: i32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x06)
+    out.push_byte(0x00)
+    out.push_u32_be(graphic.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(x.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(y.to_u32())
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseDeleteItem` (id 0xD7, subcommand 0x05).
+pub fn build_custom_house_delete_item(
+    length: i16,
+    player_serial: u32,
+    graphic: u16,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x05)
+    out.push_byte(0x00)
+    out.push_u32_be(graphic.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(x.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(y.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(z.to_u32())
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseAddRoof` (id 0xD7, subcommand 0x13).
+pub fn build_custom_house_add_roof(
+    length: i16,
+    player_serial: u32,
+    graphic: u16,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x13)
+    out.push_byte(0x00)
+    out.push_u32_be(graphic.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(x.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(y.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(z.to_u32())
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseDeleteRoof` (id 0xD7, subcommand 0x14).
+pub fn build_custom_house_delete_roof(
+    length: i16,
+    player_serial: u32,
+    graphic: u16,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x14)
+    out.push_byte(0x00)
+    out.push_u32_be(graphic.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(x.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(y.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(z.to_u32())
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_CustomHouseAddStair` (id 0xD7, subcommand 0x0D).
+pub fn build_custom_house_add_stair(
+    length: i16,
+    player_serial: u32,
+    graphic: u16,
+    x: i32,
+    y: i32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xD7, length)
+    out.push_u32_be(player_serial)
+    out.push_u16_be(0x0D)
+    out.push_byte(0x00)
+    out.push_u32_be(graphic.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(x.to_u32())
+    out.push_byte(0x00)
+    out.push_u32_be(y.to_u32())
+    out.push_byte(0x0A)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ClientViewRange` (id 0xC8); clamps to MIN_VIEW_RANGE..=MAX_VIEW_RANGE.
+pub fn build_client_view_range(length: i16, range: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xC8, length)
+    out.push_byte(b_clamp_view_range(range))
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_OpenUOStore` (id 0xFA).
+pub fn build_open_uo_store(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xFA, length)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ShowPublicHouseContent` (id 0xFB).
+pub fn build_show_public_house_content(length: i16, show: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xFB, length)
+    out.push_byte(if show { 1 } else { 0 })
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_DeathScreen` (id 0x2C, ghost flag 0x02).
+pub fn build_death_screen(length: i16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x2C, length)
+    out.push_byte(0x02)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_EquipMacroKR` (id 0xEC).
+pub fn build_equip_macro_kr(length: i16, serials: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xEC, length)
+    out.push_byte(serials.len().to_u8())
+    let i: u64 = 0
+    while i < serials.len() {
+        out.push_u32_be(serials[i])
+        i += 1
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_UnequipMacroKR` (id 0xED); `layers` are `Layer.code(layer)` bytes.
+pub fn build_unequip_macro_kr(length: i16, layers: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xED, length)
+    out.push_byte(layers.len().to_u8())
+    let i: u64 = 0
+    while i < layers.len() {
+        out.push_u16_be(layers[i].to_u16())
+        i += 1
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_UOLive_HashResponse` (id 0x3F).
+pub fn build_uolive_hash_response(
+    length: i16,
+    block: u32,
+    map_index: u8,
+    checksums: [u16],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0x3F, length)
+    out.push_u32_be(block)
+    b_write_zero(mut out, 6)
+    out.push_byte(0xFF)
+    out.push_byte(map_index)
+    let i: u64 = 0
+    while i < checksums.len() {
+        out.push_u16_be(checksums[i])
+        i += 1
+    }
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ToPlugins_AllSpells` (id 0xBF, subcommand 0xBEEF/0x00).
+/// The seven categories are written in C# order: magery, necromancy, bushido,
+/// ninjitsu, chivalry, spellweaving, mastery.
+pub fn build_to_plugins_all_spells(
+    length: i16,
+    magery: [PluginSpell],
+    necromancy: [PluginSpell],
+    bushido: [PluginSpell],
+    ninjitsu: [PluginSpell],
+    chivalry: [PluginSpell],
+    spellweaving: [PluginSpell],
+    mastery: [PluginSpell],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0xBEEF)
+    out.push_byte(0x00)
+    b_write_spell_def(mut out, magery)
+    b_write_spell_def(mut out, necromancy)
+    b_write_spell_def(mut out, bushido)
+    b_write_spell_def(mut out, ninjitsu)
+    b_write_spell_def(mut out, chivalry)
+    b_write_spell_def(mut out, spellweaving)
+    b_write_spell_def(mut out, mastery)
+    b_finish(mut out, length)
+    out
+}
+
+/// Port of `Send_ToPlugins_AllSkills` (id 0xBF, subcommand 0xBEEF/0x01);
+/// `skills` must already be in the C# `SortedSkills` order.
+pub fn build_to_plugins_all_skills(length: i16, skills: [PluginSkill]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b_begin_packet(mut out, 0xBF, length)
+    out.push_u16_be(0xBEEF)
+    out.push_byte(0x01)
+    out.push_u16_be(skills.len().to_u16())
+    for s in skills {
+        out.push_u16_be(s.index)
+        out.push_byte(if s.has_action { 1 } else { 0 })
+        let name_len = b_utf16_len(s.name)
+        out.push_u16_be(name_len.to_u16())
+        b_write_unicode_be_len(mut out, s.name, name_len)
+    }
+    b_finish(mut out, length)
+    out
+}
