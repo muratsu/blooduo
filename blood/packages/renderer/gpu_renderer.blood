@@ -1,0 +1,652 @@
+// Top-level frame renderer over the new `classicuo.graphics` seam.
+//
+// `Renderer` owns a `GpuBatcher2D` (encoder + texture manager) and a headless
+// `SoftwareBackend` for PNG/SoftwareFrame output. The same encoded command
+// stream drives `AuditBackend` or a `WindowBackend` (`UiWindowBackend` /
+// `HeadlessWindow`) through `present_commands` / `present_window`, replacing
+// FNA's GraphicsDevice/Batcher2D entry points without touching FNA or native
+// GPU drivers.
+
+namespace classicuo.renderer
+
+/// Converts the renderer's byte colour type into `color.Rgba`.
+pub fn color_to_rgba(c: Color) -> color.Rgba {
+    color.Rgba.new(
+        c.r.to_f32() / 255.0f32,
+        c.g.to_f32() / 255.0f32,
+        c.b.to_f32() / 255.0f32,
+        c.a.to_f32() / 255.0f32,
+    )
+}
+
+pub struct Renderer {
+    pub width: u32
+    pub height: u32
+    pub batcher: GpuBatcher2D
+    pub camera_matrix: Matrix
+    pub frame_active: bool
+    pub scissor_depth: u64
+    pub brightlight: f32
+    priv software: classicuo.graphics.SoftwareBackend
+    priv hue_lut: Option<Vec<u8>>
+    priv solid_textures: Map<u32, classicuo.graphics.TextureId>
+    priv present_count: u64
+}
+
+pub fn Renderer.new(width: u32, height: u32) -> Renderer {
+    Renderer {
+        width,
+        height,
+        batcher: GpuBatcher2D.new(width, height),
+        camera_matrix: Matrix.identity(),
+        frame_active: false,
+        scissor_depth: 0,
+        brightlight: 1.0f32,
+        software: classicuo.graphics.SoftwareBackend.new(width, height),
+        hue_lut: .None,
+        solid_textures: Map.new(),
+        present_count: 0,
+    }
+}
+
+pub fn Renderer.present_count(r: Renderer) -> u64 {
+    r.present_count
+}
+
+pub fn Renderer.software_stats(r: Renderer) -> classicuo.graphics.SoftwareStats {
+    r.software.stats()
+}
+
+pub fn Renderer.has_hue_lut(r: Renderer) -> bool {
+    r.hue_lut is .Some(_)
+}
+
+pub fn Renderer.set_brightlight(mut r: Renderer, value: f32) {
+    r.brightlight = std.f32.clamp(value, 0.0, 1.0)
+    r.software.set_brightlight(r.brightlight)
+}
+
+/// Stores a 512x1024 ClassicUO hue LUT for the software backend (validated size).
+pub fn Renderer.set_hue_lut(mut r: Renderer, move rgba: Vec<u8>) -> bool {
+    let expected = classicuo.graphics.HUE_COLUMNS.to_u64()
+        * classicuo.graphics.HUE_WIDTH.to_u64()
+        * classicuo.graphics.HUE_ROWS.to_u64()
+        * 4u64
+    if rgba.len() != expected {
+        return false
+    }
+    r.hue_lut = .Some(rgba)
+    true
+}
+
+pub fn Renderer.clear_hue_lut(mut r: Renderer) {
+    r.hue_lut = .None
+}
+
+pub fn Renderer.begin_frame(
+    mut r: Renderer,
+    clear: color.Rgba,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    r.batcher.begin_frame(clear)?
+    r.frame_active = true
+    r.camera_matrix = Matrix.identity()
+    r.scissor_depth = 0
+}
+
+pub fn Renderer.set_camera(mut r: Renderer, mut camera: Camera) {
+    r.camera_matrix = camera.view_transform_matrix()
+}
+
+pub fn Renderer.set_camera_matrix(mut r: Renderer, m: Matrix) {
+    r.camera_matrix = m
+}
+
+pub fn Renderer.reset_camera(mut r: Renderer) {
+    r.camera_matrix = Matrix.identity()
+}
+
+pub fn Renderer.push_scissor(mut r: Renderer, rect: Rect) -> bool fails { classicuo.graphics.GraphicsError } {
+    let pushed = r.batcher.push_scissor(rect)?
+    if pushed {
+        r.scissor_depth += 1
+    }
+    pushed
+}
+
+pub fn Renderer.pop_scissor(mut r: Renderer) -> () fails { classicuo.graphics.GraphicsError } {
+    r.batcher.pop_scissor()?
+    if r.scissor_depth > 0 {
+        r.scissor_depth -= 1
+    }
+}
+
+/// Replaces the active scissor stack with a single rect (or disables it when empty).
+pub fn Renderer.set_scissor(mut r: Renderer, rect: Rect) -> bool fails { classicuo.graphics.GraphicsError } {
+    while r.scissor_depth > 0 {
+        r.pop_scissor()?
+    }
+    if rect.width <= 0 || rect.height <= 0 {
+        return false
+    }
+    r.push_scissor(rect)?
+}
+
+pub fn Renderer.set_render_target(
+    mut r: Renderer,
+    target: Option<classicuo.graphics.RenderTargetId>,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    r.batcher.set_render_target(target)?
+    r.scissor_depth = 0
+}
+
+pub fn Renderer.clear(mut r: Renderer, c: color.Rgba) -> () fails { classicuo.graphics.GraphicsError } {
+    r.batcher.clear(c)?
+}
+
+pub fn Renderer.set_blend(mut r: Renderer, mode: classicuo.graphics.BlendMode) {
+    r.batcher.set_blend(mode)
+}
+
+pub fn Renderer.set_sampler(mut r: Renderer, state: classicuo.graphics.SamplerState) {
+    r.batcher.set_sampler(state)
+}
+
+pub fn Renderer.create_texture(
+    mut r: Renderer,
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    r.batcher.create_texture(width, height, move pixels)?
+}
+
+pub fn Renderer.create_texture_solid(
+    mut r: Renderer,
+    width: u32,
+    height: u32,
+    c: color.Rgba,
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    r.batcher.create_texture_solid(width, height, c)?
+}
+
+pub fn Renderer.create_texture_empty(
+    mut r: Renderer,
+    width: u32,
+    height: u32,
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    r.batcher.create_texture_empty(width, height)?
+}
+
+pub fn Renderer.create_texture_rgba8(
+    mut r: Renderer,
+    width: u32,
+    height: u32,
+    rgba: [u8; 4],
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    r.batcher.create_texture_rgba8(width, height, rgba)?
+}
+
+pub fn Renderer.update_texture(
+    mut r: Renderer,
+    id: classicuo.graphics.TextureId,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    r.batcher.update_texture(id, x, y, width, height, move pixels)?
+}
+
+pub fn Renderer.destroy_texture(
+    mut r: Renderer,
+    id: classicuo.graphics.TextureId,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    r.batcher.destroy_texture(id)?
+}
+
+pub fn Renderer.create_render_target(
+    mut r: Renderer,
+    width: u32,
+    height: u32,
+) -> classicuo.graphics.RenderTargetId fails { classicuo.graphics.GraphicsError } {
+    r.batcher.create_render_target(width, height)?
+}
+
+pub fn Renderer.destroy_render_target(
+    mut r: Renderer,
+    id: classicuo.graphics.RenderTargetId,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    r.batcher.destroy_render_target(id)?
+}
+
+pub fn Renderer.lookup_texture(
+    r: Renderer,
+    id: classicuo.graphics.TextureId,
+) -> Option<GpuTextureEntry> {
+    r.batcher.textures.lookup_texture(id)
+}
+
+pub fn Renderer.lookup_render_target(
+    r: Renderer,
+    id: classicuo.graphics.RenderTargetId,
+) -> Option<GpuRenderTargetEntry> {
+    r.batcher.textures.lookup_render_target(id)
+}
+
+priv fn reng_solid_texture(mut r: Renderer, c: Color) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    let key = c.packed_value()
+    if r.solid_textures.lookup(key) is .Some(id) {
+        return id
+    }
+    let id = r.create_texture_solid(1, 1, color_to_rgba(c))?
+    r.solid_textures.insert(key, id)
+    id
+}
+
+priv fn reng_textured_quad(
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    hue_params: classicuo.graphics.HueParams,
+    half_pixel: bool,
+) -> classicuo.graphics.SpriteQuad {
+    let uv = if half_pixel {
+        calculate_half_pixel_uvs(source, texture_width, texture_height)
+    } else {
+        calculate_uvs(source, texture_width, texture_height)
+    }
+    classicuo.graphics.SpriteQuad.axis_aligned(
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        uv.x,
+        uv.y,
+        uv.x + uv.w,
+        uv.y + uv.h,
+        hue_params,
+    )
+}
+
+pub fn Renderer.draw_quad(
+    mut r: Renderer,
+    texture: classicuo.graphics.TextureId,
+    move quad: classicuo.graphics.SpriteQuad,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let m = r.camera_matrix
+    let tq = transform_sprite_quad(m, quad)
+    r.batcher.draw_quad(texture, move tq, depth)?
+}
+
+pub fn Renderer.draw_quad_source(
+    mut r: Renderer,
+    source: classicuo.graphics.TextureSource,
+    move quad: classicuo.graphics.SpriteQuad,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let m = r.camera_matrix
+    let tq = transform_sprite_quad(m, quad)
+    r.batcher.draw_quad_source(source, move tq, depth)?
+}
+
+/// Draws a texture region into a destination rectangle with the camera applied.
+pub fn Renderer.draw_sprite(
+    mut r: Renderer,
+    texture: classicuo.graphics.TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    hue_params: classicuo.graphics.HueParams,
+    depth: f32,
+    half_pixel: bool = false,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let q = reng_textured_quad(
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        source,
+        texture_width,
+        texture_height,
+        hue_params,
+        half_pixel,
+    )
+    r.draw_quad(texture, move q, depth)?
+}
+
+/// Draws the entire texture into the destination rectangle.
+pub fn Renderer.draw_sprite_full(
+    mut r: Renderer,
+    texture: classicuo.graphics.TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    hue_params: classicuo.graphics.HueParams,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let q = classicuo.graphics.SpriteQuad.axis_aligned(
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        hue_params,
+    )
+    r.draw_quad(texture, move q, depth)?
+}
+
+/// Hue-shader sprite pass from a ClassicUO hue index.
+pub fn Renderer.draw_sprite_hued(
+    mut r: Renderer,
+    texture: classicuo.graphics.TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    hue_index: i32,
+    alpha: f32,
+    options: HueOptions,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let v = get_hue_vector_full(hue_index, alpha, options)
+    let hp = hue_params_of_vec3(v)
+    r.draw_sprite_full(texture, dest_x, dest_y, dest_w, dest_h, hp, depth)?
+}
+
+/// Draws a `SpriteInfo` from an asset page atlas mapped in `GpuSpriteAtlas`.
+pub fn Renderer.draw_asset_sprite(
+    mut r: Renderer,
+    atlas: GpuSpriteAtlas,
+    info: SpriteInfo,
+    dest_x: f32,
+    dest_y: f32,
+    scale: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let .Some(page) = info.texture else {
+        return false
+    }
+    let .Some(p) = atlas.lookup_page(page) else {
+        return false
+    }
+    if info.uv.width <= 0 || info.uv.height <= 0 {
+        return false
+    }
+    let q = reng_textured_quad(
+        dest_x,
+        dest_y,
+        info.uv.width.to_f32() * scale,
+        info.uv.height.to_f32() * scale,
+        info.uv,
+        p.width,
+        p.height,
+        hue_params_of_vec3(hue),
+        false,
+    )
+    r.draw_quad(p.texture, move q, depth)?
+    true
+}
+
+// Primitives2D replacements: solid-colour sprite rectangles, lines, pixels/circles.
+
+pub fn Renderer.fill_rectangle(
+    mut r: Renderer,
+    rect: Rect,
+    c: Color,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let tex = reng_solid_texture(mut r, c)?
+    let hp = classicuo.graphics.HueParams.none()
+    let q = classicuo.graphics.SpriteQuad.axis_aligned(
+        rect.x.to_f32(),
+        rect.y.to_f32(),
+        rect.width.to_f32(),
+        rect.height.to_f32(),
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        hp,
+    )
+    r.draw_quad(tex, move q, depth)?
+}
+
+pub fn Renderer.put_pixel(
+    mut r: Renderer,
+    x: i32,
+    y: i32,
+    c: Color,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    r.fill_rectangle(Rect.new(x, y, 1, 1), c, depth)?
+}
+
+pub fn Renderer.draw_line(
+    mut r: Renderer,
+    start: Vec2,
+    end: Vec2,
+    thickness: f32,
+    c: Color,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let tex = reng_solid_texture(mut r, c)?
+    let (distance, angle) = line_metrics(start, end)
+    if distance <= 0.0f32 || thickness <= 0.0f32 {
+        return
+    }
+    let dx = std.f32.cos(angle)
+    let dy = std.f32.sin(angle)
+    let nx = -dy * (thickness * 0.5f32)
+    let ny = dx * (thickness * 0.5f32)
+    let hp = classicuo.graphics.HueParams.none()
+    let v0 = classicuo.graphics.SpriteVertex.new(start.x - nx, start.y - ny, depth, 0.0f32, 0.0f32, hp.hue, hp.shader, hp.alpha)
+    let v1 = classicuo.graphics.SpriteVertex.new(end.x - nx, end.y - ny, depth, 1.0f32, 0.0f32, hp.hue, hp.shader, hp.alpha)
+    let v2 = classicuo.graphics.SpriteVertex.new(start.x + nx, start.y + ny, depth, 0.0f32, 1.0f32, hp.hue, hp.shader, hp.alpha)
+    let v3 = classicuo.graphics.SpriteVertex.new(end.x + nx, end.y + ny, depth, 1.0f32, 1.0f32, hp.hue, hp.shader, hp.alpha)
+    let q = classicuo.graphics.SpriteQuad.from_vertices(v0, v1, v2, v3)
+    r.draw_quad(tex, move q, depth)?
+}
+
+pub fn Renderer.draw_rectangle_outline(
+    mut r: Renderer,
+    rect: Rect,
+    thickness: f32,
+    c: Color,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    for seg in rectangle_outline_segments(rect, thickness) {
+        r.draw_line(seg.start, seg.end, thickness, c, depth)?
+    }
+}
+
+pub fn Renderer.draw_circle(
+    mut r: Renderer,
+    center: Vec2,
+    radius: f32,
+    c: Color,
+    depth: f32,
+    sides: i32 = 24,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let tex = reng_solid_texture(mut r, c)?
+    let points = create_circle(radius, sides)
+    if points.len() < 2 {
+        return
+    }
+    let hp = classicuo.graphics.HueParams.none()
+    let m = r.camera_matrix
+    let cv = transform_sprite_vertex(
+        m,
+        classicuo.graphics.SpriteVertex.new(center.x, center.y, depth, 0.0f32, 0.0f32, hp.hue, hp.shader, hp.alpha),
+    )
+    let i: u64 = 0
+    while i + 1u64 < points.len() {
+        let p1 = points[i]
+        let p2 = points[i + 1u64]
+        let a = transform_sprite_vertex(
+            m,
+            classicuo.graphics.SpriteVertex.new(center.x + p1.x, center.y + p1.y, depth, 0.0f32, 0.0f32, hp.hue, hp.shader, hp.alpha),
+        )
+        let b = transform_sprite_vertex(
+            m,
+            classicuo.graphics.SpriteVertex.new(center.x + p2.x, center.y + p2.y, depth, 0.0f32, 0.0f32, hp.hue, hp.shader, hp.alpha),
+        )
+        r.batcher.draw_triangle(tex, cv, a, b)?
+        i += 1u64
+    }
+}
+
+/// Draws `SpriteFont.layout_string` glyph quads through the batcher with camera.
+pub fn Renderer.draw_text(
+    mut r: Renderer,
+    font: GpuSpriteFont,
+    text: str,
+    position: Vec2,
+    hue: f32,
+    alpha: f32,
+    depth: f32,
+    no_black: bool = false,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let hp = GpuSpriteFont.text_hue_params(hue, alpha, no_black)
+    let quads = font.layout_quads(text, position, hp)
+    let n = quads.len()
+    if n == 0 {
+        return 0
+    }
+    let m = r.camera_matrix
+    let tq: Vec<classicuo.graphics.SpriteQuad> = Vec.with_capacity(n)
+    for q in quads {
+        tq.push(transform_sprite_quad(m, q))
+    }
+    let drew = r.batcher.draw_batch(font.texture, move tq, depth)?
+    if drew { n } else { 0 }
+}
+
+/// Draws one cached glyph entry from a dynamic `GpuGlyphAtlas`.
+pub fn Renderer.draw_glyph(
+    mut r: Renderer,
+    atlas: GpuGlyphAtlas,
+    entry: GlyphAtlasEntry,
+    dest_x: f32,
+    dest_y: f32,
+    hue_params: classicuo.graphics.HueParams,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let .Some(page) = entry.texture else {
+        return false
+    }
+    let .Some(tex) = atlas.page_texture(page) else {
+        return false
+    }
+    let .Some(q) = atlas.entry_quad(entry, dest_x, dest_y, hue_params) else {
+        return false
+    }
+    r.draw_quad(tex, move q, depth)?
+    true
+}
+
+/// Submits all visible `MeshLayer` runs with the current camera transform.
+pub fn Renderer.draw_mesh(
+    mut r: Renderer,
+    mut mesh: MeshLayer,
+    depth: f32,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let m = r.camera_matrix
+    submit_mesh_layer_transformed(mut r.batcher, mut mesh, m, depth)?
+}
+
+/// Ends the frame, emits `Present`, drains the command stream, and returns it.
+pub fn Renderer.present_commands(
+    mut r: Renderer,
+) -> Vec<classicuo.graphics.Command> fails { classicuo.graphics.GraphicsError } {
+    r.batcher.end_frame()?
+    r.batcher.present()?
+    r.frame_active = false
+    r.scissor_depth = 0
+    r.batcher.take_commands()
+}
+
+/// Renders the current frame into the Renderer's headless software backend.
+pub fn Renderer.present(
+    mut r: Renderer,
+) -> Option<classicuo.graphics.SoftwareFrame> fails { classicuo.graphics.GraphicsError } {
+    let cmds = r.present_commands()?
+    let lut: Option<Vec<u8>> = if r.hue_lut is .Some(saved) {
+        .Some(saved.clone())
+    } else {
+        .None
+    }
+    if lut is .Some(bytes) {
+        let _ = r.software.set_hue_lut(move bytes)
+    }
+    r.software.set_brightlight(r.brightlight)
+    let _ = classicuo.graphics.submit(mut r.software, move cmds)?
+    r.present_count += 1
+    r.software.presented()
+}
+
+/// Renders the current frame into a caller-supplied SoftwareBackend.
+pub fn Renderer.present_to_software(
+    mut r: Renderer,
+    mut software: classicuo.graphics.SoftwareBackend,
+) -> Option<classicuo.graphics.SoftwareFrame> fails { classicuo.graphics.GraphicsError } {
+    let cmds = r.present_commands()?
+    let lut: Option<Vec<u8>> = if r.hue_lut is .Some(saved) {
+        .Some(saved.clone())
+    } else {
+        .None
+    }
+    if lut is .Some(bytes) {
+        let _ = software.set_hue_lut(move bytes)
+    }
+    software.set_brightlight(r.brightlight)
+    let _ = classicuo.graphics.submit(mut software, move cmds)?
+    software.presented()
+}
+
+/// Encodes the presented frame to a deterministic RGBA PNG.
+pub fn Renderer.present_png(
+    mut r: Renderer,
+) -> Option<Vec<u8>> fails { classicuo.graphics.GraphicsError } {
+    let maybe = r.present()?
+    if maybe is .Some(frame) {
+        .Some(classicuo.graphics.encode_png(frame))
+    } else {
+        .None
+    }
+}
+
+/// Submits the frame command stream to the deterministic audit backend.
+pub fn Renderer.present_audit(
+    mut r: Renderer,
+    mut audit: classicuo.graphics.AuditBackend,
+) -> classicuo.graphics.AuditSummary fails { classicuo.graphics.GraphicsError } {
+    let cmds = r.present_commands()?
+    let _ = classicuo.graphics.submit(mut audit, move cmds)?
+    audit.summary()
+}
+
+/// Presents the frame to any graphics `WindowBackend` (for example HeadlessWindow).
+pub fn Renderer.present_window<W: classicuo.graphics.WindowBackend>(
+    mut r: Renderer,
+    mut window: W,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let .Some(frame) = r.present()? else {
+        return false
+    }
+    window.present_frame(frame)
+}

@@ -1,0 +1,697 @@
+// GPU-backed 2D batcher over `classicuo.graphics.CommandEncoder`.
+//
+// Replaces FNA `UltimaBatcher2D` state/draw calls with command encoding while
+// reusing the ported ClassicUO geometry, UV, tiling, flush-run and hue helpers.
+// No FNA/XNA types or direct GPU driver calls are used here.
+
+namespace classicuo.renderer
+
+@derive(Copy, Eq, Show)
+pub struct GpuBatchStats {
+    pub draw_calls: u64
+    pub quads: u64
+    pub triangles: u64
+    pub scissor_pushes: u64
+    pub target_switches: u64
+    pub blend_changes: u64
+    pub sampler_changes: u64
+}
+
+pub struct GpuBatcher2D {
+    pub encoder: classicuo.graphics.CommandEncoder
+    pub textures: GpuTextureManager
+    pub stats: GpuBatchStats
+    pub current_source: Option<classicuo.graphics.TextureSource>
+    pub current_depth: f32
+    pub in_light_pass: bool
+}
+
+pub fn GpuBatcher2D.new(width: u32, height: u32) -> GpuBatcher2D {
+    GpuBatcher2D {
+        encoder: classicuo.graphics.CommandEncoder.new(width, height),
+        textures: GpuTextureManager.new(),
+        stats: GpuBatchStats {
+            draw_calls: 0,
+            quads: 0,
+            triangles: 0,
+            scissor_pushes: 0,
+            target_switches: 0,
+            blend_changes: 0,
+            sampler_changes: 0,
+        },
+        current_source: .None,
+        current_depth: 0.0f32,
+        in_light_pass: false,
+    }
+}
+
+pub fn GpuBatcher2D.width(b: GpuBatcher2D) -> u32 {
+    b.encoder.width
+}
+
+pub fn GpuBatcher2D.height(b: GpuBatcher2D) -> u32 {
+    b.encoder.height
+}
+
+pub fn GpuBatcher2D.take_commands(mut b: GpuBatcher2D) -> Vec<classicuo.graphics.Command> {
+    b.encoder.take_commands()
+}
+
+pub fn GpuBatcher2D.begin_frame(mut b: GpuBatcher2D, clear: color.Rgba) -> () fails { classicuo.graphics.GraphicsError } {
+    b.encoder.begin_frame(clear)?
+}
+
+pub fn GpuBatcher2D.end_frame(mut b: GpuBatcher2D) -> () fails { classicuo.graphics.GraphicsError } {
+    b.encoder.end_frame()?
+}
+
+pub fn GpuBatcher2D.present(mut b: GpuBatcher2D) -> () fails { classicuo.graphics.GraphicsError } {
+    b.encoder.present()?
+}
+
+pub fn GpuBatcher2D.create_texture(
+    mut b: GpuBatcher2D,
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    b.textures.create_texture(mut b.encoder, width, height, move pixels)?
+}
+
+pub fn GpuBatcher2D.create_texture_solid(
+    mut b: GpuBatcher2D,
+    width: u32,
+    height: u32,
+    c: color.Rgba,
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    b.textures.create_texture_solid(mut b.encoder, width, height, c)?
+}
+
+pub fn GpuBatcher2D.create_texture_empty(
+    mut b: GpuBatcher2D,
+    width: u32,
+    height: u32,
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    b.textures.create_texture_empty(mut b.encoder, width, height)?
+}
+
+pub fn GpuBatcher2D.create_texture_rgba8(
+    mut b: GpuBatcher2D,
+    width: u32,
+    height: u32,
+    rgba: [u8; 4],
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    b.textures.create_texture_rgba8(mut b.encoder, width, height, rgba)?
+}
+
+pub fn GpuBatcher2D.update_texture(
+    mut b: GpuBatcher2D,
+    id: classicuo.graphics.TextureId,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    b.textures.update_texture(mut b.encoder, id, x, y, width, height, move pixels)?
+}
+
+pub fn GpuBatcher2D.destroy_texture(
+    mut b: GpuBatcher2D,
+    id: classicuo.graphics.TextureId,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    b.textures.destroy_texture(mut b.encoder, id)?
+}
+
+pub fn GpuBatcher2D.create_render_target(
+    mut b: GpuBatcher2D,
+    width: u32,
+    height: u32,
+) -> classicuo.graphics.RenderTargetId fails { classicuo.graphics.GraphicsError } {
+    b.textures.create_render_target(mut b.encoder, width, height)?
+}
+
+pub fn GpuBatcher2D.destroy_render_target(
+    mut b: GpuBatcher2D,
+    id: classicuo.graphics.RenderTargetId,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    b.textures.destroy_render_target(mut b.encoder, id)?
+}
+
+pub fn GpuBatcher2D.set_render_target(
+    mut b: GpuBatcher2D,
+    target: Option<classicuo.graphics.RenderTargetId>,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    b.encoder.set_render_target(target)?
+    b.stats.target_switches += 1
+}
+
+pub fn GpuBatcher2D.clear(mut b: GpuBatcher2D, c: color.Rgba) -> () fails { classicuo.graphics.GraphicsError } {
+    b.encoder.clear(c)?
+}
+
+pub fn GpuBatcher2D.set_blend(mut b: GpuBatcher2D, mode: classicuo.graphics.BlendMode) {
+    b.encoder.set_blend(mode)
+    b.stats.blend_changes += 1
+}
+
+pub fn GpuBatcher2D.set_sampler(mut b: GpuBatcher2D, state: classicuo.graphics.SamplerState) {
+    b.encoder.set_sampler(state)
+    b.stats.sampler_changes += 1
+}
+
+priv fn reng_gfx_rect(r: Rect) -> classicuo.graphics.Rect {
+    classicuo.graphics.Rect.new(r.x, r.y, r.width, r.height)
+}
+
+pub fn GpuBatcher2D.push_scissor(mut b: GpuBatcher2D, rect: Rect) -> bool fails { classicuo.graphics.GraphicsError } {
+    let pushed = b.encoder.push_scissor(reng_gfx_rect(rect))?
+    if pushed {
+        b.stats.scissor_pushes += 1
+    }
+    pushed
+}
+
+pub fn GpuBatcher2D.pop_scissor(mut b: GpuBatcher2D) -> () fails { classicuo.graphics.GraphicsError } {
+    b.encoder.pop_scissor()?
+}
+
+pub fn hue_params_of_vec3(h: Vec3) -> classicuo.graphics.HueParams {
+    classicuo.graphics.HueParams.from_vector(h.x, h.y, h.z)
+}
+
+pub fn sprite_vertex_from_parts(
+    position: Vec3,
+    normal: Vec3,
+    uv: Vec3,
+    hue: Vec3,
+) -> classicuo.graphics.SpriteVertex {
+    let hp = hue_params_of_vec3(hue)
+    classicuo.graphics.SpriteVertex {
+        x: position.x,
+        y: position.y,
+        z: position.z,
+        u: uv.x,
+        v: uv.y,
+        nx: normal.x,
+        ny: normal.y,
+        nz: normal.z,
+        hue: hp.hue,
+        shader: hp.shader,
+        alpha: hp.alpha,
+    }
+}
+
+/// Adapter from the ported `PositionNormalTextureColor4` layout to the graphics
+/// backend's `SpriteQuad` (corner order TL, TR, BL, BR).
+pub fn sprite_quad_from_pntc(v: PositionNormalTextureColor4) -> classicuo.graphics.SpriteQuad {
+    classicuo.graphics.SpriteQuad {
+        v0: sprite_vertex_from_parts(v.position0, v.normal0, v.texture_coordinate0, v.hue0),
+        v1: sprite_vertex_from_parts(v.position1, v.normal1, v.texture_coordinate1, v.hue1),
+        v2: sprite_vertex_from_parts(v.position2, v.normal2, v.texture_coordinate2, v.hue2),
+        v3: sprite_vertex_from_parts(v.position3, v.normal3, v.texture_coordinate3, v.hue3),
+    }
+}
+
+pub fn sprite_vertices_from_pntc(v: PositionNormalTextureColor4) -> Vec<classicuo.graphics.SpriteVertex> {
+    let out: Vec<classicuo.graphics.SpriteVertex> = Vec.with_capacity(4)
+    out.push(sprite_vertex_from_parts(v.position0, v.normal0, v.texture_coordinate0, v.hue0))
+    out.push(sprite_vertex_from_parts(v.position1, v.normal1, v.texture_coordinate1, v.hue1))
+    out.push(sprite_vertex_from_parts(v.position2, v.normal2, v.texture_coordinate2, v.hue2))
+    out.push(sprite_vertex_from_parts(v.position3, v.normal3, v.texture_coordinate3, v.hue3))
+    out
+}
+
+pub fn transform_sprite_vertex(m: Matrix, v: classicuo.graphics.SpriteVertex) -> classicuo.graphics.SpriteVertex {
+    let p = m.transform_point(v.x, v.y)
+    classicuo.graphics.SpriteVertex {
+        x: p.x,
+        y: p.y,
+        z: v.z,
+        u: v.u,
+        v: v.v,
+        nx: v.nx,
+        ny: v.ny,
+        nz: v.nz,
+        hue: v.hue,
+        shader: v.shader,
+        alpha: v.alpha,
+    }
+}
+
+pub fn transform_sprite_quad(m: Matrix, q: classicuo.graphics.SpriteQuad) -> classicuo.graphics.SpriteQuad {
+    classicuo.graphics.SpriteQuad {
+        v0: transform_sprite_vertex(m, q.v0),
+        v1: transform_sprite_vertex(m, q.v1),
+        v2: transform_sprite_vertex(m, q.v2),
+        v3: transform_sprite_vertex(m, q.v3),
+    }
+}
+
+pub fn GpuBatcher2D.draw_quad_source(
+    mut b: GpuBatcher2D,
+    source: classicuo.graphics.TextureSource,
+    move quad: classicuo.graphics.SpriteQuad,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    b.encoder.draw_quad_source(source, move quad, depth)?
+    b.current_source = .Some(source)
+    b.current_depth = depth
+    b.stats.draw_calls += 1
+    b.stats.quads += 1
+    b.stats.triangles += 2
+}
+
+pub fn GpuBatcher2D.draw_quad(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    move quad: classicuo.graphics.SpriteQuad,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    b.draw_quad_source(classicuo.graphics.TextureSource.Texture(texture), move quad, depth)?
+}
+
+pub fn GpuBatcher2D.draw_quad_source_pntc(
+    mut b: GpuBatcher2D,
+    source: classicuo.graphics.TextureSource,
+    move v: PositionNormalTextureColor4,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let q = sprite_quad_from_pntc(v)
+    b.draw_quad_source(source, move q, depth)?
+}
+
+pub fn GpuBatcher2D.draw_quad_pntc(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    move v: PositionNormalTextureColor4,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let q = sprite_quad_from_pntc(v)
+    b.draw_quad(texture, move q, depth)?
+}
+
+pub fn GpuBatcher2D.draw_batch_source(
+    mut b: GpuBatcher2D,
+    source: classicuo.graphics.TextureSource,
+    move quads: Vec<classicuo.graphics.SpriteQuad>,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let n = quads.len()
+    let drew = b.encoder.draw_sprite_batch_source(source, move quads, depth)?
+    if drew {
+        b.current_source = .Some(source)
+        b.current_depth = depth
+        b.stats.draw_calls += 1
+        b.stats.quads += n
+        b.stats.triangles += n * 2u64
+    }
+    drew
+}
+
+pub fn GpuBatcher2D.draw_batch(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    move quads: Vec<classicuo.graphics.SpriteQuad>,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    b.draw_batch_source(classicuo.graphics.TextureSource.Texture(texture), move quads, depth)?
+}
+
+pub fn GpuBatcher2D.draw_triangle_source(
+    mut b: GpuBatcher2D,
+    source: classicuo.graphics.TextureSource,
+    v0: classicuo.graphics.SpriteVertex,
+    v1: classicuo.graphics.SpriteVertex,
+    v2: classicuo.graphics.SpriteVertex,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    b.encoder.draw_triangle_source(source, v0, v1, v2)?
+    b.current_source = .Some(source)
+    b.stats.draw_calls += 1
+    b.stats.triangles += 1
+}
+
+pub fn GpuBatcher2D.draw_triangle(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    v0: classicuo.graphics.SpriteVertex,
+    v1: classicuo.graphics.SpriteVertex,
+    v2: classicuo.graphics.SpriteVertex,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    b.draw_triangle_source(classicuo.graphics.TextureSource.Texture(texture), v0, v1, v2)?
+}
+
+/// Emits one `DrawTriangle` command per consecutive vertex triple.
+pub fn GpuBatcher2D.draw_triangle_list_source(
+    mut b: GpuBatcher2D,
+    source: classicuo.graphics.TextureSource,
+    vertices: [classicuo.graphics.SpriteVertex],
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + 2u64 < vertices.len() {
+        b.encoder.draw_triangle_source(source, vertices[i], vertices[i + 1u64], vertices[i + 2u64])?
+        count += 1
+        i += 3u64
+    }
+    if count > 0 {
+        b.current_source = .Some(source)
+        b.stats.draw_calls += count
+        b.stats.triangles += count
+    }
+    count
+}
+
+pub fn GpuBatcher2D.draw_triangle_list(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    vertices: [classicuo.graphics.SpriteVertex],
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    b.draw_triangle_list_source(classicuo.graphics.TextureSource.Texture(texture), vertices)?
+}
+
+/// Emits indexed triangles (three indices per triangle) as `DrawTriangle` commands.
+pub fn GpuBatcher2D.draw_indexed_triangles_source(
+    mut b: GpuBatcher2D,
+    source: classicuo.graphics.TextureSource,
+    vertices: [classicuo.graphics.SpriteVertex],
+    indices: [u16],
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + 2u64 < indices.len() {
+        let i0 = indices[i].to_u64()
+        let i1 = indices[i + 1u64].to_u64()
+        let i2 = indices[i + 2u64].to_u64()
+        if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+            b.stats.draw_calls += count
+            b.stats.triangles += count
+            fail .InvalidCommand
+        }
+        b.encoder.draw_triangle_source(source, vertices[i0], vertices[i1], vertices[i2])?
+        count += 1
+        i += 3u64
+    }
+    if count > 0 {
+        b.current_source = .Some(source)
+        b.stats.draw_calls += count
+        b.stats.triangles += count
+    }
+    count
+}
+
+/// Textured quad from a source rectangle using the ported UV calculators.
+pub fn GpuBatcher2D.draw_textured_quad_scaled(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    hue: Vec3,
+    depth: f32,
+    half_pixel: bool = false,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let uv = if half_pixel {
+        calculate_half_pixel_uvs(source, texture_width, texture_height)
+    } else {
+        calculate_uvs(source, texture_width, texture_height)
+    }
+    let q = classicuo.graphics.SpriteQuad.axis_aligned(
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        uv.x,
+        uv.y,
+        uv.x + uv.w,
+        uv.y + uv.h,
+        hue_params_of_vec3(hue),
+    )
+    b.draw_quad(texture, move q, depth)?
+}
+
+pub fn GpuBatcher2D.draw_textured_quad(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    hue: Vec3,
+    depth: f32,
+    half_pixel: bool = false,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let w = source.width.to_f32()
+    let h = source.height.to_f32()
+    b.draw_textured_quad_scaled(
+        texture,
+        dest_x,
+        dest_y,
+        w,
+        h,
+        source,
+        texture_width,
+        texture_height,
+        hue,
+        depth,
+        half_pixel,
+    )?
+}
+
+pub fn GpuBatcher2D.draw_sprite_full(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    hue: Vec3,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let q = classicuo.graphics.SpriteQuad.axis_aligned(
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        hue_params_of_vec3(hue),
+    )
+    b.draw_quad(texture, move q, depth)?
+}
+
+/// C# `SetVertex` path: rotated/scaled sprite built by `build_sprite_vertex`.
+pub fn GpuBatcher2D.draw_sprite_vertex(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    source_x: f32,
+    source_y: f32,
+    source_w: f32,
+    source_h: f32,
+    destination_x: f32,
+    destination_y: f32,
+    destination_w: f32,
+    destination_h: f32,
+    color: Vec3,
+    origin_x: f32,
+    origin_y: f32,
+    rotation_sin: f32,
+    rotation_cos: f32,
+    depth: f32,
+    effects: u8 = SPRITE_EFFECT_NONE,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let v = build_sprite_vertex(
+        source_x,
+        source_y,
+        source_w,
+        source_h,
+        destination_x,
+        destination_y,
+        destination_w,
+        destination_h,
+        color,
+        origin_x,
+        origin_y,
+        rotation_sin,
+        rotation_cos,
+        depth,
+        effects,
+    )
+    b.draw_quad_pntc(texture, move v, depth)?
+}
+
+/// C# `DrawStretchedLand` path using `build_stretched_land_vertex`.
+pub fn GpuBatcher2D.draw_stretched_land(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    position: Vec2,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    y_offsets: YOffsets,
+    normal_top: Vec3,
+    normal_right: Vec3,
+    normal_left: Vec3,
+    normal_bottom: Vec3,
+    hue: Vec3,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let v = build_stretched_land_vertex(
+        position,
+        source,
+        texture_width,
+        texture_height,
+        y_offsets,
+        normal_top,
+        normal_right,
+        normal_left,
+        normal_bottom,
+        hue,
+        depth,
+    )
+    b.draw_quad_pntc(texture, move v, depth)?
+}
+
+/// C# `DrawShadow` path using `build_shadow_vertex`.
+pub fn GpuBatcher2D.draw_shadow(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    position: Vec2,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    flip: bool,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let v = build_shadow_vertex(position, source, texture_width, texture_height, flip, depth)
+    b.draw_quad_pntc(texture, move v, depth)?
+}
+
+/// C# `DrawTiled`: builds all tiled quads with `tiled_quads` and submits one batch.
+pub fn GpuBatcher2D.draw_tiled(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    destination: Rect,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    hue: Vec3,
+    depth: f32,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let tiles = tiled_quads(destination, source)
+    let quads: Vec<classicuo.graphics.SpriteQuad> = Vec.with_capacity(tiles.len())
+    for tile in tiles {
+        let uv = calculate_uvs(tile.source, texture_width, texture_height)
+        quads.push(classicuo.graphics.SpriteQuad.axis_aligned(
+            tile.position.x,
+            tile.position.y,
+            tile.source.width.to_f32(),
+            tile.source.height.to_f32(),
+            uv.x,
+            uv.y,
+            uv.x + uv.w,
+            uv.y + uv.h,
+            hue_params_of_vec3(hue),
+        ))
+    }
+    let n = quads.len()
+    let _ = b.draw_batch(texture, move quads, depth)?
+    n
+}
+
+/// Flush path: converts ported sprite vertices to quads and submits each
+/// `flush_runs` texture run as a `DrawSpriteBatch`.
+pub fn GpuBatcher2D.flush_vertex_batch(
+    mut b: GpuBatcher2D,
+    move vertices: Vec<PositionNormalTextureColor4>,
+    texture_ids: [u64],
+    depth: f32,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let runs = flush_runs(texture_ids)
+    let submitted: u64 = 0
+    for run in runs {
+        let quads: Vec<classicuo.graphics.SpriteQuad> = Vec.with_capacity(run.count)
+        let j: u64 = 0
+        while j < run.count {
+            let idx = run.start + j
+            if idx < vertices.len() {
+                let v = vertices[idx].clone()
+                quads.push(sprite_quad_from_pntc(v))
+            }
+            j += 1u64
+        }
+        if quads.len() > 0 {
+            let n = quads.len()
+            let tex = classicuo.graphics.TextureId { raw: run.texture }
+            let drew = b.draw_batch(tex, move quads, depth)?
+            if drew {
+                submitted += n
+            }
+        }
+    }
+    submitted
+}
+
+/// Hue shader pass: translates a `GetHueVectorFull` result and submits a sprite.
+pub fn GpuBatcher2D.draw_hued_sprite(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    hue_index: i32,
+    alpha: f32,
+    options: HueOptions,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let v = get_hue_vector_full(hue_index, alpha, options)
+    b.draw_sprite_full(texture, dest_x, dest_y, dest_w, dest_h, v, depth)?
+}
+
+pub fn GpuBatcher2D.begin_light_pass(mut b: GpuBatcher2D) {
+    b.set_blend(.Additive)
+    b.set_sampler(classicuo.graphics.SamplerState.point_clamp())
+    b.in_light_pass = true
+}
+
+/// Light shader pass: `SHADER_LIGHTS` with additive blending over the scene.
+pub fn GpuBatcher2D.draw_light_sprite(
+    mut b: GpuBatcher2D,
+    texture: classicuo.graphics.TextureId,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    depth: f32,
+) -> () fails { classicuo.graphics.GraphicsError } {
+    let hue = Vec3 { x: 0.0f32, y: SHADER_LIGHTS.to_f32(), z: 1.0f32 }
+    b.draw_textured_quad_scaled(
+        texture,
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        source,
+        texture_width,
+        texture_height,
+        hue,
+        depth,
+        false,
+    )?
+}
+
+pub fn GpuBatcher2D.end_light_pass(mut b: GpuBatcher2D) {
+    b.set_blend(.AlphaBlend)
+    b.in_light_pass = false
+}

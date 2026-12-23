@@ -1,0 +1,397 @@
+// GPU-backed MeshLayer submission and asset sprite-cache hooks.
+//
+// `MeshLayer` already computes visibility, texture runs and index buffers; here
+// those buffers are turned into `classicuo.graphics` sprites/triangles and
+// submitted through `GpuBatcher2D`. Art / Animation / Light / Texmap / Gump /
+// MultiMap helpers resolve their `SpriteInfo` records against GPU texture pages.
+
+namespace classicuo.renderer
+
+/// All mesh-layer quads expanded to backend sprite vertices (4 per sprite).
+pub fn build_mesh_vertices(m: MeshLayer) -> Vec<classicuo.graphics.SpriteVertex> {
+    let out: Vec<classicuo.graphics.SpriteVertex> = Vec.with_capacity(m.count() * 4u64)
+    let i: u64 = 0
+    while i < m.count() {
+        if m.vertex(i) is .Some(v) {
+            for sv in sprite_vertices_from_pntc(v) {
+                out.push(sv)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Mesh index buffer for up to `MAX_SPRITES` quads using `generate_index_array`.
+pub fn build_mesh_indices(m: MeshLayer) -> Vec<u16> {
+    let full = generate_index_array()
+    let sprites = if m.count() < MAX_SPRITES { m.count() } else { MAX_SPRITES }
+    let want = sprites * 6u64
+    let n = if want < full.len() { want } else { full.len() }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(full[i].to_u16())
+    }
+    out
+}
+
+/// Visible index buffer from `MeshLayer.build_visible_indices`, widened to u16.
+pub fn build_visible_mesh_indices(m: MeshLayer) -> Vec<u16> {
+    let src = m.visible_indices()
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for v in src {
+        out.push(v.to_u16())
+    }
+    out
+}
+
+priv fn reng_submit_mesh_layer(
+    mut b: GpuBatcher2D,
+    mut m: MeshLayer,
+    transform: Matrix,
+    depth: f32,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    if !m.build_visible_indices() {
+        return 0
+    }
+    let run_count = m.visible_run_count()
+    let visible_count = m.visible_sprite_count()
+    let submitted: u64 = 0
+    let r: u64 = 0
+    while r < run_count {
+        let .Some(run) = m.visible_run(r) else {
+            r += 1u64
+            continue
+        }
+        let quads: Vec<classicuo.graphics.SpriteQuad> = Vec.with_capacity(run.count)
+        let j: u64 = 0
+        while j < run.count {
+            let visible_index = run.start + j
+            if visible_index < visible_count {
+                let indices = m.visible_indices()
+                let base = indices[visible_index * 6u64].to_u16().to_u64()
+                let sprite_index = base / 4u64
+                if m.vertex(sprite_index) is .Some(v) {
+                    let q = sprite_quad_from_pntc(v)
+                    quads.push(transform_sprite_quad(transform, q))
+                }
+            }
+            j += 1u64
+        }
+        if quads.len() > 0 {
+            let n = quads.len()
+            let tex = classicuo.graphics.TextureId { raw: run.texture }
+            let drew = b.draw_batch(tex, move quads, depth)?
+            if drew {
+                submitted += n
+            }
+        }
+        r += 1u64
+    }
+    submitted
+}
+
+/// Submits every visible texture run of `m` as a `DrawSpriteBatch`.
+pub fn submit_mesh_layer(
+    mut b: GpuBatcher2D,
+    mut m: MeshLayer,
+    depth: f32,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    reng_submit_mesh_layer(mut b, mut m, Matrix.identity(), depth)?
+}
+
+/// Camera-transformed variant of `submit_mesh_layer`.
+pub fn submit_mesh_layer_transformed(
+    mut b: GpuBatcher2D,
+    mut m: MeshLayer,
+    transform: Matrix,
+    depth: f32,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    reng_submit_mesh_layer(mut b, mut m, transform, depth)?
+}
+
+/// Submits visible mesh indices as triangles against one texture.
+pub fn submit_mesh_layer_indexed(
+    mut b: GpuBatcher2D,
+    mut m: MeshLayer,
+    texture: classicuo.graphics.TextureId,
+    depth: f32,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let _ = depth
+    if !m.build_visible_indices() {
+        return 0
+    }
+    let vertices = build_mesh_vertices(m)
+    let indices = build_visible_mesh_indices(m)
+    b.draw_indexed_triangles_source(
+        classicuo.graphics.TextureSource.Texture(texture),
+        vertices.view_of(),
+        indices.view_of(),
+    )?
+}
+
+@derive(Copy, Eq)
+pub struct GpuPageInfo {
+    pub texture: classicuo.graphics.TextureId
+    pub width: i32
+    pub height: i32
+}
+
+/// Maps sprite-cache page handles (u64) to uploaded graphics textures.
+pub struct GpuSpriteAtlas {
+    priv pages: Map<u64, GpuPageInfo>
+}
+
+pub fn GpuSpriteAtlas.new() -> GpuSpriteAtlas {
+    GpuSpriteAtlas { pages: Map.new() }
+}
+
+pub fn GpuSpriteAtlas.page_count(a: GpuSpriteAtlas) -> u64 {
+    a.pages.len()
+}
+
+pub fn GpuSpriteAtlas.register_page(
+    mut a: GpuSpriteAtlas,
+    page: u64,
+    texture: classicuo.graphics.TextureId,
+    width: i32,
+    height: i32,
+) {
+    a.pages.insert(page, GpuPageInfo { texture, width, height })
+}
+
+pub fn GpuSpriteAtlas.lookup_page(a: GpuSpriteAtlas, page: u64) -> Option<GpuPageInfo> {
+    a.pages.lookup(page)
+}
+
+pub fn GpuSpriteAtlas.page_source(a: GpuSpriteAtlas, page: u64) -> Option<classicuo.graphics.TextureSource> {
+    if a.lookup_page(page) is .Some(info) {
+        .Some(classicuo.graphics.TextureSource.Texture(info.texture))
+    } else {
+        .None
+    }
+}
+
+/// Uploads a decoded RGBA8 asset atlas page and registers it under `page`.
+pub fn GpuSpriteAtlas.upload_page_rgba(
+    mut a: GpuSpriteAtlas,
+    mut b: GpuBatcher2D,
+    page: u64,
+    width: i32,
+    height: i32,
+    move pixels: Vec<u8>,
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    if width <= 0 || height <= 0 {
+        fail .ZeroSize
+    }
+    let tex = b.create_texture(width.to_u32(), height.to_u32(), move pixels)?
+    a.register_page(page, tex, width, height)
+    tex
+}
+
+/// Uploads packed ARGB asset pixels as an RGBA8 page and registers it.
+pub fn GpuSpriteAtlas.upload_page_argb(
+    mut a: GpuSpriteAtlas,
+    mut b: GpuBatcher2D,
+    page: u64,
+    width: i32,
+    height: i32,
+    pixels: [u32],
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    let rgba = GpuTextureManager.argb_to_rgba8(pixels)
+    a.upload_page_rgba(mut b, page, width, height, move rgba)?
+}
+
+/// Draws a cached `SpriteInfo` using its page texture and source UV rectangle.
+pub fn GpuBatcher2D.draw_sprite_info(
+    mut b: GpuBatcher2D,
+    atlas: GpuSpriteAtlas,
+    info: SpriteInfo,
+    dest_x: f32,
+    dest_y: f32,
+    scale: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let .Some(page) = info.texture else {
+        return false
+    }
+    let .Some(p) = atlas.lookup_page(page) else {
+        return false
+    }
+    if info.uv.width <= 0 || info.uv.height <= 0 {
+        return false
+    }
+    b.draw_textured_quad_scaled(
+        p.texture,
+        dest_x,
+        dest_y,
+        info.uv.width.to_f32() * scale,
+        info.uv.height.to_f32() * scale,
+        info.uv,
+        p.width,
+        p.height,
+        hue,
+        depth,
+        false,
+    )?
+    true
+}
+
+pub fn GpuBatcher2D.draw_sprite_info_rect(
+    mut b: GpuBatcher2D,
+    atlas: GpuSpriteAtlas,
+    info: SpriteInfo,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let .Some(page) = info.texture else {
+        return false
+    }
+    let .Some(p) = atlas.lookup_page(page) else {
+        return false
+    }
+    if info.uv.width <= 0 || info.uv.height <= 0 {
+        return false
+    }
+    b.draw_textured_quad_scaled(
+        p.texture,
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        info.uv,
+        p.width,
+        p.height,
+        hue,
+        depth,
+        false,
+    )?
+    true
+}
+
+// Asset sprite-cache hooks: all return the ported `SpriteInfo` record that
+// `GpuSpriteAtlas.draw_sprite_info` consumes.
+
+pub fn art_sprite(a: Art, idx: u32) -> SpriteInfo {
+    a.get_art(idx)
+}
+
+pub fn animation_sprite(d: AnimationDirection, frame_index: u8) -> SpriteInfo {
+    let fi = frame_index.to_u64()
+    if fi < d.frame_count.to_u64() && fi < d.sprite_infos.len() {
+        return d.sprite_infos[fi]
+    }
+    SpriteInfo.empty()
+}
+
+pub fn light_sprite(l: Light, idx: u64) -> SpriteInfo {
+    l.get_light(idx)
+}
+
+pub fn texmap_sprite(t: Texmap, idx: u64) -> SpriteInfo {
+    t.get_texmap(idx)
+}
+
+pub fn gump_sprite(g: Gump, idx: u64) -> SpriteInfo {
+    g.get_gump(idx)
+}
+
+pub fn multimap_sprite(texture: u64, width: i32, height: i32) -> SpriteInfo {
+    MultiMap.map_sprite(texture, width, height)
+}
+
+pub fn draw_art_sprite(
+    mut b: GpuBatcher2D,
+    atlas: GpuSpriteAtlas,
+    a: Art,
+    idx: u32,
+    dest_x: f32,
+    dest_y: f32,
+    scale: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let info = art_sprite(a, idx)
+    b.draw_sprite_info(atlas, info, dest_x, dest_y, scale, hue, depth)?
+}
+
+pub fn draw_animation_sprite(
+    mut b: GpuBatcher2D,
+    atlas: GpuSpriteAtlas,
+    d: AnimationDirection,
+    frame_index: u8,
+    dest_x: f32,
+    dest_y: f32,
+    scale: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let info = animation_sprite(d, frame_index)
+    b.draw_sprite_info(atlas, info, dest_x, dest_y, scale, hue, depth)?
+}
+
+pub fn draw_light_sprite_entry(
+    mut b: GpuBatcher2D,
+    atlas: GpuSpriteAtlas,
+    l: Light,
+    idx: u64,
+    dest_x: f32,
+    dest_y: f32,
+    scale: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let info = light_sprite(l, idx)
+    b.draw_sprite_info(atlas, info, dest_x, dest_y, scale, hue, depth)?
+}
+
+pub fn draw_texmap_sprite(
+    mut b: GpuBatcher2D,
+    atlas: GpuSpriteAtlas,
+    t: Texmap,
+    idx: u64,
+    dest_x: f32,
+    dest_y: f32,
+    scale: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let info = texmap_sprite(t, idx)
+    b.draw_sprite_info(atlas, info, dest_x, dest_y, scale, hue, depth)?
+}
+
+pub fn draw_gump_sprite(
+    mut b: GpuBatcher2D,
+    atlas: GpuSpriteAtlas,
+    g: Gump,
+    idx: u64,
+    dest_x: f32,
+    dest_y: f32,
+    scale: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let info = gump_sprite(g, idx)
+    b.draw_sprite_info(atlas, info, dest_x, dest_y, scale, hue, depth)?
+}
+
+pub fn draw_multimap_sprite(
+    mut b: GpuBatcher2D,
+    atlas: GpuSpriteAtlas,
+    texture_handle: u64,
+    width: i32,
+    height: i32,
+    dest_x: f32,
+    dest_y: f32,
+    scale: f32,
+    hue: Vec3,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let info = multimap_sprite(texture_handle, width, height)
+    b.draw_sprite_info(atlas, info, dest_x, dest_y, scale, hue, depth)?
+}

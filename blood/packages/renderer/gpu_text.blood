@@ -1,0 +1,277 @@
+// GPU-backed SpriteFont and dynamic glyph-atlas rendering.
+//
+// Layout comes from the ported `SpriteFont.layout_string` / `measure_string`
+// helpers; packing comes from `FontGlyphAtlas`; glyph pages are uploaded as
+// RGBA8 textures through `GpuBatcher2D`/`classicuo.graphics`. Glyph masks from
+// ClassicUO fonts-loader data (`u16` pixels or packed ARGB `u32` glyphs) are
+// converted to straight-alpha RGBA8 here, keeping the assets package out of the
+// renderer dependency graph.
+
+namespace classicuo.renderer
+
+/// A `SpriteFont` bound to one uploaded atlas/font texture page.
+pub struct GpuSpriteFont {
+    pub font: SpriteFont
+    pub texture: classicuo.graphics.TextureId
+    pub texture_width: i32
+    pub texture_height: i32
+}
+
+pub fn GpuSpriteFont.new(
+    move font: SpriteFont,
+    texture: classicuo.graphics.TextureId,
+    texture_width: i32,
+    texture_height: i32,
+) -> GpuSpriteFont {
+    GpuSpriteFont { font, texture, texture_width, texture_height }
+}
+
+pub fn GpuSpriteFont.measure_text(f: GpuSpriteFont, text: str) -> Vec2 {
+    f.font.measure_string(text)
+}
+
+pub fn GpuSpriteFont.text_hue_params(hue: f32, alpha: f32, no_black: bool = false) -> classicuo.graphics.HueParams {
+    classicuo.graphics.HueParams {
+        hue,
+        shader: if no_black { SHADER_TEXT_HUE_NO_BLACK } else { SHADER_TEXT_HUE },
+        alpha,
+    }
+}
+
+/// Converts `SpriteFont.layout_string` placements into textured glyph quads
+/// using the ported UV calculator. Zero-sized glyphs are skipped.
+pub fn GpuSpriteFont.layout_quads(
+    f: GpuSpriteFont,
+    text: str,
+    position: Vec2,
+    hue_params: classicuo.graphics.HueParams,
+) -> Vec<classicuo.graphics.SpriteQuad> {
+    let placements = f.font.layout_string(text, position)
+    let quads: Vec<classicuo.graphics.SpriteQuad> = Vec.with_capacity(placements.len())
+    for p in placements {
+        if p.glyph.width <= 0 || p.glyph.height <= 0 {
+            continue
+        }
+        let uv = calculate_uvs(p.glyph, f.texture_width, f.texture_height)
+        quads.push(classicuo.graphics.SpriteQuad.axis_aligned(
+            p.position.x,
+            p.position.y,
+            p.glyph.width.to_f32(),
+            p.glyph.height.to_f32(),
+            uv.x,
+            uv.y,
+            uv.x + uv.w,
+            uv.y + uv.h,
+            hue_params,
+        ))
+    }
+    quads
+}
+
+/// Draws a string with the text hue shader (`SHADER_TEXT_HUE` or `_NO_BLACK`).
+pub fn GpuBatcher2D.draw_text(
+    mut b: GpuBatcher2D,
+    font: GpuSpriteFont,
+    text: str,
+    position: Vec2,
+    hue: f32,
+    alpha: f32,
+    depth: f32,
+    no_black: bool = false,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let hp = GpuSpriteFont.text_hue_params(hue, alpha, no_black)
+    b.draw_text_hue(font, text, position, hp, depth)?
+}
+
+pub fn GpuBatcher2D.draw_text_hue(
+    mut b: GpuBatcher2D,
+    font: GpuSpriteFont,
+    text: str,
+    position: Vec2,
+    hue_params: classicuo.graphics.HueParams,
+    depth: f32,
+) -> u64 fails { classicuo.graphics.GraphicsError } {
+    let quads = font.layout_quads(text, position, hue_params)
+    let n = quads.len()
+    if n == 0 {
+        return 0
+    }
+    let drew = b.draw_batch(font.texture, move quads, depth)?
+    if drew { n } else { 0 }
+}
+
+/// Dynamic glyph cache backed by `FontGlyphAtlas` and uploaded graphics textures.
+pub struct GpuGlyphAtlas {
+    pub glyphs: FontGlyphAtlas
+    pub page_width: i32
+    pub page_height: i32
+    pub pages: Vec<classicuo.graphics.TextureId>
+}
+
+pub fn GpuGlyphAtlas.new(page_width: i32 = 2048, page_height: i32 = 2048) -> GpuGlyphAtlas {
+    GpuGlyphAtlas {
+        glyphs: FontGlyphAtlas.new(page_width, page_height),
+        page_width,
+        page_height,
+        pages: [],
+    }
+}
+
+pub fn GpuGlyphAtlas.page_count(a: GpuGlyphAtlas) -> u64 {
+    a.pages.len()
+}
+
+pub fn GpuGlyphAtlas.cached_count(a: GpuGlyphAtlas) -> u64 {
+    a.glyphs.cached_count()
+}
+
+priv fn reng_ensure_glyph_page(
+    mut a: GpuGlyphAtlas,
+    mut b: GpuBatcher2D,
+    page: u64,
+) -> classicuo.graphics.TextureId fails { classicuo.graphics.GraphicsError } {
+    if a.page_width <= 0 || a.page_height <= 0 {
+        fail .ZeroSize
+    }
+    while a.pages.len() <= page {
+        let tex = b.create_texture_empty(a.page_width.to_u32(), a.page_height.to_u32())?
+        a.pages.push(tex)
+    }
+    a.pages[page]
+}
+
+pub fn GpuGlyphAtlas.page_texture(a: GpuGlyphAtlas, page: u64) -> Option<classicuo.graphics.TextureId> {
+    a.pages.get_cloned(page)
+}
+
+/// Uploads a glyph's RGBA8 bitmap into its packed atlas page and returns the entry.
+pub fn GpuGlyphAtlas.upload_glyph_rgba(
+    mut a: GpuGlyphAtlas,
+    mut b: GpuBatcher2D,
+    key: GlyphKey,
+    metrics: GlyphMetrics,
+    move pixels: Vec<u8>,
+) -> Option<GlyphAtlasEntry> fails { classicuo.graphics.GraphicsError } {
+    let entry = a.glyphs.get_entry(key, metrics, true)
+    let .Some(page) = entry.texture else {
+        return .None
+    }
+    if entry.glyph_width <= 0 || entry.glyph_height <= 0 {
+        return .None
+    }
+    let expected = entry.glyph_width.to_u64() * entry.glyph_height.to_u64() * 4u64
+    if pixels.len() != expected {
+        return .None
+    }
+    let tex = reng_ensure_glyph_page(mut a, mut b, page)?
+    b.update_texture(
+        tex,
+        entry.uv.x.to_u32(),
+        entry.uv.y.to_u32(),
+        entry.glyph_width.to_u32(),
+        entry.glyph_height.to_u32(),
+        move pixels,
+    )?
+    .Some(entry)
+}
+
+/// Uploads packed ARGB glyph pixels (the `SingleGlyphInfo` / `FontInfo` layout).
+pub fn GpuGlyphAtlas.upload_glyph_argb(
+    mut a: GpuGlyphAtlas,
+    mut b: GpuBatcher2D,
+    key: GlyphKey,
+    metrics: GlyphMetrics,
+    pixels: [u32],
+) -> Option<GlyphAtlasEntry> fails { classicuo.graphics.GraphicsError } {
+    let rgba = GpuTextureManager.argb_to_rgba8(pixels)
+    a.upload_glyph_rgba(mut b, key, metrics, move rgba)?
+}
+
+/// Converts `fonts.mul` ASCII glyph u16 mask pixels to a white RGBA8 mask.
+pub fn glyph_mask_to_rgba8(width: i32, height: i32, data: [u16]) -> Vec<u8> {
+    let total = if width > 0 && height > 0 {
+        width.to_u64() * height.to_u64()
+    } else {
+        0
+    }
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    let i: u64 = 0
+    while i < total {
+        let on = i < data.len() && data[i] != 0
+        if on {
+            out.push(255)
+            out.push(255)
+            out.push(255)
+            out.push(255)
+        } else {
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            out.push(0)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Uploads `FontsLoader.ascii_glyph` width/height/u16 mask data as a white glyph.
+pub fn GpuGlyphAtlas.upload_ascii_glyph_mask(
+    mut a: GpuGlyphAtlas,
+    mut b: GpuBatcher2D,
+    key: GlyphKey,
+    metrics: GlyphMetrics,
+    width: i32,
+    height: i32,
+    data: [u16],
+) -> Option<GlyphAtlasEntry> fails { classicuo.graphics.GraphicsError } {
+    let rgba = glyph_mask_to_rgba8(width, height, data)
+    a.upload_glyph_rgba(mut b, key, metrics, move rgba)?
+}
+
+/// Builds a textured quad for a cached glyph entry on its page.
+pub fn GpuGlyphAtlas.entry_quad(
+    a: GpuGlyphAtlas,
+    entry: GlyphAtlasEntry,
+    dest_x: f32,
+    dest_y: f32,
+    hue_params: classicuo.graphics.HueParams,
+) -> Option<classicuo.graphics.SpriteQuad> {
+    if !entry.is_valid() || entry.glyph_width <= 0 || entry.glyph_height <= 0 {
+        return .None
+    }
+    let uv = calculate_uvs(entry.uv, a.page_width, a.page_height)
+    .Some(classicuo.graphics.SpriteQuad.axis_aligned(
+        dest_x,
+        dest_y,
+        entry.glyph_width.to_f32(),
+        entry.glyph_height.to_f32(),
+        uv.x,
+        uv.y,
+        uv.x + uv.w,
+        uv.y + uv.h,
+        hue_params,
+    ))
+}
+
+/// Draws one cached glyph entry from its page texture.
+pub fn GpuBatcher2D.draw_glyph_entry(
+    mut b: GpuBatcher2D,
+    atlas: GpuGlyphAtlas,
+    entry: GlyphAtlasEntry,
+    dest_x: f32,
+    dest_y: f32,
+    hue_params: classicuo.graphics.HueParams,
+    depth: f32,
+) -> bool fails { classicuo.graphics.GraphicsError } {
+    let .Some(page) = entry.texture else {
+        return false
+    }
+    let .Some(tex) = atlas.page_texture(page) else {
+        return false
+    }
+    let .Some(q) = atlas.entry_quad(entry, dest_x, dest_y, hue_params) else {
+        return false
+    }
+    b.draw_quad(tex, move q, depth)?
+    true
+}

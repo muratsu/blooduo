@@ -33,7 +33,7 @@ blood lint          # finish gate
 | `packages/app` | runnable integration | CLI app with `--self-check`, `--render-demo` (PNG frame pipeline), and `--window` (native `pkg/ui` window presentation) modes wiring config, assets, network, world, scenes, UI/gumps, graphics |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
-| `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core (geometry, camera, scissor stack, batching data, texture/font atlases, pixel picker, sprite/font layout, mesh layer) |
+| `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core + GPU pipeline over `classicuo.graphics` (textures, batch2d, sprite fonts, mesh layer, renderer frame/present APIs) |
 | `packages/textedit` | `src/ClassicUO.Utility/StbTextedit` + book/text controls | Started: text editing state machine, BookDocument/BookPages, StbTextBox, LongTextBox |
 | `packages/ui` | `src/ClassicUO.Client/Game/UI` | Started: headless control tree, layout/hit testing/events, gump lifecycle, basic + remaining controls (ColorPickerBox, HtmlControl, HotkeyBox, HSliderBar, ContextMenu, MacroControl, ItemGump, PaperDollInteractable, etc.), scrollbars/scroll areas, combobox, tooltips |
 | `packages/uimanager` | `src/ClassicUO.Client/Game/Managers/UIManager.cs`, `TextRenderer.cs` | Started: gump registry/layering/routing/drag/focus and text renderer draw-order/hit-testing model |
