@@ -1,0 +1,241 @@
+// Headless port of ClassicUO.Game.UI.Controls.LongTextBox.
+//
+// A server can append "longtext <limit> [fallback count]" to
+// textentrylimited. Use "longtextlines" only when the server accepts LF in this
+// field. The headless port keeps limit parsing, input normalization, the
+// character filter and the child-box takeover check; GameActions.Print and
+// Gump/UI tree operations become a returned TextInputStatus and a Vec-based
+// `try_enable`.
+
+namespace classicuo.textedit
+
+@derive(Copy, Eq)
+pub struct LongTextLimits {
+    pub limit: i64
+    pub count: i64
+}
+
+priv fn parse_int_opt(s: str) -> Option<i64> {
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+pub fn LongTextBox.try_get_limits(parts: [str]) -> Option<LongTextLimits> {
+    let n = parts.len()
+    if n != 11 && n != 12 {
+        return .None
+    }
+    if parts[9] != "longtext" && parts[9] != "longtextlines" {
+        return .None
+    }
+    let .Some(limit) = parse_int_opt(parts[10]) else {
+        return .None
+    }
+    if limit < 240 || limit > 4096 {
+        return .None
+    }
+    let count: i64 = 1
+    if n == 12 {
+        let .Some(parsed_count) = parse_int_opt(parts[11]) else {
+            return .None
+        }
+        if parsed_count < 1 || parsed_count > 16 {
+            return .None
+        }
+        count = parsed_count
+    }
+    .Some(LongTextLimits { limit, count })
+}
+
+pub fn LongTextBox.normalize_input(value: str, preserve_line_breaks: bool) -> str {
+    let replaced = replace_line_endings(value, if preserve_line_breaks { "\n" } else { " " })
+    replace_tabs(replaced)
+}
+
+pub struct LongTextBox {
+    pub base: StbTextBox
+}
+
+pub fn LongTextBox.new(limit: i64, text: str, preserve_line_breaks: bool = false) -> LongTextBox {
+    LongTextBox.with_metrics(limit, text, preserve_line_breaks, TextMetrics.new())
+}
+
+pub fn LongTextBox.with_metrics(
+    limit: i64,
+    text: str,
+    preserve_line_breaks: bool,
+    move metrics: TextMetrics,
+) -> LongTextBox {
+    let base = StbTextBox.with_metrics(limit, move metrics)
+    base.preserve_line_breaks = preserve_line_breaks
+    base.is_from_server = true
+    base.set_multiline(true)
+    base.is_long = true
+    base.set_text(text)
+    LongTextBox { base }
+}
+
+pub fn LongTextBox.on_text_input(mut lt: LongTextBox, value: str) -> TextInputStatus {
+    if value.is_empty() {
+        return .Unchanged
+    }
+    let normalized = LongTextBox.normalize_input(value, lt.base.preserve_line_breaks)
+    let len = char_count(normalized)
+    let selection_len = if lt.base.edit.select_end > lt.base.edit.select_start {
+        lt.base.edit.select_end - lt.base.edit.select_start
+    } else {
+        lt.base.edit.select_start - lt.base.edit.select_end
+    }
+    let allowed = lt.base.max_char_count - lt.base.edit.length() + selection_len
+    if len > allowed {
+        return .RejectedLongTextLength
+    }
+    for ch in normalized.chars() {
+        let cp: u32 = ch
+        if lt.base.preserve_line_breaks && cp == '\n' {
+            continue
+        }
+        if is_control_scalar(cp) || is_surrogate_scalar(cp) || lt.base.edit.metrics.char_width(cp) <= 0.0f32 {
+            return .RejectedUnsupportedCharacter
+        }
+    }
+    lt.base.on_text_input(normalized)
+}
+
+pub fn LongTextBox.on_key_down(
+    mut lt: LongTextBox,
+    key: TextBoxKey,
+    mods: KeyModifiers,
+    clipboard: str,
+) -> KeyResult {
+    let ctrl = mods.ctrl
+    match key {
+        .Tab => {
+            let result = KeyResult.new()
+            let before = lt.base.text()
+            if lt.base.allow_tab {
+                result.status = lt.on_text_input("   ")
+            } else {
+                result.tab_to_next_focus = true
+            }
+            result.changed = before != lt.base.text()
+            result
+        }
+        .V => {
+            let result = KeyResult.new()
+            let before = lt.base.text()
+            if ctrl && lt.base.is_editable {
+                let text_in = clipboard_text(clipboard, lt.base.is_multiline(), lt.base.preserve_line_breaks)
+                result.status = lt.on_text_input(text_in)
+            }
+            result.changed = before != lt.base.text()
+            result
+        }
+        .Return | .KpEnter => {
+            let result = KeyResult.new()
+            if lt.base.is_editable {
+                if lt.base.is_multiline() && !lt.base.pass_enter_to_parent {
+                    if lt.base.preserve_line_breaks
+                        || (!lt.base.is_from_server && !lt.base.is_max_char_reached(0))
+                    {
+                        result.status = lt.on_text_input("\n")
+                    }
+                } else {
+                    result.return_text = .Some(lt.base.text())
+                }
+            }
+            result.changed = result.status == .Changed
+            result
+        }
+        _ => lt.base.on_key_down(key, mods, clipboard),
+    }
+}
+
+/// Headless `TryEnable`: validates a trailing group of server-created
+/// StbTextBox children and replaces them with one LongTextBox state.
+pub fn LongTextBox.try_enable(mut children: Vec<StbTextBox>, page: i64, parts: [str]) -> bool {
+    let limits = LongTextBox.try_get_limits(parts)
+    if limits is .None {
+        return false
+    }
+    let .Some(lim) = limits else {
+        return false
+    }
+    if children.len().to_i64() < lim.count {
+        return false
+    }
+    let .Some(size) = parse_int_opt(parts[8]) else {
+        return false
+    }
+    let max_size = if lim.count == 1 { lim.limit } else { 239 }
+    if size < 1 || size > max_size {
+        return false
+    }
+
+    let index = children.len().to_i64() - lim.count
+    let first_slot = index.to_u64()
+    let first_serial = children[first_slot].local_serial
+    let first_width = children[first_slot].width
+    let first_x = children[first_slot].x
+    let first_y = children[first_slot].y
+
+    if first_width < 64 || first_width > 2048 || first_serial + lim.count > 65536 {
+        return false
+    }
+
+    let text = ""
+    let focused = false
+    let height: i64 = 0
+    let i: i64 = 0
+    while i < lim.count {
+        let slot = (index + i).to_u64()
+        if children[slot].is_long
+            || children[slot].page != page
+            || children[slot].local_serial != first_serial + i
+            || children[slot].max_char_count != size
+            || children[slot].x != first_x
+            || children[slot].width != first_width
+            || children[slot].y < first_y + height
+            || children[slot].height < 1
+            || children[slot].y + children[slot].height - first_y > 2048
+        {
+            return false
+        }
+        height = children[slot].y + children[slot].height - first_y
+        let part = children[slot].text()
+        text.push(part)
+        if children[slot].has_keyboard_focus {
+            focused = true
+        }
+        i += 1
+    }
+
+    if char_count(text) > lim.limit {
+        return false
+    }
+
+    let last_slot = children.len() - 1
+    let editor_serial = children[last_slot].local_serial
+    let preserve = parts[9] == "longtextlines"
+    let editor = LongTextBox.new(lim.limit, text, preserve)
+    editor.base.x = first_x
+    editor.base.y = first_y
+    editor.base.width = first_width
+    editor.base.height = height
+    editor.base.local_serial = editor_serial
+    editor.base.page = page
+    editor.base.has_keyboard_focus = focused
+
+    let removed: i64 = 0
+    while removed < lim.count {
+        let _ = children.try_remove(index.to_u64())
+        removed += 1
+    }
+    children.push(editor.base)
+    true
+}

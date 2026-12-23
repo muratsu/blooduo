@@ -1,0 +1,880 @@
+// Headless port of StbTextEditSharp.TextEdit.
+//
+// Text is held as scalar code points so editing offsets are stable character
+// indices (identical to C# UTF-16 offsets for all BMP text). LayoutRow and
+// GetWidth come from the headless `TextMetrics` on the editor instead of an
+// external ITextEditHandler; everything else mirrors the C# state machine.
+
+namespace classicuo.textedit
+
+pub struct TextEdit {
+    chars: Vec<u32>
+    pub metrics: TextMetrics
+    pub cursor_at_end_of_line: bool
+    pub cursor_index: i64
+    pub has_preferred_x: bool
+    pub insert_mode: bool
+    pub preferred_x: f32
+    pub select_end: i64
+    pub select_start: i64
+    pub single_line: bool
+    pub undo_state: UndoState
+}
+
+pub fn TextEdit.new() -> TextEdit {
+    TextEdit.with_metrics(TextMetrics.new())
+}
+
+pub fn TextEdit.with_metrics(move metrics: TextMetrics) -> TextEdit {
+    let edit = TextEdit {
+        chars: [],
+        metrics,
+        cursor_at_end_of_line: false,
+        cursor_index: 0,
+        has_preferred_x: false,
+        insert_mode: false,
+        preferred_x: 0.0f32,
+        select_end: 0,
+        select_start: 0,
+        single_line: false,
+        undo_state: UndoState.new(),
+    }
+    edit.clear_state(false)
+    edit
+}
+
+pub fn TextEdit.length(e: TextEdit) -> i64 {
+    e.chars.len().to_i64()
+}
+
+pub fn TextEdit.text(e: TextEdit) -> str {
+    text_of_chars(e.chars.view_of())
+}
+
+pub fn TextEdit.set_text(mut e: TextEdit, value: str) {
+    e.chars = chars_of_text(value)
+}
+
+pub fn TextEdit.text_range(e: TextEdit, from: i64, length: i64) -> str {
+    let out = ""
+    let n = e.length()
+    let end = from + length
+    let i = from
+    while i < end && i < n {
+        if i >= 0 {
+            out.push_scalar(e.chars[i.to_u64()])
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn TextEdit.char_at(e: TextEdit, index: i64) -> u32 {
+    if index < 0 || index >= e.length() {
+        return 0
+    }
+    e.chars[index.to_u64()]
+}
+
+pub fn TextEdit.char_width(e: TextEdit, index: i64) -> f32 {
+    if index < 0 || index >= e.length() {
+        return 0.0f32
+    }
+    let ch = e.chars[index.to_u64()]
+    if ch == '\n' {
+        return 0.0f32
+    }
+    e.metrics.char_width(ch)
+}
+
+pub fn TextEdit.layout_row(e: TextEdit, start_index: i64) -> TextEditRow {
+    let r = TextEditRow.new()
+    let n = e.length()
+    if n == 0 || start_index < 0 || start_index >= n {
+        return r
+    }
+    let width: f32 = 0.0f32
+    let count: i64 = 0
+    let i = start_index
+    while i < n {
+        let ch = e.chars[i.to_u64()]
+        if ch == '\n' {
+            count += 1
+            break
+        }
+        let w = e.metrics.char_width(ch)
+        if e.metrics.wrap_width > 0.0f32 && count > 0 && width + w > e.metrics.wrap_width {
+            break
+        }
+        width += w
+        count += 1
+        i += 1
+    }
+    if count == 0 {
+        count = 1
+    }
+    TextEditRow {
+        x0: 0.0f32,
+        x1: width,
+        baseline_y_delta: e.metrics.baseline_y_delta,
+        ymin: 0.0f32,
+        ymax: e.metrics.line_height,
+        num_chars: count,
+    }
+}
+
+pub fn TextEdit.sort_selection(mut e: TextEdit) {
+    if e.select_end < e.select_start {
+        let temp = e.select_end
+        e.select_end = e.select_start
+        e.select_start = temp
+    }
+}
+
+pub fn TextEdit.move_to_first(mut e: TextEdit) {
+    if e.select_start != e.select_end {
+        e.sort_selection()
+        e.cursor_index = e.select_start
+        e.select_end = e.select_start
+        e.has_preferred_x = false
+    }
+}
+
+pub fn TextEdit.prepare_selection_at_cursor(mut e: TextEdit) {
+    if e.select_start == e.select_end {
+        e.select_start = e.cursor_index
+        e.select_end = e.cursor_index
+    } else {
+        e.cursor_index = e.select_end
+    }
+}
+
+pub fn TextEdit.make_undo_insert(mut e: TextEdit, where: i64, length: i64) {
+    let _ = e.undo_state.create_undo(where, 0, length)
+}
+
+pub fn TextEdit.clear_state(mut e: TextEdit, is_single_line: bool) {
+    e.undo_state.undo_point = 0
+    e.undo_state.undo_char_point = 0
+    e.undo_state.redo_point = UNDO_RECORD_CAPACITY
+    e.undo_state.redo_char_point = UNDO_CHAR_CAPACITY
+    e.select_end = 0
+    e.select_start = 0
+    e.cursor_index = 0
+    e.has_preferred_x = false
+    e.preferred_x = 0.0f32
+    e.cursor_at_end_of_line = false
+    e.single_line = is_single_line
+    e.insert_mode = false
+}
+
+pub fn TextEdit.delete_chars(mut e: TextEdit, pos: i64, l: i64) {
+    if l == 0 {
+        return
+    }
+    let n = e.length()
+    if pos < 0 || l < 0 || pos + l > n {
+        return
+    }
+    let out = Vec.with_capacity((n - l).to_u64())
+    let i: i64 = 0
+    while i < pos {
+        out.push(e.chars[i.to_u64()])
+        i += 1
+    }
+    let j = pos + l
+    while j < n {
+        out.push(e.chars[j.to_u64()])
+        j += 1
+    }
+    e.chars = out
+}
+
+priv fn insert_values(mut e: TextEdit, pos: i64, move vals: Vec<u32>) -> i64 {
+    if vals.len() == 0 {
+        return 0
+    }
+    let n = e.length()
+    let p = if pos < 0 {
+        0
+    } else if pos > n {
+        n
+    } else {
+        pos
+    }
+    let added = vals.len().to_i64()
+    let out = Vec.with_capacity((n + added).to_u64())
+    let i: i64 = 0
+    while i < p {
+        out.push(e.chars[i.to_u64()])
+        i += 1
+    }
+    for c in vals {
+        out.push(c)
+    }
+    let j = p
+    while j < n {
+        out.push(e.chars[j.to_u64()])
+        j += 1
+    }
+    e.chars = out
+    added
+}
+
+pub fn TextEdit.insert_chars_codepoints(
+    mut e: TextEdit,
+    pos: i64,
+    codepoints: [u32],
+    start: i64,
+    length: i64,
+) -> i64 {
+    if length <= 0 {
+        return 0
+    }
+    let vals = Vec.with_capacity(length.to_u64())
+    let i = start
+    let end = start + length
+    while i < end {
+        if i < 0 || i >= codepoints.len().to_i64() {
+            break
+        }
+        vals.push(codepoints[i.to_u64()])
+        i += 1
+    }
+    let added = insert_values(mut e, pos, move vals)
+    if added == 0 {
+        return 0
+    }
+    length
+}
+
+pub fn TextEdit.insert_chars(mut e: TextEdit, pos: i64, s: str) -> i64 {
+    if s.is_empty() {
+        return 0
+    }
+    let vals = chars_of_text(s)
+    let n = vals.len().to_i64()
+    let added = insert_values(mut e, pos, move vals)
+    if added == 0 {
+        return 0
+    }
+    n
+}
+
+pub fn TextEdit.insert_char(mut e: TextEdit, pos: i64, codepoint: u32) -> i64 {
+    let vals = Vec.with_capacity(1)
+    vals.push(codepoint)
+    let added = insert_values(mut e, pos, move vals)
+    if added == 0 {
+        return 0
+    }
+    1
+}
+
+pub fn TextEdit.locate_coord(e: TextEdit, x: f32, y: f32) -> i64 {
+    let r = TextEditRow.new()
+    let n = e.length()
+    let base_y: f32 = 0.0f32
+    let i: i64 = 0
+
+    while i < n {
+        r = e.layout_row(i)
+        if r.num_chars <= 0 {
+            return n
+        }
+        if i == 0 && y < base_y + r.ymin {
+            return 0
+        }
+        if y < base_y + r.ymax {
+            break
+        }
+        i += r.num_chars
+        base_y += r.baseline_y_delta
+    }
+
+    if i >= n {
+        return n
+    }
+
+    if x < r.x0 {
+        return i
+    }
+
+    if x < r.x1 {
+        let prev_x = r.x0
+        let k: i64 = 0
+        while k < r.num_chars {
+            let w = e.char_width(i + k)
+            if x < prev_x + w {
+                if x < prev_x + w / 2.0f32 {
+                    return k + i
+                }
+                return k + i + 1
+            }
+            prev_x += w
+            k += 1
+        }
+    }
+
+    if e.char_at(i + r.num_chars - 1) == '\n' {
+        return i + r.num_chars - 1
+    }
+
+    i + r.num_chars
+}
+
+pub fn TextEdit.click(mut e: TextEdit, x: f32, y: f32) {
+    e.cursor_index = e.locate_coord(x, y)
+    e.select_start = e.cursor_index
+    e.select_end = e.cursor_index
+    e.has_preferred_x = false
+}
+
+pub fn TextEdit.drag(mut e: TextEdit, x: f32, y: f32) {
+    if e.select_start == e.select_end {
+        e.select_start = e.cursor_index
+    }
+    let p = e.locate_coord(x, y)
+    e.cursor_index = p
+    e.select_end = p
+}
+
+pub fn TextEdit.clamp(mut e: TextEdit) {
+    let n = e.length()
+    if e.select_start != e.select_end {
+        if e.select_start > n {
+            e.select_start = n
+        }
+        if e.select_end > n {
+            e.select_end = n
+        }
+        if e.select_start == e.select_end {
+            e.cursor_index = e.select_start
+        }
+    }
+    if e.cursor_index > n {
+        e.cursor_index = n
+    }
+}
+
+pub fn TextEdit.delete(mut e: TextEdit, where: i64, len: i64) {
+    e.make_undo_delete(where, len)
+    e.delete_chars(where, len)
+    e.has_preferred_x = false
+}
+
+pub fn TextEdit.delete_selection(mut e: TextEdit) {
+    e.clamp()
+    if e.select_start != e.select_end {
+        if e.select_start < e.select_end {
+            e.delete(e.select_start, e.select_end - e.select_start)
+            e.select_end = e.select_start
+            e.cursor_index = e.select_start
+        } else {
+            e.delete(e.select_end, e.select_start - e.select_end)
+            e.select_start = e.select_end
+            e.cursor_index = e.select_end
+        }
+        e.has_preferred_x = false
+    }
+}
+
+pub fn TextEdit.move_to_last(mut e: TextEdit) {
+    if e.select_start != e.select_end {
+        e.sort_selection()
+        e.clamp()
+        e.cursor_index = e.select_end
+        e.select_start = e.select_end
+        e.has_preferred_x = false
+    }
+}
+
+pub fn TextEdit.is_word_boundary(e: TextEdit, idx: i64) -> bool {
+    if idx > 0 {
+        is_space_scalar(e.char_at(idx - 1)) && !is_space_scalar(e.char_at(idx))
+    } else {
+        true
+    }
+}
+
+pub fn TextEdit.move_to_previous_word(e: TextEdit, c_in: i64) -> i64 {
+    let c = c_in - 1
+    while c >= 0 && !e.is_word_boundary(c) {
+        c -= 1
+    }
+    if c < 0 {
+        0
+    } else {
+        c
+    }
+}
+
+pub fn TextEdit.move_to_next_word(e: TextEdit, c_in: i64) -> i64 {
+    let len = e.length()
+    let c = c_in + 1
+    while c < len && !e.is_word_boundary(c) {
+        c += 1
+    }
+    if c > len {
+        len
+    } else {
+        c
+    }
+}
+
+pub fn TextEdit.cut(mut e: TextEdit) -> i64 {
+    if e.select_start != e.select_end {
+        e.delete_selection()
+        e.has_preferred_x = false
+        return 1
+    }
+    0
+}
+
+pub fn TextEdit.paste(mut e: TextEdit, ctext: str) -> i64 {
+    e.clamp()
+    e.delete_selection()
+    let count = char_count(ctext)
+    if e.insert_chars(e.cursor_index, ctext) != 0 {
+        e.make_undo_insert(e.cursor_index, count)
+        e.cursor_index += count
+        e.has_preferred_x = false
+        return 1
+    }
+    if e.undo_state.undo_point != 0 {
+        e.undo_state.undo_point -= 1
+    }
+    0
+}
+
+pub fn TextEdit.input_char(mut e: TextEdit, ch: u32) {
+    if ch == '\n' && e.single_line {
+        return
+    }
+    if e.insert_mode && e.select_start == e.select_end && e.cursor_index < e.length() {
+        e.make_undo_replace(e.cursor_index, 1, 1)
+        e.delete_chars(e.cursor_index, 1)
+        if e.insert_char(e.cursor_index, ch) != 0 {
+            e.cursor_index += 1
+            e.has_preferred_x = false
+        }
+    } else {
+        e.delete_selection()
+        if e.insert_char(e.cursor_index, ch) != 0 {
+            e.make_undo_insert(e.cursor_index, 1)
+            e.cursor_index += 1
+            e.has_preferred_x = false
+        }
+    }
+}
+
+pub fn TextEdit.key(mut e: TextEdit, key_in: u32) {
+    let current = key_in
+    let again = true
+    while again {
+        again = false
+        let shift = (current & CONTROL_SHIFT) != 0
+        let base = current & ~CONTROL_SHIFT
+
+        match base {
+            CONTROL_INSERT_MODE => {
+                if !shift {
+                    e.insert_mode = !e.insert_mode
+                }
+            }
+            CONTROL_UNDO => {
+                if !shift {
+                    e.undo()
+                    e.has_preferred_x = false
+                }
+            }
+            CONTROL_REDO => {
+                if !shift {
+                    e.redo()
+                    e.has_preferred_x = false
+                }
+            }
+            CONTROL_LEFT => {
+                if shift {
+                    e.clamp()
+                    e.prepare_selection_at_cursor()
+                    if e.select_end > 0 {
+                        e.select_end -= 1
+                    }
+                    e.cursor_index = e.select_end
+                    e.has_preferred_x = false
+                } else {
+                    if e.select_start != e.select_end {
+                        e.move_to_first()
+                    } else if e.cursor_index > 0 {
+                        e.cursor_index -= 1
+                    }
+                    e.has_preferred_x = false
+                }
+            }
+            CONTROL_RIGHT => {
+                if shift {
+                    e.prepare_selection_at_cursor()
+                    e.select_end += 1
+                    e.clamp()
+                    e.cursor_index = e.select_end
+                    e.has_preferred_x = false
+                } else {
+                    if e.select_start != e.select_end {
+                        e.move_to_last()
+                    } else {
+                        e.cursor_index += 1
+                    }
+                    e.clamp()
+                    e.has_preferred_x = false
+                }
+            }
+            CONTROL_WORD_LEFT => {
+                if shift {
+                    if e.select_start == e.select_end {
+                        e.prepare_selection_at_cursor()
+                    }
+                    e.cursor_index = e.move_to_previous_word(e.cursor_index)
+                    e.select_end = e.cursor_index
+                    e.clamp()
+                } else {
+                    if e.select_start != e.select_end {
+                        e.move_to_first()
+                    } else {
+                        e.cursor_index = e.move_to_previous_word(e.cursor_index)
+                        e.clamp()
+                    }
+                }
+            }
+            CONTROL_WORD_RIGHT => {
+                if shift {
+                    if e.select_start == e.select_end {
+                        e.prepare_selection_at_cursor()
+                    }
+                    e.cursor_index = e.move_to_next_word(e.cursor_index)
+                    e.select_end = e.cursor_index
+                    e.clamp()
+                } else {
+                    if e.select_start != e.select_end {
+                        e.move_to_last()
+                    } else {
+                        e.cursor_index = e.move_to_next_word(e.cursor_index)
+                        e.clamp()
+                    }
+                }
+            }
+            CONTROL_DOWN => {
+                if e.single_line {
+                    current = CONTROL_RIGHT | (current & CONTROL_SHIFT)
+                    again = true
+                } else {
+                    let find = FindState.new()
+                    let row = TextEditRow.new()
+                    let sel = shift
+
+                    if sel {
+                        e.prepare_selection_at_cursor()
+                    } else if e.select_start != e.select_end {
+                        e.move_to_last()
+                    }
+
+                    e.clamp()
+                    find.find_char_position(e, e.cursor_index, e.single_line)
+
+                    if find.length != 0 {
+                        let goal_x = if e.has_preferred_x { e.preferred_x } else { find.x }
+                        let start = find.first_char + find.length
+                        e.cursor_index = start
+                        row = e.layout_row(e.cursor_index)
+                        let x = row.x0
+                        let i: i64 = 0
+                        while i < row.num_chars {
+                            let dx: f32 = 1.0f32
+                            x += dx
+                            if x > goal_x {
+                                break
+                            }
+                            e.cursor_index += 1
+                            i += 1
+                        }
+                        e.clamp()
+                        e.has_preferred_x = true
+                        e.preferred_x = goal_x
+                        if sel {
+                            e.select_end = e.cursor_index
+                        }
+                    }
+                }
+            }
+            CONTROL_UP => {
+                if e.single_line {
+                    current = CONTROL_LEFT | (current & CONTROL_SHIFT)
+                    again = true
+                } else {
+                    let find = FindState.new()
+                    let row = TextEditRow.new()
+                    let sel = shift
+
+                    if sel {
+                        e.prepare_selection_at_cursor()
+                    } else if e.select_start != e.select_end {
+                        e.move_to_first()
+                    }
+
+                    e.clamp()
+                    find.find_char_position(e, e.cursor_index, e.single_line)
+
+                    if find.prev_first != find.first_char {
+                        let goal_x = if e.has_preferred_x { e.preferred_x } else { find.x }
+                        e.cursor_index = find.prev_first
+                        row = e.layout_row(e.cursor_index)
+                        let x = row.x0
+                        let i: i64 = 0
+                        while i < row.num_chars {
+                            let dx: f32 = 1.0f32
+                            x += dx
+                            if x > goal_x {
+                                break
+                            }
+                            e.cursor_index += 1
+                            i += 1
+                        }
+                        e.clamp()
+                        e.has_preferred_x = true
+                        e.preferred_x = goal_x
+                        if sel {
+                            e.select_end = e.cursor_index
+                        }
+                    }
+                }
+            }
+            CONTROL_DELETE => {
+                if e.select_start != e.select_end {
+                    e.delete_selection()
+                } else {
+                    let n = e.length()
+                    if e.cursor_index < n {
+                        e.delete(e.cursor_index, 1)
+                    }
+                }
+                e.has_preferred_x = false
+            }
+            CONTROL_BACKSPACE => {
+                if e.select_start != e.select_end {
+                    e.delete_selection()
+                } else {
+                    e.clamp()
+                    if e.cursor_index > 0 {
+                        e.delete(e.cursor_index - 1, 1)
+                        e.cursor_index -= 1
+                    }
+                }
+                e.has_preferred_x = false
+            }
+            CONTROL_TEXT_START => {
+                if shift {
+                    e.prepare_selection_at_cursor()
+                    e.cursor_index = 0
+                    e.select_end = 0
+                    e.has_preferred_x = false
+                } else {
+                    e.cursor_index = 0
+                    e.select_start = 0
+                    e.select_end = 0
+                    e.has_preferred_x = false
+                }
+            }
+            CONTROL_TEXT_END => {
+                if shift {
+                    e.prepare_selection_at_cursor()
+                    e.cursor_index = e.length()
+                    e.select_end = e.length()
+                    e.has_preferred_x = false
+                } else {
+                    e.cursor_index = e.length()
+                    e.select_start = 0
+                    e.select_end = 0
+                    e.has_preferred_x = false
+                }
+            }
+            CONTROL_LINE_START => {
+                e.clamp()
+                if !shift {
+                    e.move_to_first()
+                } else {
+                    e.prepare_selection_at_cursor()
+                }
+                if e.single_line {
+                    e.cursor_index = 0
+                } else {
+                    while e.cursor_index > 0 && e.char_at(e.cursor_index - 1) != '\n' {
+                        e.cursor_index -= 1
+                    }
+                }
+                if shift {
+                    e.select_end = e.cursor_index
+                }
+                e.has_preferred_x = false
+            }
+            CONTROL_LINE_END => {
+                let n = e.length()
+                e.clamp()
+                if !shift {
+                    e.move_to_first()
+                } else {
+                    e.prepare_selection_at_cursor()
+                }
+                if e.single_line {
+                    e.cursor_index = n
+                } else {
+                    while e.cursor_index < n && e.char_at(e.cursor_index) != '\n' {
+                        e.cursor_index += 1
+                    }
+                }
+                if shift {
+                    e.select_end = e.cursor_index
+                }
+                e.has_preferred_x = false
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn TextEdit.undo(mut e: TextEdit) {
+    if e.undo_state.undo_point == 0 {
+        return
+    }
+
+    let u = e.undo_state.undo_rec[(e.undo_state.undo_point - 1).to_u64()]
+    let rpos_init = e.undo_state.redo_point - 1
+
+    e.undo_state.undo_rec[rpos_init.to_u64()].char_storage = -1
+    e.undo_state.undo_rec[rpos_init.to_u64()].insert_length = u.delete_length
+    e.undo_state.undo_rec[rpos_init.to_u64()].delete_length = u.insert_length
+    e.undo_state.undo_rec[rpos_init.to_u64()].position = u.position
+
+    if u.delete_length != 0 {
+        if e.undo_state.undo_char_point + u.delete_length >= UNDO_CHAR_CAPACITY {
+            e.undo_state.undo_rec[rpos_init.to_u64()].insert_length = 0
+        } else {
+            let had_space = true
+            while e.undo_state.undo_char_point + u.delete_length > e.undo_state.redo_char_point {
+                if e.undo_state.redo_point == UNDO_RECORD_CAPACITY {
+                    had_space = false
+                    break
+                }
+                e.undo_state.discard_redo()
+            }
+            if !had_space {
+                return
+            }
+
+            let rpos = e.undo_state.redo_point - 1
+            let storage = e.undo_state.redo_char_point - u.delete_length
+            e.undo_state.undo_rec[rpos.to_u64()].char_storage = storage
+            e.undo_state.redo_char_point -= u.delete_length
+
+            let i: i64 = 0
+            while i < u.delete_length {
+                let c = e.char_at(u.position + i)
+                e.undo_state.undo_char[(storage + i).to_u64()] = c
+                i += 1
+            }
+        }
+        e.delete_chars(u.position, u.delete_length)
+    }
+
+    if u.insert_length != 0 {
+        if u.char_storage >= 0 {
+            let ins = Vec.with_capacity(u.insert_length.to_u64())
+            let i: i64 = 0
+            while i < u.insert_length {
+                ins.push(e.undo_state.undo_char[(u.char_storage + i).to_u64()])
+                i += 1
+            }
+            let _ = insert_values(mut e, u.position, move ins)
+        }
+        e.undo_state.undo_char_point -= u.insert_length
+    }
+
+    e.cursor_index = u.position + u.insert_length
+    e.undo_state.undo_point -= 1
+    e.undo_state.redo_point -= 1
+}
+
+pub fn TextEdit.redo(mut e: TextEdit) {
+    if e.undo_state.redo_point == UNDO_RECORD_CAPACITY {
+        return
+    }
+
+    let upos = e.undo_state.undo_point
+    let r = e.undo_state.undo_rec[e.undo_state.redo_point.to_u64()]
+
+    e.undo_state.undo_rec[upos.to_u64()].delete_length = r.insert_length
+    e.undo_state.undo_rec[upos.to_u64()].insert_length = r.delete_length
+    e.undo_state.undo_rec[upos.to_u64()].position = r.position
+    e.undo_state.undo_rec[upos.to_u64()].char_storage = -1
+
+    let u_insert_length = e.undo_state.undo_rec[upos.to_u64()].insert_length
+
+    if r.delete_length != 0 {
+        if e.undo_state.undo_char_point + u_insert_length > e.undo_state.redo_char_point {
+            e.undo_state.undo_rec[upos.to_u64()].insert_length = 0
+            e.undo_state.undo_rec[upos.to_u64()].delete_length = 0
+        } else {
+            let storage = e.undo_state.undo_char_point
+            e.undo_state.undo_rec[upos.to_u64()].char_storage = storage
+            e.undo_state.undo_char_point += u_insert_length
+
+            let i: i64 = 0
+            while i < u_insert_length {
+                let c = e.char_at(r.position + i)
+                e.undo_state.undo_char[(storage + i).to_u64()] = c
+                i += 1
+            }
+        }
+        e.delete_chars(r.position, r.delete_length)
+    }
+
+    if r.insert_length != 0 {
+        if r.char_storage >= 0 {
+            let ins = Vec.with_capacity(r.insert_length.to_u64())
+            let i: i64 = 0
+            while i < r.insert_length {
+                ins.push(e.undo_state.undo_char[(r.char_storage + i).to_u64()])
+                i += 1
+            }
+            let _ = insert_values(mut e, r.position, move ins)
+        }
+        e.undo_state.redo_char_point += r.insert_length
+    }
+
+    e.cursor_index = r.position + r.insert_length
+    e.undo_state.undo_point += 1
+    e.undo_state.redo_point += 1
+}
+
+pub fn TextEdit.make_undo_delete(mut e: TextEdit, where: i64, length: i64) {
+    let p = e.undo_state.create_undo(where, length, 0)
+    if p is .Some(storage) {
+        let i: i64 = 0
+        while i < length {
+            let c = e.char_at(where + i)
+            e.undo_state.undo_char[(storage + i).to_u64()] = c
+            i += 1
+        }
+    }
+}
+
+pub fn TextEdit.make_undo_replace(mut e: TextEdit, where: i64, old_length: i64, new_length: i64) {
+    let p = e.undo_state.create_undo(where, old_length, new_length)
+    if p is .Some(storage) {
+        let i: i64 = 0
+        while i < old_length {
+            let c = e.char_at(where + i)
+            e.undo_state.undo_char[(storage + i).to_u64()] = c
+            i += 1
+        }
+    }
+}

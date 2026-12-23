@@ -1,0 +1,539 @@
+// Headless port of ClassicUO.Game.UI.Controls.StbTextBox.
+//
+// Rendering (RenderedText, textures, fonts), SDL key codes, clipboard calls and
+// the UI parent/chat-focus plumbing are omitted. The text-input state machine,
+// selection, character filtering, limits and key-to-ControlKeys mapping are
+// kept; callers pass key modifiers and clipboard text explicitly.
+
+namespace classicuo.textedit
+
+@derive(Copy, Eq)
+pub enum TextInputStatus {
+    Unchanged
+    Changed
+    RejectedLimit
+    RejectedNonNumber
+    RejectedUnsupportedCharacter
+    RejectedLongTextLength
+}
+
+@derive(Copy, Eq)
+pub enum TextBoxKey {
+    Tab
+    A
+    Escape
+    Insert
+    C
+    X
+    V
+    Z
+    Y
+    Left
+    Right
+    Up
+    Down
+    Backspace
+    Delete
+    Home
+    End
+    Return
+    KpEnter
+}
+
+@derive(Copy, Eq, Default)
+pub struct KeyModifiers {
+    pub ctrl: bool
+    pub shift: bool
+}
+
+pub struct KeyResult {
+    pub changed: bool
+    pub status: TextInputStatus
+    pub tab_to_next_focus: bool
+    pub return_text: Option<str>
+    pub clipboard_set: Option<str>
+    pub update_caret: bool
+}
+
+pub fn KeyResult.new() -> KeyResult {
+    KeyResult {
+        changed: false,
+        status: .Unchanged,
+        tab_to_next_focus: false,
+        return_text: .None,
+        clipboard_set: .None,
+        update_caret: false,
+    }
+}
+
+pub struct StbTextBox {
+    pub edit: TextEdit
+    pub max_char_count: i64
+    pub allow_tab: bool
+    pub no_selection: bool
+    pub pass_enter_to_parent: bool
+    pub numbers_only: bool
+    pub allow_selection: bool
+    pub is_editable: bool
+    pub preserve_line_breaks: bool
+    pub is_from_server: bool
+    pub page: i64
+    pub local_serial: i64
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    pub has_keyboard_focus: bool
+    pub is_long: bool
+}
+
+pub fn StbTextBox.new(max_char_count: i64 = -1) -> StbTextBox {
+    StbTextBox.with_metrics(max_char_count, TextMetrics.new())
+}
+
+pub fn StbTextBox.with_metrics(max_char_count: i64, move metrics: TextMetrics) -> StbTextBox {
+    let edit = TextEdit.with_metrics(move metrics)
+    edit.single_line = true
+    StbTextBox {
+        edit,
+        max_char_count,
+        allow_tab: false,
+        no_selection: false,
+        pass_enter_to_parent: false,
+        numbers_only: false,
+        allow_selection: true,
+        is_editable: true,
+        preserve_line_breaks: false,
+        is_from_server: false,
+        page: 0,
+        local_serial: 0,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        has_keyboard_focus: false,
+        is_long: false,
+    }
+}
+
+pub fn StbTextBox.entry_limit(tb: StbTextBox) -> i64 {
+    tb.max_char_count
+}
+
+pub fn StbTextBox.text(tb: StbTextBox) -> str {
+    tb.edit.text()
+}
+
+pub fn StbTextBox.length(tb: StbTextBox) -> i64 {
+    tb.edit.length()
+}
+
+pub fn StbTextBox.is_multiline(tb: StbTextBox) -> bool {
+    !tb.edit.single_line
+}
+
+pub fn StbTextBox.set_multiline(mut tb: StbTextBox, value: bool) {
+    tb.edit.single_line = !value
+}
+
+pub fn StbTextBox.caret_index(tb: StbTextBox) -> i64 {
+    tb.edit.cursor_index
+}
+
+pub fn StbTextBox.set_caret_index(mut tb: StbTextBox, value: i64) {
+    tb.edit.cursor_index = value
+}
+
+pub fn StbTextBox.selection_start(tb: StbTextBox) -> i64 {
+    tb.edit.select_start
+}
+
+pub fn StbTextBox.selection_end(tb: StbTextBox) -> i64 {
+    tb.edit.select_end
+}
+
+pub fn StbTextBox.set_selection_start(mut tb: StbTextBox, value: i64) {
+    if tb.allow_selection {
+        tb.edit.select_start = value
+    }
+}
+
+pub fn StbTextBox.set_selection_end(mut tb: StbTextBox, value: i64) {
+    if tb.allow_selection {
+        tb.edit.select_end = value
+    }
+}
+
+pub fn StbTextBox.select_all(mut tb: StbTextBox) {
+    if tb.allow_selection {
+        tb.edit.select_start = 0
+        tb.edit.select_end = tb.edit.length()
+    }
+}
+
+pub fn StbTextBox.clear_selection(mut tb: StbTextBox) {
+    if tb.allow_selection {
+        tb.edit.select_start = 0
+        tb.edit.select_end = 0
+    }
+}
+
+pub fn StbTextBox.on_focus_enter(mut tb: StbTextBox) {
+    tb.edit.cursor_index = tb.edit.length()
+    tb.has_keyboard_focus = true
+}
+
+pub fn StbTextBox.on_focus_lost(mut tb: StbTextBox) {
+    tb.edit.select_start = 0
+    tb.edit.select_end = 0
+    tb.has_keyboard_focus = false
+}
+
+pub fn StbTextBox.get_width(tb: StbTextBox, index: i64) -> f32 {
+    tb.edit.char_width(index)
+}
+
+pub fn StbTextBox.layout_row(tb: StbTextBox, start_index: i64) -> TextEditRow {
+    tb.edit.layout_row(start_index)
+}
+
+/// C# `Text` property setter: clamps to EntryLimit, replaces text without
+/// resetting undo/selection. Event callbacks are not part of the headless state.
+pub fn StbTextBox.set_value(mut tb: StbTextBox, value: str) {
+    let v = value.clone()
+    if tb.max_char_count > 0 {
+        // NumbersOnly intentionally left as the C# TODO.
+        if char_count(v) > tb.max_char_count {
+            v = take_chars(v, tb.max_char_count)
+        }
+    }
+    tb.edit.set_text(v)
+}
+
+/// C# `SetText`: empty clears through `clear_text`, otherwise resets undo state
+/// and puts the caret at the end.
+pub fn StbTextBox.set_text(mut tb: StbTextBox, text: str) {
+    if text.is_empty() {
+        tb.clear_text()
+    } else {
+        let v = text.clone()
+        if tb.max_char_count > 0 {
+            if !tb.numbers_only && char_count(v) > tb.max_char_count {
+                v = take_chars(v, tb.max_char_count)
+            }
+        }
+        tb.edit.clear_state(!tb.is_multiline())
+        tb.set_value(v)
+        tb.edit.cursor_index = tb.edit.length()
+    }
+}
+
+pub fn StbTextBox.clear_text(mut tb: StbTextBox) {
+    if tb.edit.length() != 0 {
+        if tb.allow_selection {
+            tb.edit.select_start = 0
+            tb.edit.select_end = 0
+        }
+        let n = tb.edit.length()
+        tb.edit.delete(0, n)
+    }
+}
+
+pub fn StbTextBox.append_text(mut tb: StbTextBox, text: str) {
+    let _ = tb.edit.paste(text)
+}
+
+pub fn StbTextBox.is_max_char_reached(tb: StbTextBox, count: i64) -> bool {
+    tb.max_char_count >= 0 && tb.edit.length() + count >= tb.max_char_count
+}
+
+pub fn StbTextBox.on_text_input(mut tb: StbTextBox, input: str) -> TextInputStatus {
+    if !tb.is_editable {
+        return .Unchanged
+    }
+
+    let had_selection = tb.edit.select_start != tb.edit.select_end
+    if had_selection {
+        tb.edit.delete_selection()
+    }
+
+    let c = input.clone()
+    let count: i64 = 0
+
+    if tb.max_char_count > 0 {
+        let remains = tb.max_char_count - tb.edit.length()
+        if remains <= 0 {
+            return .RejectedLimit
+        }
+        let input_len = char_count(c)
+        count = if remains < input_len { remains } else { input_len }
+        if remains < input_len && count > 0 {
+            c = take_chars(c, count)
+        }
+    } else {
+        count = char_count(c)
+    }
+
+    if count <= 0 {
+        if had_selection {
+            return .Changed
+        }
+        return .Unchanged
+    }
+
+    if tb.numbers_only {
+        for ch in c.chars() {
+            let cp: u32 = ch
+            if !is_number_scalar(cp) {
+                return .RejectedNonNumber
+            }
+        }
+    }
+
+    if count > 1 {
+        let _ = tb.edit.paste(c)
+        return .Changed
+    }
+
+    let first = first_scalar(c)
+    if tb.edit.metrics.char_width(first) > 0.0f32 || first == '\n' {
+        tb.edit.input_char(first)
+        return .Changed
+    }
+    .Unchanged
+}
+
+priv fn apply_shift_if_necessary(tb: StbTextBox, k: u32, shift: bool) -> u32 {
+    if shift && !tb.no_selection {
+        with_shift(k)
+    } else {
+        k
+    }
+}
+
+/// Headless equivalent of StringHelper.GetClipboardText. `preserve_line_breaks`
+/// mirrors LongTextBox's raw clipboard read; otherwise CR is removed, tabs become
+/// three spaces and (for single-line fields) LF becomes a space.
+priv fn clipboard_text(raw: str, multiline: bool, preserve_line_breaks: bool) -> str {
+    if preserve_line_breaks {
+        return raw.clone()
+    }
+    let out = ""
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        if cp == '\r' {
+            continue
+        }
+        if cp == '\n' {
+            if multiline {
+                out.push("\n")
+            } else {
+                out.push(" ")
+            }
+            continue
+        }
+        if cp == '\t' {
+            out.push("   ")
+            continue
+        }
+        out.push_scalar(cp)
+    }
+    out
+}
+
+pub fn StbTextBox.on_key_down(
+    mut tb: StbTextBox,
+    key: TextBoxKey,
+    mods: KeyModifiers,
+    clipboard: str,
+) -> KeyResult {
+    let ctrl = mods.ctrl
+    let shift = mods.shift
+    let result = KeyResult.new()
+    let before = tb.text()
+    let stb_key: Option<u32> = .None
+
+    match key {
+        .Tab => {
+            if tb.allow_tab {
+                // UO does not support '\t' char in its fonts.
+                result.status = tb.on_text_input("   ")
+            } else {
+                result.tab_to_next_focus = true
+            }
+        }
+        .A => {
+            if ctrl && !tb.no_selection {
+                tb.select_all()
+            }
+        }
+        .Escape => {
+            if tb.allow_selection {
+                tb.edit.select_start = 0
+                tb.edit.select_end = 0
+            }
+        }
+        .Insert => {
+            if tb.is_editable {
+                stb_key = .Some(CONTROL_INSERT_MODE)
+            }
+        }
+        .C => {
+            if ctrl && !tb.no_selection {
+                let select_start = if tb.edit.select_start < tb.edit.select_end {
+                    tb.edit.select_start
+                } else {
+                    tb.edit.select_end
+                }
+                let select_end = if tb.edit.select_start > tb.edit.select_end {
+                    tb.edit.select_start
+                } else {
+                    tb.edit.select_end
+                }
+                if select_start < select_end && select_start >= 0 && select_end <= tb.edit.length() {
+                    result.clipboard_set = .Some(tb.edit.text_range(select_start, select_end - select_start))
+                }
+            }
+        }
+        .X => {
+            if ctrl && !tb.no_selection {
+                let select_start = if tb.edit.select_start < tb.edit.select_end {
+                    tb.edit.select_start
+                } else {
+                    tb.edit.select_end
+                }
+                let select_end = if tb.edit.select_start > tb.edit.select_end {
+                    tb.edit.select_start
+                } else {
+                    tb.edit.select_end
+                }
+                if select_start < select_end && select_start >= 0 && select_end <= tb.edit.length() {
+                    result.clipboard_set = .Some(tb.edit.text_range(select_start, select_end - select_start))
+                    if tb.is_editable {
+                        let _ = tb.edit.cut()
+                    }
+                }
+            }
+        }
+        .V => {
+            if ctrl && tb.is_editable {
+                let text_in = clipboard_text(clipboard, tb.is_multiline(), tb.preserve_line_breaks)
+                if !text_in.is_empty() {
+                    result.status = tb.on_text_input(text_in)
+                }
+            }
+        }
+        .Z => {
+            if ctrl && tb.is_editable {
+                stb_key = .Some(CONTROL_UNDO)
+            }
+        }
+        .Y => {
+            if ctrl && tb.is_editable {
+                stb_key = .Some(CONTROL_REDO)
+            }
+        }
+        .Left => {
+            if ctrl && shift {
+                if !tb.no_selection {
+                    stb_key = .Some(with_shift(CONTROL_WORD_LEFT))
+                }
+            } else if shift {
+                if !tb.no_selection {
+                    stb_key = .Some(with_shift(CONTROL_LEFT))
+                }
+            } else if ctrl {
+                stb_key = .Some(CONTROL_WORD_LEFT)
+            } else {
+                stb_key = .Some(CONTROL_LEFT)
+            }
+            result.update_caret = true
+        }
+        .Right => {
+            if ctrl && shift {
+                if !tb.no_selection {
+                    stb_key = .Some(with_shift(CONTROL_WORD_RIGHT))
+                }
+            } else if shift {
+                if !tb.no_selection {
+                    stb_key = .Some(with_shift(CONTROL_RIGHT))
+                }
+            } else if ctrl {
+                stb_key = .Some(CONTROL_WORD_RIGHT)
+            } else {
+                stb_key = .Some(CONTROL_RIGHT)
+            }
+            result.update_caret = true
+        }
+        .Up => {
+            stb_key = .Some(apply_shift_if_necessary(tb, CONTROL_UP, shift))
+            result.update_caret = true
+        }
+        .Down => {
+            stb_key = .Some(apply_shift_if_necessary(tb, CONTROL_DOWN, shift))
+            result.update_caret = true
+        }
+        .Backspace => {
+            if tb.is_editable {
+                stb_key = .Some(apply_shift_if_necessary(tb, CONTROL_BACKSPACE, shift))
+                result.update_caret = true
+            }
+        }
+        .Delete => {
+            if tb.is_editable {
+                stb_key = .Some(apply_shift_if_necessary(tb, CONTROL_DELETE, shift))
+                result.update_caret = true
+            }
+        }
+        .Home => {
+            if ctrl && shift {
+                if !tb.no_selection {
+                    stb_key = .Some(with_shift(CONTROL_TEXT_START))
+                }
+            } else if shift {
+                if !tb.no_selection {
+                    stb_key = .Some(with_shift(CONTROL_LINE_START))
+                }
+            } else if ctrl {
+                stb_key = .Some(CONTROL_TEXT_START)
+            } else {
+                stb_key = .Some(CONTROL_LINE_START)
+            }
+            result.update_caret = true
+        }
+        .End => {
+            if ctrl && shift {
+                if !tb.no_selection {
+                    stb_key = .Some(with_shift(CONTROL_TEXT_END))
+                }
+            } else if shift {
+                if !tb.no_selection {
+                    stb_key = .Some(with_shift(CONTROL_LINE_END))
+                }
+            } else if ctrl {
+                stb_key = .Some(CONTROL_TEXT_END)
+            } else {
+                stb_key = .Some(CONTROL_LINE_END)
+            }
+            result.update_caret = true
+        }
+        .Return | .KpEnter => {
+            if tb.is_editable {
+                if tb.is_multiline() && !tb.pass_enter_to_parent {
+                    if tb.preserve_line_breaks || (!tb.is_from_server && !tb.is_max_char_reached(0)) {
+                        result.status = tb.on_text_input("\n")
+                    }
+                } else {
+                    result.return_text = .Some(tb.text())
+                }
+            }
+        }
+    }
+
+    if stb_key is .Some(k) {
+        tb.edit.key(k)
+    }
+
+    result.changed = before != tb.text()
+    result
+}

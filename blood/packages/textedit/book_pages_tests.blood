@@ -1,0 +1,337 @@
+// Tests for the headless BookPages (ported from BookEditingTests).
+
+namespace classicuo.textedit
+
+priv fn blank_book(pages: i64) -> BookPages {
+    let book = BookPages.new(pages, CharWidths.constant(6))
+    let p: i64 = 0
+    while p < pages {
+        let no_rows: Vec<str> = []
+        book.receive(p, no_rows)
+        p += 1
+    }
+    book.refresh()
+    book
+}
+
+priv fn all_rows_empty(rows: [str]) -> bool {
+    for i in 0..rows.len() {
+        if !rows[i].is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_rows(a: [Row], c: [Row]) -> bool {
+    if a.len() != c.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].start != c[i].start || a[i].length != c[i].length {
+            return false
+        }
+    }
+    true
+}
+
+test "dirty pages are isolated and cleared" {
+    let book = blank_book(2)
+    let initial = book.document.replace("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11")
+    assert initial
+    book.mark_edited()
+    let sent: Map<i64, Vec<str>> = Map.new()
+    book.flush { page, rows =>
+        sent.insert(page, rows.clone())
+        true
+    }
+    assert sent.len() == 2
+    let page1: Vec<str> = sent.get(1) ?? []
+    let page2: Vec<str> = sent.get(2) ?? []
+    assert page1.len() == 8
+    assert page2[0] == "9"
+    assert page2[2] == "11"
+
+    book.receive(0, page1)
+    book.refresh()
+    assert !book.conflict
+    assert book.document.text() == "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11"
+    book.document.move_to(0, true)
+    assert book.document.replace("A")
+    assert book.document.text() == "A"
+    book.mark_edited()
+    sent.clear()
+    book.flush { page, rows =>
+        sent.insert(page, rows.clone())
+        true
+    }
+    assert sent.len() == 2
+    let page1b: Vec<str> = sent.get(1) ?? []
+    let page2b: Vec<str> = sent.get(2) ?? []
+    assert page1b[0] == "A"
+    assert all_rows_empty(page2b)
+
+    let other = blank_book(2)
+    assert other.document.replace("B")
+    assert other.document.text() == "B"
+    assert book.document.text() == "A"
+}
+
+test "partial refresh never writes unknown pages or overwrites local work" {
+    let book = BookPages.new(2, CharWidths.constant(6))
+    let last_rows: Vec<str> = ["last"]
+    book.receive(1, last_rows)
+    book.refresh()
+    let eight_newlines = std.text.repeat("\n", 8)
+    assert book.document.text() == "${eight_newlines}last"
+    let empty: Vec<str> = []
+    book.receive(0, empty)
+    book.refresh()
+    assert book.document.row_at(book.document.text_length()) == 8
+    assert book.document.replace("first")
+    book.mark_edited()
+    let remote: Vec<str> = ["remote"]
+    book.receive(0, remote)
+    book.refresh()
+    assert book.conflict
+    assert book.document.text().starts_with("first")
+    let calls: Vec<i64> = []
+    book.flush { page, _ =>
+        calls.push(page)
+        true
+    }
+    assert calls.len() == 0
+}
+
+test "blank page hit and capacity use visual rows" {
+    let book = blank_book(3)
+    book.document.place(23, 50, false)
+    assert book.document.current_row() == 23
+    assert book.document.text() == ""
+    let xs = std.text.repeat("x", 26)
+    assert book.document.replace(xs)
+    assert !book.document.replace("X")
+    assert book.document.current_row() == 23
+    book.document.undo(false)
+    assert book.document.text() == ""
+    assert book.document.current_row() == 23
+}
+
+test "explicit blank ten row page still identifies extended layout" {
+    let book = BookPages.new(64, CharWidths.constant(6))
+    let ten_empty: Vec<str> = ["", "", "", "", "", "", "", "", "", ""]
+    book.receive(4, ten_empty)
+    book.refresh()
+    assert book.lines == 10
+    book.document.place(9, 0, false)
+    assert book.document.replace("bottom")
+    book.mark_edited()
+    let sent: Map<i64, Vec<str>> = Map.new()
+    book.flush { page, rows =>
+        sent.insert(page, rows.clone())
+        true
+    }
+    assert sent.len() == 1
+    let rows: Vec<str> = sent.get(1) ?? []
+    assert rows[9] == "bottom"
+}
+
+test "existing extended pages are never truncated" {
+    let book = BookPages.new(1, CharWidths.constant(6))
+    let ten: Vec<str> = ["1", "", "", "", "", "", "", "", "9", "10"]
+    book.receive(0, ten)
+    book.refresh()
+    assert book.lines == 10
+    assert book.document.text().ends_with("10")
+    let eleven: Vec<str> = ["1", "", "", "", "", "", "", "", "9", "10", "11"]
+    book.receive(0, eleven)
+    book.refresh()
+    assert !book.has_document()
+    assert book.original(0)[10] == "11"
+}
+
+test "queue failure retains only unsent changes" {
+    let book = blank_book(2)
+    assert book.document.replace("one\n2\n3\n4\n5\n6\n7\n8\nnine")
+    book.mark_edited()
+    book.flush { page, _ => page == 1 }
+    assert book.dirty
+    let retry: Map<i64, Vec<str>> = Map.new()
+    book.flush { page, rows =>
+        retry.insert(page, rows.clone())
+        true
+    }
+    assert !book.dirty
+    assert retry.len() == 1
+    let page2: Vec<str> = retry.get(2) ?? []
+    assert page2[0] == "nine"
+}
+
+test "typing and paste produce the same pages and selection" {
+    let text = "One two three four five six seven eight nine.\n2\n3\n4\n5\n6\n7\n8\n9"
+    let typed = blank_book(3)
+    let pasted = blank_book(3)
+    for ch in text.chars() {
+        let c = ""
+        c.push_scalar(ch)
+        assert typed.document.replace(c)
+    }
+    assert pasted.document.replace(text)
+    assert same_rows(typed.document.rows(), pasted.document.rows())
+    assert typed.document.current_row() == pasted.document.current_row()
+    typed.document.move_to(4, true)
+    let typed_text = typed.document.text()
+    let start = typed.document.start().to_u64()
+    let end = typed.document.end().to_u64()
+    assert typed_text[start..end] == text[4..]
+    assert typed.document.replace("")
+    assert typed.document.text() == "One "
+    typed.document.undo(false)
+    assert typed.document.text() == text
+}
+
+test "writable books never request pages on open or navigation" {
+    let book = BookPages.new(64, CharWidths.constant(6))
+    let saved: Vec<str> = ["saved"]
+    book.receive(1, saved)
+    book.refresh()
+    let page: i64 = -1
+    while page <= book.count() {
+        assert !book.needs_request(page, true)
+        page += 1
+    }
+    assert book.needs_request(0, false)
+    assert !book.needs_request(1, false)
+    assert book.needs_request(63, false)
+    assert !book.needs_request(64, false)
+}
+
+test "empty read only book has no requestable pages" {
+    let book = BookPages.new(0, CharWidths.constant(6))
+    book.refresh()
+    assert book.count() == 0
+    assert !book.needs_request(-1, false)
+    assert !book.needs_request(0, false)
+    let calls: Vec<i64> = []
+    book.flush { page, _ =>
+        calls.push(page)
+        true
+    }
+    assert calls.len() == 0
+}
+
+test "header only book can be edited without receiving any pages" {
+    let book = BookPages.new(64, CharWidths.constant(6))
+    assert book.document.text() == ""
+    book.document.place(63 * 8, 0, false)
+    assert book.document.replace("last page")
+    book.mark_edited()
+    let empty: Vec<str> = []
+    book.receive(0, empty)
+    book.refresh()
+    assert !book.conflict
+    let sent: Map<i64, Vec<str>> = Map.new()
+    book.flush { page, rows =>
+        sent.insert(page, rows.clone())
+        true
+    }
+    assert sent.len() == 1
+    let page64: Vec<str> = sent.get(64) ?? []
+    assert page64[0] == "last page"
+    let calls: Vec<i64> = []
+    book.flush { page, _ =>
+        calls.push(page)
+        true
+    }
+    assert calls.len() == 0
+    book.document.undo(false)
+    book.mark_edited()
+    sent.clear()
+    book.flush { page, rows =>
+        sent.insert(page, rows.clone())
+        true
+    }
+    assert sent.len() == 1
+    let cleared: Vec<str> = sent.get(64) ?? []
+    assert all_rows_empty(cleared)
+}
+
+test "sparse book preserves positions and sends only changed pages" {
+    let book = BookPages.new(64, CharWidths.constant(6))
+    let later: Vec<str> = ["later"]
+    book.receive(40, later)
+    book.refresh()
+    let third: Vec<str> = ["third"]
+    book.receive(2, third)
+    book.refresh()
+    let split = book.document.text().split("\n")
+    assert split[16] == "third"
+    assert split[320] == "later"
+    assert !book.known(1)
+    book.document.place(8, 0, false)
+    assert book.document.replace("second")
+    book.mark_edited()
+    let sent: Map<i64, Vec<str>> = Map.new()
+    book.flush { page, rows =>
+        sent.insert(page, rows.clone())
+        true
+    }
+    assert sent.len() == 1
+    let sent2: Vec<str> = sent.get(2) ?? []
+    assert sent2[0] == "second"
+    book.receive(1, sent2)
+    book.refresh()
+    assert !book.conflict
+    book.document.place(16, 0, false)
+    assert book.document.replace("new ")
+    book.mark_edited()
+    sent.clear()
+    book.flush { page, rows =>
+        sent.insert(page, rows.clone())
+        true
+    }
+    assert sent.len() == 1
+    let sent3: Vec<str> = sent.get(3) ?? []
+    assert sent3[0] == "new third"
+}
+
+test "late nonempty page cannot overwrite an edit to an omitted page" {
+    let book = BookPages.new(3, CharWidths.constant(6))
+    assert book.document.replace("draft")
+    book.mark_edited()
+    let other: Vec<str> = ["other"]
+    book.receive(0, other)
+    book.refresh()
+    assert book.conflict
+    assert book.document.text() == "draft"
+    let calls: Vec<i64> = []
+    book.flush { page, _ =>
+        calls.push(page)
+        true
+    }
+    assert calls.len() == 0
+}
+
+test "space past right margin stays on its original page" {
+    let book = BookPages.new(2, CharWidths.constant(6))
+    let xs = std.text.repeat("x", 26)
+    let line = "${xs} "
+    let page0: Vec<str> = ["", "", "", "", "", "", "", line.clone()]
+    let page1: Vec<str> = ["next"]
+    book.receive(0, page0)
+    book.receive(1, page1)
+    book.refresh()
+    assert book.document.rows()[7].length == 27
+    book.document.place(8, 0, false)
+    assert book.document.replace("a ")
+    book.mark_edited()
+    let sent: Map<i64, Vec<str>> = Map.new()
+    book.flush { page, rows =>
+        sent.insert(page, rows.clone())
+        true
+    }
+    assert sent.len() == 1
+    let sent2: Vec<str> = sent.get(2) ?? []
+    assert sent2[0] == "a next"
+    assert book.original(0)[7] == line
+}

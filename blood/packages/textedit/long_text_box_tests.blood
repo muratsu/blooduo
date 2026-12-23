@@ -1,0 +1,245 @@
+// Tests for the headless LongTextBox (ported from LongTextBoxTests).
+
+namespace classicuo.textedit
+
+priv fn long_mods(ctrl: bool, shift: bool) -> KeyModifiers {
+    KeyModifiers { ctrl, shift }
+}
+
+priv fn parts_with_size(size: i64, suffix: str) -> Vec<str> {
+    let base = "textentrylimited 10 10 400 100 0 7 0 $size"
+    let parts: Vec<str> = base.split(" ")
+    if !suffix.is_empty() {
+        let extras = suffix.split(" ")
+        for e in move extras {
+            if !e.is_empty() {
+                parts.push(e)
+            }
+        }
+    }
+    parts
+}
+
+priv fn parts_with_suffix(suffix: str) -> Vec<str> {
+    parts_with_size(200, suffix)
+}
+
+priv fn make_box(
+    serial: i64,
+    page: i64,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    limit: i64,
+    text: str,
+) -> StbTextBox {
+    let box = StbTextBox.new(limit)
+    box.local_serial = serial
+    box.page = page
+    box.x = x
+    box.y = y
+    box.width = width
+    box.height = height
+    box.set_text(text)
+    box
+}
+
+test "paste respects server line break mode" {
+    assert LongTextBox.normalize_input("one\r\n\r\n\ttwo\rthree\n", true) == "one\n\n   two\nthree\n"
+    assert LongTextBox.normalize_input("one\r\n\r\n\ttwo\rthree\n", false) == "one     two three "
+}
+
+test "paragraphs fit one full length reply after normalization" {
+    let bs = std.text.repeat("b", 4093)
+    let text = LongTextBox.normalize_input("a\r\n\r\n${bs}", true)
+    assert text == "a\n\n${bs}"
+    assert char_count(text) == 4096
+}
+
+test "requires explicit bounded opt in" {
+    assert LongTextBox.try_get_limits(parts_with_suffix("")).is_none()
+    assert LongTextBox.try_get_limits(parts_with_suffix("longtextlines 4096")).is_some()
+    assert LongTextBox.try_get_limits(parts_with_suffix("longtextlines 4096 1")).is_some()
+    assert LongTextBox.try_get_limits(parts_with_suffix("longtextlines 4097")).is_none()
+    assert LongTextBox.try_get_limits(parts_with_suffix("longtext 1000")).is_some()
+    assert LongTextBox.try_get_limits(parts_with_suffix("longtext 1000 5")).is_some()
+    assert LongTextBox.try_get_limits(parts_with_suffix("longtext 1000 0")).is_none()
+    assert LongTextBox.try_get_limits(parts_with_suffix("longtext 4097")).is_none()
+    assert LongTextBox.try_get_limits(parts_with_suffix("other 1000")).is_none()
+    assert LongTextBox.try_get_limits(parts_with_suffix("longtext 239")).is_none()
+
+    let limits = LongTextBox.try_get_limits(parts_with_suffix("longtext 1000 5"))
+    match limits {
+        .Some(l) => {
+            assert l.limit == 1000
+            assert l.count == 5
+        }
+        .None => assert false,
+    }
+}
+
+test "long text box constructor and input normalization" {
+    let lt = LongTextBox.new(4096, "", false)
+    assert lt.base.entry_limit() == 4096
+    assert lt.base.is_multiline()
+    assert lt.base.is_from_server
+    assert lt.base.is_long
+    assert !lt.base.preserve_line_breaks
+    assert lt.on_text_input("one\r\n\r\n\ttwo\rthree\n") == .Changed
+    assert lt.base.text() == "one     two three "
+
+    let pl = LongTextBox.new(20, "", true)
+    assert pl.base.preserve_line_breaks
+    assert pl.on_text_input("one\r\n\r\ntwo") == .Changed
+    assert pl.base.text() == "one\n\ntwo"
+    assert pl.on_text_input("\n") == .Changed
+    assert pl.base.text() == "one\n\ntwo\n"
+}
+
+test "long text box limits selection and character filter" {
+    let lim = LongTextBox.new(5, "", false)
+    assert lim.on_text_input("abcde") == .Changed
+    assert lim.base.text() == "abcde"
+    assert lim.on_text_input("f") == .RejectedLongTextLength
+    assert lim.base.text() == "abcde"
+    lim.base.edit.select_start = 0
+    lim.base.edit.select_end = 2
+    assert lim.on_text_input("xyz") == .RejectedLongTextLength
+    assert lim.base.text() == "abcde"
+    assert lim.on_text_input("xy") == .Changed
+    assert lim.base.text() == "xycde"
+    assert lim.on_text_input("") == .Unchanged
+
+    let metrics = TextMetrics.new(1.0f32)
+    metrics.set_char_width('@', 0.0f32)
+    let lt = LongTextBox.with_metrics(20, "", false, move metrics)
+    assert lt.on_text_input("a@b") == .RejectedUnsupportedCharacter
+    assert lt.base.text() == ""
+    assert lt.on_text_input("😀") == .RejectedUnsupportedCharacter
+    let with_ctrl = "a"
+    with_ctrl.push_scalar(1)
+    assert lt.on_text_input(with_ctrl) == .RejectedUnsupportedCharacter
+    assert lt.base.text() == ""
+    assert lt.on_text_input("ok") == .Changed
+    assert lt.base.text() == "ok"
+
+    let nl = LongTextBox.new(20, "", true)
+    assert nl.on_text_input("\n") == .Changed
+    assert nl.base.text() == "\n"
+
+    let tabbed = LongTextBox.new(20, "", false)
+    assert tabbed.on_text_input("\t") == .Changed
+    assert tabbed.base.text() == "   "
+}
+
+test "long text box keys route through normalized input" {
+    let lt = LongTextBox.new(20, "", false)
+    let rv = lt.on_key_down(.V, long_mods(true, false), "a\r\nb\t")
+    assert rv.changed
+    assert rv.status == .Changed
+    assert lt.base.text() == "a b   "
+
+    let enter = lt.on_key_down(.Return, long_mods(false, false), "")
+    assert !enter.changed
+    assert lt.base.text() == "a b   "
+
+    let preserve = LongTextBox.new(20, "", true)
+    let rp = preserve.on_key_down(.Return, long_mods(false, false), "")
+    assert rp.changed
+    assert preserve.base.text() == "\n"
+
+    preserve.base.allow_tab = true
+    let rt = preserve.on_key_down(.Tab, long_mods(false, false), "")
+    assert rt.changed
+    assert preserve.base.text() == "\n   "
+}
+
+test "long text box try enable consumes fallback children" {
+    let parts = parts_with_suffix("longtext 4096 2")
+    let children: Vec<StbTextBox> = []
+    children.push(make_box(7, 1, 10, 10, 200, 20, 200, "other"))
+    children.push(make_box(100, 1, 10, 10, 200, 20, 200, "one"))
+    children.push(make_box(101, 1, 10, 30, 200, 20, 200, "two"))
+    assert LongTextBox.try_enable(mut children, 1, parts)
+    assert children.len() == 2
+    let editor = children[1]
+    assert editor.is_long
+    assert editor.text() == "onetwo"
+    assert editor.max_char_count == 4096
+    assert editor.local_serial == 101
+    assert editor.x == 10 && editor.y == 10
+    assert editor.width == 200 && editor.height == 40
+    assert editor.page == 1
+    assert !editor.preserve_line_breaks
+    assert !editor.has_keyboard_focus
+}
+
+test "long text box try enable preserve and focus flags" {
+    let parts = parts_with_suffix("longtextlines 1000 2")
+    let children: Vec<StbTextBox> = []
+    let a = make_box(100, 2, 10, 20, 200, 20, 200, "one")
+    a.has_keyboard_focus = true
+    children.push(a)
+    children.push(make_box(101, 2, 10, 40, 200, 20, 200, "two"))
+    assert LongTextBox.try_enable(mut children, 2, parts)
+    assert children.len() == 1
+    let editor = children[0]
+    assert editor.is_long
+    assert editor.preserve_line_breaks
+    assert editor.has_keyboard_focus
+    assert editor.text() == "onetwo"
+    assert editor.max_char_count == 1000
+}
+
+test "long text box try enable rejects invalid fallback groups" {
+    let good = parts_with_suffix("longtext 4096 2")
+
+    let too_few: Vec<StbTextBox> = []
+    too_few.push(make_box(100, 1, 10, 10, 200, 20, 200, "one"))
+    assert !LongTextBox.try_enable(mut too_few, 1, good)
+    assert too_few.len() == 1 && !too_few[0].is_long
+
+    let bad_width: Vec<StbTextBox> = []
+    bad_width.push(make_box(100, 1, 10, 10, 63, 20, 200, "one"))
+    bad_width.push(make_box(101, 1, 10, 30, 63, 20, 200, "two"))
+    assert !LongTextBox.try_enable(mut bad_width, 1, good)
+    assert bad_width.len() == 2
+
+    let bad_serial: Vec<StbTextBox> = []
+    bad_serial.push(make_box(100, 1, 10, 10, 200, 20, 200, "one"))
+    bad_serial.push(make_box(102, 1, 10, 30, 200, 20, 200, "two"))
+    assert !LongTextBox.try_enable(mut bad_serial, 1, good)
+    assert bad_serial.len() == 2
+
+    let bad_gap: Vec<StbTextBox> = []
+    bad_gap.push(make_box(100, 1, 10, 10, 200, 20, 200, "one"))
+    bad_gap.push(make_box(101, 1, 10, 29, 200, 20, 200, "two"))
+    assert !LongTextBox.try_enable(mut bad_gap, 1, good)
+
+    let already: Vec<StbTextBox> = []
+    let long_box = make_box(100, 1, 10, 10, 200, 20, 200, "one")
+    long_box.is_long = true
+    already.push(long_box)
+    already.push(make_box(101, 1, 10, 30, 200, 20, 200, "two"))
+    assert !LongTextBox.try_enable(mut already, 1, good)
+
+    let size_parts = parts_with_size(240, "longtext 4096 2")
+    let too_big: Vec<StbTextBox> = []
+    too_big.push(make_box(100, 1, 10, 10, 200, 20, 240, "one"))
+    too_big.push(make_box(101, 1, 10, 30, 200, 20, 240, "two"))
+    assert !LongTextBox.try_enable(mut too_big, 1, size_parts)
+
+    let over_limit_parts = parts_with_suffix("longtext 240 2")
+    let long_a = std.text.repeat("a", 130)
+    let long_b = std.text.repeat("b", 130)
+    let too_long: Vec<StbTextBox> = []
+    too_long.push(make_box(100, 1, 10, 10, 200, 20, 200, long_a))
+    too_long.push(make_box(101, 1, 10, 30, 200, 20, 200, long_b))
+    assert !LongTextBox.try_enable(mut too_long, 1, over_limit_parts)
+
+    let bad_parts = parts_with_suffix("longtext 239")
+    let invalid: Vec<StbTextBox> = []
+    invalid.push(make_box(100, 1, 10, 10, 200, 20, 200, "one"))
+    assert !LongTextBox.try_enable(mut invalid, 1, bad_parts)
+}

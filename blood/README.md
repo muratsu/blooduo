@@ -26,6 +26,7 @@ blood lint          # finish gate
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
 | `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core (geometry, camera, scissor stack, batching data, texture/font atlases, pixel picker, sprite/font layout, mesh layer) |
+| `packages/textedit` | `src/ClassicUO.Utility/StbTextedit` + book/text controls | Started: text editing state machine, BookDocument/BookPages, StbTextBox, LongTextBox |
 
 ## Ported modules
 

@@ -1,0 +1,272 @@
+// Headless port of ClassicUO.Game.UI.Gumps.BookPages.
+//
+// The C# class keeps nullable `string[]` slots for received/sent pages and a
+// nullable Document after a rejected refresh. Here Option<Vec<str>> models the
+// page slots and a `valid` flag plus `document` holds the current document
+// (C# sets Document = null on rejection; callers check `has_document`).
+
+namespace classicuo.textedit
+
+pub const BOOK_PAGE_DEFAULT_LINES: i64 = 8
+pub const BOOK_PAGE_EXTENDED_LINES: i64 = 10
+pub const BOOK_PAGE_MAX_ROWS: i64 = 19
+
+pub struct BookPages {
+    widths: CharWidths
+    received: Vec<Option<Vec<str>>>
+    sent: Vec<Option<Vec<str>>>
+    changed: bool
+    edited: bool
+    refreshing: bool
+    pub lines: i64
+    pub document: BookDocument
+    pub valid: bool
+    pub conflict: bool
+    pub dirty: bool
+}
+
+pub fn BookPages.new(count: i64, move widths: CharWidths) -> BookPages {
+    let received: Vec<Option<Vec<str>>> = []
+    let sent: Vec<Option<Vec<str>>> = []
+    if count > 0 {
+        let i: i64 = 0
+        while i < count {
+            received.push(.None)
+            sent.push(.None)
+            i += 1
+        }
+    }
+    let doc = BookDocument.new(count * BOOK_PAGE_DEFAULT_LINES, widths.clone())
+    BookPages {
+        widths,
+        received,
+        sent,
+        changed: false,
+        edited: false,
+        refreshing: false,
+        lines: BOOK_PAGE_DEFAULT_LINES,
+        document: doc,
+        valid: true,
+        conflict: false,
+        dirty: false,
+    }
+}
+
+pub fn BookPages.count(b: BookPages) -> i64 {
+    b.received.len().to_i64()
+}
+
+pub fn BookPages.has_document(b: BookPages) -> bool {
+    b.valid
+}
+
+pub fn BookPages.known(b: BookPages, page: i64) -> bool {
+    if page < 0 || page >= b.count() {
+        return false
+    }
+    b.received[page.to_u64()].is_some()
+}
+
+/// UOX3 treats 0x66 requests for writable books as page writes.
+pub fn BookPages.needs_request(b: BookPages, page: i64, editable: bool) -> bool {
+    if editable {
+        return false
+    }
+    if page < 0 || page >= b.count() {
+        return false
+    }
+    !b.known(page)
+}
+
+pub fn BookPages.original(b: BookPages, page: i64) -> Vec<str> {
+    if page < 0 || page >= b.count() {
+        return []
+    }
+    let entry: Option<Vec<str>> = b.received[page.to_u64()].clone()
+    entry ?? []
+}
+
+pub fn BookPages.begin_refresh(mut b: BookPages) {
+    b.refreshing = true
+}
+
+priv fn rows_equal(a: [str], c: [str]) -> bool {
+    let max = if a.len() > c.len() { a.len() } else { c.len() }
+    for i in 0..max {
+        let av = if i < a.len() { a[i] } else { "" }
+        let cv = if i < c.len() { c[i] } else { "" }
+        if av != cv {
+            return false
+        }
+    }
+    true
+}
+
+priv fn received_equal(b: BookPages, index: u64, rows: [str]) -> bool {
+    if b.received[index] is .None {
+        return false
+    }
+    let stored: Vec<str> = b.received[index].clone() ?? []
+    rows_equal(stored.view_of(), rows)
+}
+
+pub fn BookPages.receive(mut b: BookPages, page: i64, rows: Vec<str>) {
+    if page < 0 || page >= b.count() {
+        return
+    }
+    let idx = page.to_u64()
+    let recv_equal = received_equal(b, idx, rows.view_of())
+    let sent_null = b.sent[idx].is_none()
+
+    if recv_equal && (!b.refreshing || sent_null) {
+        return
+    }
+
+    if b.edited {
+        // A late blank response confirms the implicit blank baseline.
+        if b.received[idx].is_none() && (!b.refreshing || sent_null) {
+            let orig = b.original(page)
+            if rows_equal(orig.view_of(), rows.view_of()) {
+                b.received[idx] = .Some(rows.clone())
+                return
+            }
+        }
+        let sent_equal = if b.sent[idx] is .Some(_) {
+            let stored: Vec<str> = b.sent[idx].clone() ?? []
+            rows_equal(stored.view_of(), rows.view_of())
+        } else {
+            false
+        }
+        if !sent_equal {
+            b.conflict = true
+        }
+        return
+    }
+
+    b.received[idx] = .Some(rows.clone())
+    b.changed = true
+}
+
+pub fn BookPages.mark_edited(mut b: BookPages) {
+    b.edited = true
+    b.dirty = true
+}
+
+priv fn page_rows(doc: BookDocument, page: i64, lines: i64) -> Vec<str> {
+    let rows: Vec<str> = Vec.with_capacity(lines.to_u64())
+    let row_count = doc.row_count()
+    let doc_rows = doc.rows()
+    for i in 0..lines {
+        let index = page * lines + i
+        if index < row_count {
+            let row = doc_rows[index.to_u64()]
+            rows.push(doc.text_range(row.start, row.length))
+        } else {
+            rows.push("")
+        }
+    }
+    if lines == BOOK_PAGE_EXTENDED_LINES && rows[9] == "" && rows[8] == "" {
+        rows.truncate(8)
+    }
+    rows
+}
+
+pub fn BookPages.refresh(mut b: BookPages) {
+    if !b.changed {
+        return
+    }
+    b.changed = false
+    b.lines = BOOK_PAGE_DEFAULT_LINES
+
+    for i in 0..b.received.len() {
+        if b.received[i] is .None {
+            continue
+        }
+        let page: Vec<str> = b.received[i].clone() ?? []
+        if page.len() > BOOK_PAGE_EXTENDED_LINES.to_u64() {
+            b.valid = false
+            return
+        }
+        if page.len() > BOOK_PAGE_DEFAULT_LINES.to_u64() {
+            b.lines = BOOK_PAGE_EXTENDED_LINES
+        }
+    }
+
+    let text = ""
+    let previous: i64 = 0
+    for p in 0..b.count() {
+        let rows = b.original(p)
+        for i in 0..rows.len() {
+            let row = rows[i]
+            if row.len() == 0 {
+                continue
+            }
+            let index = p * b.lines + i.to_i64()
+            let gap = index - previous
+            if gap > 0 {
+                let k: i64 = 0
+                while k < gap {
+                    text.push("\n")
+                    k += 1
+                }
+            }
+            text.push(row)
+            previous = index
+        }
+    }
+
+    let doc = BookDocument.new(b.count() * b.lines, b.widths.clone())
+    if !doc.load(text) {
+        b.valid = false
+        return
+    }
+
+    // A wider server font or an embedded break must never silently repaginate a book.
+    for p in 0..b.count() {
+        if b.known(p) {
+            let expected = page_rows(doc, p, b.lines)
+            let stored: Vec<str> = b.received[p.to_u64()].clone() ?? []
+            if !rows_equal(stored.view_of(), expected.view_of()) {
+                b.valid = false
+                return
+            }
+        }
+    }
+
+    if b.valid {
+        let anchor = b.document.anchor()
+        let cursor = b.document.cursor()
+        doc.move_to(anchor, false)
+        doc.move_to(cursor, true)
+    }
+    b.document = doc
+    b.valid = true
+}
+
+pub fn BookPages.flush(mut b: BookPages, send: (i64, Vec<str>) -> bool) {
+    if !b.dirty || b.conflict || !b.valid {
+        return
+    }
+    for p in 0..b.count() {
+        let idx = p.to_u64()
+        // An omitted page starts blank. Once sent, compare against the last
+        // successful write so that clearing it is also a real change.
+        if b.received[idx].is_none() && b.sent[idx].is_none() && p * b.lines >= b.document.row_count() {
+            continue
+        }
+        let rows = page_rows(b.document, p, b.lines)
+        let baseline = if b.sent[idx] is .Some(_) {
+            let stored: Vec<str> = b.sent[idx].clone() ?? []
+            stored
+        } else {
+            b.original(p)
+        }
+        if !rows_equal(rows.view_of(), baseline.view_of()) {
+            if !send(p + 1, rows) {
+                return
+            }
+            b.sent[idx] = .Some(rows)
+        }
+    }
+    b.dirty = false
+}
