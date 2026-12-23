@@ -1,0 +1,272 @@
+// Headless port of ClassicUO.Game.Managers.WorldTextManager and OverheadDamage.
+//
+// World text rendering/texture work is skipped. The port keeps the serial-keyed damage
+// groups, the 10-message cap, the 1500 ms lifetime, 25 ms vertical step, corpse parent
+// substitution queue and the update/clear lifecycle. `resolve_overheads` stands in for the
+// C# `Draw` corpse-relocation pass using explicit entity/corpse lookups.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub struct OverheadDamageEntry {
+    pub damage: i32
+    pub hue: u16
+    pub time: u64
+    pub second_time: u64
+    pub offset_y: i32
+}
+
+pub struct OverheadDamage {
+    pub parent: Option<u32>
+    pub is_destroyed: bool
+    messages: Vec<OverheadDamageEntry>
+}
+
+pub fn OverheadDamage.new(parent: Option<u32>) -> OverheadDamage {
+    OverheadDamage { parent, is_destroyed: false, messages: Vec.new() }
+}
+
+pub fn OverheadDamage.add(mut d: OverheadDamage, damage: i32, now: u64, hue: u16) {
+    let entry = OverheadDamageEntry {
+        damage,
+        hue,
+        time: now + 1500,
+        second_time: 0,
+        offset_y: 0,
+    }
+    d.messages.push(entry)
+    let i = d.messages.len() - 1
+    while i > 0 {
+        d.messages[i] = d.messages[i - 1]
+        i -= 1
+    }
+    d.messages[0] = entry
+    if d.messages.len() > 10 {
+        let last = d.messages.len() - 1
+        let _ = d.messages.remove(last) catch { std.NotFound { .. } => entry }
+    }
+}
+
+pub fn OverheadDamage.set_parent(mut d: OverheadDamage, parent: Option<u32>) {
+    d.parent = parent
+}
+
+pub fn OverheadDamage.is_empty(d: OverheadDamage) -> bool {
+    d.messages.len() == 0
+}
+
+pub fn OverheadDamage.len(d: OverheadDamage) -> u64 {
+    d.messages.len()
+}
+
+pub fn OverheadDamage.entry_view(d: OverheadDamage, index: u64) -> Option<OverheadDamageEntry> {
+    d.messages.get_cloned(index)
+}
+
+pub fn OverheadDamage.messages_view(d: OverheadDamage) -> [OverheadDamageEntry] {
+    d.messages.view_of()
+}
+
+/// Mirrors `OverheadDamage.Update`: ages messages, moves them up every 25 ms and expires
+/// those whose 1500 ms timer elapsed.
+pub fn OverheadDamage.update(mut d: OverheadDamage, now: u64) {
+    if d.is_destroyed {
+        return
+    }
+    let i: u64 = 0
+    while i < d.messages.len() {
+        let c = d.messages[i]
+        if c.second_time < now {
+            c.offset_y += 1
+            c.second_time = now + 25
+            d.messages[i] = c
+        }
+        if c.time <= now {
+            let _ = d.messages.remove(i) catch { std.NotFound { .. } => c }
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn OverheadDamage.destroy(mut d: OverheadDamage) {
+    if d.is_destroyed {
+        return
+    }
+    d.is_destroyed = true
+    d.messages.clear()
+}
+
+priv struct WorldTextDamageSlot {
+    serial: u32
+    damage: OverheadDamage
+}
+
+@derive(Copy, Eq)
+pub struct WorldTextDamageInfo {
+    pub serial: u32
+    pub parent: Option<u32>
+    pub is_destroyed: bool
+    pub message_count: u64
+}
+
+pub struct WorldTextManager {
+    damages: Vec<WorldTextDamageSlot>
+    subst: Vec<(u32, u32)>
+}
+
+pub fn WorldTextManager.new() -> WorldTextManager {
+    WorldTextManager { damages: Vec.new(), subst: Vec.new() }
+}
+
+priv fn WorldTextManager.slot_index(m: WorldTextManager, serial: u32) -> Option<u64> {
+    for i in 0..m.damages.len() {
+        if m.damages[i].serial == serial {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Mirrors `AddDamage`: creates the OverheadDamage group at `obj` when missing and adds
+/// one damage number. Hue is 0x0034 for the player and 0x0021 otherwise.
+pub fn WorldTextManager.add_damage(
+    mut m: WorldTextManager,
+    obj: u32,
+    damage: i32,
+    now: u64,
+    parent: Option<u32>,
+    player_serial: Option<u32>,
+) {
+    let idx = match m.slot_index(obj) {
+        .Some(i) => i,
+        .None => {
+            m.damages.push(WorldTextDamageSlot {
+                serial: obj,
+                damage: OverheadDamage.new(parent),
+            })
+            m.damages.len() - 1
+        },
+    }
+    let effective_parent = m.damages[idx].damage.parent
+    let hue = if effective_parent is .Some(p) && player_serial is .Some(player) && p == player {
+        0x0034
+    } else {
+        0x0021
+    }
+    m.damages[idx].damage.add(damage, now, hue)
+}
+
+/// Mirrors the corpse-relocation branch of `Draw`: missing/destroyed entities whose
+/// high-bit serial maps to a corpse item queue a substitution and move the damage parent.
+pub fn WorldTextManager.resolve_overheads(
+    mut m: WorldTextManager,
+    entity_alive: (u32) -> bool,
+    corpse_item_for_serial: (u32) -> Option<u32>,
+) {
+    for i in 0..m.damages.len() {
+        let key = m.damages[i].serial
+        if !entity_alive(key) {
+            let ser = key | 0x8000_0000
+            if corpse_item_for_serial(ser) is .Some(item_serial) {
+                let same_parent = m.damages[i].damage.parent is .Some(p) && p == item_serial
+                if !same_parent {
+                    m.subst.push((key, item_serial))
+                    m.damages[i].damage.set_parent(.Some(item_serial))
+                }
+            }
+        }
+    }
+}
+
+/// Mirrors `Update`: applies queued substitutions, advances every damage group and removes
+/// emptied groups.
+pub fn WorldTextManager.update(mut m: WorldTextManager, now: u64) {
+    if m.subst.len() != 0 {
+        let pending = std.mem.take(mut m.subst)
+        for tuple in pending {
+            let (old_key, new_key) = tuple
+            if m.slot_index(old_key) is .Some(old_idx) {
+                let moved = m.damages.remove(old_idx) catch {
+                    std.NotFound { .. } => WorldTextDamageSlot {
+                        serial: old_key,
+                        damage: OverheadDamage.new(.None),
+                    },
+                }
+                if m.slot_index(new_key) is .Some(existing) {
+                    let _ = m.damages.remove(existing) catch {
+                        std.NotFound { .. } => WorldTextDamageSlot {
+                            serial: new_key,
+                            damage: OverheadDamage.new(.None),
+                        },
+                    }
+                }
+                m.damages.push(WorldTextDamageSlot { serial: new_key, damage: moved.damage })
+            }
+        }
+    }
+
+    let expired: Vec<u32> = Vec.new()
+    for slot in mut m.damages {
+        slot.damage.update(now)
+        if slot.damage.is_empty() {
+            expired.push(slot.serial)
+        }
+    }
+    for key in expired {
+        if m.slot_index(key) is .Some(idx) {
+            let _ = m.damages.remove(idx) catch {
+                std.NotFound { .. } => WorldTextDamageSlot {
+                    serial: key,
+                    damage: OverheadDamage.new(.None),
+                },
+            }
+        }
+    }
+}
+
+/// Mirrors `Clear`: drops queued substitutions; damage groups stay cached like C#.
+pub fn WorldTextManager.clear(mut m: WorldTextManager) {
+    m.subst.clear()
+}
+
+pub fn WorldTextManager.damage_count(m: WorldTextManager) -> u64 {
+    m.damages.len()
+}
+
+pub fn WorldTextManager.has_damage(m: WorldTextManager, serial: u32) -> bool {
+    m.slot_index(serial).is_some()
+}
+
+pub fn WorldTextManager.damage_info(m: WorldTextManager, serial: u32) -> Option<WorldTextDamageInfo> {
+    match m.slot_index(serial) {
+        .Some(i) => .Some(WorldTextDamageInfo {
+            serial: m.damages[i].serial,
+            parent: m.damages[i].damage.parent,
+            is_destroyed: m.damages[i].damage.is_destroyed,
+            message_count: m.damages[i].damage.len(),
+        }),
+        .None => .None,
+    }
+}
+
+pub fn WorldTextManager.damage_entry(
+    m: WorldTextManager,
+    serial: u32,
+    index: u64,
+) -> Option<OverheadDamageEntry> {
+    match m.slot_index(serial) {
+        .Some(i) => m.damages[i].damage.entry_view(index),
+        .None => .None,
+    }
+}
+
+pub fn WorldTextManager.pending_substitutions(m: WorldTextManager) -> u64 {
+    m.subst.len()
+}
+
+pub fn WorldTextManager.replace_parent(mut m: WorldTextManager, serial: u32, parent: Option<u32>) {
+    if m.slot_index(serial) is .Some(i) {
+        m.damages[i].damage.set_parent(parent)
+    }
+}

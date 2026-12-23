@@ -1,0 +1,227 @@
+// Headless port of ClassicUO.Game.Managers.WalkerManager, StepInfo and FastWalkStack.
+//
+// `World.RangeSize`, the player tile and server direction are passed through an explicit
+// `WalkerPlayerState`. `DenyWalk` still models clearing the player's queued steps by
+// resetting the walker; the adapter is expected to clear the player's animation step list
+// and `SyncServerDirection` mirrors `server_direction = direction`. `ConfirmWalk` returns
+// whether the adapter should send the C# resync packet on a bad step.
+
+namespace classicuo.game
+
+@derive(Copy, Eq)
+pub struct StepInfo {
+    pub direction: u8
+    pub old_direction: u8
+    pub sequence: u8
+    pub accepted: bool
+    pub running: bool
+    pub no_rotation: bool
+    pub timer: i64
+    pub x: u16
+    pub y: u16
+    pub z: i8
+}
+
+pub fn StepInfo.new() -> StepInfo {
+    StepInfo {
+        direction: 0,
+        old_direction: 0,
+        sequence: 0,
+        accepted: false,
+        running: false,
+        no_rotation: false,
+        timer: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+    }
+}
+
+@derive(Copy)
+pub struct FastWalkStack {
+    keys: [u32; 5]
+}
+
+pub fn FastWalkStack.new() -> FastWalkStack {
+    FastWalkStack { keys: [0; 5] }
+}
+
+pub fn FastWalkStack.set_value(mut s: FastWalkStack, index: i64, value: u32) {
+    if index >= 0 && index < 5 {
+        s.keys[index.to_u64()] = value
+    }
+}
+
+pub fn FastWalkStack.add_value(mut s: FastWalkStack, value: u32) {
+    for i in 0..5 {
+        if s.keys[i] == 0 {
+            s.keys[i] = value
+            break
+        }
+    }
+}
+
+pub fn FastWalkStack.get_value(mut s: FastWalkStack) -> u32 {
+    for i in 0..5 {
+        let key = s.keys[i]
+        if key != 0 {
+            s.keys[i] = 0
+            return key
+        }
+    }
+    0
+}
+
+pub fn FastWalkStack.value_at(s: FastWalkStack, index: u64) -> Option<u32> {
+    if index >= 5 {
+        return .None
+    }
+    .Some(s.keys[index])
+}
+
+/// Explicit replacement for `PlayerMobile` fields touched by the walker.
+@derive(Copy, Eq)
+pub struct WalkerPlayerState {
+    pub range_x: i32
+    pub range_y: i32
+    pub x: u16
+    pub y: u16
+    pub z: i8
+    pub direction: u8
+    pub server_direction: u8
+}
+
+pub fn WalkerPlayerState.new() -> WalkerPlayerState {
+    WalkerPlayerState {
+        range_x: 0,
+        range_y: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        direction: 0,
+        server_direction: 0,
+    }
+}
+
+pub struct WalkerManager {
+    pub fast_walk_stack: FastWalkStack
+    pub current_player_z: u16
+    pub current_walk_sequence: u8
+    pub last_step_request_time: i64
+    pub new_player_z: u16
+    pub resend_packet_resync: bool
+    pub step_infos: Vec<StepInfo>
+    pub steps_count: i32
+    pub unaccepted_packets_count: i32
+    pub walking_failed: bool
+    pub walk_sequence: u8
+    pub want_change_coordinates: bool
+}
+
+pub fn WalkerManager.new() -> WalkerManager {
+    let steps: Vec<StepInfo> = Vec.with_capacity(MAX_STEP_COUNT.to_u64())
+    for _ in 0..MAX_STEP_COUNT {
+        steps.push(StepInfo.new())
+    }
+    WalkerManager {
+        fast_walk_stack: FastWalkStack.new(),
+        current_player_z: 0,
+        current_walk_sequence: 0,
+        last_step_request_time: 0,
+        new_player_z: 0,
+        resend_packet_resync: false,
+        step_infos: steps,
+        steps_count: 0,
+        unaccepted_packets_count: 0,
+        walking_failed: false,
+        walk_sequence: 0,
+        want_change_coordinates: false,
+    }
+}
+
+/// Mirrors `DenyWalk`: clears the walker, optionally relocates the player/range and syncs
+/// the server direction to the player direction.
+pub fn WalkerManager.deny_walk(
+    mut m: WalkerManager,
+    mut player: WalkerPlayerState,
+    _sequence: u8,
+    x: i32,
+    y: i32,
+    z: i8,
+) {
+    m.reset()
+    if x != -1 {
+        player.range_x = x
+        player.range_y = y
+        player.x = x.to_u16()
+        player.y = y.to_u16()
+        player.z = z
+    }
+    player.server_direction = player.direction
+}
+
+/// Mirrors `ConfirmWalk`; the returned bool is true when `Send_Resync` should be called.
+pub fn WalkerManager.confirm_walk(
+    mut m: WalkerManager,
+    mut player: WalkerPlayerState,
+    sequence: u8,
+) -> bool {
+    if m.unaccepted_packets_count != 0 {
+        m.unaccepted_packets_count -= 1
+    }
+
+    let step_index: i32 = 0
+    let i: i32 = 0
+    while i < m.steps_count {
+        if m.step_infos[i.to_u64()].sequence == sequence {
+            break
+        }
+        step_index += 1
+        i += 1
+    }
+
+    let is_bad_step = step_index == m.steps_count
+
+    if !is_bad_step {
+        if step_index >= m.current_walk_sequence.to_i32() {
+            m.step_infos[step_index.to_u64()].accepted = true
+            player.range_x = m.step_infos[step_index.to_u64()].x.to_i32()
+            player.range_y = m.step_infos[step_index.to_u64()].y.to_i32()
+        } else if step_index == 0 {
+            player.range_x = m.step_infos[0].x.to_i32()
+            player.range_y = m.step_infos[0].y.to_i32()
+
+            let j: i32 = 1
+            while j < m.steps_count {
+                m.step_infos[(j - 1).to_u64()] = m.step_infos[j.to_u64()]
+                j += 1
+            }
+            m.steps_count -= 1
+            m.current_walk_sequence -= 1
+        } else {
+            is_bad_step = true
+        }
+    }
+
+    let send_resync = false
+    if is_bad_step {
+        if !m.resend_packet_resync {
+            send_resync = true
+            m.resend_packet_resync = true
+        }
+        m.walking_failed = true
+        m.steps_count = 0
+        m.current_walk_sequence = 0
+    }
+    send_resync
+}
+
+pub fn WalkerManager.reset(mut m: WalkerManager) {
+    m.unaccepted_packets_count = 0
+    m.steps_count = 0
+    m.walk_sequence = 0
+    m.current_walk_sequence = 0
+    m.walking_failed = false
+    m.resend_packet_resync = false
+    m.last_step_request_time = 0
+}

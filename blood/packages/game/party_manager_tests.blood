@@ -1,0 +1,186 @@
+// Tests for party member state and party packet parsing.
+
+namespace classicuo.game
+
+priv fn party_add_packet(serials: [u32]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_byte(1)
+    bytes.push_byte(serials.len().to_u8())
+    for s in serials {
+        bytes.push_u32_be(s)
+    }
+    bytes
+}
+
+priv fn party_remove_packet(to_remove: u32, serials: [u32]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_byte(2)
+    bytes.push_byte(serials.len().to_u8())
+    bytes.push_u32_be(to_remove)
+    for s in serials {
+        bytes.push_u32_be(s)
+    }
+    bytes
+}
+
+priv fn party_parse(mut m: PartyManager, bytes: Vec<u8>, player: u32, hue: u16, invites: bool) -> Vec<PartyEvent> {
+    let reader = classicuo.io.StackDataReader.new(bytes.view_of())
+    m.parse_packet(mut reader, player, hue, invites)
+}
+
+test "party member equality and display name" {
+    let a = PartyMember.new(5, "Alice")
+    let b = PartyMember.new(5, "Different")
+    let c = PartyMember.new(6, "Alice")
+    assert a.equals(b)
+    assert !a.equals(c)
+    assert a.display_name() == "Alice"
+    let unnamed = PartyMember.new(7, "")
+    assert unnamed.display_name() == "<not seeing>"
+}
+
+test "party add packet fills members and leader" {
+    let m = PartyManager.new()
+    assert !m.contains(0x10)
+    assert m.member_serial(0).is_none()
+    assert m.member_name(0).is_none()
+    assert m.member_serial(PARTY_SIZE).is_none()
+
+    let bytes = party_add_packet([0x10, 0x20, 0x30])
+    let events = party_parse(mut m, bytes, 0x10, 0x44, false)
+    assert m.leader == 0x10
+    assert m.inviter == 0
+    assert m.contains(0x10) && m.contains(0x20) && m.contains(0x30)
+    assert !m.contains(0x40)
+    assert m.member_serial(0) == .Some(0x10)
+    assert m.member_serial(1) == .Some(0x20)
+    assert m.member_serial(2) == .Some(0x30)
+    assert m.member_serial(3).is_none()
+    assert (m.member_name(0) ?? "") == "<not seeing>"
+    assert m.set_member_name(0x20, "Bob")
+    assert !m.set_member_name(0x99, "Nobody")
+    assert (m.member_name(1) ?? "") == "Bob"
+    assert events.len() == 4
+    assert events[0] is .HealthBarUpdate { serial: 0x10 }
+    assert events[3] is .PartyGumpUpdate
+}
+
+test "party remove packet keeps remaining members with slot holes" {
+    let m = PartyManager.new()
+    let add_bytes = party_add_packet([0x10, 0x20, 0x30])
+    let _ = party_parse(mut m, add_bytes, 0x10, 0x44, false)
+
+    let bytes = party_remove_packet(0x20, [0x10, 0x20, 0x30])
+    let events = party_parse(mut m, bytes, 0x10, 0x44, false)
+    assert m.leader == 0x10
+    assert m.contains(0x10) && m.contains(0x30)
+    assert !m.contains(0x20)
+    assert m.member_serial(0) == .Some(0x10)
+    assert m.member_serial(1).is_none()
+    assert m.member_serial(2) == .Some(0x30)
+    assert events[0] is .HealthBarUpdate { serial: 0x20 }
+    assert events.len() == 5
+    assert events[4] is .PartyGumpUpdate
+}
+
+test "party remove all clears when player is removed or only one remains" {
+    let m = PartyManager.new()
+    let add_bytes = party_add_packet([0x10, 0x20])
+    let _ = party_parse(mut m, add_bytes, 0x10, 0x44, false)
+
+    let bytes = party_remove_packet(0x10, [0x10, 0x20])
+    let events = party_parse(mut m, bytes, 0x10, 0x44, false)
+    assert m.leader == 0
+    assert m.inviter == 0
+    assert !m.contains(0x10) && !m.contains(0x20)
+    assert m.member_serial(0).is_none()
+    assert events[events.len() - 1] is .PartyGumpUpdate
+
+    let m2 = PartyManager.new()
+    let add2 = party_add_packet([0x10, 0x20])
+    let _ = party_parse(mut m2, add2, 0x99, 0x44, false)
+    let remove2 = party_remove_packet(0x20, [0x10, 0x20])
+    let e2 = party_parse(mut m2, remove2, 0x99, 0x44, false)
+    assert m2.leader == 0
+    assert !m2.contains(0x10) && !m2.contains(0x20)
+    assert e2[0] is .HealthBarUpdate { serial: 0x20 }
+}
+
+test "party count one or zero clears members and emits updates" {
+    let m = PartyManager.new()
+    let add_bytes = party_add_packet([0x10, 0x20])
+    let _ = party_parse(mut m, add_bytes, 0x10, 0x44, false)
+    m.inviter = 0x77
+    let bytes: Vec<u8> = []
+    bytes.push_byte(2)
+    bytes.push_byte(1)
+    let events = party_parse(mut m, bytes, 0x10, 0x44, false)
+    assert m.leader == 0 && m.inviter == 0
+    assert !m.contains(0x10) && !m.contains(0x20)
+    assert events.len() == 3
+    assert events[0] is .HealthBarUpdate { serial: 0x10 }
+    assert events[1] is .HealthBarUpdate { serial: 0x20 }
+    assert events[2] is .PartyGumpUpdate
+
+    let empty: Vec<u8> = []
+    empty.push_byte(1)
+    empty.push_byte(0)
+    let e2 = party_parse(mut m, empty, 0x10, 0x44, false)
+    assert e2.len() == 1
+    assert e2[0] is .PartyGumpUpdate
+}
+
+test "party chat and invite packets" {
+    let m = PartyManager.new()
+    let add_bytes = party_add_packet([0x10, 0x20])
+    let _ = party_parse(mut m, add_bytes, 0x10, 0x44, false)
+    assert m.set_member_name(0x20, "Bob")
+
+    let msg: Vec<u8> = []
+    msg.push_byte(3)
+    msg.push_u32_be(0x20)
+    msg.push_u16_be(0x0068)
+    msg.push_u16_be(0x0069)
+    msg.push_u16_be(0x0000)
+    let events = party_parse(mut m, msg, 0x10, 0x0044, false)
+    assert events.len() == 1
+    match events[0] {
+        .PartyMessage { member_serial, member_name, text, hue } => {
+            assert member_serial == 0x20
+            assert member_name == "Bob"
+            assert text == "hi"
+            assert hue == 0x0044
+        },
+        _ => assert false,
+    }
+
+    let unknown: Vec<u8> = []
+    unknown.push_byte(4)
+    unknown.push_u32_be(0x99)
+    unknown.push_u16_be(0x0041)
+    unknown.push_u16_be(0x0000)
+    let e_unknown = party_parse(mut m, unknown, 0x10, 0x0044, false)
+    assert e_unknown.len() == 0
+
+    let invite: Vec<u8> = []
+    invite.push_byte(7)
+    invite.push_u32_be(0x0000_00AA)
+    let e_invite = party_parse(mut m, invite, 0x10, 0x44, true)
+    assert m.inviter == 0xAA
+    assert e_invite.len() == 1
+    assert e_invite[0] is .Invite { inviter: 0xAA, show_gump: true }
+
+    let invite2: Vec<u8> = []
+    invite2.push_byte(7)
+    invite2.push_u32_be(0x0000_00BB)
+    let e_invite2 = party_parse(mut m, invite2, 0x10, 0x44, false)
+    assert m.inviter == 0xBB
+    assert e_invite2[0] is .Invite { inviter: 0xBB, show_gump: false }
+
+    let other_state = PartyManager.new()
+    other_state.can_loot = true
+    other_state.party_heal_timer = 500
+    other_state.party_heal_target = 9
+    other_state.clear()
+    assert other_state.can_loot && other_state.party_heal_timer == 500 && other_state.party_heal_target == 9
+}

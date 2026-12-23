@@ -1,0 +1,237 @@
+// Headless port of ClassicUO.Game.Managers.PartyManager and PartyMember.
+//
+// Party state, the 10 member slots and the case 1/2/3/4/7 packet parser are ported. World
+// lookups for member names become stored member names (`set_member_name`), gump updates and
+// chat prints become `PartyEvent` values, and profile flags (party message hue, invite gump)
+// are explicit `parse_packet` arguments.
+
+namespace classicuo.game
+
+pub const PARTY_SIZE: u64 = 10
+
+pub struct PartyMember {
+    pub serial: u32
+    pub name: str
+}
+
+pub fn PartyMember.new(serial: u32, name: str) -> PartyMember {
+    PartyMember { serial, name: name.clone() }
+}
+
+/// Mirrors `PartyMember.Equals`: equality compares only the serial.
+pub fn PartyMember.equals(a: PartyMember, b: PartyMember) -> bool {
+    a.serial == b.serial
+}
+
+/// Mirrors the `Name` getter fallback when no mobile is found (`ResGeneral.NotSeeing`).
+pub fn PartyMember.display_name(m: PartyMember) -> str {
+    if m.name.is_empty() { "<not seeing>" } else { m.name.clone() }
+}
+
+@derive(Eq)
+pub enum PartyEvent {
+    HealthBarUpdate { serial: u32 }
+    PartyGumpUpdate
+    PartyMessage { member_serial: u32, member_name: str, text: str, hue: u16 }
+    Invite { inviter: u32, show_gump: bool }
+}
+
+pub struct PartyManager {
+    pub leader: u32
+    pub inviter: u32
+    pub can_loot: bool
+    pub party_heal_timer: i64
+    pub party_heal_target: u32
+    members: Vec<Option<PartyMember>>
+}
+
+pub fn PartyManager.new() -> PartyManager {
+    let members: Vec<Option<PartyMember>> = Vec.with_capacity(PARTY_SIZE)
+    for _ in 0..PARTY_SIZE {
+        members.push(.None)
+    }
+    PartyManager {
+        leader: 0,
+        inviter: 0,
+        can_loot: false,
+        party_heal_timer: 0,
+        party_heal_target: 0,
+        members,
+    }
+}
+
+pub fn PartyManager.contains(m: PartyManager, serial: u32) -> bool {
+    for i in 0..PARTY_SIZE {
+        match m.members.get_cloned(i) {
+            .Some(.Some(mem)) => {
+                if mem.serial == serial {
+                    return true
+                }
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn PartyManager.member_serial(m: PartyManager, index: u64) -> Option<u32> {
+    if index >= PARTY_SIZE {
+        return .None
+    }
+    match m.members.get_cloned(index) {
+        .Some(.Some(mem)) => .Some(mem.serial),
+        _ => .None,
+    }
+}
+
+pub fn PartyManager.member_name(m: PartyManager, index: u64) -> Option<str> {
+    if index >= PARTY_SIZE {
+        return .None
+    }
+    match m.members.get_cloned(index) {
+        .Some(.Some(mem)) => .Some(mem.display_name()),
+        _ => .None,
+    }
+}
+
+pub fn PartyManager.set_member_name(mut m: PartyManager, serial: u32, name: str) -> bool {
+    for i in 0..PARTY_SIZE {
+        match m.members.get_cloned(i) {
+            .Some(.Some(mem)) => {
+                if mem.serial == serial {
+                    m.members[i] = .Some(PartyMember.new(serial, name))
+                    return true
+                }
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Mirrors `Clear`: resets leader, inviter and all ten member slots.
+pub fn PartyManager.clear(mut m: PartyManager) {
+    m.leader = 0
+    m.inviter = 0
+    for i in 0..PARTY_SIZE {
+        m.members[i] = .None
+    }
+}
+
+priv fn party_push_health(mut events: Vec<PartyEvent>, serial: u32) {
+    events.push(PartyEvent.HealthBarUpdate { serial })
+}
+
+/// Mirrors `ParsePacket` for codes 1, 2, 3, 4 and 7. UI updates are returned as events in
+/// the same order as the C# gump/message calls.
+pub fn PartyManager.parse_packet(
+    mut m: PartyManager,
+    mut p: classicuo.io.StackDataReader,
+    player_serial: u32,
+    party_message_hue: u16,
+    party_invite_gump: bool,
+) -> Vec<PartyEvent> {
+    let events: Vec<PartyEvent> = Vec.new()
+    let code = p.read_u8()
+
+    if code == 1 || code == 2 {
+        let add = code == 1
+        let count = p.read_u8()
+        if count <= 1 {
+            m.leader = 0
+            m.inviter = 0
+            let i: u64 = 0
+            let stop = false
+            while i < PARTY_SIZE && !stop {
+                match m.members.get_cloned(i) {
+                    .Some(.Some(mem)) => {
+                        if mem.serial == 0 {
+                            stop = true
+                        } else {
+                            party_push_health(mut events, mem.serial)
+                            i += 1
+                        }
+                    },
+                    _ => stop = true,
+                }
+            }
+            m.clear()
+            events.push(.PartyGumpUpdate)
+        } else {
+            m.clear()
+            let to_remove: u32 = 0xFFFF_FFFF
+            if !add {
+                to_remove = p.read_u32_be()
+                party_push_health(mut events, to_remove)
+            }
+            let remove_all = !add && to_remove == player_serial
+            let done: i64 = 0
+
+            for idx in 0..count.to_u64() {
+                let serial = p.read_u32_be()
+                let remove = !add && serial == to_remove
+                if remove && serial == to_remove && idx == 0 {
+                    remove_all = true
+                }
+                if !remove && !remove_all {
+                    if !m.contains(serial) && idx < PARTY_SIZE {
+                        m.members[idx] = .Some(PartyMember.new(serial, ""))
+                    }
+                    done += 1
+                }
+                if idx == 0 && !remove && !remove_all {
+                    m.leader = serial
+                }
+                party_push_health(mut events, serial)
+            }
+
+            if done <= 1 && !add {
+                for i in 0..PARTY_SIZE {
+                    match m.members.get_cloned(i) {
+                        .Some(.Some(mem)) => {
+                            if is_valid(mem.serial) {
+                                party_push_health(mut events, mem.serial)
+                                m.members[i] = .None
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                m.clear()
+            }
+            events.push(.PartyGumpUpdate)
+        }
+    } else if code == 3 || code == 4 {
+        let ser = p.read_u32_be()
+        let text = p.read_unicode_be()
+        let i: u64 = 0
+        let found = false
+        while i < PARTY_SIZE && !found {
+            match m.members.get_cloned(i) {
+                .Some(.Some(mem)) => {
+                    if mem.serial == ser {
+                        let member_name = mem.display_name()
+                        events.push(PartyEvent.PartyMessage {
+                            member_serial: ser,
+                            member_name,
+                            text: text.clone(),
+                            hue: party_message_hue,
+                        })
+                        found = true
+                    } else {
+                        i += 1
+                    }
+                },
+                _ => i += 1,
+            }
+        }
+    } else if code == 7 {
+        m.inviter = p.read_u32_be()
+        events.push(PartyEvent.Invite {
+            inviter: m.inviter,
+            show_gump: party_invite_gump,
+        })
+    }
+
+    events
+}
