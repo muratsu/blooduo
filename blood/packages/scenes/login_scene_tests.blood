@@ -1,0 +1,686 @@
+// Tests for the headless LoginScene state machine, packet parsing helpers and
+// ServerListEntry ping accounting.
+
+namespace classicuo.scenes
+
+priv fn s8_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn s8_server_entry(mut out: Vec<u8>, index: u16, name: str, percent: u8, tz: u8, address: u32) {
+    out.push_u16_be(index)
+    s8_pad_ascii(mut out, name, 32)
+    out.push_byte(percent)
+    out.push_byte(tz)
+    out.push_u32_be(address)
+}
+
+priv fn s8_character_entry(mut out: Vec<u8>, name: str) {
+    s8_pad_ascii(mut out, name, 30)
+    for _ in 0..30 {
+        out.push_byte(0)
+    }
+}
+
+priv fn s8_has_action_connect(actions: Vec<LoginAction>) -> bool {
+    for action in actions {
+        if action is .Connect { account, password } {
+            if !account.is_empty() || !password.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "login steps codes are stable" {
+    assert LoginSteps.code(.Main) == 0
+    assert LoginSteps.code(.VerifyingAccount) == 2
+    assert LoginSteps.code(.CharacterSelection) == 5
+    assert LoginSteps.code(.PopUpMessage) == 9
+}
+
+test "login scene new initial state" {
+    let s = LoginScene.new()
+    assert s.current_login_step == .Main
+    assert s.last_login_step == .Main
+    assert !s.reconnect
+    assert !s.auto_login
+    assert !s.can_autologin()
+    assert s.popup_message.is_empty()
+    assert s.login_delay_min == 0 && s.login_delay_max == 0
+    assert s.reconnect_try_counter == 1
+    assert !s.cursor_loading
+    assert s.scene.scene_type == .Login
+}
+
+test "server list entry ping accounting" {
+    let e = ServerListEntry.new()
+    assert e.ping == -1
+    assert e.do_ping()
+    assert e.sending
+    assert !e.do_ping()
+    e.on_ping_completed(0, PingReply { has_reply: true, roundtrip_ms: 42, success: true })
+    assert e.ping == 42
+    assert e.ping_status_success
+    assert e.result_index == 0 // caller advances result_index on send
+    // C# Math.Max(1, 0) / Math.Max(1, 0) * 100 == 100 when no samples are recorded.
+    assert e.packet_loss == 100
+    assert !e.sending
+
+    // C# divides failures by resultIndex before multiplying by 100:
+    // 1 failure over 1 sample is 100; over 2 or 3 samples integer division yields 0.
+    let e2 = ServerListEntry.new()
+    assert e2.do_ping()
+    e2.result_index = 1
+    e2.on_ping_completed(0, PingReply { has_reply: true, roundtrip_ms: 10, success: false })
+    assert e2.packet_loss == 100
+    e2.do_ping()
+    e2.result_index = 2
+    e2.on_ping_completed(1, PingReply { has_reply: true, roundtrip_ms: 11, success: true })
+    assert e2.packet_loss == 0
+    e2.do_ping()
+    e2.result_index = 3
+    e2.on_ping_completed(2, PingReply { has_reply: true, roundtrip_ms: 12, success: true })
+    assert e2.packet_loss == 0
+    assert !e2.result_at(0)
+    assert e2.result_at(1) && e2.result_at(2)
+    e2.dispose()
+    assert !e2.can_ping
+    assert !e2.do_ping()
+}
+
+test "server list packet parses entries and autologins" {
+    let s = LoginScene.new()
+    let bytes: Vec<u8> = []
+    bytes.push_byte(0)
+    bytes.push_u16_be(2)
+    s8_server_entry(mut bytes, 7, "Atlantic", 50, 1, 0x0102_0304)
+    s8_server_entry(mut bytes, 9, "Pacific", 25, 2, 0x0506_0708)
+    let view = bytes.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+    let settings = classicuo.configuration.Settings {}
+    let actions = s.server_list_received(mut reader, settings)
+    assert s.servers.len() == 2
+    assert s.servers[0].index == 7
+    assert s.servers[0].name == "Atlantic"
+    assert s.servers[0].percent_full == 50
+    assert s.servers[0].timezone == 1
+    assert s.servers[0].address == 0x0102_0304
+    assert s.current_login_step == .ServerSelection
+    assert actions.len() == 0
+    assert s.get_server_index_by_name("atlantic") == 0
+    assert s.get_server_index_by_name("  ") == -1
+    let settings2 = classicuo.configuration.Settings {}
+    settings2.last_server_name = "PACIFIC"
+    assert s.get_server_index_from_settings(settings2) == 1
+    settings2.last_server_name = "missing"
+    settings2.last_server_num = 1
+    assert s.get_server_index_from_settings(settings2) == 1
+    settings2.last_server_num = 99
+    assert s.get_server_index_from_settings(settings2) == 0
+}
+
+test "select server saves last server and sends packet action" {
+    let s = LoginScene.new()
+    s.servers.push(ServerListEntry.new())
+    s.servers[0].index = 4
+    s.servers[0].name = "Lake Superior"
+    s.current_login_step = .ServerSelection
+    let settings = classicuo.configuration.Settings {}
+    let actions = s.select_server(7, settings)
+    // No entry with index 7: C# keeps server_index 0 and still selects Servers[0].
+    assert s.server_index == 0
+    assert s.current_login_step == .LoginInToServer
+    assert s.server_name == "Lake Superior"
+    assert actions.len() == 2
+    match actions[0] {
+        .SaveLastServer { index, name } => {
+            assert index == 1
+            assert name == "Lake Superior"
+        }
+        _ => assert false,
+    }
+    match actions[1] {
+        .SendSelectServer(index) => assert index == 7,
+        _ => assert false,
+    }
+}
+
+test "autologin selects matching server from settings" {
+    let s = LoginScene.new()
+    s.auto_login = true
+    let bytes: Vec<u8> = []
+    bytes.push_byte(0)
+    bytes.push_u16_be(2)
+    s8_server_entry(mut bytes, 3, "Alpha", 10, 0, 0x0102_0304)
+    s8_server_entry(mut bytes, 8, "Beta", 20, 0, 0x0506_0708)
+    let view = bytes.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+    let settings = classicuo.configuration.Settings {
+        last_server_name: "Beta",
+    }
+    let actions = s.server_list_received(mut reader, settings)
+    assert s.current_login_step == .LoginInToServer
+    assert s.server_index == 1
+    assert actions.len() == 2
+    match actions[1] {
+        .SendSelectServer(index) => assert index == 8,
+        _ => assert false,
+    }
+    // _autoLogin is cleared by ReceiveCharacterList, not by SelectServer itself.
+    assert s.auto_login
+}
+
+test "connect saves credentials and skips duplicate connect while connecting" {
+    let s = LoginScene.new()
+    let settings = classicuo.configuration.Settings {
+        save_account: true,
+    }
+    let actions = s.connect("alice", "secret", settings, "machine")
+    assert s.account == "alice"
+    assert s.password == "secret"
+    assert s.current_login_step == .Connecting
+    assert actions.len() == 2
+    match actions[0] {
+        .SaveCredentials { username, password } => {
+            assert username == "alice"
+            assert password.starts_with("1-")
+            assert classicuo.utility.decrypt(password, "machine") == "secret"
+        }
+        _ => assert false,
+    }
+    match actions[1] {
+        .Connect { account, password } => {
+            assert account == "alice"
+            assert password == "secret"
+        }
+        _ => assert false,
+    }
+    let again = s.connect("alice", "secret", settings, "machine")
+    assert again.len() == 0
+}
+
+test "login screen descriptors cover loading, popup and step timers" {
+    let s = LoginScene.new()
+    s.current_login_step = .Connecting
+    let desc = s.get_gump_for_step(100)
+    assert desc.gump == .Loading
+    assert desc.label == "Connecting..."
+    assert desc.cliloc == 3000002
+    assert desc.buttons == .Cancel
+    assert desc.cursor_loading
+    assert s.cursor_loading
+    assert desc.clears_world
+
+    s.current_login_step = .PopUpMessage
+    s.popup_message = "Bad password"
+    let popup = s.get_gump_for_step(200)
+    assert popup.label == "Bad password"
+    assert popup.buttons == .Ok
+    assert !popup.cursor_loading
+    assert s.popup_message.is_empty()
+
+    s.current_login_step = .CharacterSelection
+    let chars = s.get_gump_for_step(300)
+    assert chars.gump == .CharacterSelection
+    assert !chars.cursor_loading
+
+    s.current_login_step = .ServerSelection
+    s.ping_time = 0
+    let servers = s.get_gump_for_step(1000)
+    assert servers.gump == .ServerSelection
+    assert servers.resets_ping_timer
+    assert s.ping_time == 61000
+
+    s.current_login_step = .Main
+    s.popup_message = "stale"
+    let main = s.get_gump_for_step(5000)
+    assert main.gump == .Login
+    assert s.popup_message.is_empty()
+    assert !s.cursor_loading
+}
+
+test "loading button callback steps back only for ok and cancel" {
+    let s = LoginScene.new()
+    s.current_login_step = .ServerSelection
+    let settings = classicuo.configuration.Settings {}
+    let none = s.on_loading_button_click(.None, settings, "k")
+    assert none.len() == 0
+    assert s.current_login_step == .ServerSelection
+    let actions = s.on_loading_button_click(.Ok, settings, "k")
+    assert s.current_login_step == .Main
+    assert actions.len() == 1
+    match actions[0] {
+        .Disconnect => {}
+        _ => assert false,
+    }
+}
+
+test "character list packet parsing and selection" {
+    let bytes: Vec<u8> = []
+    bytes.push_byte(2)
+    s8_character_entry(mut bytes, "Hero")
+    s8_character_entry(mut bytes, "")
+    let view = bytes.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+    let chars = parse_character_list(mut reader)
+    assert chars.len() == 2
+    assert chars[0] == "Hero"
+    assert chars[1].is_empty()
+
+    let s = LoginScene.new()
+    s.account = "acct"
+    s.server_name = "Shard"
+    s.characters = chars
+    s.characters_loaded = true
+    s.last_characters.save("acct", "Shard", "Hero")
+    s.current_login_step = .CharacterSelection
+    let actions = s.select_character(0)
+    assert s.current_login_step == .EnteringBritania
+    assert actions.len() == 2
+    match actions[1] {
+        .SendSelectCharacter { index, name } => {
+            assert index == 0
+            assert name == "Hero"
+        }
+        _ => assert false,
+    }
+    // select_character from the wrong step is ignored.
+    let ignored = s.select_character(0)
+    assert ignored.len() == 0
+}
+
+test "cities parse old and new layouts" {
+    let old_bytes: Vec<u8> = []
+    old_bytes.push_byte(1)
+    old_bytes.push_byte(5)
+    s8_pad_ascii(mut old_bytes, "Britain", 31)
+    s8_pad_ascii(mut old_bytes, "Castle", 31)
+    let old_view = old_bytes.view_of()
+    let old_reader = classicuo.io.StackDataReader.new(old_view)
+    let old = parse_cities(mut old_reader, 0x0400_0000)
+    assert old.len() == 1
+    assert old[0].index == 5
+    assert old[0].city == "Britain"
+    assert old[0].building == "Castle"
+    assert !old[0].is_new_city
+    assert old[0].x == 105 && old[0].y == 130
+    assert old[0].z == 0
+
+    let new_bytes: Vec<u8> = []
+    new_bytes.push_byte(1)
+    new_bytes.push_byte(9)
+    s8_pad_ascii(mut new_bytes, "Moonglow", 32)
+    s8_pad_ascii(mut new_bytes, "Lyceum", 32)
+    new_bytes.push_u32_be(0x1234)
+    new_bytes.push_u32_be(0x5678)
+    new_bytes.push_u32_be(0xFF) // z = -1 in low byte
+    new_bytes.push_u32_be(3)
+    new_bytes.push_u32_be(3000010)
+    for _ in 0..4 {
+        new_bytes.push_byte(0)
+    }
+    let new_view = new_bytes.view_of()
+    let new_reader = classicuo.io.StackDataReader.new(new_view)
+    let new_cities = parse_cities(mut new_reader, classicuo.utility.CV_70130)
+    assert new_cities.len() == 1
+    assert new_cities[0].city == "Moonglow"
+    assert new_cities[0].building == "Lyceum"
+    assert new_cities[0].is_new_city
+    assert new_cities[0].x == 0x1234 && new_cities[0].y == 0x5678
+    assert new_cities[0].z == -1
+    assert new_cities[0].map == 3
+}
+
+test "receive character list autoselects last character and clears autologin" {
+    let bytes: Vec<u8> = []
+    bytes.push_byte(2)
+    s8_character_entry(mut bytes, "First")
+    s8_character_entry(mut bytes, "Second")
+    bytes.push_byte(0) // cities count
+    let view = bytes.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+
+    let s = LoginScene.new()
+    s.account = "acct"
+    s.server_name = "Shard"
+    s.auto_login = true
+    s.last_characters.save("acct", "Shard", "Second")
+    let actions = s.receive_character_list(mut reader, 0x1234, 0x0700_0000)
+    assert s.current_login_step == .EnteringBritania
+    assert s.client_flags == 0x1234
+    assert !s.auto_login
+    assert actions.len() == 2
+    match actions[1] {
+        .SendSelectCharacter { index, name } => {
+            assert index == 1
+            assert name == "Second"
+        }
+        _ => assert false,
+    }
+}
+
+test "receive character list without characters starts character creation" {
+    let bytes: Vec<u8> = []
+    bytes.push_byte(1)
+    s8_character_entry(mut bytes, "")
+    bytes.push_byte(0)
+    let view = bytes.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+    let s = LoginScene.new()
+    s.auto_login = true
+    let actions = s.receive_character_list(mut reader, 0, 0x0700_0000)
+    assert s.current_login_step == .CharacterCreation
+    assert actions.len() == 0
+}
+
+test "update emits step gump actions and pings on character screens" {
+    let s = LoginScene.new()
+    s.current_login_step = .Connecting
+    let settings = classicuo.configuration.Settings {}
+    let actions = s.update(1000, true, settings, "k", 0.016f32, classicuo.renderer.Point.zero())
+    assert s.last_login_step == .Connecting
+    assert actions.len() == 3
+    match actions[0] {
+        .ClearWorldEntities => {}
+        _ => assert false,
+    }
+    match actions[1] {
+        .SetLoadingCursor(flag) => assert flag,
+        _ => assert false,
+    }
+    match actions[2] {
+        .ShowGump(kind) => assert kind == .Loading,
+        _ => assert false,
+    }
+    // No step change now; ping only runs on character steps.
+    let again = s.update(2000, true, settings, "k", 0.016f32, classicuo.renderer.Point.zero())
+    assert again.len() == 0
+
+    s.current_login_step = .CharacterSelection
+    s.last_login_step = .CharacterSelection
+    s.ping_time = 100
+    let actions2 = s.update(101, true, settings, "k", 0.016f32, classicuo.renderer.Point.zero())
+    assert actions2.len() == 1
+    match actions2[0] {
+        .SendPing => {}
+        _ => assert false,
+    }
+    assert s.ping_time == 60101
+    let actions3 = s.update(102, false, settings, "k", 0.016f32, classicuo.renderer.Point.zero())
+    assert actions3.len() == 0
+}
+
+test "reconnect update retries connect with stored or settings credentials" {
+    let s = LoginScene.new()
+    s.reconnect = true
+    s.current_login_step = .PopUpMessage
+    s.last_login_step = .PopUpMessage
+    let settings = classicuo.configuration.Settings {
+        username: "bob",
+        password: classicuo.utility.encrypt("pw", "k"),
+        reconnect_time: 2,
+    }
+    let actions = s.update(1000, false, settings, "k", 0.016f32, classicuo.renderer.Point.zero())
+    assert s.reconnect_time == 3000
+    assert s.reconnect_try_counter == 2
+    // Connect() leaves the step alone while Reconnect is true.
+    assert s.current_login_step == .PopUpMessage
+    assert actions.len() == 1
+    assert s8_has_action_connect(actions)
+    let too_soon = s.update(2000, false, settings, "k", 0.016f32, classicuo.renderer.Point.zero())
+    assert too_soon.len() == 0
+    // Minimum reconnect delay is one second.
+    let s2 = LoginScene.new()
+    s2.reconnect = true
+    s2.account = "alice"
+    s2.current_login_step = .Main
+    s2.last_login_step = .Main
+    let settings2 = classicuo.configuration.Settings { reconnect_time: 0 }
+    let actions2 = s2.update(500, false, settings2, "k", 0.016f32, classicuo.renderer.Point.zero())
+    assert s2.reconnect_time == 1500
+    assert actions2.len() == 1
+}
+
+test "disconnect and error/delay packet routing" {
+    let s = LoginScene.new()
+    s.current_login_step = .VerifyingAccount
+    s.reconnect_try_counter = 3
+    let actions = s.receive_disconnected(1, "ConnectionReset", true)
+    assert actions.len() == 0
+    assert s.reconnect
+    assert s.current_login_step == .PopUpMessage
+    assert s.popup_message.contains("Reconnect, please wait...`3`")
+    assert s.popup_message.contains("Connection Reset")
+
+    let s2 = LoginScene.new()
+    s2.current_login_step = .VerifyingAccount
+    s2.receive_disconnected(1, "TimedOut", false)
+    assert s2.current_login_step == .PopUpMessage
+    assert s2.popup_message == "Connection lost:\nTimed Out"
+    assert !s2.reconnect
+
+    // Character creation ignores disconnects.
+    let s3 = LoginScene.new()
+    s3.current_login_step = .CharacterCreation
+    s3.receive_disconnected(1, "TimedOut", true)
+    assert s3.current_login_step == .CharacterCreation
+    assert !s3.reconnect
+
+    // Error packet 0x53 with login error code 0 (Incorrect password).
+    let bytes: Vec<u8> = []
+    bytes.push_byte(0x53)
+    bytes.push_byte(0)
+    let view = bytes.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+    reader.skip(1)
+    let s4 = LoginScene.new()
+    let actions4 = s4.handle_error_code(mut reader)
+    assert actions4.len() == 0
+    assert s4.current_login_step == .PopUpMessage
+    assert s4.popup_message == "Incorrect password"
+
+    let delay_bytes: Vec<u8> = []
+    delay_bytes.push_byte(4)
+    let delay_view = delay_bytes.view_of()
+    let delay_reader = classicuo.io.StackDataReader.new(delay_view)
+    let s5 = LoginScene.new()
+    s5.handle_login_delay_packet(mut delay_reader)
+    assert s5.login_delay_min == 30
+    assert s5.login_delay_max == 40
+}
+
+test "relay server packet emits reconnect and second login actions" {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le(0x0102_0304)
+    bytes.push_u16_be(2593)
+    bytes.push_u32_be(0xDEAD_BEEF)
+    let view = bytes.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+    let s = LoginScene.new()
+    s.account = "acct"
+    s.password = "pw"
+    let actions = s.handle_relay_server_packet(mut reader, true)
+    assert actions.len() == 6
+    match actions[0] {
+        .Disconnect => {}
+        _ => assert false,
+    }
+    match actions[1] {
+        .RelayConnect { ip_u32, port, seed, ignore_relay } => {
+            assert ip_u32 == 0x0102_0304
+            assert port == 2593
+            assert seed == 0xDEAD_BEEF
+            assert ignore_relay
+        }
+        _ => assert false,
+    }
+    match actions[5] {
+        .SendSecondLogin { account, password, seed } => {
+            assert account == "acct"
+            assert password == "pw"
+            assert seed == 0xDEAD_BEEF
+        }
+        _ => assert false,
+    }
+}
+
+test "connected emits version-dependent seed and first login" {
+    let s = LoginScene.new()
+    s.account = "acct"
+    s.password = "pw"
+    let actions = s.receive_connected(0x1122_3344, 0x0700_0001)
+    assert s.current_login_step == .VerifyingAccount
+    assert actions.len() == 3
+    match actions[1] {
+        .SendSeed { address, old, major, minor, build, extra } => {
+            assert address == 0x1122_3344
+            assert !old
+            assert major == 0x07 && minor == 0x00 && build == 0x00 && extra == 0x01
+        }
+        _ => assert false,
+    }
+    let old_actions = s.receive_connected(0x44, 0x0300_0000)
+    match old_actions[1] {
+        .SendSeed { old, .. } => assert old,
+        _ => assert false,
+    }
+    match old_actions[2] {
+        .SendFirstLogin { account, password } => {
+            assert account == "acct"
+            assert password == "pw"
+        }
+        _ => assert false,
+    }
+}
+
+test "create delete and step back state transitions" {
+    let s = LoginScene.new()
+    s.account = "acct"
+    s.server_name = "Shard"
+    s.characters.push("Hero")
+    s.characters.push("")
+    s.characters_loaded = true
+    s.current_login_step = .CharacterSelection
+    let created = s.create_character("Mage", 2, 5)
+    assert s.current_login_step == .CharacterCreationDone
+    assert created.len() == 2
+    match created[1] {
+        .SendCreateCharacter { name, city_index, profession, slot, server_index } => {
+            assert name == "Mage"
+            assert city_index == 2
+            assert profession == 5
+            assert slot == 1
+            assert server_index == 0
+        }
+        _ => assert false,
+    }
+    let deleted = s.delete_character(1)
+    assert deleted.len() == 0 // not in CharacterSelection
+
+    let s2 = LoginScene.new()
+    s2.current_login_step = .CharacterSelection
+    let del = s2.delete_character(3)
+    assert del.len() == 1
+    match del[0] {
+        .SendDeleteCharacter(index) => assert index == 3,
+        _ => assert false,
+    }
+    assert s2.current_login_step == .CharacterSelection
+
+    let s3 = LoginScene.new()
+    s3.current_login_step = .CharacterCreation
+    let settings = classicuo.configuration.Settings {}
+    s3.step_back(settings, "k")
+    assert s3.current_login_step == .CharacterSelection
+
+    let s4 = LoginScene.new()
+    s4.current_login_step = .PopUpMessage
+    s4.characters_loaded = true
+    s4.characters.push("Hero")
+    s4.servers.push(ServerListEntry.new())
+    let back = s4.step_back(settings, "k")
+    // Characters loaded switches PopUpMessage to LoginInToServer first.
+    assert s4.current_login_step == .Connecting
+    assert !s4.characters_loaded
+    assert s4.servers.len() == 0
+    assert back.len() == 2
+    match back[0] {
+        .Disconnect => {}
+        _ => assert false,
+    }
+    match back[1] {
+        .Connect { account, password } => {
+            assert account.is_empty()
+            assert password.is_empty()
+        }
+        _ => assert false,
+    }
+
+    let s5 = LoginScene.new()
+    s5.current_login_step = .VerifyingAccount
+    s5.servers.push(ServerListEntry.new())
+    let back2 = s5.step_back(settings, "k")
+    assert s5.current_login_step == .Main
+    assert s5.servers.len() == 0
+    assert back2.len() == 1
+}
+
+test "load enables autologin and emits login gump and music" {
+    let s = LoginScene.new()
+    let settings = classicuo.configuration.Settings {
+        auto_login: true,
+        username: "alice",
+        password: classicuo.utility.encrypt("secret", "machine"),
+    }
+    let actions = s.load(settings, true, "machine")
+    assert s.auto_login
+    assert s.current_login_step == .Connecting
+    assert s.account == "alice"
+    assert s.password == "secret"
+    assert s.scene.is_loaded
+    // ShowGump + PlayLoginMusic + Connect
+    assert actions.len() == 3
+    match actions[0] {
+        .ShowGump(kind) => assert kind == .Login,
+        _ => assert false,
+    }
+    match actions[1] {
+        .PlayLoginMusic => {}
+        _ => assert false,
+    }
+    let unloaded = s.unload()
+    assert unloaded.len() == 1
+    assert !s.scene.is_loaded
+}
+
+test "update character list routes popup modal and gump actions" {
+    let bytes: Vec<u8> = []
+    bytes.push_byte(1)
+    s8_character_entry(mut bytes, "Hero")
+    let view = bytes.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+    let s = LoginScene.new()
+    s.current_login_step = .PopUpMessage
+    s.popup_message = "Notice"
+    let actions = s.update_character_list(mut reader, 10)
+    assert s.current_login_step == .CharacterSelection
+    assert s.characters.len() == 1
+    assert s.popup_message.is_empty()
+    assert actions.len() == 3
+    match actions[2] {
+        .ShowPopupMessage(text) => assert text == "Notice",
+        _ => assert false,
+    }
+}

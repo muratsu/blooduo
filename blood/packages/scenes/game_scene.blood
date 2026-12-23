@@ -1,0 +1,376 @@
+// Headless port of ClassicUO.Game.Scenes.GameScene state and non-drawing helpers.
+//
+// World managers, gumps, sockets, audio, render targets and UI globals are replaced by
+// explicit snapshots and returned `GameAction` values. The scene keeps the state that
+// the drawing-sorting and input-routing modules mutate.
+
+namespace classicuo.scenes
+
+@derive(Copy, Eq)
+pub struct LightData {
+    pub id: u8 = 0
+    pub color: u16 = 0
+    pub is_hue: bool = false
+    pub draw_x: i32 = 0
+    pub draw_y: i32 = 0
+}
+
+pub struct GameScene {
+    pub scene: Scene
+    pub update_draw_position: bool
+    pub disconnection_requested: bool
+    pub time_cleanup: u64
+    pub alpha_changed: bool
+    pub alpha_timer: i64
+    pub force_stop_scene: bool
+    pub lights: Vec<LightData>
+    pub time_ping: i64
+    pub use_item_queue: classicuo.game.UseItemQueue
+    pub use_object_handles: bool
+    pub following_mode: bool
+    pub following_target: u32
+    pub is_mouse_left_down: bool
+    pub hold_mouse_2sec_over_item_time: u64
+    pub is_selection_active: bool
+    pub selection_start: classicuo.renderer.Point
+    pub selection_end: classicuo.renderer.Point
+    pub selection_rect_obj: classicuo.renderer.Rect
+    pub rectangle_player: classicuo.renderer.Rect
+    pub last_selected_multi_position: classicuo.renderer.Point
+    pub time_to_place_multi: u64
+    pub right_mouse_pressed: bool
+    pub continue_running: bool
+    pub boat_run: bool
+    pub boat_is_moving: bool
+    pub last_boat_direction: classicuo.game.Direction
+    pub walk_flags: [bool; 5]
+    pub requested_war_mode: bool
+    pub draw: GameDrawState
+    pub render_lists: RenderLists
+    pub selected: classicuo.game.SelectedObject
+    pub selection_state: DrawSelectionState
+}
+
+pub fn GameScene.new(now: u64) -> GameScene {
+    GameScene {
+        scene: Scene.new(.Game),
+        update_draw_position: false,
+        disconnection_requested: false,
+        time_cleanup: now + 5000,
+        alpha_changed: false,
+        alpha_timer: 0,
+        force_stop_scene: false,
+        lights: Vec.new(),
+        time_ping: 0,
+        use_item_queue: classicuo.game.UseItemQueue.new(now),
+        use_object_handles: false,
+        following_mode: false,
+        following_target: 0,
+        is_mouse_left_down: false,
+        hold_mouse_2sec_over_item_time: 0,
+        is_selection_active: false,
+        selection_start: classicuo.renderer.Point.zero(),
+        selection_end: classicuo.renderer.Point.zero(),
+        selection_rect_obj: classicuo.renderer.Rect.empty(),
+        rectangle_player: classicuo.renderer.Rect.empty(),
+        last_selected_multi_position: classicuo.renderer.Point.zero(),
+        time_to_place_multi: 0,
+        right_mouse_pressed: false,
+        continue_running: false,
+        boat_run: false,
+        boat_is_moving: false,
+        last_boat_direction: .North,
+        walk_flags: [false, false, false, false, false],
+        requested_war_mode: false,
+        draw: GameDrawState.new(),
+        render_lists: RenderLists.new(),
+        selected: classicuo.game.SelectedObject.new(),
+        selection_state: DrawSelectionState.new(),
+    }
+}
+
+pub fn GameScene.double_click_delayed(mut s: GameScene, serial: u32) {
+    s.use_item_queue.add(serial)
+}
+
+/// C# `UseLights`: custom light level compares personal/overall; otherwise real values.
+pub fn use_lights_from(
+    profile: Option<classicuo.configuration.Profile>,
+    personal: f32,
+    overall: f32,
+    real_personal: f32,
+    real_overall: f32,
+) -> bool {
+    if profile is .Some(p) {
+        if p.use_custom_light_level {
+            return personal < overall
+        }
+    }
+    real_personal < real_overall
+}
+
+pub fn use_alt_lights_from(profile: Option<classicuo.configuration.Profile>) -> bool {
+    if profile is .Some(p) {
+        return p.use_alternative_lights
+    }
+    false
+}
+
+/// C# `GameScene.Draw` first guard: !world.InGame returns false.
+pub fn GameScene.draw_enabled(s: GameScene, in_game: bool) -> bool {
+    let _ = s
+    in_game
+}
+
+@derive(Copy, Eq)
+pub struct DeathScreenState {
+    pub in_game: bool = false
+    pub player_is_dead: bool = false
+    pub death_screen_timer: i64 = 0
+    pub now_ticks: i64 = 0
+}
+
+/// C# death screen guard: enabled + in game + dead + timer > now.
+pub fn death_screen_active(
+    profile: classicuo.configuration.Profile,
+    state: DeathScreenState,
+) -> bool {
+    profile.enable_death_screen && state.in_game && state.player_is_dead
+        && state.death_screen_timer > state.now_ticks
+}
+
+pub enum GameAction {
+    SendPing,
+    StopAutoWalk,
+    ShowStoppedFollowing,
+    ShowNowFollowing,
+    SendLogoutNotification,
+    DisconnectAndReturnToLogin,
+    SetSceneLogin { reconnect: bool },
+    ShowConnectionLost { message: str },
+    RecordCleanup,
+}
+
+/// C# `_timePing`: sends a ping every second while in game.
+pub fn GameScene.update_ping(mut s: GameScene, now_ticks: i64) -> Option<GameAction> {
+    if now_ticks > s.time_ping {
+        s.time_ping = now_ticks + 1000
+        return .Some(.SendPing)
+    }
+    .None
+}
+
+/// C# `_time_cleanup`: map.ClearUnusedBlocks request every 500 ms.
+pub fn GameScene.needs_cleanup(mut s: GameScene, now_ticks: u64) -> bool {
+    if s.time_cleanup < now_ticks {
+        s.time_cleanup = now_ticks + 500
+        return true
+    }
+    false
+}
+
+pub fn GameScene.stop_following(mut s: GameScene) -> bool {
+    if s.following_mode {
+        s.following_mode = false
+        s.following_target = 0
+        return true
+    }
+    false
+}
+
+pub fn GameScene.start_following(mut s: GameScene, serial: u32) {
+    s.following_mode = true
+    s.following_target = serial
+}
+
+@derive(Copy)
+pub struct FollowTarget {
+    pub serial: u32 = 0
+    pub exists: bool = false
+    pub distance: i32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i8 = 0
+}
+
+@derive(Copy)
+pub struct FollowPoint {
+    pub x: i32
+    pub y: i32
+    pub z: i8
+}
+
+@derive(Copy)
+pub struct FollowUpdate {
+    pub stop_following: bool
+    pub walk_to: Option<FollowPoint>
+}
+
+/// Mirrors the follow branch of `GameScene.Update`.
+pub fn GameScene.update_following(
+    mut s: GameScene,
+    target: Option<FollowTarget>,
+    auto_walking: bool,
+    client_view_range: i32,
+) -> FollowUpdate {
+    let stop = false
+    let walk: Option<FollowPoint> = .None
+    if s.following_mode && classicuo.game.is_mobile(s.following_target) && !auto_walking {
+        if target is .Some(follow) {
+            if follow.distance > client_view_range {
+                stop = s.stop_following()
+            } else if follow.distance > 3 {
+                walk = .Some(FollowPoint { x: follow.x, y: follow.y, z: follow.z })
+            }
+        } else {
+            stop = s.stop_following()
+        }
+    }
+    FollowUpdate { stop_following: stop, walk_to: walk }
+}
+
+@derive(Copy, Eq)
+pub struct QuitPromptResponse {
+    pub accepted: bool = false
+    pub overwrite_configuration_button: bool = true
+}
+
+/// Headless equivalent of the Quit question callback.
+pub fn GameScene.on_quit_prompt_confirmed(
+    mut s: GameScene,
+    response: QuitPromptResponse,
+) -> Vec<GameAction> {
+    let actions: Vec<GameAction> = Vec.new()
+    if !response.accepted {
+        return actions
+    }
+    if response.overwrite_configuration_button {
+        s.disconnection_requested = true
+        actions.push(.SendLogoutNotification)
+    } else {
+        actions.push(.DisconnectAndReturnToLogin)
+    }
+    actions
+}
+
+pub fn GameScene.socket_on_disconnected(
+    mut s: GameScene,
+    reconnect_setting: bool,
+    error_name: str,
+) -> Vec<GameAction> {
+    let actions: Vec<GameAction> = Vec.new()
+    if reconnect_setting {
+        s.force_stop_scene = true
+    } else {
+        let spaced = classicuo.utility.add_space_before_capital(error_name, true)
+        let text = "Connection lost:\n"
+        text.push(spaced)
+        actions.push(.ShowConnectionLost { message: text })
+    }
+    actions
+}
+
+pub fn GameScene.consume_force_stop(mut s: GameScene) -> Option<GameAction> {
+    if s.force_stop_scene {
+        s.force_stop_scene = false
+        return .Some(.SetSceneLogin { reconnect: true })
+    }
+    .None
+}
+
+pub struct JournalMessage {
+    pub text: str
+    pub name: str
+    pub hue: u16
+    pub parent_serial: Option<u32>
+    pub is_unicode: bool
+    pub text_type: classicuo.game.TextType
+    pub message_type: classicuo.game.MessageType
+}
+
+priv fn s8_valid_parent(serial: Option<u32>) -> bool {
+    if serial is .Some(value) {
+        return classicuo.game.is_valid(value)
+    }
+    false
+}
+
+/// Mirrors `GameScene.ChatOnMessageReceived` routing into World.Journal.Add.
+pub fn chat_journal_message(
+    e: classicuo.game.MessageEventArgs,
+    profile: classicuo.configuration.Profile,
+) -> Option<JournalMessage> {
+    if e.message_type == .Command {
+        return .None
+    }
+    let name: str = ""
+    let text: str = e.text.clone()
+    let hue: u16 = e.hue
+    match e.message_type {
+        .Regular | .Limit3Spell => {
+            if !s8_valid_parent(e.parent_serial) {
+                name = "System"
+            } else {
+                name = e.name.clone()
+            }
+        }
+        .System | .GmChat => {
+            if e.name.is_empty() || std.text.lower(e.name) == "system" {
+                name = "System"
+            } else {
+                name = e.name.clone()
+            }
+        }
+        .Emote => {
+            name = e.name.clone()
+            if e.hue == 0 {
+                hue = profile.emote_hue
+            }
+        }
+        .Label => {
+            if !s8_valid_parent(e.parent_serial) {
+                name = ""
+            } else if e.name.is_empty() {
+                name = "You see"
+            } else {
+                name = e.name.clone()
+            }
+        }
+        .Spell => {
+            name = e.name.clone()
+        }
+        .Party => {
+            name = "[Party]["
+            name.push(e.name)
+            name.push("]")
+            hue = profile.party_message_hue
+        }
+        .Alliance => {
+            name = "[Alliance]["
+            name.push(e.name)
+            name.push("]")
+            hue = profile.ally_message_hue
+        }
+        .Guild => {
+            name = "[Guild]["
+            name.push(e.name)
+            name.push("]")
+            hue = profile.guild_message_hue
+        }
+        _ => {
+            name = e.name.clone()
+        }
+    }
+    if text.is_empty() {
+        return .None
+    }
+    .Some(JournalMessage {
+        text,
+        name,
+        hue,
+        parent_serial: e.parent_serial,
+        is_unicode: e.is_unicode,
+        text_type: e.text_type,
+        message_type: e.message_type,
+    })
+}

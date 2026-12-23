@@ -1,0 +1,1026 @@
+// Headless port of ClassicUO.Game.Scenes.LoginScene, LoginSteps, ServerListEntry and CityInfo.
+//
+// Window sizing, gump creation, audio playback, socket transport, cliloc lookup and
+// citytext.enu file loading are decoupled into explicit state and `LoginAction`
+// outputs. Packet parsing uses the shared `classicuo.io.StackDataReader`.
+
+namespace classicuo.scenes
+
+@derive(Copy, Eq)
+pub enum LoginSteps {
+    Main
+    Connecting
+    VerifyingAccount
+    ServerSelection
+    LoginInToServer
+    CharacterSelection
+    EnteringBritania
+    CharacterCreation
+    CharacterCreationDone
+    PopUpMessage
+}
+
+pub fn LoginSteps.code(step: LoginSteps) -> u8 {
+    match step {
+        .Main => 0,
+        .Connecting => 1,
+        .VerifyingAccount => 2,
+        .ServerSelection => 3,
+        .LoginInToServer => 4,
+        .CharacterSelection => 5,
+        .EnteringBritania => 6,
+        .CharacterCreation => 7,
+        .CharacterCreationDone => 8,
+        .PopUpMessage => 9,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LoginGumpKind {
+    Login
+    Loading
+    CharacterSelection
+    ServerSelection
+    CharacterCreation
+}
+
+@derive(Copy, Eq)
+pub enum LoginButtons {
+    None
+    Ok
+    Cancel
+}
+
+pub struct LoginScreenDescriptor {
+    pub gump: LoginGumpKind
+    pub step: LoginSteps
+    pub label: str
+    pub cliloc: i32
+    pub buttons: LoginButtons
+    pub cursor_loading: bool
+    pub clears_world: bool
+    pub resets_ping_timer: bool
+}
+
+pub enum LoginAction {
+    Connect { account: str, password: str },
+    Disconnect,
+    SendPing,
+    SendSelectServer(u8),
+    SendSelectCharacter { index: u32, name: str },
+    SendCreateCharacter {
+        name: str,
+        city_index: i32,
+        profession: u8,
+        slot: u32,
+        server_index: u8,
+    },
+    SendDeleteCharacter(u8),
+    SaveCredentials { username: str, password: str },
+    SaveLastServer { index: u16, name: str },
+    SaveLastCharacter { account: str, server: str, name: str },
+    ShowGump(LoginGumpKind),
+    ShowPopupMessage(str),
+    PlayLoginMusic,
+    StopAudio,
+    ClearWorldEntities,
+    SetLoadingCursor(bool),
+    SendSeed {
+        address: u32,
+        old: bool,
+        major: u8,
+        minor: u8,
+        build: u8,
+        extra: u8,
+    },
+    SendFirstLogin { account: str, password: str },
+    SendSecondLogin { account: str, password: str, seed: u32 },
+    RelayConnect { ip_u32: u32, port: u16, seed: u32, ignore_relay: bool },
+    InitializeEncryption { seed: bool, value: u32 },
+    EnableCompression,
+    SendRelaySeed(u32),
+}
+
+pub struct ServerListEntry {
+    pub address: u32
+    pub index: u16
+    pub name: str
+    pub percent_full: u8
+    pub timezone: u8
+    pub ping: i32
+    pub packet_loss: i32
+    pub ping_status_success: bool
+    pub sending: bool
+    pub can_ping: bool
+    results: Vec<bool>
+    pub result_index: u64
+}
+
+pub fn ServerListEntry.new() -> ServerListEntry {
+    let results = Vec.with_capacity(10)
+    for _ in 0..10 {
+        results.push(false)
+    }
+    ServerListEntry {
+        address: 0,
+        index: 0,
+        name: "",
+        percent_full: 0,
+        timezone: 0,
+        ping: -1,
+        packet_loss: 0,
+        ping_status_success: false,
+        sending: false,
+        can_ping: true,
+        results,
+        result_index: 0,
+    }
+}
+
+pub fn ServerListEntry.create(mut p: classicuo.io.StackDataReader) -> ServerListEntry {
+    let entry = ServerListEntry.new()
+    entry.index = p.read_u16_be()
+    entry.name = p.read_ascii(32, true)
+    entry.percent_full = p.read_u8()
+    entry.timezone = p.read_u8()
+    entry.address = p.read_u32_be()
+    entry
+}
+
+pub fn ServerListEntry.do_ping(mut e: ServerListEntry) -> bool {
+    if e.can_ping && !e.sending {
+        if e.result_index >= 10 {
+            e.result_index = 0
+        }
+        e.sending = true
+        true
+    } else {
+        false
+    }
+}
+
+priv fn s8_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@derive(Copy, Eq)
+pub struct PingReply {
+    pub has_reply: bool = false
+    pub roundtrip_ms: i32 = 0
+    pub success: bool = false
+}
+
+pub fn ServerListEntry.on_ping_completed(
+    mut e: ServerListEntry,
+    index: u64,
+    reply: PingReply,
+) {
+    if reply.has_reply {
+        e.ping = reply.roundtrip_ms
+        e.ping_status_success = reply.success
+        if index < e.results.len() {
+            e.results[index] = reply.success
+        }
+    }
+    let failures: i32 = 0
+    for i in 0..e.result_index {
+        if i < e.results.len() && !e.results[i] {
+            failures += 1
+        }
+    }
+    e.packet_loss = (s8_max_i32(1, failures) / s8_max_i32(1, e.result_index.to_i32())) * 100
+    e.sending = false
+}
+
+pub fn ServerListEntry.dispose(mut e: ServerListEntry) {
+    e.can_ping = false
+    e.sending = false
+}
+
+pub fn ServerListEntry.result_at(e: ServerListEntry, index: u64) -> bool {
+    if index >= e.results.len() {
+        return false
+    }
+    e.results[index]
+}
+
+pub struct CityInfo {
+    pub building: str
+    pub city: str
+    pub description: str
+    pub index: i32
+    pub is_new_city: bool
+    pub map: u32
+    pub x: u16
+    pub y: u16
+    pub z: i8
+}
+
+pub fn CityInfo.new(
+    index: i32,
+    city: str,
+    building: str,
+    description: str,
+    x: u16,
+    y: u16,
+    z: i8,
+    map: u32,
+    is_new: bool,
+) -> CityInfo {
+    CityInfo {
+        building: building.clone(),
+        city: city.clone(),
+        description: description.clone(),
+        index,
+        is_new_city: is_new,
+        map,
+        x,
+        y,
+        z,
+    }
+}
+
+pub struct LoginScene {
+    pub scene: Scene
+    pub reconnect: bool
+    pub current_login_step: LoginSteps
+    pub last_login_step: LoginSteps
+    pub servers: Vec<ServerListEntry>
+    pub cities: Vec<CityInfo>
+    pub characters: Vec<str>
+    pub characters_loaded: bool
+    pub popup_message: str
+    pub server_index: u8
+    pub account: str
+    pub password: str
+    pub auto_login: bool
+    pub login_delay_min: i32
+    pub login_delay_max: i32
+    pub ping_time: u64
+    pub reconnect_time: i64
+    pub reconnect_try_counter: i32
+    pub server_name: str
+    pub cursor_loading: bool
+    pub client_flags: u32
+    pub last_characters: classicuo.game.LastCharacterManager
+}
+
+pub fn LoginScene.new() -> LoginScene {
+    LoginScene {
+        scene: Scene.new(.Login),
+        reconnect: false,
+        current_login_step: .Main,
+        last_login_step: .Main,
+        servers: Vec.new(),
+        cities: Vec.new(),
+        characters: Vec.new(),
+        characters_loaded: false,
+        popup_message: "",
+        server_index: 0,
+        account: "",
+        password: "",
+        auto_login: false,
+        login_delay_min: 0,
+        login_delay_max: 0,
+        ping_time: 0,
+        reconnect_time: 0,
+        reconnect_try_counter: 1,
+        server_name: "",
+        cursor_loading: false,
+        client_flags: 0,
+        last_characters: classicuo.game.LastCharacterManager.new(),
+    }
+}
+
+pub fn LoginScene.can_autologin(s: LoginScene) -> bool {
+    s.auto_login || s.reconnect
+}
+
+pub fn LoginScene.load(
+    mut s: LoginScene,
+    settings: classicuo.configuration.Settings,
+    skip_login_screen: bool,
+    encrypt_key: str,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    s.auto_login = settings.auto_login
+    classicuo.scenes.Scene.load(mut s.scene)
+    actions.push(.ShowGump(.Login))
+    actions.push(.PlayLoginMusic)
+    if (s.can_autologin() && s.current_login_step != .Main) || skip_login_screen {
+        if !settings.username.is_empty() {
+            let password = classicuo.utility.decrypt(settings.password, encrypt_key)
+            let connect_actions = s.connect(settings.username, password, settings, encrypt_key)
+            for action in move connect_actions {
+                actions.push(move action)
+            }
+        }
+    }
+    actions
+}
+
+pub fn LoginScene.unload(mut s: LoginScene) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    if s.scene.is_destroyed {
+        return actions
+    }
+    actions.push(.StopAudio)
+    s.cursor_loading = false
+    classicuo.scenes.Scene.unload(mut s.scene)
+    actions
+}
+
+pub fn LoginScene.connect(
+    mut s: LoginScene,
+    account: str,
+    password: str,
+    settings: classicuo.configuration.Settings,
+    encrypt_key: str,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    if s.current_login_step == .Connecting {
+        return actions
+    }
+    s.account = account.clone()
+    s.password = password.clone()
+    if settings.save_account {
+        actions.push(.SaveCredentials {
+            username: account.clone(),
+            password: classicuo.utility.encrypt(password, encrypt_key),
+        })
+    }
+    if !s.reconnect {
+        s.current_login_step = .Connecting
+    }
+    actions.push(.Connect { account: account.clone(), password: password.clone() })
+    actions
+}
+
+pub fn LoginScene.get_server_index_by_name(s: LoginScene, name: str) -> i32 {
+    let trimmed = name.trim()
+    if !trimmed.is_empty() {
+        let lower = std.text.lower(name)
+        for i in 0..s.servers.len() {
+            if std.text.lower(s.servers[i].name) == lower {
+                return i.to_i32()
+            }
+        }
+    }
+    -1
+}
+
+pub fn LoginScene.get_server_index_from_settings(
+    s: LoginScene,
+    settings: classicuo.configuration.Settings,
+) -> i32 {
+    let index = s.get_server_index_by_name(settings.last_server_name)
+    let resolved = if index == -1 { settings.last_server_num.to_i32() } else { index }
+    if resolved < 0 || resolved >= s.servers.len().to_i32() {
+        0
+    } else {
+        resolved
+    }
+}
+
+pub fn LoginScene.select_server(
+    mut s: LoginScene,
+    index: u8,
+    settings: classicuo.configuration.Settings,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    let _ = settings
+    if s.current_login_step != .ServerSelection {
+        return actions
+    }
+    for i in 0..s.servers.len() {
+        if s.servers[i].index == index {
+            s.server_index = i.to_u8()
+            break
+        }
+    }
+    let selected = s.server_index.to_u64()
+    if selected >= s.servers.len() {
+        return actions
+    }
+    let selected_name = s.servers[selected].name.clone()
+    actions.push(.SaveLastServer {
+        index: (1 + s.server_index.to_u16()),
+        name: selected_name.clone(),
+    })
+    s.current_login_step = .LoginInToServer
+    s.server_name = selected_name
+    actions.push(.SendSelectServer(index))
+    actions
+}
+
+pub fn LoginScene.select_character(mut s: LoginScene, index: u32) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    if s.current_login_step != .CharacterSelection {
+        return actions
+    }
+    if index.to_u64() >= s.characters.len() {
+        return actions
+    }
+    let name = s.characters[index.to_u64()].clone()
+    s.last_characters.save(s.account, s.server_name, name)
+    actions.push(.SaveLastCharacter {
+        account: s.account.clone(),
+        server: s.server_name.clone(),
+        name: name.clone(),
+    })
+    s.current_login_step = .EnteringBritania
+    actions.push(.SendSelectCharacter { index, name })
+    actions
+}
+
+pub fn LoginScene.start_char_creation(mut s: LoginScene) {
+    if s.current_login_step == .CharacterSelection {
+        s.current_login_step = .CharacterCreation
+    }
+}
+
+pub fn LoginScene.create_character(
+    mut s: LoginScene,
+    character_name: str,
+    city_index: i32,
+    profession: u8,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    let slot: u64 = s.characters.len()
+    for i in 0..s.characters.len() {
+        if s.characters[i].is_empty() {
+            slot = i
+            break
+        }
+    }
+    s.last_characters.save(s.account, s.server_name, character_name)
+    actions.push(.SaveLastCharacter {
+        account: s.account.clone(),
+        server: s.server_name.clone(),
+        name: character_name.clone(),
+    })
+    actions.push(.SendCreateCharacter {
+        name: character_name.clone(),
+        city_index,
+        profession,
+        slot: slot.to_u32(),
+        server_index: s.server_index,
+    })
+    s.current_login_step = .CharacterCreationDone
+    actions
+}
+
+pub fn LoginScene.delete_character(s: LoginScene, index: u32) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    if s.current_login_step == .CharacterSelection {
+        actions.push(.SendDeleteCharacter(index.to_u8()))
+    }
+    actions
+}
+
+pub fn LoginScene.step_back(
+    mut s: LoginScene,
+    settings: classicuo.configuration.Settings,
+    encrypt_key: str,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    s.popup_message = ""
+    if s.characters_loaded && s.current_login_step != .CharacterCreation {
+        s.current_login_step = .LoginInToServer
+    }
+    match s.current_login_step {
+        .Connecting | .VerifyingAccount | .ServerSelection => {
+            s.servers.clear()
+            s.current_login_step = .Main
+            actions.push(.Disconnect)
+        }
+        .LoginInToServer => {
+            actions.push(.Disconnect)
+            s.characters.clear()
+            s.characters_loaded = false
+            s.servers.clear()
+            let account = s.account.clone()
+            let password = s.password.clone()
+            let connect_actions = s.connect(account, password, settings, encrypt_key)
+            for action in move connect_actions {
+                actions.push(move action)
+            }
+        }
+        .CharacterCreation => {
+            s.current_login_step = .CharacterSelection
+        }
+        .PopUpMessage | .CharacterSelection => {
+            actions.push(.Disconnect)
+            s.characters.clear()
+            s.characters_loaded = false
+            s.servers.clear()
+            s.current_login_step = .Main
+        }
+        _ => {}
+    }
+    actions
+}
+
+pub fn LoginScene.get_city(s: LoginScene, index: u64) -> Option<CityInfo> {
+    s.cities.get_cloned(index)
+}
+
+priv fn s8_loading_screen(
+    mut s: LoginScene,
+    step: LoginSteps,
+) -> LoginScreenDescriptor {
+    let label: str = ""
+    let cliloc: i32 = 0
+    let buttons: LoginButtons = .None
+    let cursor_loading: bool = step != .PopUpMessage
+    if !s.popup_message.is_empty() {
+        label = s.popup_message.clone()
+        buttons = .Ok
+        s.popup_message = ""
+    } else {
+        match step {
+            .Connecting => {
+                label = "Connecting..."
+                cliloc = 3000002
+                buttons = .Cancel
+            }
+            .VerifyingAccount => {
+                label = "Verifying Account..."
+                cliloc = 3000003
+                buttons = .Cancel
+            }
+            .LoginInToServer => {
+                label = "Logging into Shard"
+                cliloc = 3000053
+            }
+            .EnteringBritania => {
+                label = "Entering Britannia..."
+                cliloc = 3000001
+            }
+            .CharacterCreationDone => {
+                label = "Creating character..."
+            }
+            _ => {}
+        }
+    }
+    LoginScreenDescriptor {
+        gump: .Loading,
+        step,
+        label,
+        cliloc,
+        buttons,
+        cursor_loading,
+        clears_world: true,
+        resets_ping_timer: false,
+    }
+}
+
+/// Mirrors `GetGumpForStep` plus the loading screen text/button selection. Clears the
+/// world entity snapshot request marker (the adapter clears its item/mobile collections)
+/// and consumes `popup_message` like the C# gump construction.
+pub fn LoginScene.get_gump_for_step(mut s: LoginScene, now_ticks: u64) -> LoginScreenDescriptor {
+    let descriptor = LoginScreenDescriptor {
+        gump: .Login,
+        step: .Main,
+        label: "",
+        cliloc: 0,
+        buttons: .None,
+        cursor_loading: false,
+        clears_world: true,
+        resets_ping_timer: false,
+    }
+    match s.current_login_step {
+        .Main => {
+            s.popup_message = ""
+            s.cursor_loading = false
+            descriptor = LoginScreenDescriptor {
+                gump: .Login,
+                step: .Main,
+                label: "",
+                cliloc: 0,
+                buttons: .None,
+                cursor_loading: false,
+                clears_world: true,
+                resets_ping_timer: false,
+            }
+        }
+        .Connecting | .VerifyingAccount | .LoginInToServer | .EnteringBritania
+        | .PopUpMessage | .CharacterCreationDone => {
+            let step = s.current_login_step
+            let desc = s8_loading_screen(mut s, step)
+            s.cursor_loading = desc.cursor_loading
+            descriptor = desc
+        }
+        .CharacterSelection => {
+            s.cursor_loading = false
+            descriptor = LoginScreenDescriptor {
+                gump: .CharacterSelection,
+                step: .CharacterSelection,
+                label: "",
+                cliloc: 0,
+                buttons: .None,
+                cursor_loading: false,
+                clears_world: true,
+                resets_ping_timer: false,
+            }
+        }
+        .ServerSelection => {
+            s.cursor_loading = false
+            s.ping_time = now_ticks + 60000
+            descriptor = LoginScreenDescriptor {
+                gump: .ServerSelection,
+                step: .ServerSelection,
+                label: "",
+                cliloc: 0,
+                buttons: .None,
+                cursor_loading: false,
+                clears_world: true,
+                resets_ping_timer: true,
+            }
+        }
+        .CharacterCreation => {
+            s.cursor_loading = false
+            s.ping_time = now_ticks + 60000
+            descriptor = LoginScreenDescriptor {
+                gump: .CharacterCreation,
+                step: .CharacterCreation,
+                label: "",
+                cliloc: 0,
+                buttons: .None,
+                cursor_loading: false,
+                clears_world: true,
+                resets_ping_timer: true,
+            }
+        }
+    }
+    descriptor
+}
+
+/// Mirrors the LoadingGump OK/Cancel click callback: both buttons call StepBack.
+pub fn LoginScene.on_loading_button_click(
+    mut s: LoginScene,
+    button: LoginButtons,
+    settings: classicuo.configuration.Settings,
+    encrypt_key: str,
+) -> Vec<LoginAction> {
+    if button == .Ok || button == .Cancel {
+        s.step_back(settings, encrypt_key)
+    } else {
+        Vec.new()
+    }
+}
+
+priv fn s8_reconnect_message(counter: i32, error_name: str) -> str {
+    let spaced = classicuo.utility.add_space_before_capital(error_name, true)
+    let out = "Reconnect, please wait...`"
+    std.text.push_i64(mut out, counter.to_i64())
+    out.push("`\n`")
+    out.push(spaced)
+    out.push("`")
+    out
+}
+
+pub fn LoginScene.update(
+    mut s: LoginScene,
+    now_ticks: i64,
+    connected: bool,
+    settings: classicuo.configuration.Settings,
+    encrypt_key: str,
+    time_delta: f32,
+    mouse_position: classicuo.renderer.Point,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    classicuo.scenes.Scene.update(mut s.scene, time_delta, mouse_position)
+
+    if s.last_login_step != s.current_login_step {
+        s.cursor_loading = false
+        let desc = s.get_gump_for_step(now_ticks.to_u64())
+        actions.push(.ClearWorldEntities)
+        actions.push(.SetLoadingCursor(desc.cursor_loading))
+        actions.push(.ShowGump(desc.gump))
+        s.last_login_step = s.current_login_step
+    }
+
+    if s.reconnect
+        && (s.current_login_step == .PopUpMessage || s.current_login_step == .Main)
+        && !connected
+    {
+        if s.reconnect_time < now_ticks {
+            if !s.account.is_empty() {
+                let password = classicuo.utility.decrypt(settings.password, encrypt_key)
+                let account = s.account.clone()
+                let connect_actions = s.connect(account, password, settings, encrypt_key)
+                for action in move connect_actions {
+                    actions.push(move action)
+                }
+            } else if !settings.username.is_empty() {
+                let password = classicuo.utility.decrypt(settings.password, encrypt_key)
+                let connect_actions = s.connect(settings.username, password, settings, encrypt_key)
+                for action in move connect_actions {
+                    actions.push(move action)
+                }
+            }
+            let time_t = settings.reconnect_time * 1000
+            if time_t < 1000 {
+                time_t = 1000
+            }
+            s.reconnect_time = now_ticks + time_t
+            s.reconnect_try_counter += 1
+        }
+    }
+
+    if (s.current_login_step == .CharacterCreation
+            || s.current_login_step == .CharacterSelection)
+        && now_ticks > s.ping_time.to_i64()
+    {
+        if connected {
+            actions.push(.SendPing)
+        }
+        s.ping_time = now_ticks.to_u64() + 60000
+    }
+    actions
+}
+
+priv fn s8_trim_nul(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 0 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn parse_character_list(mut p: classicuo.io.StackDataReader) -> Vec<str> {
+    let count = p.read_u8().to_u64()
+    let characters: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let raw = p.read_ascii(30)
+        characters.push(s8_trim_nul(raw))
+        p.skip(30)
+    }
+    characters
+}
+
+pub fn parse_cities(mut p: classicuo.io.StackDataReader, version: u32) -> Vec<CityInfo> {
+    let count = p.read_u8().to_u64()
+    let is_new = version >= classicuo.utility.CV_70130
+    let oldtowns: [classicuo.renderer.Point; 10] = [
+        classicuo.renderer.Point.new(105, 130),
+        classicuo.renderer.Point.new(245, 90),
+        classicuo.renderer.Point.new(165, 200),
+        classicuo.renderer.Point.new(395, 160),
+        classicuo.renderer.Point.new(200, 305),
+        classicuo.renderer.Point.new(335, 250),
+        classicuo.renderer.Point.new(160, 395),
+        classicuo.renderer.Point.new(100, 250),
+        classicuo.renderer.Point.new(270, 130),
+        classicuo.renderer.Point.new(0xFFFF, 0xFFFF),
+    ]
+    let cities: Vec<CityInfo> = Vec.with_capacity(count)
+    for i in 0..count {
+        if is_new {
+            let city_index = p.read_u8().to_i32()
+            let city_name = p.read_ascii(32)
+            let city_building = p.read_ascii(32)
+            let city_x = p.read_u32_be().to_u16()
+            let city_y = p.read_u32_be().to_u16()
+            let city_z = p.read_u32_be().to_i32().to_i8()
+            let city_map = p.read_u32_be()
+            let _description_cliloc = p.read_u32_be()
+            p.skip(4)
+            cities.push(CityInfo.new(
+                city_index,
+                city_name,
+                city_building,
+                "",
+                city_x,
+                city_y,
+                city_z,
+                city_map,
+                true,
+            ))
+        } else {
+            let city_index = p.read_u8().to_i32()
+            let city_name = p.read_ascii(31)
+            let city_building = p.read_ascii(31)
+            let town = oldtowns[i % 10]
+            cities.push(CityInfo.new(
+                city_index,
+                city_name,
+                city_building,
+                "",
+                town.x.to_u16(),
+                town.y.to_u16(),
+                0,
+                0,
+                false,
+            ))
+        }
+    }
+    cities
+}
+
+pub fn LoginScene.update_character_list(
+    mut s: LoginScene,
+    mut p: classicuo.io.StackDataReader,
+    now_ticks: u64,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    s.characters = parse_character_list(mut p)
+    s.characters_loaded = true
+    if s.current_login_step != .PopUpMessage {
+        s.popup_message = ""
+    }
+    s.current_login_step = .CharacterSelection
+    actions.push(.ClearWorldEntities)
+    actions.push(.ShowGump(.CharacterSelection))
+    if !s.popup_message.is_empty() {
+        actions.push(.ShowPopupMessage(s.popup_message.clone()))
+        s.popup_message = ""
+    }
+    let _ = now_ticks
+    actions
+}
+
+pub fn LoginScene.receive_character_list(
+    mut s: LoginScene,
+    mut p: classicuo.io.StackDataReader,
+    flags: u32,
+    version: u32,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    s.characters = parse_character_list(mut p)
+    s.characters_loaded = true
+    s.cities = parse_cities(mut p, version)
+    s.client_flags = flags
+    s.current_login_step = .CharacterSelection
+
+    let char_to_select: u32 = 0
+    let have_any_character = false
+    let can_login = s.can_autologin()
+    if s.auto_login {
+        s.auto_login = false
+    }
+    let last_char_name = s.last_characters.get_last_character(s.account, s.server_name)
+    for i in 0..s.characters.len() {
+        if !s.characters[i].is_empty() {
+            have_any_character = true
+            if s.characters[i] == last_char_name {
+                char_to_select = i.to_u32()
+                break
+            }
+        }
+    }
+    if can_login && have_any_character {
+        let select_actions = s.select_character(char_to_select)
+        for action in move select_actions {
+            actions.push(move action)
+        }
+    } else if !have_any_character {
+        s.start_char_creation()
+    }
+    actions
+}
+
+pub fn LoginScene.handle_error_code(
+    mut s: LoginScene,
+    mut p: classicuo.io.StackDataReader,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    let code = p.read_u8()
+    let packet_id: u8 = if p.buffer().len() > 0 { p.buffer()[0] } else { 0 }
+    let message = classicuo.game.get_error(packet_id, code)
+    if message is .Some(msg) {
+        if !msg.fallback.is_empty() {
+            s.popup_message = msg.fallback.clone()
+        } else {
+            s.popup_message = "Login error"
+        }
+    }
+    s.current_login_step = .PopUpMessage
+    s.login_delay_min = 0
+    s.login_delay_max = 0
+    actions
+}
+
+pub fn LoginScene.handle_login_delay_packet(
+    mut s: LoginScene,
+    mut p: classicuo.io.StackDataReader,
+) {
+    let delay = p.read_u8().to_i32()
+    s.login_delay_min = (delay - 1) * 10
+    s.login_delay_max = delay * 10
+}
+
+pub fn LoginScene.handle_relay_server_packet(
+    mut s: LoginScene,
+    mut p: classicuo.io.StackDataReader,
+    ignore_relay_ip: bool,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    let ip = p.read_u32_le()
+    let port = p.read_u16_be()
+    let seed = p.read_u32_be()
+    actions.push(.Disconnect)
+    actions.push(.RelayConnect { ip_u32: ip, port, seed, ignore_relay: ignore_relay_ip })
+    actions.push(.InitializeEncryption { seed: false, value: seed })
+    actions.push(.EnableCompression)
+    actions.push(.SendRelaySeed(seed))
+    actions.push(.SendSecondLogin {
+        account: s.account.clone(),
+        password: s.password.clone(),
+        seed,
+    })
+    actions
+}
+
+pub fn LoginScene.server_list_received(
+    mut s: LoginScene,
+    mut p: classicuo.io.StackDataReader,
+    settings: classicuo.configuration.Settings,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    let _flags = p.read_u8()
+    let count = p.read_u16_be().to_u64()
+    s.servers.clear()
+    for _ in 0..count {
+        s.servers.push(ServerListEntry.create(mut p))
+    }
+    s.current_login_step = .ServerSelection
+    if s.can_autologin() && s.servers.len() != 0 {
+        let index = s.get_server_index_from_settings(settings)
+        if index >= 0 && index.to_u64() < s.servers.len() {
+            let server_index = s.servers[index.to_u64()].index.to_u8()
+            let select_actions = s.select_server(server_index, settings)
+            for action in move select_actions {
+                actions.push(move action)
+            }
+        }
+    }
+    actions
+}
+
+pub fn LoginScene.receive_connected(
+    mut s: LoginScene,
+    local_ip: u32,
+    version: u32,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    s.current_login_step = .VerifyingAccount
+    actions.push(.InitializeEncryption { seed: true, value: local_ip })
+    if version >= classicuo.utility.CV_6040 {
+        let major = ((version >> 24) & 0xFF).to_u8()
+        let minor = ((version >> 16) & 0xFF).to_u8()
+        let build = ((version >> 8) & 0xFF).to_u8()
+        let extra = (version & 0xFF).to_u8()
+        actions.push(.SendSeed {
+            address: local_ip,
+            old: false,
+            major,
+            minor,
+            build,
+            extra,
+        })
+    } else {
+        actions.push(.SendSeed {
+            address: local_ip,
+            old: true,
+            major: 0,
+            minor: 0,
+            build: 0,
+            extra: 0,
+        })
+    }
+    actions.push(.SendFirstLogin {
+        account: s.account.clone(),
+        password: s.password.clone(),
+    })
+    actions
+}
+
+pub fn LoginScene.receive_disconnected(
+    mut s: LoginScene,
+    error_code: i32,
+    error_name: str,
+    reconnect_setting: bool,
+) -> Vec<LoginAction> {
+    let actions: Vec<LoginAction> = Vec.new()
+    if s.current_login_step == .CharacterCreation {
+        return actions
+    }
+    if error_code != 0 {
+        s.characters.clear()
+        s.characters_loaded = false
+        s.servers.clear()
+        if reconnect_setting {
+            s.reconnect = true
+            s.popup_message = s8_reconnect_message(s.reconnect_try_counter, error_name)
+        } else {
+            let spaced = classicuo.utility.add_space_before_capital(error_name, true)
+            let text = "Connection lost:\n"
+            text.push(spaced)
+            s.popup_message = text
+        }
+        s.current_login_step = .PopUpMessage
+    }
+    actions
+}

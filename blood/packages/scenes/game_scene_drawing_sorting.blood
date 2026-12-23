@@ -1,0 +1,1684 @@
+// Headless port of ClassicUO.Game.Scenes.GameSceneDrawingSorting.
+//
+// GPU mesh uploads, batcher draws, map chunk storage and global client/profile state
+// are decoupled. Callers pass `SceneObject` snapshots, tile-data snapshots, a profile
+// snapshot and explicit viewport/selection state. Functions return pure draw-order
+// decisions, push/selection results and mesh/light/foliage intents.
+
+namespace classicuo.scenes
+
+@derive(Copy, Eq)
+pub struct SceneTileData {
+    pub info: classicuo.game.TileDataInfo = classicuo.game.TileDataInfo.new()
+    pub flags: u64 = 0
+    pub is_no_shoot: bool = false
+    pub is_window: bool = false
+    pub is_tree: bool = false
+    pub is_rock: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum SceneObjectKind {
+    Other
+    Land
+    Static
+    Multi
+    Mobile
+    Item
+    GameEffect
+}
+
+/// Snapshot of a drawable GameObject for drawing-sort logic.
+pub struct SceneObject {
+    pub id: u64 = 0
+    pub kind: SceneObjectKind = .Other
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i8 = 0
+    pub graphic: u16 = 0
+    pub hue: u16 = 0
+    pub priority_z: i32 = 0
+    pub alpha_hue: u8 = 0xFF
+    pub allowed_to_draw: bool = true
+    pub is_destroyed: bool = false
+    pub is_position_changed: bool = false
+    pub real_screen_x: i32 = 0
+    pub real_screen_y: i32 = 0
+    pub in_chunk_mesh: bool = false
+    pub mesh_sprite_index: i32 = -1
+    pub is_stretched: bool = false
+    pub average_z: i8 = 0
+    pub min_z: i8 = 0
+    pub is_corpse: bool = false
+    pub is_multi: bool = false
+    pub is_locked: bool = false
+    pub is_vegetation: bool = false
+    pub item: SceneTileData = SceneTileData {}
+    pub offset_x: f32 = 0.0f32
+    pub offset_y: f32 = 0.0f32
+    pub offset_z: f32 = 0.0f32
+    pub distance: i32 = 0
+    pub mouse_selection: bool = false
+    pub foliage_index: i8 = -1
+    pub is_lightning: bool = false
+    pub is_player: bool = false
+    pub object_handles_status: classicuo.game.ObjectHandlesStatus = .None
+    pub name_overhead_allowed: bool = true
+}
+
+@derive(Copy, Eq)
+pub struct DrawSelectionState {
+    pub selected_id: Option<u64>
+    pub selected_depth: Option<f32>
+}
+
+pub fn DrawSelectionState.new() -> DrawSelectionState {
+    DrawSelectionState { selected_id: .None, selected_depth: .None }
+}
+
+@derive(Copy)
+pub struct MeshHue {
+    pub hue_x: f32
+    pub hue_y: f32
+}
+
+@derive(Copy)
+pub struct PushDecision {
+    pub queue: bool
+    pub transparent: bool
+    pub select: bool
+    pub depth: f32
+}
+
+@derive(Copy)
+pub struct AlphaResult {
+    pub keep: bool
+    pub alpha_hue: u8
+    pub allow_selection: bool
+}
+
+@derive(Copy, Eq)
+pub struct AlphaFlags {
+    pub no_draw_roofs: bool = false
+    pub alpha_changed: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ObjectHandleInput {
+    pub use_object_handles: bool = false
+    pub allowed: bool = true
+}
+
+@derive(Copy, Eq)
+pub struct PushFlags {
+    pub is_transparent: bool = false
+    pub allow_selection: bool = true
+    pub mouse_inside_cot_circle: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum MeshLayerKind {
+    Land
+    Statics
+}
+
+@derive(Copy, Eq)
+pub enum StaticTailAction {
+    Break
+    Continue
+    Return
+}
+
+pub struct StaticTailContext {
+    pub max_ground_z: i8 = 127
+    pub max_z: i32 = 127
+    pub min_pixel_y: f32 = 0.0f32
+    pub max_pixel_y: f32 = 0.0f32
+    pub alpha_changed: bool = false
+    pub no_draw_roofs: bool = false
+    pub cot_gradient_mode: bool = false
+    pub mouse_inside_cot_circle: bool = false
+    pub cot_radius_sq: f32 = 0.0f32
+    pub cot_player_screen_pos: classicuo.renderer.Vec2 = classicuo.renderer.Vec2.new(0.0f32, 0.0f32)
+    pub player_z: i32 = 0
+    pub player_x: i32 = 0
+    pub player_y: i32 = 0
+    pub rectangle_player: classicuo.renderer.Rect = classicuo.renderer.Rect.empty()
+    pub art_bounds: classicuo.renderer.Rect = classicuo.renderer.Rect.empty()
+    pub foliage_index: i8 = 0
+    pub client_view_range: i32 = 24
+    pub player_is_dead: bool = false
+}
+
+@derive(Copy)
+pub struct StaticTailResult {
+    pub action: StaticTailAction
+    pub ret_value: bool
+    pub max_object_z: i32
+    pub alpha_hue: u8
+    pub push: bool
+    pub push_transparent: bool
+    pub push_allow_selection: bool
+    pub mesh_visible: bool
+    pub mesh_cot: bool
+    pub mesh_sprite_index: i32
+    pub mesh_hue: Option<MeshHue>
+    pub add_light: bool
+    pub light_x: i32
+    pub light_y: i32
+    pub foliage_added: bool
+    pub apply_union: bool
+    pub foliage_index: i8
+    pub selected: bool
+}
+
+priv fn s8_default_static_tail_result(action: StaticTailAction, max_object_z: i32) -> StaticTailResult {
+    StaticTailResult {
+        action,
+        ret_value: false,
+        max_object_z,
+        alpha_hue: 0,
+        push: false,
+        push_transparent: false,
+        push_allow_selection: false,
+        mesh_visible: false,
+        mesh_cot: false,
+        mesh_sprite_index: -1,
+        mesh_hue: .None,
+        add_light: false,
+        light_x: 0,
+        light_y: 0,
+        foliage_added: false,
+        apply_union: false,
+        foliage_index: -1,
+        selected: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DrawObjectDisposition {
+    None
+    Skip
+    StopChain
+    Queued
+    Mesh
+}
+
+pub struct DrawObjectOutcome {
+    pub disposition: DrawObjectDisposition = .None
+    pub obj: SceneObject = SceneObject {}
+    pub stop_chain: bool = false
+    pub ret_value: bool = false
+    pub push: bool = false
+    pub push_transparent: bool = false
+    pub push_allow_selection: bool = false
+    pub mesh_visible: bool = false
+    pub mesh_layer: MeshLayerKind = .Statics
+    pub mesh_cot: bool = false
+    pub mesh_sprite_index: i32 = -1
+    pub mesh_hue: Option<MeshHue> = .None
+    pub add_light: bool = false
+    pub light_x: i32 = 0
+    pub light_y: i32 = 0
+    pub foliage_added: bool = false
+    pub apply_union: bool = false
+    pub object_handle_update: bool = false
+    pub object_handle_status: classicuo.game.ObjectHandlesStatus = .None
+    pub selected: bool = false
+    pub max_object_z: i32 = 0
+}
+
+pub struct SceneDrawContext {
+    pub profile: classicuo.configuration.Profile
+    pub max_ground_z: i8
+    pub max_z: i32
+    pub min_pixel: classicuo.renderer.Vec2
+    pub max_pixel: classicuo.renderer.Vec2
+    pub alpha_changed: bool
+    pub no_draw_roofs: bool
+    pub offset_x: i32
+    pub offset_y: i32
+    pub update_draw_position: bool
+    pub cot_gradient_mode: bool
+    pub cot_radius_sq: f32
+    pub cot_player_screen_pos: classicuo.renderer.Vec2
+    pub mouse_inside_cot_circle: bool
+    pub player_z: i32
+    pub player_x: i32
+    pub player_y: i32
+    pub rectangle_player: classicuo.renderer.Rect
+    pub art_bounds: classicuo.renderer.Rect
+    pub season: classicuo.game.Season
+    pub seasonal_graphics: bool
+    pub client_view_range: i32
+    pub player_is_dead: bool
+    pub use_object_handles: bool
+    pub foliage_index: i8
+}
+
+pub fn SceneDrawContext.new(profile: classicuo.configuration.Profile) -> SceneDrawContext {
+    SceneDrawContext {
+        profile: profile.clone(),
+        max_ground_z: 127,
+        max_z: 127,
+        min_pixel: classicuo.renderer.Vec2.new(0.0f32, 0.0f32),
+        max_pixel: classicuo.renderer.Vec2.new(0.0f32, 0.0f32),
+        alpha_changed: false,
+        no_draw_roofs: false,
+        offset_x: 0,
+        offset_y: 0,
+        update_draw_position: false,
+        cot_gradient_mode: false,
+        cot_radius_sq: 0.0f32,
+        cot_player_screen_pos: classicuo.renderer.Vec2.new(0.0f32, 0.0f32),
+        mouse_inside_cot_circle: false,
+        player_z: 0,
+        player_x: 0,
+        player_y: 0,
+        rectangle_player: classicuo.renderer.Rect.empty(),
+        art_bounds: classicuo.renderer.Rect.empty(),
+        season: .Spring,
+        seasonal_graphics: false,
+        client_view_range: 24,
+        player_is_dead: false,
+        use_object_handles: false,
+        foliage_index: 0,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SurfaceTile {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i8 = 0
+    pub is_static_or_multi: bool = false
+    pub is_no_shoot: bool = false
+    pub is_window: bool = false
+}
+
+pub struct GameDrawState {
+    pub max_ground_z: i8
+    pub max_z: i32
+    pub min_pixel: classicuo.renderer.Vec2
+    pub max_pixel: classicuo.renderer.Vec2
+    pub last_cam_offset: classicuo.renderer.Vec2
+    pub no_draw_roofs: bool
+    pub offset: classicuo.renderer.Point
+    pub max_tile: classicuo.renderer.Point
+    pub min_tile: classicuo.renderer.Point
+    pub last_scaled_offset: classicuo.renderer.Point
+    pub old_player_x: i32
+    pub old_player_y: i32
+    pub old_player_z: i32
+    pub foliage_count: u64
+    pub cot_radius_sq: f32
+    pub cot_player_screen_pos: classicuo.renderer.Vec2
+    pub cot_gradient_mode: bool
+    pub foliage_index: i8
+}
+
+pub fn GameDrawState.new() -> GameDrawState {
+    GameDrawState {
+        max_ground_z: 127,
+        max_z: 127,
+        min_pixel: classicuo.renderer.Vec2.new(0.0f32, 0.0f32),
+        max_pixel: classicuo.renderer.Vec2.new(0.0f32, 0.0f32),
+        last_cam_offset: classicuo.renderer.Vec2.new(0.0f32, 0.0f32),
+        no_draw_roofs: false,
+        offset: classicuo.renderer.Point.zero(),
+        max_tile: classicuo.renderer.Point.zero(),
+        min_tile: classicuo.renderer.Point.zero(),
+        last_scaled_offset: classicuo.renderer.Point.zero(),
+        old_player_x: 0,
+        old_player_y: 0,
+        old_player_z: 0,
+        foliage_count: 0,
+        cot_radius_sq: 0.0f32,
+        cot_player_screen_pos: classicuo.renderer.Vec2.new(0.0f32, 0.0f32),
+        cot_gradient_mode: false,
+        foliage_index: 0,
+    }
+}
+
+pub struct MaxDrawZInput {
+    pub player_x: i32
+    pub player_y: i32
+    pub player_z: i32
+    pub first_tile: Vec<SceneObject>
+    pub second_tile: Vec<SceneObject>
+    pub second_roof_near_z: i32
+}
+
+@derive(Copy, Eq)
+pub struct MaxDrawZOutcome {
+    pub updated: bool
+    pub clear_block_access: bool
+}
+
+priv fn s8_scene_depth_z(obj: SceneObject) -> f32 {
+    let gs = classicuo.game.GameObjectState.new()
+    gs.x = obj.x.to_u16()
+    gs.y = obj.y.to_u16()
+    gs.z = obj.z
+    gs.priority_z = obj.priority_z.to_i16()
+    gs.offset_x = obj.offset_x
+    gs.offset_y = obj.offset_y
+    gs.offset_z = obj.offset_z
+    classicuo.game.game_object_calculate_depth_z(gs)
+}
+
+pub fn scene_object_depth_z(obj: SceneObject) -> f32 {
+    s8_scene_depth_z(obj)
+}
+
+pub fn scene_transparent_test(obj: SceneObject, test_z: i32) -> bool {
+    classicuo.game.tile_transparent_test(
+        obj.z,
+        test_z,
+        obj.item.info.height,
+        classicuo.game.tile_can_be_transparent(obj.item.info),
+    )
+}
+
+pub fn try_select_object(
+    obj: SceneObject,
+    allow_selection: bool,
+    mut selection: DrawSelectionState,
+) -> bool {
+    if allow_selection && obj.allowed_to_draw && obj.mouse_selection {
+        let depth = s8_scene_depth_z(obj)
+        if selection.selected_depth is .Some(previous) {
+            if depth < previous {
+                return false
+            }
+        }
+        selection.selected_id = .Some(obj.id)
+        selection.selected_depth = .Some(depth)
+        return true
+    }
+    false
+}
+
+pub fn calculate_alpha_step(use_objects_fading: bool, alpha_hue: u8, max_alpha: i32) -> (u8, bool) {
+    if !use_objects_fading {
+        let target = max_alpha.to_u8()
+        return (target, max_alpha != 0)
+    }
+    let changed = false
+    let alpha: i32 = alpha_hue.to_i32()
+    if alpha > max_alpha {
+        alpha -= 25
+        if alpha < max_alpha {
+            alpha = max_alpha
+        }
+        changed = true
+    } else if alpha < max_alpha {
+        alpha += 25
+        if alpha > max_alpha {
+            alpha = max_alpha
+        }
+        changed = true
+    }
+    (alpha.to_u8(), changed)
+}
+
+pub fn process_alpha_with_info(
+    profile: classicuo.configuration.Profile,
+    obj: SceneObject,
+    info: classicuo.game.TileDataInfo,
+    max_z: i32,
+    flags: AlphaFlags,
+) -> AlphaResult {
+    let alpha = obj.alpha_hue
+    if obj.z.to_i32() >= max_z {
+        let changed: bool = false
+        if flags.alpha_changed {
+            let res = calculate_alpha_step(profile.use_objects_fading, alpha, 0)
+            alpha = res.0
+            changed = res.1
+        } else {
+            changed = alpha != 0
+        }
+        if !changed {
+            return AlphaResult { keep: false, alpha_hue: alpha, allow_selection: true }
+        }
+    } else if flags.no_draw_roofs && info.is_roof {
+        if flags.alpha_changed {
+            let res = calculate_alpha_step(profile.use_objects_fading, alpha, 0)
+            alpha = res.0
+            if !res.1 {
+                return AlphaResult { keep: false, alpha_hue: alpha, allow_selection: true }
+            }
+        }
+        return AlphaResult { keep: alpha != 0, alpha_hue: alpha, allow_selection: true }
+    } else if info.is_translucent {
+        if flags.alpha_changed {
+            alpha = calculate_alpha_step(profile.use_objects_fading, alpha, 178).0
+        }
+    } else if flags.alpha_changed && alpha != 0xFF && !info.is_foliage {
+        alpha = calculate_alpha_step(profile.use_objects_fading, alpha, 0xFF).0
+    }
+    AlphaResult { keep: true, alpha_hue: alpha, allow_selection: true }
+}
+
+pub fn process_alpha(
+    profile: classicuo.configuration.Profile,
+    obj: SceneObject,
+    max_z: i32,
+    flags: AlphaFlags,
+) -> AlphaResult {
+    process_alpha_with_info(profile, obj, obj.item.info, max_z, flags)
+}
+
+pub fn get_gradient_cot_alpha(
+    real_screen_x: i32,
+    real_screen_y: i32,
+    player_screen_pos: classicuo.renderer.Vec2,
+    radius_sq: f32,
+) -> u8 {
+    let dx = real_screen_x.to_f32() - player_screen_pos.x
+    let dy = (real_screen_y.to_f32() - 44.0f32) - player_screen_pos.y
+    let dist_sq = dx * dx + dy * dy
+    if dist_sq >= radius_sq {
+        return 0xFF
+    }
+    let ratio = std.f32.sqrt(dist_sq / radius_sq)
+    (ratio * ratio * ratio * 255.0f32).to_u8()
+}
+
+pub fn calculate_object_height(
+    max_object_z: i32,
+    info: classicuo.game.TileDataInfo,
+) -> (i32, u8) {
+    if info.height != 0xFF {
+        let height = info.height
+        let adjusted = height
+        if height == 0 {
+            if !info.is_background && !info.is_surface {
+                adjusted = 10
+            }
+        }
+        if info.is_bridge {
+            adjusted = adjusted / 2
+        }
+        return (max_object_z + adjusted, adjusted.to_u8())
+    }
+    (max_object_z, 0xFF)
+}
+
+pub fn is_foliage_visible_at_season(
+    info: classicuo.game.TileDataInfo,
+    graphic: u16,
+    season: classicuo.game.Season,
+    seasonal_graphics: bool,
+) -> bool {
+    if !info.is_foliage || info.is_multi_movable || classicuo.game.Season.code(season) < classicuo.game.Season.code(.Winter) {
+        return true
+    }
+    if !seasonal_graphics || season != .Winter {
+        return false
+    }
+    graphic == 0x0CD7 || graphic == 0x0CD9 || graphic == 0xA604 || graphic == 0xA605
+        || (graphic >= 0x30A6 && graphic <= 0x30AE)
+}
+
+pub fn has_surface_overhead(
+    is_player: bool,
+    mob_x: i32,
+    mob_y: i32,
+    mob_z: i8,
+    max_z: i32,
+    tiles: [SurfaceTile],
+) -> bool {
+    if is_player {
+        return false
+    }
+    let y: i32 = -1
+    while y <= 2 {
+        let x: i32 = -1
+        while x <= 2 {
+            let found = false
+            let tx = mob_x + x
+            let ty = mob_y + y
+            for tile in tiles {
+                if tile.x == tx && tile.y == ty {
+                    if tile.z > mob_z && tile.is_static_or_multi && (tile.is_no_shoot || tile.is_window) {
+                        if max_z - tile.z.to_i32() + 5 >= tile.z.to_i32() - mob_z.to_i32() {
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !found {
+                return false
+            }
+            x += 1
+        }
+        y += 1
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub struct ObjectHandleOutcome {
+    pub status: classicuo.game.ObjectHandlesStatus
+    pub update_text_coords: bool
+}
+
+pub fn update_object_handles(
+    input: ObjectHandleInput,
+    status_in: classicuo.game.ObjectHandlesStatus,
+) -> ObjectHandleOutcome {
+    let status = status_in
+    let update_text = false
+    if input.use_object_handles && input.allowed {
+        if status != .Closed {
+            if status == .None {
+                status = .Open
+            }
+            update_text = true
+        }
+    } else if status != .None {
+        status = .None
+        update_text = true
+    }
+    ObjectHandleOutcome { status, update_text_coords: update_text }
+}
+
+@derive(Copy, Eq)
+pub struct TreeUnion {
+    pub start: u16
+    pub end: u16
+}
+
+pub const TREE_UNIONS: [TreeUnion; 9] = [
+    TreeUnion { start: 0x0D45, end: 0x0D4C },
+    TreeUnion { start: 0x0D5C, end: 0x0D62 },
+    TreeUnion { start: 0x0D73, end: 0x0D79 },
+    TreeUnion { start: 0x0D87, end: 0x0D8B },
+    TreeUnion { start: 0x12BE, end: 0x12C7 },
+    TreeUnion { start: 0x0D4D, end: 0x0D53 },
+    TreeUnion { start: 0x0D63, end: 0x0D69 },
+    TreeUnion { start: 0x0D7A, end: 0x0D7F },
+    TreeUnion { start: 0x0D8C, end: 0x0D90 },
+]
+
+pub fn find_tree_union(graphic: u16) -> Option<TreeUnion> {
+    for info in TREE_UNIONS {
+        if info.start <= graphic && graphic <= info.end {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct FoliageTarget {
+    pub graphic: u16
+    pub x: i32
+    pub y: i32
+    pub z: i8
+}
+
+/// Mirrors `IsFoliageUnion` without map lookups: enumerates the tiles in the tree union.
+pub fn foliage_union_targets(graphic: u16, x: i32, y: i32, z: i8) -> Vec<FoliageTarget> {
+    let out: Vec<FoliageTarget> = Vec.new()
+    let info = find_tree_union(graphic)
+    if info is .Some(range) {
+        let g = graphic
+        let tx = x
+        let ty = y
+        while g > range.start {
+            g -= 1
+            tx -= 1
+            ty += 1
+        }
+        let step = range.start
+        while step <= range.end {
+            out.push(FoliageTarget { graphic: step, x: tx + (step - range.start).to_i32(), y: ty - (step - range.start).to_i32(), z })
+            if step == 0xFFFF {
+                break
+            }
+            step += 1
+        }
+    }
+    out
+}
+
+/// Mirrors `ApplyFoliageTransparency` over an explicit tile object list.
+pub fn apply_foliage_transparency(
+    mut tiles: [SceneObject],
+    graphic: u16,
+    z: i8,
+    foliage_index: i8,
+) -> u64 {
+    let changed: u64 = 0
+    for tile in mut tiles {
+        if tile.graphic == graphic && tile.z == z {
+            tile.foliage_index = foliage_index
+            changed += 1
+        }
+    }
+    changed
+}
+
+@derive(Copy, Eq)
+pub struct TreeCheckOutcome {
+    pub applied: bool
+    pub foliage_index: i8
+    pub apply_union: bool
+    pub add_to_foliage: bool
+}
+
+priv fn s8_in_rect(a: classicuo.renderer.Rect, b: classicuo.renderer.Rect) -> bool {
+    let inrect = false
+    if a.x < b.x {
+        if b.x < a.x + a.width {
+            inrect = true
+        }
+    } else if a.x < b.x + b.width {
+        inrect = true
+    }
+    if inrect {
+        if a.y < b.y {
+            inrect = b.y < a.y + a.height
+        } else {
+            inrect = a.y < b.y + b.height
+        }
+    }
+    inrect
+}
+
+pub fn check_if_behind_a_tree(
+    mut obj: SceneObject,
+    info: classicuo.game.TileDataInfo,
+    max_z: i32,
+    player_x: i32,
+    player_y: i32,
+    rectangle_player: classicuo.renderer.Rect,
+    art_bounds: classicuo.renderer.Rect,
+    current_foliage_index: i8,
+) -> TreeCheckOutcome {
+    if obj.z.to_i32() < max_z && info.is_foliage {
+        let apply_union = false
+        if obj.foliage_index != current_foliage_index {
+            let index: i8 = 0
+            let check = player_x <= obj.x && player_y <= obj.y
+            if !check {
+                check = player_y <= obj.y && player_x <= obj.x + 1
+                if !check {
+                    check = player_x <= obj.x && player_y <= obj.y + 1
+                }
+            }
+            if check {
+                let rect = classicuo.renderer.Rect {
+                    x: obj.real_screen_x - (art_bounds.width >> 1) + art_bounds.x,
+                    y: obj.real_screen_y - art_bounds.height + art_bounds.y,
+                    width: art_bounds.width,
+                    height: art_bounds.height,
+                }
+                check = s8_in_rect(rect, rectangle_player)
+                if check {
+                    index = current_foliage_index
+                    apply_union = true
+                }
+            }
+            obj.foliage_index = index
+        }
+        return TreeCheckOutcome {
+            applied: true,
+            foliage_index: obj.foliage_index,
+            apply_union,
+            add_to_foliage: true,
+        }
+    }
+    TreeCheckOutcome {
+        applied: false,
+        foliage_index: obj.foliage_index,
+        apply_union: false,
+        add_to_foliage: false,
+    }
+}
+
+pub fn mesh_hue_for(
+    obj: SceneObject,
+    profile: classicuo.configuration.Profile,
+    client_view_range: i32,
+    player_is_dead: bool,
+) -> MeshHue {
+    let hue = obj.hue.to_i32()
+    let partial = false
+    if profile.no_color_objects_out_of_range && obj.distance > client_view_range {
+        hue = classicuo.game.OUT_RANGE_COLOR
+    } else if player_is_dead && profile.enable_black_white_effect {
+        hue = classicuo.game.DEAD_RANGE_COLOR
+    } else if obj.kind == .Static {
+        partial = obj.item.info.is_partial_hue
+    } else if obj.kind == .Multi {
+        partial = obj.item.info.is_partial_hue
+    }
+    let hue_x: f32 = 0.0f32
+    let hue_y: f32 = 0.0f32
+    if hue != 0 {
+        hue_x = (hue - 1).to_f32()
+        if obj.kind == .Land && obj.is_stretched {
+            hue_y = classicuo.renderer.SHADER_LAND_HUED.to_f32()
+        } else if partial {
+            hue_y = classicuo.renderer.SHADER_PARTIAL_HUED.to_f32()
+        } else {
+            hue_y = classicuo.renderer.SHADER_HUED.to_f32()
+        }
+    } else {
+        hue_x = 0.0f32
+        if obj.kind == .Land && obj.is_stretched {
+            hue_y = classicuo.renderer.SHADER_LAND.to_f32()
+        } else {
+            hue_y = classicuo.renderer.SHADER_NONE.to_f32()
+        }
+    }
+    MeshHue { hue_x, hue_y }
+}
+
+pub fn push_to_render_queue_decision(
+    profile: classicuo.configuration.Profile,
+    obj: SceneObject,
+    flags: PushFlags,
+    max_ground_z: i8,
+    player_z: i32,
+    mut selection: DrawSelectionState,
+) -> PushDecision {
+    let depth = s8_scene_depth_z(obj)
+    if obj.alpha_hue == 0 {
+        return PushDecision { queue: false, transparent: false, select: false, depth }
+    }
+    let select_allow = flags.allow_selection
+        && obj.z <= max_ground_z
+        && obj.allowed_to_draw
+        && !(profile.use_circle_of_transparency
+            && scene_transparent_test(obj, player_z + 5)
+            && flags.mouse_inside_cot_circle)
+    let selected = try_select_object(obj, select_allow, mut selection)
+    PushDecision {
+        queue: true,
+        transparent: flags.is_transparent || obj.alpha_hue != 0xFF,
+        select: selected,
+        depth,
+    }
+}
+
+pub fn process_static_like_tail(
+    profile: classicuo.configuration.Profile,
+    mut obj: SceneObject,
+    allow_selection: bool,
+    screen_y: i32,
+    max_object_z_in: i32,
+    ctx: StaticTailContext,
+    mut selection: DrawSelectionState,
+) -> StaticTailResult {
+    let max_object_z = max_object_z_in
+    let ret_value = false
+    let height: u8 = 0
+    if obj.allowed_to_draw {
+        let res = calculate_object_height(max_object_z, obj.item.info)
+        max_object_z = res.0
+        height = res.1
+    }
+    if max_object_z > ctx.max_z {
+        ret_value = obj.item.info.height != 0 && max_object_z - ctx.max_z < height.to_i32()
+        let result = s8_default_static_tail_result(.Return, max_object_z)
+        result.ret_value = ret_value
+        return result
+    }
+    if screen_y.to_f32() < ctx.min_pixel_y || screen_y.to_f32() > ctx.max_pixel_y {
+        return s8_default_static_tail_result(.Continue, max_object_z)
+    }
+    let result = s8_default_static_tail_result(.Break, max_object_z)
+    result.alpha_hue = obj.alpha_hue
+    result.foliage_index = obj.foliage_index
+
+    if obj.in_chunk_mesh && obj.mesh_sprite_index >= 0 {
+        let cot = profile.use_circle_of_transparency && scene_transparent_test(obj, ctx.player_z + 5)
+        let fading_out = obj.z.to_i32() >= ctx.max_z || (ctx.no_draw_roofs && obj.item.info.is_roof)
+        if cot && ctx.cot_gradient_mode && !fading_out {
+            let alpha = get_gradient_cot_alpha(obj.real_screen_x, obj.real_screen_y, ctx.cot_player_screen_pos, ctx.cot_radius_sq)
+            obj.alpha_hue = alpha
+            result.alpha_hue = alpha
+            if alpha > 0 {
+                let decision = push_to_render_queue_decision(
+                    profile,
+                    obj,
+                    PushFlags { is_transparent: true, allow_selection: allow_selection, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+                    ctx.max_ground_z,
+                    ctx.player_z,
+                    mut selection,
+                )
+                result.push = decision.queue
+                result.push_transparent = decision.transparent
+                result.push_allow_selection = allow_selection
+                result.selected = decision.select
+            }
+            result.action = .Break
+            return result
+        }
+        result.mesh_visible = true
+        result.mesh_cot = cot
+        result.mesh_sprite_index = obj.mesh_sprite_index
+        result.mesh_hue = .Some(mesh_hue_for(obj, profile, ctx.client_view_range, ctx.player_is_dead))
+        if obj.item.info.is_light {
+            result.add_light = true
+            result.light_x = obj.real_screen_x + 22
+            result.light_y = obj.real_screen_y + 22
+        }
+        if allow_selection && !(cot && ctx.mouse_inside_cot_circle) && obj.allowed_to_draw && obj.mouse_selection {
+            result.selected = try_select_object(obj, true, mut selection)
+        }
+        result.action = .Break
+        return result
+    }
+
+    let tree = check_if_behind_a_tree(
+        mut obj,
+        obj.item.info,
+        ctx.max_z,
+        ctx.player_x,
+        ctx.player_y,
+        ctx.rectangle_player,
+        ctx.art_bounds,
+        ctx.foliage_index,
+    )
+    result.foliage_added = tree.add_to_foliage
+    result.apply_union = tree.apply_union
+    result.foliage_index = tree.foliage_index
+
+    if ctx.cot_gradient_mode
+        && profile.use_circle_of_transparency
+        && obj.z.to_i32() < ctx.max_z
+        && !(ctx.no_draw_roofs && obj.item.info.is_roof)
+        && scene_transparent_test(obj, ctx.player_z + 5)
+    {
+        let alpha = get_gradient_cot_alpha(obj.real_screen_x, obj.real_screen_y, ctx.cot_player_screen_pos, ctx.cot_radius_sq)
+        obj.alpha_hue = alpha
+        result.alpha_hue = alpha
+        if alpha > 0 {
+            let decision = push_to_render_queue_decision(
+                profile,
+                obj,
+                PushFlags { is_transparent: true, allow_selection: allow_selection, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+                ctx.max_ground_z,
+                ctx.player_z,
+                mut selection,
+            )
+            result.push = decision.queue
+            result.push_transparent = decision.transparent
+            result.push_allow_selection = allow_selection
+            result.selected = decision.select
+        }
+        result.action = .Break
+        return result
+    }
+
+    let is_shadow = profile.shadows_enabled
+        && profile.shadows_statics
+        && (obj.item.is_tree || obj.item.info.is_foliage || classicuo.game.is_rock(obj.graphic))
+    let decision = push_to_render_queue_decision(
+        profile,
+        obj,
+        PushFlags { is_transparent: is_shadow, allow_selection, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+        ctx.max_ground_z,
+        ctx.player_z,
+        mut selection,
+    )
+    result.push = decision.queue
+    result.push_transparent = decision.transparent
+    result.push_allow_selection = allow_selection
+    result.selected = decision.select
+    result.action = .Break
+    result
+}
+
+priv fn s8_outcome_for(obj: SceneObject) -> DrawObjectOutcome {
+    DrawObjectOutcome { obj: obj.clone() }
+}
+
+priv fn s8_apply_tail(mut outcome: DrawObjectOutcome, tail: StaticTailResult) -> DrawObjectOutcome {
+    outcome.obj.alpha_hue = tail.alpha_hue
+    if tail.foliage_added {
+        outcome.obj.foliage_index = tail.foliage_index
+    }
+    outcome.foliage_added = tail.foliage_added
+    outcome.apply_union = tail.apply_union
+    outcome.max_object_z = tail.max_object_z
+    if tail.action == .Continue {
+        outcome.disposition = .Skip
+        return outcome
+    }
+    if tail.action == .Return {
+        outcome.disposition = .StopChain
+        outcome.stop_chain = true
+        outcome.ret_value = tail.ret_value
+        return outcome
+    }
+    outcome.push = tail.push
+    outcome.push_transparent = tail.push_transparent
+    outcome.push_allow_selection = tail.push_allow_selection
+    outcome.mesh_visible = tail.mesh_visible
+    outcome.mesh_layer = .Statics
+    outcome.mesh_cot = tail.mesh_cot
+    outcome.mesh_sprite_index = tail.mesh_sprite_index
+    outcome.mesh_hue = tail.mesh_hue
+    outcome.add_light = tail.add_light
+    outcome.light_x = tail.light_x
+    outcome.light_y = tail.light_y
+    outcome.selected = tail.selected
+    if tail.mesh_visible {
+        outcome.disposition = .Mesh
+    } else if tail.push {
+        outcome.disposition = .Queued
+    }
+    outcome
+}
+
+pub fn add_tile_object(
+    ctx: SceneDrawContext,
+    obj_in: SceneObject,
+    overhead_tiles: [SurfaceTile],
+    mut selection: DrawSelectionState,
+) -> DrawObjectOutcome {
+    let obj = obj_in.clone()
+    let outcome = s8_outcome_for(obj)
+    if ctx.update_draw_position || obj.is_position_changed {
+        let xi = obj.x
+        let yi = obj.y
+        let zi = obj.z.to_i32()
+        obj.real_screen_x = ((xi - yi) * 22) - ctx.offset_x - 22
+        obj.real_screen_y = ((xi + yi) * 22 - (zi << 2)) - ctx.offset_y - 22
+        obj.is_position_changed = false
+        outcome.obj = obj.clone()
+    }
+    let screen_x = obj.real_screen_x.to_f32()
+    if screen_x < ctx.min_pixel.x || screen_x > ctx.max_pixel.x {
+        outcome.stop_chain = true
+        outcome.disposition = .StopChain
+        return outcome
+    }
+    let screen_y = obj.real_screen_y
+    let max_object_z = obj.priority_z
+    outcome.max_object_z = max_object_z
+
+    if obj.in_chunk_mesh {
+        if obj.kind == .Land {
+            if obj.is_stretched {
+                let adjusted_y = screen_y + (obj.z.to_i32() << 2) - (obj.min_z.to_i32() << 2)
+                if adjusted_y.to_f32() < ctx.min_pixel.y || screen_y.to_f32() > ctx.max_pixel.y {
+                    outcome.disposition = .Skip
+                    return outcome
+                }
+            } else if screen_y.to_f32() < ctx.min_pixel.y || screen_y.to_f32() > ctx.max_pixel.y {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if max_object_z > ctx.max_z {
+                outcome.stop_chain = true
+                outcome.disposition = .StopChain
+                return outcome
+            }
+            if obj.z > ctx.max_ground_z {
+                let changed: bool = false
+                if ctx.alpha_changed {
+                    let res = calculate_alpha_step(ctx.profile.use_objects_fading, obj.alpha_hue, 0)
+                    obj.alpha_hue = res.0
+                    changed = res.1
+                } else {
+                    changed = obj.alpha_hue != 0
+                }
+                if !changed {
+                    outcome.obj = obj.clone()
+                    outcome.stop_chain = true
+                    outcome.disposition = .StopChain
+                    return outcome
+                }
+            } else if ctx.alpha_changed && obj.alpha_hue != 0xFF {
+                obj.alpha_hue = calculate_alpha_step(ctx.profile.use_objects_fading, obj.alpha_hue, 0xFF).0
+            }
+            outcome.obj = obj.clone()
+            if obj.alpha_hue != 0 {
+                outcome.mesh_visible = true
+                outcome.mesh_layer = .Land
+                outcome.mesh_sprite_index = obj.mesh_sprite_index
+                outcome.mesh_hue = .Some(mesh_hue_for(obj, ctx.profile, ctx.client_view_range, ctx.player_is_dead))
+                outcome.selected = try_select_object(obj, true, mut selection)
+                outcome.disposition = .Mesh
+            } else {
+                outcome.disposition = .Skip
+            }
+            return outcome
+        }
+
+        if screen_y.to_f32() < ctx.min_pixel.y || screen_y.to_f32() > ctx.max_pixel.y {
+            outcome.disposition = .Skip
+            return outcome
+        }
+        let info = obj.item.info
+        let allow_selection = true
+        let fading_out = false
+        if obj.z.to_i32() >= ctx.max_z {
+            let changed: bool = false
+            if ctx.alpha_changed {
+                let res = calculate_alpha_step(ctx.profile.use_objects_fading, obj.alpha_hue, 0)
+                obj.alpha_hue = res.0
+                changed = res.1
+            } else {
+                changed = obj.alpha_hue != 0
+            }
+            if !changed {
+                outcome.obj = obj.clone()
+                outcome.disposition = .Skip
+                return outcome
+            }
+            fading_out = true
+            allow_selection = false
+        } else if ctx.no_draw_roofs && info.is_roof {
+            if ctx.alpha_changed {
+                let res = calculate_alpha_step(ctx.profile.use_objects_fading, obj.alpha_hue, 0)
+                obj.alpha_hue = res.0
+                if !res.1 {
+                    outcome.obj = obj.clone()
+                    outcome.disposition = .Skip
+                    return outcome
+                }
+            }
+            if obj.alpha_hue == 0 {
+                outcome.obj = obj.clone()
+                outcome.disposition = .Skip
+                return outcome
+            }
+            fading_out = true
+            allow_selection = false
+        } else if info.is_translucent {
+            if ctx.alpha_changed {
+                obj.alpha_hue = calculate_alpha_step(ctx.profile.use_objects_fading, obj.alpha_hue, 178).0
+            }
+        } else if ctx.alpha_changed && obj.alpha_hue != 0xFF {
+            obj.alpha_hue = calculate_alpha_step(ctx.profile.use_objects_fading, obj.alpha_hue, 0xFF).0
+        }
+        if obj.alpha_hue == 0 {
+            outcome.obj = obj.clone()
+            outcome.disposition = .Skip
+            return outcome
+        }
+        if obj.allowed_to_draw {
+            let res = calculate_object_height(max_object_z, info)
+            max_object_z = res.0
+        }
+        outcome.max_object_z = max_object_z
+        outcome.obj = obj.clone()
+        if max_object_z > ctx.max_z {
+            outcome.disposition = .Skip
+            return outcome
+        }
+        if fading_out {
+            let decision = push_to_render_queue_decision(
+                ctx.profile,
+                obj,
+                PushFlags { is_transparent: true, allow_selection: false, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+                ctx.max_ground_z,
+                ctx.player_z,
+                mut selection,
+            )
+            outcome.push = decision.queue
+            outcome.push_transparent = decision.transparent
+            outcome.push_allow_selection = false
+            outcome.selected = decision.select
+            if decision.queue {
+                outcome.disposition = .Queued
+            } else {
+                outcome.disposition = .Skip
+            }
+            return outcome
+        }
+        let mesh_cot = ctx.profile.use_circle_of_transparency && scene_transparent_test(obj, ctx.player_z + 5)
+        if mesh_cot && ctx.cot_gradient_mode {
+            let alpha = get_gradient_cot_alpha(obj.real_screen_x, obj.real_screen_y, ctx.cot_player_screen_pos, ctx.cot_radius_sq)
+            obj.alpha_hue = alpha
+            outcome.obj = obj.clone()
+            if alpha > 0 {
+                let decision = push_to_render_queue_decision(
+                    ctx.profile,
+                    obj,
+                    PushFlags { is_transparent: true, allow_selection: allow_selection, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+                    ctx.max_ground_z,
+                    ctx.player_z,
+                    mut selection,
+                )
+                outcome.push = decision.queue
+                outcome.push_transparent = decision.transparent
+                outcome.push_allow_selection = allow_selection
+                outcome.selected = decision.select
+                if decision.queue {
+                    outcome.disposition = .Queued
+                } else {
+                    outcome.disposition = .Skip
+                }
+            } else {
+                outcome.disposition = .Skip
+            }
+            return outcome
+        }
+        outcome.mesh_visible = true
+        outcome.mesh_layer = .Statics
+        outcome.mesh_cot = mesh_cot
+        outcome.mesh_sprite_index = obj.mesh_sprite_index
+        outcome.mesh_hue = .Some(mesh_hue_for(obj, ctx.profile, ctx.client_view_range, ctx.player_is_dead))
+        if info.is_light {
+            outcome.add_light = true
+            outcome.light_x = obj.real_screen_x + 22
+            outcome.light_y = obj.real_screen_y + 22
+        }
+        outcome.selected = try_select_object(
+            obj,
+            allow_selection && !(mesh_cot && ctx.mouse_inside_cot_circle),
+            mut selection,
+        )
+        outcome.disposition = .Mesh
+        return outcome
+    }
+
+    match obj.kind {
+        .Land => {
+            if max_object_z > ctx.max_z {
+                outcome.obj = obj.clone()
+                outcome.stop_chain = true
+                outcome.disposition = .StopChain
+                return outcome
+            }
+            if screen_y.to_f32() > ctx.max_pixel.y {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            let adjusted_y = screen_y
+            if obj.is_stretched {
+                adjusted_y += (obj.z.to_i32() << 2) - (obj.min_z.to_i32() << 2)
+            }
+            if adjusted_y.to_f32() < ctx.min_pixel.y {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            let decision = push_to_render_queue_decision(
+                ctx.profile,
+                obj,
+                PushFlags { is_transparent: false, allow_selection: true, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+                ctx.max_ground_z,
+                ctx.player_z,
+                mut selection,
+            )
+            outcome.obj = obj.clone()
+            outcome.push = decision.queue
+            outcome.push_transparent = decision.transparent
+            outcome.push_allow_selection = true
+            outcome.selected = decision.select
+            if decision.queue {
+                outcome.push = true
+                outcome.disposition = .Queued
+            }
+            outcome
+        }
+        .Static => {
+            let info = obj.item.info
+            if info.is_internal {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if !is_foliage_visible_at_season(info, obj.graphic, ctx.season, ctx.seasonal_graphics) {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            let alpha = process_alpha(ctx.profile, obj, ctx.max_z, AlphaFlags { no_draw_roofs: ctx.no_draw_roofs, alpha_changed: ctx.alpha_changed })
+            obj.alpha_hue = alpha.alpha_hue
+            outcome.obj = obj.clone()
+            if !alpha.keep {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if info.is_foliage && ctx.profile.tree_to_stumps {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if !info.is_multi_movable && obj.is_vegetation && ctx.profile.hide_vegetation {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            let tail_ctx = s8_tail_context(ctx, obj)
+            let tail = process_static_like_tail(
+                ctx.profile,
+                mut obj,
+                alpha.allow_selection,
+                screen_y,
+                max_object_z,
+                tail_ctx,
+                mut selection,
+            )
+            s8_apply_tail(mut outcome, tail)
+        }
+        .Multi => {
+            let info = obj.item.info
+            if info.is_internal {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            let alpha = process_alpha(ctx.profile, obj, ctx.max_z, AlphaFlags { no_draw_roofs: ctx.no_draw_roofs, alpha_changed: ctx.alpha_changed })
+            obj.alpha_hue = alpha.alpha_hue
+            outcome.obj = obj.clone()
+            if !alpha.keep {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if !info.is_multi_movable {
+                if info.is_foliage && ctx.profile.tree_to_stumps {
+                    outcome.disposition = .Skip
+                    return outcome
+                }
+                if obj.is_vegetation && ctx.profile.hide_vegetation {
+                    outcome.disposition = .Skip
+                    return outcome
+                }
+            }
+            let tail_ctx = s8_tail_context(ctx, obj)
+            let tail = process_static_like_tail(
+                ctx.profile,
+                mut obj,
+                alpha.allow_selection,
+                screen_y,
+                max_object_z,
+                tail_ctx,
+                mut selection,
+            )
+            s8_apply_tail(mut outcome, tail)
+        }
+        .Mobile => {
+            let handle = update_object_handles(ObjectHandleInput { use_object_handles: ctx.use_object_handles, allowed: obj.name_overhead_allowed }, obj.object_handles_status)
+            obj.object_handles_status = handle.status
+            outcome.obj = obj.clone()
+            outcome.object_handle_update = handle.update_text_coords
+            outcome.object_handle_status = handle.status
+            max_object_z += classicuo.game.DEFAULT_CHARACTER_HEIGHT
+            outcome.max_object_z = max_object_z
+            if max_object_z > ctx.max_z {
+                outcome.stop_chain = true
+                outcome.disposition = .StopChain
+                return outcome
+            }
+            let empty = classicuo.game.TileDataInfo.new()
+            let alpha = process_alpha_with_info(ctx.profile, obj, empty, ctx.max_z, AlphaFlags { no_draw_roofs: ctx.no_draw_roofs, alpha_changed: ctx.alpha_changed })
+            obj.alpha_hue = alpha.alpha_hue
+            outcome.obj = obj.clone()
+            if !alpha.keep {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if screen_y.to_f32() < ctx.min_pixel.y || screen_y.to_f32() > ctx.max_pixel.y {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            obj.allowed_to_draw = !has_surface_overhead(
+                obj.is_player,
+                obj.x,
+                obj.y,
+                obj.z,
+                ctx.max_z,
+                overhead_tiles,
+            )
+            outcome.obj = obj.clone()
+            let decision = push_to_render_queue_decision(
+                ctx.profile,
+                obj,
+                PushFlags { is_transparent: false, allow_selection: alpha.allow_selection, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+                ctx.max_ground_z,
+                ctx.player_z,
+                mut selection,
+            )
+            outcome.push = decision.queue
+            outcome.push_transparent = decision.transparent
+            outcome.push_allow_selection = alpha.allow_selection
+            outcome.selected = decision.select
+            if decision.queue {
+                outcome.disposition = .Queued
+            } else {
+                outcome.disposition = .Skip
+            }
+            outcome
+        }
+        .Item => {
+            let info = obj.item.info
+            if !obj.is_corpse && info.is_internal {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if obj.is_corpse || (!obj.is_multi && (!obj.is_locked || (obj.is_locked && info.is_container))) {
+                let handle = update_object_handles(ObjectHandleInput { use_object_handles: ctx.use_object_handles, allowed: obj.name_overhead_allowed }, obj.object_handles_status)
+                obj.object_handles_status = handle.status
+                outcome.obj = obj.clone()
+                outcome.object_handle_update = handle.update_text_coords
+                outcome.object_handle_status = handle.status
+            }
+            if !obj.is_multi && !is_foliage_visible_at_season(info, obj.graphic, ctx.season, ctx.seasonal_graphics) {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            let alpha = process_alpha(ctx.profile, obj, ctx.max_z, AlphaFlags { no_draw_roofs: ctx.no_draw_roofs, alpha_changed: ctx.alpha_changed })
+            obj.alpha_hue = alpha.alpha_hue
+            outcome.obj = obj.clone()
+            if !alpha.keep {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if !info.is_multi_movable && info.is_foliage && ctx.profile.tree_to_stumps {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            let height: u8 = 0
+            if obj.allowed_to_draw {
+                let res = calculate_object_height(max_object_z, info)
+                max_object_z = res.0
+                height = res.1
+            }
+            outcome.max_object_z = max_object_z
+            if max_object_z > ctx.max_z {
+                outcome.stop_chain = true
+                outcome.ret_value = info.height != 0 && max_object_z - ctx.max_z < height.to_i32()
+                outcome.disposition = .StopChain
+                return outcome
+            }
+            if screen_y.to_f32() < ctx.min_pixel.y || screen_y.to_f32() > ctx.max_pixel.y {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            if !obj.is_corpse {
+                let tree = check_if_behind_a_tree(
+                    mut obj,
+                    info,
+                    ctx.max_z,
+                    ctx.player_x,
+                    ctx.player_y,
+                    ctx.rectangle_player,
+                    ctx.art_bounds,
+                    ctx.foliage_index,
+                )
+                outcome.obj = obj.clone()
+                outcome.foliage_added = tree.add_to_foliage
+                outcome.apply_union = tree.apply_union
+            }
+            let allow = if obj.is_corpse { alpha.allow_selection } else { true }
+            let decision = push_to_render_queue_decision(
+                ctx.profile,
+                obj,
+                PushFlags { is_transparent: false, allow_selection: allow, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+                ctx.max_ground_z,
+                ctx.player_z,
+                mut selection,
+            )
+            outcome.push = decision.queue
+            outcome.push_transparent = decision.transparent
+            outcome.push_allow_selection = allow
+            outcome.selected = decision.select
+            if decision.queue {
+                outcome.disposition = .Queued
+            } else {
+                outcome.disposition = .Skip
+            }
+            outcome
+        }
+        .GameEffect => {
+            if !obj.is_lightning {
+                let alpha = process_alpha(ctx.profile, obj, ctx.max_z, AlphaFlags { no_draw_roofs: ctx.no_draw_roofs, alpha_changed: ctx.alpha_changed })
+                obj.alpha_hue = alpha.alpha_hue
+                outcome.obj = obj.clone()
+                if !alpha.keep {
+                    outcome.disposition = .Skip
+                    return outcome
+                }
+            }
+            if screen_y.to_f32() < ctx.min_pixel.y || screen_y.to_f32() > ctx.max_pixel.y {
+                outcome.disposition = .Skip
+                return outcome
+            }
+            let decision = push_to_render_queue_decision(
+                ctx.profile,
+                obj,
+                PushFlags { is_transparent: false, allow_selection: false, mouse_inside_cot_circle: ctx.mouse_inside_cot_circle },
+                ctx.max_ground_z,
+                ctx.player_z,
+                mut selection,
+            )
+            outcome.push = decision.queue
+            outcome.push_transparent = decision.transparent
+            outcome.push_allow_selection = false
+            outcome.selected = decision.select
+            if decision.queue {
+                outcome.disposition = .Queued
+            } else {
+                outcome.disposition = .Skip
+            }
+            outcome
+        }
+        .Other => {
+            outcome.disposition = .Skip
+            outcome
+        }
+    }
+}
+
+priv fn s8_tail_context(ctx: SceneDrawContext, obj: SceneObject) -> StaticTailContext {
+    let _ = obj
+    StaticTailContext {
+        max_ground_z: ctx.max_ground_z,
+        max_z: ctx.max_z,
+        min_pixel_y: ctx.min_pixel.y,
+        max_pixel_y: ctx.max_pixel.y,
+        alpha_changed: ctx.alpha_changed,
+        no_draw_roofs: ctx.no_draw_roofs,
+        cot_gradient_mode: ctx.cot_gradient_mode,
+        mouse_inside_cot_circle: ctx.mouse_inside_cot_circle,
+        cot_radius_sq: ctx.cot_radius_sq,
+        cot_player_screen_pos: ctx.cot_player_screen_pos,
+        player_z: ctx.player_z,
+        player_x: ctx.player_x,
+        player_y: ctx.player_y,
+        rectangle_player: ctx.rectangle_player,
+        art_bounds: ctx.art_bounds,
+        foliage_index: ctx.foliage_index,
+        client_view_range: ctx.client_view_range,
+        player_is_dead: ctx.player_is_dead,
+    }
+}
+
+pub fn update_max_draw_z(
+    mut draw: GameDrawState,
+    profile: classicuo.configuration.Profile,
+    force: bool,
+    input: MaxDrawZInput,
+) -> MaxDrawZOutcome {
+    let outcome = MaxDrawZOutcome { updated: false, clear_block_access: false }
+    if input.player_x == draw.old_player_x
+        && input.player_y == draw.old_player_y
+        && input.player_z == draw.old_player_z
+        && !force
+    {
+        return outcome
+    }
+    draw.old_player_x = input.player_x
+    draw.old_player_y = input.player_y
+    draw.old_player_z = input.player_z
+
+    let max_ground_z: i8 = 127
+    draw.max_ground_z = 127
+    draw.max_z = 127
+    draw.no_draw_roofs = !profile.draw_roofs
+    let pz14 = input.player_z + 14
+    let pz16 = input.player_z + 16
+
+    for obj in input.first_tile {
+        let tile_z = obj.z
+        if obj.kind == .Land {
+            if obj.is_stretched {
+                tile_z = obj.average_z
+            }
+            if pz16 <= tile_z.to_i32() {
+                max_ground_z = pz16.to_i8()
+                draw.max_ground_z = pz16.to_i8()
+                draw.max_z = pz16.to_i8().to_i32()
+                break
+            }
+            continue
+        }
+        if obj.kind == .Mobile {
+            continue
+        }
+        if tile_z.to_i32() > pz14 && draw.max_z > tile_z.to_i32() {
+            if (obj.item.flags & 0x20004) == 0
+                && (!obj.item.info.is_roof || obj.item.info.is_surface)
+            {
+                draw.max_z = tile_z.to_i32()
+                draw.no_draw_roofs = true
+            }
+        }
+    }
+
+    let temp_z = draw.max_z
+    draw.max_ground_z = draw.max_z.to_i8()
+
+    let second_chunk = false
+    for obj in input.second_tile {
+        second_chunk = true
+        if obj.kind == .Mobile {
+            continue
+        }
+        let tile_z = obj.z
+        if tile_z.to_i32() > pz14 && draw.max_z > tile_z.to_i32() {
+            if obj.kind != .Land {
+                if (obj.item.flags & 0x204) == 0 && obj.item.info.is_roof {
+                    draw.max_z = tile_z.to_i32()
+                    outcome.clear_block_access = true
+                    draw.max_ground_z = input.second_roof_near_z.to_i8()
+                    draw.no_draw_roofs = true
+                }
+            }
+        }
+    }
+    if second_chunk {
+        temp_z = draw.max_ground_z.to_i32()
+    }
+    draw.max_z = draw.max_ground_z.to_i32()
+    if temp_z < pz16 {
+        draw.max_z = pz16
+        draw.max_ground_z = pz16.to_i8()
+    }
+    draw.max_ground_z = max_ground_z
+    outcome.updated = true
+    outcome
+}
+
+@derive(Copy)
+pub struct ViewportPlayer {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    pub offset_x: f32 = 0.0f32
+    pub offset_y: f32 = 0.0f32
+    pub offset_z: f32 = 0.0f32
+}
+
+/// Mirrors `GetViewPort` (the `UpdateMaxDrawZ()` tail is a separate call in this port).
+pub fn GameScene.get_view_port(mut s: GameScene, player: ViewportPlayer) {
+    let old_draw_offset_x = s.draw.offset.x
+    let old_draw_offset_y = s.draw.offset.y
+    let old_scaled_offset = s.draw.last_scaled_offset
+    let old_cam_offset = s.draw.last_cam_offset
+
+    let bounds = s.scene.camera.bounds
+    let zoom = classicuo.renderer.Camera.zoom(s.scene.camera)
+    let cam_offset = classicuo.renderer.Camera.offset(s.scene.camera)
+    let win_game_pos_x: i32 = 0
+    let win_game_pos_y: i32 = 0
+    let win_game_width = bounds.width
+    let win_game_height = bounds.height
+    let win_game_center_x = (win_game_width >> 1)
+    let win_game_center_y = (win_game_height >> 1) + (player.z << 2)
+    win_game_center_x -= player.offset_x.to_i32()
+    win_game_center_y -= (player.offset_y - player.offset_z).to_i32()
+
+    let tile_off_x = player.x
+    let tile_off_y = player.y
+    let win_draw_offset_x = (tile_off_x - tile_off_y) * 22 - win_game_center_x
+    let win_draw_offset_y = (tile_off_x + tile_off_y) * 22 - win_game_center_y
+
+    let win_game_scaled_offset_x = 0
+    let win_game_scaled_offset_y = 0
+    let win_game_scaled_width = 0
+    let win_game_scaled_height = 0
+    if zoom != 1.0f32 {
+        let left = win_game_pos_x.to_f32()
+        let right = win_game_width.to_f32() + left
+        let top = win_game_pos_y.to_f32()
+        let bottom = win_game_height.to_f32() + top
+        let new_right = right * zoom
+        let new_bottom = bottom * zoom
+        win_game_scaled_offset_x = (left * zoom - (new_right - right)).to_i32()
+        win_game_scaled_offset_y = (top * zoom - (new_bottom - bottom)).to_i32()
+        win_game_scaled_width = (new_right - win_game_scaled_offset_x.to_f32()).to_i32()
+        win_game_scaled_height = (new_bottom - win_game_scaled_offset_y.to_f32()).to_i32()
+    }
+
+    let size_f = std.f32.max(
+        win_game_width.to_f32() / 44.0f32 + 1.0f32,
+        win_game_height.to_f32() / 44.0f32 + 1.0f32,
+    ) * zoom
+    let size = size_f.to_i32()
+
+    if cam_offset.x != 0.0f32 || cam_offset.y != 0.0f32 {
+        tile_off_x += (zoom * (cam_offset.x + cam_offset.y) / 44.0f32).to_i32()
+        tile_off_y += (zoom * (cam_offset.y - cam_offset.x) / 44.0f32).to_i32()
+    }
+
+    let real_min_range_x = std.num.max(0, tile_off_x - size)
+    let real_max_range_x = tile_off_x + size
+    let real_min_range_y = std.num.max(0, tile_off_y - size)
+    let real_max_range_y = tile_off_y + size
+
+    let draw_offset = (44.0f32 / zoom).to_i32()
+    let min_point = classicuo.renderer.Point.new(0 - draw_offset, 0 - draw_offset)
+    let p_min = classicuo.renderer.Camera.screen_to_world(mut s.scene.camera, min_point, false)
+    let min_pixels_x = p_min.x
+    let min_pixels_y = p_min.y
+    let max_point = classicuo.renderer.Point.new(bounds.width + draw_offset, bounds.height + draw_offset)
+    let p_max = classicuo.renderer.Camera.screen_to_world(mut s.scene.camera, max_point, false)
+    let max_pixels_x = p_max.x
+    let max_pixels_y = p_max.y
+
+    if s.update_draw_position
+        || old_draw_offset_x != win_draw_offset_x
+        || old_draw_offset_y != win_draw_offset_y
+        || old_scaled_offset.x != win_game_scaled_offset_x
+        || old_scaled_offset.y != win_game_scaled_offset_y
+        || old_cam_offset.x != cam_offset.x
+        || old_cam_offset.y != cam_offset.y
+    {
+        s.update_draw_position = true
+        s.draw.last_cam_offset = cam_offset
+    }
+
+    s.draw.min_tile.x = real_min_range_x
+    s.draw.min_tile.y = real_min_range_y
+    s.draw.max_tile.x = real_max_range_x
+    s.draw.max_tile.y = real_max_range_y
+    s.draw.min_pixel.x = min_pixels_x.to_f32()
+    s.draw.min_pixel.y = min_pixels_y.to_f32()
+    s.draw.max_pixel.x = max_pixels_x.to_f32()
+    s.draw.max_pixel.y = max_pixels_y.to_f32()
+    s.draw.offset.x = win_draw_offset_x
+    s.draw.offset.y = win_draw_offset_y
+    s.draw.last_scaled_offset.x = win_game_scaled_offset_x
+    s.draw.last_scaled_offset.y = win_game_scaled_offset_y
+    let _ = win_game_scaled_width
+    let _ = win_game_scaled_height
+}

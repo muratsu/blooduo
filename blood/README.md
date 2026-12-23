@@ -25,6 +25,7 @@ blood lint          # finish gate
 | `packages/game` | `src/ClassicUO.Client/Game` | Started: SerialHelper, game data tables, Pathfinder, EntityCollection, ItemHold, Weather, LinkedObject, NewLegacySeason, full headless manager set (skills/hotkeys/messages/health/boats/anchors/containers/targeting/season/house customization/macros/etc.), and GameObjects (Entity/Mobile/Item/Static/Multi/Land/effects/views) |
 | `packages/world` | `src/ClassicUO.Client/Game` (root) | Started: World, GameActions, GameCursor, UltimaLive, UoAssist, ChunkMesh |
 | `packages/client` | `src/ClassicUO.Client` (root) | Started: Client/GameController lifecycle models, PluginHost, CuoEnvironment, DllMap parsing, boot/argument planning |
+| `packages/scenes` | `src/ClassicUO.Client/Game/Scenes` | Started: Scene lifecycle, LoginScene, GameScene, RenderLists, drawing sort, input routing |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
 | `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core (geometry, camera, scissor stack, batching data, texture/font atlases, pixel picker, sprite/font layout, mesh layer) |

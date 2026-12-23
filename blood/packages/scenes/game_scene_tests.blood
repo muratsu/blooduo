@@ -1,0 +1,266 @@
+// Tests for GameScene lifecycle helpers, chat journal routing, quit and follow logic.
+
+namespace classicuo.scenes
+
+priv fn s8_msg(kind: classicuo.game.MessageType, text: str, name: str, hue: u16, parent: Option<u32>) -> classicuo.game.MessageEventArgs {
+    classicuo.game.MessageEventArgs.new(
+        parent,
+        text,
+        name,
+        hue,
+        kind,
+        0,
+        .Client,
+        false,
+        "",
+    )
+}
+
+test "game scene new initial state" {
+    let s = GameScene.new(100)
+    assert s.scene.scene_type == .Game
+    assert !s.update_draw_position
+    assert !s.disconnection_requested
+    assert s.time_cleanup == 5100
+    assert s.time_ping == 0
+    assert s.use_item_queue.timer() == 1100
+    assert !s.following_mode && s.following_target == 0
+    assert s.walk_flags.len() == 5
+    assert s.draw.max_ground_z == 127
+    assert s.render_lists.tile_count() == 0
+    assert s.selection_state.selected_id.is_none()
+}
+
+test "use lights and alt lights mirror profile precedence" {
+    let none: Option<classicuo.configuration.Profile> = .None
+    assert use_lights_from(none, 5.0f32, 3.0f32, 1.0f32, 2.0f32)
+    assert !use_lights_from(none, 5.0f32, 3.0f32, 3.0f32, 2.0f32)
+    let p = classicuo.configuration.Profile.new()
+    p.use_custom_light_level = true
+    assert use_lights_from(.Some(p.clone()), 1.0f32, 3.0f32, 9.0f32, 2.0f32)
+    assert !use_lights_from(.Some(p.clone()), 9.0f32, 3.0f32, 1.0f32, 2.0f32)
+    p.use_custom_light_level = false
+    assert !use_lights_from(.Some(p.clone()), 1.0f32, 3.0f32, 3.0f32, 2.0f32)
+    assert use_lights_from(.Some(p.clone()), 1.0f32, 3.0f32, 1.0f32, 2.0f32)
+    assert !use_alt_lights_from(.None)
+    assert !use_alt_lights_from(.Some(p.clone()))
+    p.use_alternative_lights = true
+    assert use_alt_lights_from(.Some(p.clone()))
+}
+
+test "double click delayed and update ping and cleanup timers" {
+    let s = GameScene.new(0)
+    s.double_click_delayed(0x4000_0001)
+    assert s.use_item_queue.len() == 1
+    if s.update_ping(10) is .Some(.SendPing) {
+        assert true
+    } else {
+        assert false
+    }
+    assert s.time_ping == 1010
+    assert s.update_ping(10).is_none()
+    assert s.needs_cleanup(5000) == false
+    assert s.needs_cleanup(5001)
+    assert s.time_cleanup == 5501
+    assert !s.needs_cleanup(5501)
+}
+
+test "chat journal routing mirrors message types" {
+    let profile = classicuo.configuration.Profile.new()
+    profile.emote_hue = 33
+    profile.party_message_hue = 0x44
+    profile.ally_message_hue = 0x57
+    profile.guild_message_hue = 0x48
+
+    // Commands are ignored.
+    let command = s8_msg(.Command, "cmd", "n", 0, .None)
+    assert chat_journal_message(command, profile).is_none()
+
+    // Regular with invalid parent becomes System.
+    let no_parent = s8_msg(.Regular, "hello", "Bob", 7, .None)
+    if chat_journal_message(no_parent, profile) is .Some(m) {
+        assert m.name == "System"
+        assert m.text == "hello"
+        assert m.hue == 7
+    } else {
+        assert false
+    }
+    let valid_parent = s8_msg(.Limit3Spell, "hi", "Alice", 9, .Some(0x4000_0001))
+    if chat_journal_message(valid_parent, profile) is .Some(m) {
+        assert m.name == "Alice"
+    } else {
+        assert false
+    }
+    let system_empty = s8_msg(.System, "sys", "", 1, .None)
+    if chat_journal_message(system_empty, profile) is .Some(m) {
+        assert m.name == "System"
+    } else {
+        assert false
+    }
+    let system_upper = s8_msg(.GmChat, "sys", "SYSTEM", 1, .None)
+    if chat_journal_message(system_upper, profile) is .Some(m) {
+        assert m.name == "System"
+    } else {
+        assert false
+    }
+    let system_named = s8_msg(.System, "sys", "Counselor", 1, .None)
+    if chat_journal_message(system_named, profile) is .Some(m) {
+        assert m.name == "Counselor"
+    } else {
+        assert false
+    }
+
+    let emote = s8_msg(.Emote, "waves", "Bob", 0, .None)
+    if chat_journal_message(emote, profile) is .Some(m) {
+        assert m.name == "Bob"
+        assert m.hue == 33
+    } else {
+        assert false
+    }
+    let label_no_name = s8_msg(.Label, "a rock", "", 0x3b2, .Some(0x4000_0002))
+    if chat_journal_message(label_no_name, profile) is .Some(m) {
+        assert m.name == "You see"
+    } else {
+        assert false
+    }
+    let label_named = s8_msg(.Label, "a rock", "Rock", 0, .Some(0x4000_0002))
+    if chat_journal_message(label_named, profile) is .Some(m) {
+        assert m.name == "Rock"
+    } else {
+        assert false
+    }
+    let label_orphan = s8_msg(.Label, "a rock", "Rock", 0, .None)
+    if chat_journal_message(label_orphan, profile) is .Some(m) {
+        assert m.name == ""
+    } else {
+        assert false
+    }
+    let spell = s8_msg(.Spell, "In Vas Mani", "spell", 5, .None)
+    if chat_journal_message(spell, profile) is .Some(m) {
+        assert m.name == "spell" && m.hue == 5
+    } else {
+        assert false
+    }
+    let party = s8_msg(.Party, "go", "Bob", 0, .None)
+    if chat_journal_message(party, profile) is .Some(m) {
+        assert m.name == "[Party][Bob]"
+        assert m.hue == 0x44
+    } else {
+        assert false
+    }
+    let alliance = s8_msg(.Alliance, "go", "Bob", 0, .None)
+    if chat_journal_message(alliance, profile) is .Some(m) {
+        assert m.name == "[Alliance][Bob]"
+        assert m.hue == 0x57
+    } else {
+        assert false
+    }
+    let guild = s8_msg(.Guild, "go", "Bob", 0, .None)
+    if chat_journal_message(guild, profile) is .Some(m) {
+        assert m.name == "[Guild][Bob]"
+        assert m.hue == 0x48
+    } else {
+        assert false
+    }
+    let whisper = s8_msg(.Whisper, "psst", "Bob", 12, .None)
+    if chat_journal_message(whisper, profile) is .Some(m) {
+        assert m.name == "Bob" && m.hue == 12
+    } else {
+        assert false
+    }
+    let empty = s8_msg(.Regular, "", "Bob", 0, .Some(0x4000_0001))
+    assert chat_journal_message(empty, profile).is_none()
+}
+
+test "following lifecycle and update decisions" {
+    let s = GameScene.new(0)
+    assert !s.stop_following()
+    s.start_following(0x0000_0005)
+    assert s.following_mode
+    assert s.following_target == 0x0000_0005
+    let far = FollowTarget { serial: 0x0000_0005, exists: true, distance: 30, x: 1, y: 2, z: 3 }
+    let update = s.update_following(.Some(far), false, 24)
+    assert update.stop_following
+    assert update.walk_to.is_none()
+    assert !s.following_mode
+    assert s.following_target == 0
+
+    s.start_following(0x0000_0005)
+    let near = FollowTarget { serial: 0x0000_0005, exists: true, distance: 2, x: 1, y: 2, z: 3 }
+    let close = s.update_following(.Some(near), false, 24)
+    assert !close.stop_following && close.walk_to.is_none()
+    let medium = FollowTarget { serial: 0x0000_0005, exists: true, distance: 4, x: 11, y: 12, z: -1 }
+    let walk = s.update_following(.Some(medium), false, 24)
+    if walk.walk_to is .Some(p) {
+        assert p.x == 11 && p.y == 12 && p.z == -1
+    } else {
+        assert false
+    }
+    // Auto walking blocks the follow branch.
+    s.start_following(0x0000_0005)
+    let blocked = s.update_following(.None, true, 24)
+    assert !blocked.stop_following && blocked.walk_to.is_none()
+    assert s.following_mode
+    // Missing target stops following.
+    let gone = s.update_following(.None, false, 24)
+    assert gone.stop_following
+    assert !s.following_mode
+}
+
+test "quit prompt and socket disconnect actions" {
+    let s = GameScene.new(0)
+    assert s.on_quit_prompt_confirmed(QuitPromptResponse { accepted: false, overwrite_configuration_button: true }).len() == 0
+    let logout = s.on_quit_prompt_confirmed(QuitPromptResponse { accepted: true, overwrite_configuration_button: true })
+    assert s.disconnection_requested
+    assert logout.len() == 1
+    match logout[0] {
+        .SendLogoutNotification => {}
+        _ => assert false,
+    }
+    let s2 = GameScene.new(0)
+    let disconnect = s2.on_quit_prompt_confirmed(QuitPromptResponse { accepted: true, overwrite_configuration_button: false })
+    assert !s2.disconnection_requested
+    assert disconnect.len() == 1
+    match disconnect[0] {
+        .DisconnectAndReturnToLogin => {}
+        _ => assert false,
+    }
+
+    let s3 = GameScene.new(0)
+    let reconnecting = s3.socket_on_disconnected(true, "TimedOut")
+    assert reconnecting.len() == 0
+    assert s3.force_stop_scene
+    if s3.consume_force_stop() is .Some(a) {
+        match a {
+            .SetSceneLogin { reconnect } => assert reconnect,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert s3.consume_force_stop().is_none()
+
+    let s4 = GameScene.new(0)
+    let lost = s4.socket_on_disconnected(false, "TimedOut")
+    assert lost.len() == 1
+    match lost[0] {
+        .ShowConnectionLost { message } => {
+            assert message == "Connection lost:\nTimed Out"
+        }
+        _ => assert false,
+    }
+    assert !s4.force_stop_scene
+}
+
+test "death screen and draw guard" {
+    let p = classicuo.configuration.Profile.new()
+    assert !death_screen_active(p, DeathScreenState { in_game: false, player_is_dead: true, death_screen_timer: 100, now_ticks: 50 })
+    assert !death_screen_active(p, DeathScreenState { in_game: true, player_is_dead: false, death_screen_timer: 100, now_ticks: 50 })
+    assert !death_screen_active(p, DeathScreenState { in_game: true, player_is_dead: true, death_screen_timer: 40, now_ticks: 50 })
+    assert death_screen_active(p, DeathScreenState { in_game: true, player_is_dead: true, death_screen_timer: 100, now_ticks: 50 })
+    p.enable_death_screen = false
+    assert !death_screen_active(p, DeathScreenState { in_game: true, player_is_dead: true, death_screen_timer: 100, now_ticks: 50 })
+    let s = GameScene.new(0)
+    assert !s.draw_enabled(false)
+    assert s.draw_enabled(true)
+}

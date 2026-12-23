@@ -1,0 +1,993 @@
+// Tests for GameScene mouse/keyboard routing, macros, zoom, drag select and mouse walk.
+
+namespace classicuo.scenes
+
+priv fn s8_input_object_entity(serial: u64) -> InputObject {
+    InputObject {
+        serial,
+        kind: .Entity,
+        is_item: !classicuo.game.is_mobile(serial.to_u32()),
+        is_mobile: classicuo.game.is_mobile(serial.to_u32()),
+    }
+}
+
+priv fn s8_has_action(actions: Vec<GameInputAction>, kind: i32) -> bool {
+    // kind tags: 1=DropItem, 2=TargetEntity, 3=Walk, 4=ExecuteMacro, 5=SendWarMode,
+    // 6=PlaceDragSelectHealthBar, 7=BeginHealthBarDrag, 8=PickUpItem, 9=Zoom
+    for action in actions {
+        let hit = match action {
+            .DropItem { .. } => kind == 1,
+            .TargetEntity(_) => kind == 2,
+            .Walk { .. } => kind == 3,
+            .ExecuteMacro { .. } => kind == 4,
+            .SendWarMode(_) => kind == 5,
+            .PlaceDragSelectHealthBar { .. } => kind == 6,
+            .BeginHealthBarDrag { .. } => kind == 7,
+            .PickUpItem { .. } => kind == 8,
+            .ZoomIn | .ZoomOut => kind == 9,
+            _ => false,
+        }
+        if hit {
+            return true
+        }
+    }
+    false
+}
+
+test "left mouse down sets hold state and handles drag select and custom house" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.world.now_ticks = 500
+    let r = s.on_mouse_down(.Left, ctx)
+    assert r.handled
+    assert s.is_mouse_left_down
+    assert s.hold_mouse_2sec_over_item_time == 500
+    assert s.selected.last_left_down_serial.is_none()
+    assert r.actions.len() == 0
+
+    // Not over the world returns false.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.ui.mouse_over_world = false
+    let r2 = s2.on_mouse_down(.Left, ctx2)
+    assert !r2.handled
+    assert !s2.is_mouse_left_down
+
+    // Popup menu outside click closes it.
+    let s3 = GameScene.new(0)
+    let ctx3 = InputContext {}
+    ctx3.ui.popup_menu_bounds = .Some(classicuo.renderer.Rect.new(0, 0, 100, 100))
+    ctx3.mouse.position = classicuo.input.Point.new(200, 200)
+    let r3 = s3.on_mouse_down(.Left, ctx3)
+    assert r3.handled && r3.actions.len() == 1
+    match r3.actions[0] {
+        .ClosePopupMenu => {}
+        _ => assert false,
+    }
+
+    // Drag select with no selected object starts selection.
+    let s4 = GameScene.new(0)
+    let ctx4 = InputContext {}
+    ctx4.profile.enable_drag_select = true
+    ctx4.mouse.position = classicuo.input.Point.new(10, 20)
+    let r4 = s4.on_mouse_down(.Left, ctx4)
+    assert r4.handled
+    assert s4.is_selection_active
+    assert !s4.is_mouse_left_down
+    assert s4.selection_start.x == 10 && s4.selection_start.y == 20
+    match r4.actions[0] {
+        .StartDragSelect => {}
+        _ => assert false,
+    }
+
+    // Custom house targeting selects the tile under the selected object.
+    let s5 = GameScene.new(0)
+    let ctx5 = InputContext {}
+    ctx5.world.custom_house_present = true
+    ctx5.world.is_targeting = true
+    ctx5.world.targeting_state = .MultiPlacement
+    ctx5.world.custom_house_selected_graphic = 0x4000
+    ctx5.selected_object = .Some(InputObject { serial: 0x4000_0001, kind: .Static, x: 7, y: 9 })
+    let r5 = s5.on_mouse_down(.Left, ctx5)
+    assert r5.handled && s5.is_mouse_left_down
+    assert s5.last_selected_multi_position.x == 7 && s5.last_selected_multi_position.y == 9
+    match r5.actions[0] {
+        .CustomHouseTarget { serial } => assert serial == 0x4000_0001,
+        _ => assert false,
+    }
+
+    // Locked item allows drag select, unlocked item does not.
+    let s6 = GameScene.new(0)
+    let ctx6 = InputContext {}
+    ctx6.profile.enable_drag_select = true
+    ctx6.selected_object = .Some(InputObject { serial: 0x4000_0002, kind: .Entity, is_item: true, is_locked: false })
+    s6.on_mouse_down(.Left, ctx6)
+    assert !s6.is_selection_active && s6.is_mouse_left_down
+    let s7 = GameScene.new(0)
+    let ctx7 = InputContext {}
+    ctx7.profile.enable_drag_select = true
+    ctx7.selected_object = .Some(InputObject { serial: 0x4000_0002, kind: .Entity, is_item: true, is_locked: true })
+    s7.on_mouse_down(.Left, ctx7)
+    assert s7.is_selection_active
+}
+
+test "left mouse up drops held item to container, surface and land" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.item_hold = InputItemHold { enabled: true, serial: 0x4000_0010, graphic: 0x0EED }
+    ctx.selected_object = .Some(InputObject {
+        serial: 0x4000_0020,
+        kind: .Entity,
+        is_item: true,
+        is_container: true,
+        distance: 2,
+    })
+    let r = s.on_mouse_up(.Left, ctx)
+    assert r.handled
+    let found = false
+    for action in r.actions {
+        if action is .DropItem { serial, x, y, z, container } {
+            found = true
+            assert serial == 0x4000_0010
+            assert x == 0xFFFF && y == 0xFFFF && z == 0
+            assert container == 0x4000_0020
+        }
+    }
+    assert found
+
+    // Surface adds item height to Z.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.item_hold = InputItemHold { enabled: true, serial: 0x4000_0010, graphic: 0x0EED }
+    ctx2.selected_object = .Some(InputObject {
+        serial: 0x4000_0021,
+        kind: .Entity,
+        is_item: true,
+        is_container: false,
+        is_surface: true,
+        distance: 1,
+        x: 100,
+        y: 200,
+        z: 5,
+        height: 7,
+    })
+    let r2 = s2.on_mouse_up(.Left, ctx2)
+    for action in r2.actions {
+        if action is .DropItem { x, y, z, container, .. } {
+            assert x == 100 && y == 200 && z == 12
+            assert container == 0xFFFF_FFFF
+        }
+    }
+
+    // Land target drops at tile coordinates.
+    let s3 = GameScene.new(0)
+    let ctx3 = InputContext {}
+    ctx3.item_hold = InputItemHold { enabled: true, serial: 0x4000_0010 }
+    ctx3.selected_object = .Some(InputObject {
+        serial: 0,
+        kind: .Land,
+        x: 50,
+        y: 60,
+        z: 2,
+        is_wet: true,
+        distance: 1,
+    })
+    let r3 = s3.on_mouse_up(.Left, ctx3)
+    assert s8_has_action(r3.actions, 1)
+
+    // Too far plays the pickup failure sound and does not drop.
+    let s4 = GameScene.new(0)
+    let ctx4 = InputContext {}
+    ctx4.item_hold = InputItemHold { enabled: true, serial: 0x4000_0010 }
+    ctx4.selected_object = .Some(InputObject { serial: 0x4000_0020, kind: .Entity, is_container: true, distance: 9 })
+    let r4 = s4.on_mouse_up(.Left, ctx4)
+    assert !s8_has_action(r4.actions, 1)
+    let sound = false
+    for action in r4.actions {
+        if action is .PlaySound(id) {
+            sound = id == 0x0051
+        }
+    }
+    assert sound
+}
+
+test "left mouse up targeting branches emit target actions" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.world.is_targeting = true
+    ctx.world.targeting_state = .Object
+    ctx.selected_object = .Some(InputObject { serial: 0x4000_0005, kind: .Entity, x: 1, y: 2, z: 3, graphic: 0x0EED })
+    let r = s.on_mouse_up(.Left, ctx)
+    assert r.handled
+    assert s8_has_action(r.actions, 2)
+    let reset = false
+    for action in r.actions {
+        if action is .ResetLeftClickTime {
+            reset = true
+        }
+    }
+    assert reset
+
+    // Client-side targeting adds an inspector action.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.world.is_targeting = true
+    ctx2.world.targeting_state = .SetTargetClientSide
+    ctx2.selected_object = .Some(InputObject { serial: 0x4000_0006, kind: .Entity, graphic: 0x0EED })
+    let r2 = s2.on_mouse_up(.Left, ctx2)
+    assert s8_has_action(r2.actions, 2)
+    let inspector = false
+    for action in r2.actions {
+        if action is .AddInspectorEntity(_) {
+            inspector = true
+        }
+    }
+    assert inspector
+
+    // Text owner and effect source resolve to their entity serials.
+    let ctx3 = InputContext {}
+    ctx3.world.is_targeting = true
+    ctx3.world.targeting_state = .CallbackTarget
+    ctx3.selected_object = .Some(InputObject {
+        serial: 99,
+        kind: .Text,
+        owner_serial: .Some(0x0000_0010),
+    })
+    let r3 = s.on_mouse_up(.Left, ctx3)
+    let target = 0u64
+    for action in r3.actions {
+        if action is .TargetEntity(serial) {
+            target = serial
+        }
+    }
+    assert target == 0x0000_0010
+
+    // Ignore player target always cancels.
+    let s4 = GameScene.new(0)
+    let ctx4 = InputContext {}
+    ctx4.world.is_targeting = true
+    ctx4.world.targeting_state = .IgnorePlayerTarget
+    ctx4.selected_object = .Some(InputObject { serial: 0x0000_0020, kind: .Entity })
+    let r4 = s4.on_mouse_up(.Left, ctx4)
+    let ignored = false
+    let cancelled = false
+    for action in r4.actions {
+        if action is .IgnoreTarget(id) {
+            ignored = id == 0x0000_0020
+        }
+        if action is .CancelTarget {
+            cancelled = true
+        }
+    }
+    assert ignored && cancelled
+
+    // Hue command target.
+    let s5 = GameScene.new(0)
+    let ctx5 = InputContext {}
+    ctx5.world.is_targeting = true
+    ctx5.world.targeting_state = .HueCommandTarget
+    ctx5.selected_object = .Some(InputObject { serial: 0x0000_0030, kind: .Entity })
+    let r5 = s5.on_mouse_up(.Left, ctx5)
+    let hue = false
+    for action in r5.actions {
+        if action is .HueCommandTarget(id) {
+            hue = id == 0x0000_0030
+        }
+    }
+    assert hue
+
+    // Land ground target includes wet flag.
+    let s6 = GameScene.new(0)
+    let ctx6 = InputContext {}
+    ctx6.world.is_targeting = true
+    ctx6.world.targeting_state = .Position
+    ctx6.selected_object = .Some(InputObject { serial: 0, kind: .Land, x: 11, y: 12, z: -1, is_wet: true })
+    let r6 = s6.on_mouse_up(.Left, ctx6)
+    let ground = false
+    for action in r6.actions {
+        if action is .TargetGround { graphic, x, y, z, wet } {
+            ground = graphic == 0 && x == 11 && y == 12 && z == -1 && wet
+        }
+    }
+    assert ground
+}
+
+test "left mouse up non-targeting labels, follow and delayed click" {
+    // Static label.
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.selected_object = .Some(InputObject { serial: 0x4000_0001, kind: .Static, name: "a rock" })
+    let r = s.on_mouse_up(.Left, ctx)
+    let labeled = false
+    for action in r.actions {
+        if action is .ShowObjectLabel { serial, name, hue } {
+            labeled = serial == 0x4000_0001 && name == "a rock" && hue == 0x03b2
+        }
+    }
+    assert labeled
+    assert s.selected.last_left_down_serial.is_none()
+
+    // Alt-click mobile follows.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.keyboard.alt = true
+    ctx2.selected_object = .Some(InputObject { serial: 0x0000_0005, kind: .Entity, is_mobile: true })
+    let r2 = s2.on_mouse_up(.Left, ctx2)
+    assert s2.following_mode && s2.following_target == 0x0000_0005
+    let follow_msg = false
+    for action in r2.actions {
+        if action is .ShowNowFollowing {
+            follow_msg = true
+        }
+    }
+    assert follow_msg
+
+    // Normal entity click schedules delayed click.
+    let s3 = GameScene.new(0)
+    let ctx3 = InputContext {}
+    ctx3.world.now_ticks = 100
+    ctx3.mouse.position = classicuo.input.Point.new(10, 20)
+    ctx3.selected_object = .Some(InputObject { serial: 0x4000_0002, kind: .Entity })
+    let r3 = s3.on_mouse_up(.Left, ctx3)
+    let scheduled = false
+    for action in r3.actions {
+        if action is .ScheduleDelayedClick { serial, x, y, timer } {
+            scheduled = serial == 0x4000_0002 && x == 10 && y == 20 && timer == 450
+        }
+    }
+    assert scheduled
+
+    // Focusing system chat when it is not focused.
+    let s4 = GameScene.new(0)
+    let ctx4 = InputContext {}
+    ctx4.ui.system_chat_is_focused = false
+    let r4 = s4.on_mouse_up(.Left, ctx4)
+    let clear = false
+    let focus = false
+    for action in r4.actions {
+        if action is .ClearKeyboardFocus {
+            clear = true
+        }
+        if action is .FocusSystemChat {
+            focus = true
+        }
+    }
+    assert clear && focus
+
+    // Dragging UI returns false.
+    let s5 = GameScene.new(0)
+    let ctx5 = InputContext {}
+    ctx5.ui.is_dragging = true
+    let r5 = s5.on_mouse_up(.Left, ctx5)
+    assert !r5.handled
+}
+
+test "left double click opens corpses, attacks or double clicks" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.world.player_in_war_mode = true
+    ctx.world.player_serial = 0x0000_0001
+    ctx.selected_object = .Some(InputObject { serial: 0x0000_0002, kind: .Entity, is_mobile: true })
+    let r = s.on_mouse_double_click(.Left, ctx)
+    assert r.handled
+    let attack = false
+    let reset = false
+    for action in r.actions {
+        if action is .Attack(serial) {
+            attack = serial == 0x0000_0002
+        }
+        if action is .DisposeDelayedClick {
+            reset = true
+        }
+    }
+    assert attack && reset
+
+    // Peace mode double clicks.
+    let ctx2 = InputContext {}
+    ctx2.world.player_in_war_mode = false
+    ctx2.selected_object = .Some(InputObject { serial: 0x0000_0002, kind: .Entity, is_mobile: true })
+    let r2 = s.on_mouse_double_click(.Left, ctx2)
+    let dbl = false
+    for action in r2.actions {
+        if action is .DoubleClick(serial) {
+            dbl = serial == 0x0000_0002
+        }
+    }
+    assert dbl
+
+    // Corpse item opens corpse.
+    let ctx3 = InputContext {}
+    ctx3.selected_object = .Some(InputObject { serial: 0x4000_0003, kind: .Entity, is_item: true, is_corpse: true })
+    let r3 = s.on_mouse_double_click(.Left, ctx3)
+    let corpse = false
+    for action in r3.actions {
+        if action is .OpenCorpse(serial) {
+            corpse = serial == 0x4000_0003
+        }
+    }
+    assert corpse
+
+    // Normal item double clicks.
+    let ctx4 = InputContext {}
+    ctx4.selected_object = .Some(InputObject { serial: 0x4000_0004, kind: .Entity, is_item: true, is_corpse: false })
+    let r4 = s.on_mouse_double_click(.Left, ctx4)
+    let item_dbl = false
+    for action in r4.actions {
+        if action is .DoubleClick(serial) {
+            item_dbl = serial == 0x4000_0004
+        }
+    }
+    assert item_dbl
+
+    // Text object double clicks its owner.
+    let ctx5 = InputContext {}
+    ctx5.selected_object = .Some(InputObject { serial: 77, kind: .Text, owner_serial: .Some(0x0000_0005) })
+    let r5 = s.on_mouse_double_click(.Left, ctx5)
+    let text_dbl = false
+    for action in r5.actions {
+        if action is .DoubleClick(serial) {
+            text_dbl = serial == 0x0000_0005
+        }
+    }
+    assert text_dbl
+
+    // Default clears last object and returns false.
+    let ctx6 = InputContext {}
+    ctx6.selected_object = .Some(InputObject { serial: 1, kind: .Other })
+    let r6 = s.on_mouse_double_click(.Left, ctx6)
+    assert !r6.handled
+    let cleared = false
+    for action in r6.actions {
+        if action is .ClearLastObject {
+            cleared = true
+        }
+    }
+    assert cleared
+
+    // Outside world with a pending delayed click disposes it.
+    let ctx7 = InputContext {}
+    ctx7.ui.mouse_over_world = false
+    ctx7.world.delayed_click_enabled = true
+    let r7 = s.on_mouse_double_click(.Left, ctx7)
+    assert !r7.handled
+    let disposed = false
+    for action in r7.actions {
+        if action is .DisposeDelayedClick {
+            disposed = true
+        }
+    }
+    assert disposed
+}
+
+test "right mouse down up and pathfind double click" {
+    let s = GameScene.new(0)
+    s.start_following(0x0000_0005)
+    let ctx = InputContext {}
+    let r = s.on_mouse_down(.Right, ctx)
+    assert r.handled && s.right_mouse_pressed && !s.continue_running
+    assert !s.following_mode
+    let stop_walk = false
+    let stop_msg = false
+    for action in r.actions {
+        if action is .StopAutoWalk {
+            stop_walk = true
+        }
+        if action is .ShowStoppedFollowing {
+            stop_msg = true
+        }
+    }
+    assert stop_walk && stop_msg
+
+    s.boat_is_moving = true
+    let ctx2 = InputContext {}
+    ctx2.world.player_direction = .East
+    let r2 = s.on_mouse_up(.Right, ctx2)
+    assert r2.handled && !s.boat_is_moving
+    let boat_stop = false
+    for action in r2.actions {
+        if action is .BoatMoveRequest { direction, speed } {
+            boat_stop = direction == .East && speed == 0
+        }
+    }
+    assert boat_stop
+
+    // Pathfind double click requires profile flag and (optional) shift.
+    let s2 = GameScene.new(0)
+    let ctx3 = InputContext {}
+    ctx3.profile.enable_pathfind = true
+    ctx3.profile.use_shift_to_pathfind = true
+    ctx3.selected_object = .Some(InputObject { serial: 0x4000_0010, kind: .Static, x: 30, y: 40, z: 5 })
+    let blocked = s2.on_mouse_double_click(.Right, ctx3)
+    assert !blocked.handled
+    ctx3.keyboard.shift = true
+    let allowed = s2.on_mouse_double_click(.Right, ctx3)
+    assert allowed.handled
+    let walked = false
+    let label = false
+    for action in allowed.actions {
+        if action is .WalkTo { x, y, z } {
+            walked = x == 30 && y == 40 && z == 5
+        }
+        if action is .ShowPathfindingLabel {
+            label = true
+        }
+    }
+    assert walked && label
+}
+
+priv fn s8_macro_manager_with_mouse(button: i32, code: classicuo.game.MacroType, sub: classicuo.game.MacroSubType) -> classicuo.game.MacroManager {
+    let macros = classicuo.game.MacroManager.new()
+    let macro = classicuo.game.Macro.with_mouse("m", button, classicuo.game.MacroModifiers { alt: false, ctrl: false, shift: false })
+    macro.push_action(classicuo.game.MacroObject.new(code, sub))
+    macros.add(macro)
+    macros
+}
+
+test "extra mouse macros set camera peek and execute macros" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.ui.keyboard_focus_is_system_chat = true
+    ctx.ui.system_chat_mode_ge_default = true
+    ctx.macros = s8_macro_manager_with_mouse(2, .LookAtMouse, .LookBackwards)
+    // Middle button code is 2.
+    let r = s.on_mouse_down(.Middle, ctx)
+    assert r.handled
+    assert s.scene.camera.peeking_to_mouse
+    assert s.scene.camera.peek_backwards
+    let r_up = s.on_mouse_up(.Middle, ctx)
+    assert r_up.handled
+    assert !s.scene.camera.peeking_to_mouse
+    assert !s.scene.camera.peek_backwards
+
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.ui.keyboard_focus_is_system_chat = true
+    ctx2.ui.system_chat_mode_ge_default = true
+    // XButton1 code is 4.
+    ctx2.macros = s8_macro_manager_with_mouse(4, .Say, .MscNone)
+    let r2 = s2.on_mouse_down(.XButton1, ctx2)
+    assert r2.handled
+    assert s8_has_action(r2.actions, 4)
+    // Peeking false: extra mouse up returns false.
+    let r3 = s2.on_mouse_up(.XButton1, ctx2)
+    assert !r3.handled
+
+    // Macro execution requires focus/mode.
+    let ctx3 = InputContext {}
+    ctx3.macros = s8_macro_manager_with_mouse(2, .LookAtMouse, .LookForwards)
+    let r4 = s2.on_mouse_down(.Middle, ctx3)
+    assert !r4.handled
+}
+
+test "mouse wheel handles fixed hold item, macros and zoom" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.keyboard.ctrl = true
+    ctx.item_hold = InputItemHold { enabled: true, is_fixed_position: false, serial: 1 }
+    ctx.mouse.position = classicuo.input.Point.new(33, 44)
+    let r = s.on_mouse_wheel(false, ctx)
+    assert r.handled
+    let fixed = false
+    for action in r.actions {
+        if action is .SetItemHoldFixed { x, y, ignore_fixed } {
+            fixed = x == 33 && y == 44 && ignore_fixed
+        }
+    }
+    assert fixed
+    // IgnoreFixedPosition returns true immediately.
+    let ctx_ignore = InputContext {}
+    ctx_ignore.keyboard.ctrl = true
+    ctx_ignore.item_hold = InputItemHold { enabled: true, ignore_fixed_position: true }
+    let r_ignore = s.on_mouse_wheel(true, ctx_ignore)
+    assert r_ignore.handled
+    assert r_ignore.actions.len() == 0
+
+    // Wheel macro executes before zoom/world checks.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.ui.keyboard_focus_is_system_chat = true
+    ctx2.ui.system_chat_mode_ge_default = true
+    let macros = classicuo.game.MacroManager.new()
+    let wheel_macro = classicuo.game.Macro.with_wheel("wheel", true, classicuo.game.MacroModifiers { alt: false, ctrl: false, shift: false })
+    wheel_macro.push_action(classicuo.game.MacroObject.new(.Say, .MscNone))
+    macros.add(wheel_macro)
+    ctx2.macros = macros
+    let r2 = s2.on_mouse_wheel(true, ctx2)
+    assert r2.handled
+    assert s8_has_action(r2.actions, 4)
+
+    // Wheel zoom with ctrl.
+    let s3 = GameScene.new(0)
+    let ctx3 = InputContext {}
+    ctx3.keyboard.ctrl = true
+    ctx3.profile.enable_mousewheel_scale_zoom = true
+    assert classicuo.renderer.Camera.zoom(s3.scene.camera) == 1.0f32
+    let r3 = s3.on_mouse_wheel(true, ctx3)
+    assert r3.handled
+    assert s8_has_action(r3.actions, 9)
+    assert classicuo.renderer.Camera.zoom(s3.scene.camera) == 0.9f32
+    let r4 = s3.on_mouse_wheel(false, ctx3)
+    assert r4.handled
+    assert classicuo.renderer.Camera.zoom(s3.scene.camera) == 1.0f32
+
+    // Not over world returns false.
+    let s4 = GameScene.new(0)
+    let ctx4 = InputContext {}
+    ctx4.ui.mouse_over_world = false
+    let r5 = s4.on_mouse_wheel(true, ctx4)
+    assert !r5.handled
+}
+
+test "mouse dragging creates health bars and picks up items" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.mouse.position = classicuo.input.Point.new(20, 0)
+    ctx.mouse.l_button_pressed = true
+    ctx.mouse.l_click_position = classicuo.input.Point.new(0, 0)
+    ctx.selected_object = .Some(InputObject { serial: 0x0000_0005, kind: .Entity, is_mobile: true })
+    ctx.last_left_down = ctx.selected_object.clone()
+    let r = s.on_mouse_dragging(ctx)
+    assert !r.handled
+    assert s8_has_action(r.actions, 7)
+
+    // Non-damageable item is picked up.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.mouse.position = classicuo.input.Point.new(20, 0)
+    ctx2.mouse.l_button_pressed = true
+    ctx2.mouse.l_click_position = classicuo.input.Point.new(0, 0)
+    ctx2.selected_object = .Some(InputObject { serial: 0x4000_0005, kind: .Entity, is_item: true, is_damageable: false })
+    ctx2.last_left_down = ctx2.selected_object.clone()
+    let r2 = s2.on_mouse_dragging(ctx2)
+    assert r2.handled
+    assert s8_has_action(r2.actions, 8)
+
+    // Drag below threshold does nothing.
+    let s3 = GameScene.new(0)
+    let ctx3 = InputContext {}
+    ctx3.mouse.position = classicuo.input.Point.new(3, 0)
+    ctx3.mouse.l_button_pressed = true
+    ctx3.mouse.l_click_position = classicuo.input.Point.new(0, 0)
+    ctx3.selected_object = .Some(InputObject { serial: 0x4000_0005, kind: .Entity, is_item: true })
+    let r3 = s3.on_mouse_dragging(ctx3)
+    assert r3.handled && r3.actions.len() == 0
+
+    // Selection active or forced cursor blocks the drag pickup.
+    let s4 = GameScene.new(0)
+    s4.is_selection_active = true
+    let ctx4 = InputContext {}
+    ctx4.mouse.position = classicuo.input.Point.new(20, 0)
+    ctx4.mouse.l_button_pressed = true
+    ctx4.mouse.l_click_position = classicuo.input.Point.new(0, 0)
+    ctx4.selected_object = .Some(InputObject { serial: 0x4000_0005, kind: .Entity, is_item: true })
+    let r4 = s4.on_mouse_dragging(ctx4)
+    assert r4.handled && r4.actions.len() == 0
+}
+
+test "drag select computes rectangle and places health bars for mobiles" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.profile.enable_drag_select = true
+    ctx.mouse.position = classicuo.input.Point.new(20, 30)
+    s.selection_start = classicuo.renderer.Point.new(200, 200)
+    s.is_selection_active = true
+    ctx.drag_mobiles.push(DragSelectMobile {
+        serial: 0x0000_0005,
+        is_human: true,
+        notoriety: .Enemy,
+        real_screen_x: 100,
+        real_screen_y: 100,
+        frame_width: 30,
+        frame_height: 40,
+    })
+    ctx.drag_mobiles.push(DragSelectMobile {
+        serial: 0x0000_0006,
+        is_human: true,
+        notoriety: .Enemy,
+        real_screen_x: 1000,
+        real_screen_y: 1000,
+        frame_width: 30,
+        frame_height: 40,
+    })
+    let r = s.on_mouse_up(.Left, ctx)
+    assert r.handled
+    assert !s.is_selection_active
+    assert s.selection_rect_obj.x == 20 && s.selection_rect_obj.y == 30
+    assert s.selection_rect_obj.width == 180 && s.selection_rect_obj.height == 170
+    let placed: u64 = 0
+    for action in r.actions {
+        if action is .PlaceDragSelectHealthBar { serial, x, y, custom_bars, as_anchor } {
+            placed += 1
+            assert serial == 0x0000_0005
+            assert x == 100 && y == 100
+            assert !custom_bars && !as_anchor
+        }
+    }
+    assert placed == 1
+}
+
+test "key down tab war mode, escape and chat activation" {
+    // Escape cancels targeting before the chat-focus gate.
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.world.is_targeting = true
+    let actions = s.on_key_down(classicuo.input.KEY_ESCAPE, false, ctx)
+    assert actions.len() == 1
+    match actions[0] {
+        .CancelTarget => {}
+        _ => assert false,
+    }
+
+    // Escape stops auto walk when chat focused and pathfinding cancellable.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.ui.keyboard_focus_is_system_chat = true
+    ctx2.world.auto_walking = true
+    ctx2.world.pathfinding_can_be_cancelled = true
+    let actions2 = s2.on_key_down(classicuo.input.KEY_ESCAPE, false, ctx2)
+    assert actions2.len() == 1
+    match actions2[0] {
+        .StopAutoWalk => {}
+        _ => assert false,
+    }
+
+    // Hold-down tab requests war mode true on down and false on up.
+    let s3 = GameScene.new(0)
+    let ctx3 = InputContext {}
+    ctx3.ui.keyboard_focus_is_system_chat = true
+    let down = s3.on_key_down(classicuo.input.KEY_TAB, false, ctx3)
+    assert s3.requested_war_mode
+    assert s8_has_action(down, 5)
+    let down_again = s3.on_key_down(classicuo.input.KEY_TAB, false, ctx3)
+    assert down_again.len() == 0
+    let up = s3.on_key_up(classicuo.input.KEY_TAB, ctx3)
+    assert !s3.requested_war_mode
+    assert s8_has_action(up, 5)
+    // Tab repeat is ignored on down.
+    let repeat_actions = s3.on_key_down(classicuo.input.KEY_TAB, true, ctx3)
+    assert repeat_actions.len() == 0
+
+    // Disabled tab button does nothing.
+    let s4 = GameScene.new(0)
+    let ctx4 = InputContext {}
+    ctx4.ui.keyboard_focus_is_system_chat = true
+    ctx4.profile.disable_tab_btn = true
+    assert s4.on_key_down(classicuo.input.KEY_TAB, false, ctx4).len() == 0
+    assert s4.on_key_up(classicuo.input.KEY_TAB, ctx4).len() == 0
+
+    // Non-hold tab toggles war mode on key up.
+    let s5 = GameScene.new(0)
+    let ctx5 = InputContext {}
+    ctx5.ui.keyboard_focus_is_system_chat = true
+    ctx5.profile.hold_down_key_tab = false
+    let toggle = s5.on_key_up(classicuo.input.KEY_TAB, ctx5)
+    let toggled = false
+    for action in toggle {
+        if action is .ToggleWarMode {
+            toggled = true
+        }
+    }
+    assert toggled
+}
+
+test "key down chat activation and return handling" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.ui.keyboard_focus_is_system_chat = true
+    ctx.profile.activate_chat_after_enter = true
+    ctx.profile.activate_chat_additional_buttons = true
+    let exclaim = s.on_key_down(classicuo.input.KEY_EXCLAIM, false, ctx)
+    assert exclaim.len() == 1
+    match exclaim[0] {
+        .ActivateSystemChat => {}
+        _ => assert false,
+    }
+    // Shift + semicolon activates; unmodified semicolon also activates.
+    ctx.keyboard.shift = true
+    let semi = s.on_key_down(classicuo.input.KEY_SEMICOLON, false, ctx)
+    assert semi.len() == 1
+    match semi[0] {
+        .ActivateSystemChat => {}
+        _ => assert false,
+    }
+    ctx.keyboard.shift = false
+    ctx.keyboard.alt = true
+    let modified = s.on_key_down(classicuo.input.KEY_SEMICOLON, false, ctx)
+    assert modified.len() == 0
+
+    // Enter toggles chat visibility.
+    let enter_ctx = InputContext {}
+    enter_ctx.ui.keyboard_focus_is_system_chat = true
+    enter_ctx.profile.activate_chat_after_enter = true
+    let enter = s.on_key_down(classicuo.input.KEY_RETURN, false, enter_ctx)
+    assert enter.len() == 1
+    match enter[0] {
+        .ToggleChatVisibility => {}
+        _ => assert false,
+    }
+    // Shift+Enter on active chat is left for the textbox.
+    enter_ctx.ui.system_chat_is_active = true
+    enter_ctx.keyboard.shift = true
+    assert s.on_key_down(classicuo.input.KEY_RETURN, false, enter_ctx).len() == 0
+    // Composing text leaves Enter alone.
+    enter_ctx.keyboard.shift = false
+    enter_ctx.ui.system_chat_is_composing = true
+    assert s.on_key_down(classicuo.input.KEY_RETURN, false, enter_ctx).len() == 0
+
+    // Active chat + ActivateChatAfterEnter swallows macros.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.ui.keyboard_focus_is_system_chat = true
+    ctx2.ui.system_chat_is_active = true
+    ctx2.profile.activate_chat_after_enter = true
+    ctx2.ui.system_chat_mode_ge_default = true
+    let macros = classicuo.game.MacroManager.new()
+    let key_macro = classicuo.game.Macro.with_key("k", 65, classicuo.game.MacroModifiers { alt: false, ctrl: false, shift: false })
+    key_macro.push_action(classicuo.game.MacroObject.new(.Say, .MscNone))
+    macros.add(key_macro)
+    ctx2.macros = macros
+    assert s2.on_key_down(65, false, ctx2).len() == 0
+}
+
+priv fn s8_key_macro_manager(key: u32, code: classicuo.game.MacroType, sub: classicuo.game.MacroSubType) -> classicuo.game.MacroManager {
+    let macros = classicuo.game.MacroManager.new()
+    let macro = classicuo.game.Macro.with_key("m", key, classicuo.game.MacroModifiers { alt: false, ctrl: false, shift: false })
+    macro.push_action(classicuo.game.MacroObject.new(code, sub))
+    macros.add(macro)
+    macros
+}
+
+test "key macros control peek, walk flags and execution; arrows set walk flags" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.ui.keyboard_focus_is_system_chat = true
+    ctx.ui.system_chat_mode_ge_default = true
+    ctx.macros = s8_key_macro_manager(65, .LookAtMouse, .LookBackwards)
+    let r = s.on_key_down(65, false, ctx)
+    assert s.scene.camera.peeking_to_mouse
+    assert s.scene.camera.peek_backwards
+    assert r.len() == 1
+    let r_up = s.on_key_up(65, ctx)
+    assert r_up.len() == 1
+    assert !s.scene.camera.peeking_to_mouse
+    assert !s.scene.camera.peek_backwards
+
+    // Walk macro sets directional and active flags; key up clears and queues execution.
+    let s2 = GameScene.new(0)
+    let ctx2 = InputContext {}
+    ctx2.ui.keyboard_focus_is_system_chat = true
+    ctx2.ui.system_chat_mode_ge_default = true
+    ctx2.macros = s8_key_macro_manager(66, .Walk, .Nw)
+    let walk_down = s2.on_key_down(66, false, ctx2)
+    assert walk_down.len() == 0
+    assert s2.walk_flags[0] && s2.walk_flags[4]
+    let walk_up = s2.on_key_up(66, ctx2)
+    assert !s2.walk_flags[0]
+    assert !s2.walk_flags[4]
+    assert s8_has_action(walk_up, 4)
+
+    // Other macro codes emit ExecuteMacro on key down.
+    let s3 = GameScene.new(0)
+    let ctx3 = InputContext {}
+    ctx3.ui.keyboard_focus_is_system_chat = true
+    ctx3.ui.system_chat_mode_ge_default = true
+    ctx3.macros = s8_key_macro_manager(67, .Say, .MscNone)
+    let executed = s3.on_key_down(67, false, ctx3)
+    assert s8_has_action(executed, 4)
+
+    // With no macro and empty chat text, arrow keys set walk flags.
+    let s4 = GameScene.new(0)
+    let ctx4 = InputContext {}
+    ctx4.ui.keyboard_focus_is_system_chat = true
+    ctx4.ui.system_chat_mode_ge_default = true
+    ctx4.ui.system_chat_text_is_empty = true
+    assert s4.on_key_down(classicuo.input.KEY_UP, false, ctx4).len() == 0
+    assert s4.walk_flags[0]
+    assert s4.on_key_down(classicuo.input.KEY_LEFT, false, ctx4).len() == 0
+    assert s4.walk_flags[1]
+    assert s4.on_key_down(classicuo.input.KEY_DOWN, false, ctx4).len() == 0
+    assert s4.walk_flags[2]
+    assert s4.on_key_down(classicuo.input.KEY_RIGHT, false, ctx4).len() == 0
+    assert s4.walk_flags[3]
+    s4.on_key_up(classicuo.input.KEY_UP, ctx4)
+    s4.on_key_up(classicuo.input.KEY_LEFT, ctx4)
+    s4.on_key_up(classicuo.input.KEY_DOWN, ctx4)
+    s4.on_key_up(classicuo.input.KEY_RIGHT, ctx4)
+    assert !s4.walk_flags[0] && !s4.walk_flags[1] && !s4.walk_flags[2] && !s4.walk_flags[3]
+
+    // Non-empty chat text blocks arrow walk flags.
+    s4.walk_flags = [false, false, false, false, false]
+    ctx4.ui.system_chat_text_is_empty = false
+    s4.on_key_down(classicuo.input.KEY_UP, false, ctx4)
+    assert !s4.walk_flags[0]
+}
+
+test "key up restores zoom when ctrl released and ignores out of game" {
+    let s = GameScene.new(0)
+    let ctx = InputContext {}
+    ctx.profile.enable_mousewheel_scale_zoom = true
+    ctx.profile.restore_scale_after_unpress_ctrl = true
+    ctx.profile.default_scale = 1.25f32
+    classicuo.renderer.Camera.set_zoom(mut s.scene.camera, 2.0f32)
+    s.on_key_up(65, ctx)
+    assert classicuo.renderer.Camera.zoom(s.scene.camera) == 1.25f32
+    ctx.world.in_game = false
+    classicuo.renderer.Camera.set_zoom(mut s.scene.camera, 2.0f32)
+    assert s.on_key_up(65, ctx).len() == 0
+    assert classicuo.renderer.Camera.zoom(s.scene.camera) == 2.0f32
+}
+
+test "move character by mouse input walks, runs and drives boats" {
+    let s = GameScene.new(0)
+    s.right_mouse_pressed = true
+    s.scene.camera.bounds = classicuo.renderer.Rect.new(0, 0, 600, 480)
+    let ctx = InputContext {}
+    // Center of the viewport returns current_facing 1 => walk North.
+    ctx.mouse.position = classicuo.input.Point.new(300, 240)
+    let r = s.move_character_by_mouse_input(ctx)
+    assert r.handled
+    let walked = false
+    for action in r.actions {
+        if action is .Walk { direction, run } {
+            walked = direction == .North && !run
+        }
+    }
+    assert walked
+
+    // 200px to the right is run=true (>= 190).
+    let ctx2 = InputContext {}
+    ctx2.mouse.position = classicuo.input.Point.new(500, 240)
+    let r2 = s.move_character_by_mouse_input(ctx2)
+    assert r2.handled
+    let ran = false
+    for action in r2.actions {
+        if action is .Walk { direction, run } {
+            ran = direction == .Right && run
+        }
+    }
+    assert ran
+
+    // Auto-walking stops first.
+    let ctx3 = InputContext {}
+    ctx3.world.auto_walking = true
+    ctx3.mouse.position = classicuo.input.Point.new(300, 240)
+    let r3 = s.move_character_by_mouse_input(ctx3)
+    assert r3.actions.len() == 2
+    match r3.actions[0] {
+        .StopAutoWalk => {}
+        _ => assert false,
+    }
+
+    // Driving a boat emits a move request only when speed/direction changes.
+    let s2 = GameScene.new(0)
+    s2.right_mouse_pressed = true
+    s2.scene.camera.bounds = classicuo.renderer.Rect.new(0, 0, 600, 480)
+    let ctx4 = InputContext {}
+    ctx4.world.player_is_driving_boat = true
+    ctx4.mouse.position = classicuo.input.Point.new(300, 240)
+    let b1 = s2.move_character_by_mouse_input(ctx4)
+    assert b1.handled && b1.actions.len() == 1
+    match b1.actions[0] {
+        .BoatMoveRequest { direction, speed } => {
+            assert direction == .North && speed == 1
+        }
+        _ => assert false,
+    }
+    let b2 = s2.move_character_by_mouse_input(ctx4)
+    assert b2.handled && b2.actions.len() == 0
+    let ctx5 = InputContext {}
+    ctx5.world.player_is_driving_boat = true
+    ctx5.mouse.position = classicuo.input.Point.new(500, 240)
+    let b3 = s2.move_character_by_mouse_input(ctx5)
+    assert b3.handled && b3.actions.len() == 1
+    match b3.actions[0] {
+        .BoatMoveRequest { speed, .. } => assert speed == 2,
+        _ => assert false,
+    }
+
+    // No right button and no continue running returns false.
+    let s3 = GameScene.new(0)
+    let ctx6 = InputContext {}
+    let idle = s3.move_character_by_mouse_input(ctx6)
+    assert !idle.handled
+}
