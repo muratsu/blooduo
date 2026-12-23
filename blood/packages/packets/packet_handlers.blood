@@ -1,0 +1,1405 @@
+// Headless port of ClassicUO.Client/Network/PacketHandlers.cs lines 4862-5928:
+// UnicodePrompt through BoatMoving (25 handlers/helpers).
+//
+// Byte parsing mirrors the C# StackDataReader sequence exactly, including early
+// returns before consuming bytes. Socket sends, global managers, UI gump lookups
+// and logging are represented as `PacketAction` values; custom-house house state
+// is adapted to `classicuo.game.HouseState`.
+
+namespace classicuo.packets
+
+/// Side effect requested by a packet handler. Adapters apply these to sockets,
+/// world managers, gumps or logs.
+@derive(Eq)
+pub enum PacketAction {
+    SetPrompt { prompt: classicuo.game.PromptData }
+    DisconnectSocket
+    SetLoginScene
+    WarnLog { message: str }
+    AddMegaClilocRequest { serial: u32 }
+    OplAdd {
+        serial: u32
+        revision: u32
+        name: str
+        data: str
+        name_cliloc: i32
+        clilocs: Vec<i32>
+    }
+    SetEntityName { serial: u32, name: str }
+    RefreshSpellbook { serial: u32 }
+    SetShopName { container_serial: u32, entity_serial: u32, name: str }
+    CreateGump {
+        sender: u32
+        gump_id: u32
+        x: i32
+        y: i32
+        layout: str
+        lines: Vec<str>
+    }
+    MobileStatus { serial: u32, status: u8, attacker_serial: Option<u32> }
+    RemoveBuff { icon_raw: u16, icon: Option<classicuo.game.BuffIconType> }
+    AddBuff {
+        icon_raw: u16
+        icon: Option<classicuo.game.BuffIconType>
+        graphic: u16
+        timer: u16
+        text: str
+        already_exists: bool
+    }
+    RefreshBuffGump
+    NewCharacterAnimation {
+        serial: u32
+        anim_type: u16
+        action: u16
+        mode: u8
+        repeat: bool
+    }
+    DisplayWaypoint {
+        serial: u32
+        x: u16
+        y: u16
+        z: i8
+        map: u8
+        waypoint_type: u16
+        ignore_object: bool
+        cliloc: u32
+        name: str
+    }
+    RemoveWaypoint { serial: u32 }
+    WMapSetAckReceived
+    WMapSetEnable { enabled: bool }
+    WMapAddOrUpdate {
+        serial: u32
+        x: u16
+        y: u16
+        hits: i32
+        map: u8
+        is_guild: bool
+    }
+    WMapRemoveUnupdated
+    EnqueueRazorAck { delay_ms: u64 }
+    UpdateGameObject {
+        serial: u32
+        graphic: u16
+        graphic_inc: u8
+        amount: u16
+        x: u16
+        y: u16
+        z: i8
+        direction_raw: u8
+        hue: u16
+        flags: u8
+        unk: u16
+        update_type: u8
+        unk2: u16
+    }
+    UpdatePlayer {
+        serial: u32
+        graphic: u16
+        graphic_inc: u8
+        hue: u16
+        flags: u8
+        x: u16
+        y: u16
+        z: i8
+        server_id: u16
+        direction_raw: u8
+    }
+    TryOpenCorpses
+    BoatAddStep {
+        serial: u32
+        speed: u8
+        moving_direction: classicuo.game.Direction
+        facing_direction: classicuo.game.Direction
+        x: u16
+        y: u16
+        z: i8
+    }
+    SetItemTile { serial: u32, x: u16, y: u16, z: i8 }
+    GenerateHouse { serial: u32 }
+    SetRangeSize { x: u16, y: u16 }
+    BoatPushItem { serial: u32, entity_serial: u32, x: i32, y: i32, z: i8 }
+    GenerateFloorPlace
+    RefreshHouseCustomizationGump { serial: u32 }
+    RefreshMiniMap
+    SceneUpdateMaxDrawZ { enabled: bool }
+    ClearBoatSteps { serial: u32 }
+}
+
+/// Snapshot of `world.Player` used by `MegaCliloc`.
+@derive(Copy, Eq)
+pub struct MegaClilocContext {
+    pub in_game: bool = false
+    pub player_strength: u16 = 0
+    pub client_version: u32 = 0
+}
+
+/// Snapshot of `world` for `BuffDebuff`: whether the player exists and the raw
+/// buff icon codes currently shown on the player.
+pub struct BuffDebuffContext {
+    pub has_player: bool
+    pub existing_buff_codes: Vec<u16>
+}
+
+pub fn BuffDebuffContext.new(
+    has_player: bool,
+    existing_buffs: [classicuo.game.BuffIconType],
+) -> BuffDebuffContext {
+    let codes: Vec<u16> = Vec.new()
+    for b in existing_buffs {
+        codes.push(b.code().to_u16())
+    }
+    BuffDebuffContext { has_player, existing_buff_codes: codes }
+}
+
+/// Headless foundation item used by `CustomHouse` / `ReadUnsafeCustomHouseData`.
+@derive(Copy, Eq)
+pub struct CustomHouseFoundation {
+    pub serial: u32
+    pub x: u16 = 0
+    pub y: u16 = 0
+    pub z: i8 = 0
+    pub hue: u16 = 0
+    pub is_multi: bool = true
+    pub multi_info: Option<classicuo.game.HouseRect> = .None
+    pub is_multi_movable: bool = false
+    pub is_destroyed: bool = false
+}
+
+pub fn CustomHouseFoundation.owner_item(f: CustomHouseFoundation) -> classicuo.game.HouseOwnerItem {
+    classicuo.game.HouseOwnerItem {
+        x: f.x,
+        y: f.y,
+        z: f.z,
+        hue: f.hue,
+        is_destroyed: f.is_destroyed,
+    }
+}
+
+/// Inputs replacing the `World` lookups in `CustomHouse`.
+pub struct CustomHouseContext {
+    pub foundation: Option<CustomHouseFoundation> = .None
+    pub existing_house: Option<classicuo.game.HouseState> = .None
+    pub component_tile_data: classicuo.game.TileDataInfo = classicuo.game.TileDataInfo.new()
+    pub has_custom_house_manager: bool = false
+    pub player: Option<classicuo.game.HouseEntity> = .None
+}
+
+pub fn CustomHouseContext.new(
+    foundation: Option<CustomHouseFoundation>,
+    existing_house: Option<classicuo.game.HouseState>,
+    component_tile_data: classicuo.game.TileDataInfo,
+    has_custom_house_manager: bool,
+    player: Option<classicuo.game.HouseEntity>,
+) -> CustomHouseContext {
+    CustomHouseContext {
+        foundation,
+        existing_house: existing_house.clone(),
+        component_tile_data,
+        has_custom_house_manager,
+        player,
+    }
+}
+
+/// Result of `CustomHouse`: the updated house plus adapter actions. When
+/// `created_house` is true, the house manager should store this new house.
+pub struct CustomHouseOutcome {
+    pub house: classicuo.game.HouseState
+    pub created_house: bool
+    pub owner_needs_multi_update: bool
+    pub actions: Vec<PacketAction>
+}
+
+// ---------------------------------------------------------------------------
+// Private parsing helpers
+// ---------------------------------------------------------------------------
+
+/// C# `int.TryParse(s, out v)` for the default integer style (signed decimal with
+/// surrounding whitespace).
+priv fn p4_parse_i32(text: str) -> Option<i32> {
+    let t = text.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    let negative = false
+    let first = t.byte(0)
+    if first == '-' {
+        negative = true
+        i = 1
+    } else if first == '+' {
+        i = 1
+    }
+    if i >= t.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_i64()
+        if acc > 2_147_483_648 {
+            return .None
+        }
+        i += 1
+    }
+    if negative {
+        return .Some((-acc).to_i32())
+    }
+    if acc > 2_147_483_647 {
+        return .None
+    }
+    .Some(acc.to_i32())
+}
+
+/// `argument.Split(new[]{'#'}, RemoveEmptyEntries)` length 2 -> TryParse(second).
+priv fn p4_argcliloc(argument: str) -> i32 {
+    let parts: Vec<str> = Vec.new()
+    for part in argument.split("#") {
+        if !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    if parts.len() == 2 {
+        if p4_parse_i32(parts[1]) is .Some(v) {
+            return v
+        }
+    }
+    0
+}
+
+priv fn p4_wrap_color(color: str, text: str) -> str {
+    "<basefont color=#$color>$text</basefont>"
+}
+
+priv fn p4_is_null_or_whitespace(s: str) -> bool {
+    s.trim().is_empty()
+}
+
+priv fn p4_decompress_exact(
+    source: [u8],
+    out_len: i32,
+) -> Vec<u8> fails { classicuo.utility.ZLibError } {
+    if out_len < 0 {
+        fail classicuo.utility.ZLibError.BufferError
+    }
+    let out = classicuo.utility.decompress_bounded(source, out_len.to_u64())?
+    let want = out_len.to_u64()
+    if out.len() == want {
+        return out
+    }
+    let padded = Vec.with_capacity(want)
+    for b in out {
+        padded.push(b)
+    }
+    padded.resize_u8(want, 0)
+    padded
+}
+
+@overflow(wrap)
+priv fn p4_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+priv fn p4_direction_masked(raw: u8) -> classicuo.game.Direction {
+    classicuo.game.Direction.from_code(raw & 0x07) ?? classicuo.game.Direction.North
+}
+
+priv fn p4_u16_offset(base: u16, delta: i32) -> u16 {
+    (base.to_i32() + delta).to_u16()
+}
+
+priv fn p4_i8_offset(base: i8, delta: i8) -> i8 {
+    (base.to_i32() + delta.to_i32()).to_i8()
+}
+
+priv fn p4_i8_diff_u16(a: u16, b: u16) -> i8 {
+    (a.to_i32() - b.to_i32()).to_i8()
+}
+
+priv fn p4_root_container(
+    world: classicuo.world.WorldState,
+    item: classicuo.world.WorldItem,
+) -> u32 {
+    let cur = item.clone()
+    while classicuo.game.is_item(cur.container) {
+        if world.get_item(cur.container.to_u64()) is .Some(next) {
+            cur = next
+        } else {
+            return 0
+        }
+    }
+    if classicuo.game.is_mobile(cur.container) {
+        cur.container
+    } else {
+        cur.serial.to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1-8: prompts, no-ops and logout
+// ---------------------------------------------------------------------------
+
+/// Port of `UnicodePrompt` (0xC2 prompt response data).
+pub fn unicode_prompt(
+    mut p: classicuo.io.StackDataReader,
+    in_game: bool,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    if !in_game {
+        return actions
+    }
+    let data = p.read_u64_be()
+    actions.push(PacketAction.SetPrompt {
+        prompt: classicuo.game.PromptData.new(.Unicode, data),
+    })
+    actions
+}
+
+/// Port of `Semivisible` (no body).
+pub fn semivisible(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `InvalidMapEnable` (no body).
+pub fn invalid_map_enable(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `ParticleEffect3D` (no body).
+pub fn particle_effect_3d(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `GetUserServerPingGodClientR` (no body).
+pub fn get_user_server_ping_god_client_r(
+    mut p: classicuo.io.StackDataReader,
+) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `GlobalQueCount` (no body).
+pub fn global_que_count(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `ConfigurationFileR` (no body).
+pub fn configuration_file_r(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `Logout` (0xD1). The bool is read only when the disconnect request and
+/// `CLF_OWERWRITE_CONFIGURATION_BUTTON` gate both hold.
+pub fn logout(
+    mut p: classicuo.io.StackDataReader,
+    disconnection_requested: bool,
+    features: classicuo.game.ClientFeatures,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    if disconnection_requested
+        && (features.flags & classicuo.game.CLF_OWERWRITE_CONFIGURATION_BUTTON) != 0
+    {
+        if p.read_bool() {
+            actions.push(PacketAction.DisconnectSocket)
+            actions.push(PacketAction.SetLoginScene)
+        } else {
+            actions.push(PacketAction.WarnLog {
+                message: "0x1D - client asked to disconnect but server answered 'NO!'",
+            })
+        }
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// 9: MegaCliloc
+// ---------------------------------------------------------------------------
+
+/// Port of `MegaCliloc` (0xD6). Uses `world`'s mobiles/items for the entity and
+/// container lookup, and returns OPL/name/gump actions instead of mutating globals.
+pub fn mega_cliloc(
+    mut p: classicuo.io.StackDataReader,
+    world: classicuo.world.WorldState,
+    clilocs: classicuo.assets.ClilocLoader,
+    ctx: MegaClilocContext,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    if !ctx.in_game {
+        return actions
+    }
+
+    let unknown = p.read_u16_be()
+    if unknown > 1 {
+        return actions
+    }
+    let serial = p.read_u32_be()
+    p.skip(2)
+    let revision = p.read_u32_be()
+
+    let mobile_entity = world.get_mobile(serial.to_u64())
+    let item_entity: Option<classicuo.world.WorldItem> = if mobile_entity.is_none() {
+        world.get_item(serial.to_u64())
+    } else {
+        .None
+    }
+    if mobile_entity.is_none() && classicuo.game.is_mobile(serial) {
+        actions.push(PacketAction.WarnLog {
+            message: "Searching a mobile into World.Items from MegaCliloc packet",
+        })
+    }
+    let entity_exists = mobile_entity.is_some() || item_entity.is_some()
+
+    let in_buy_list = false
+    if item_entity is .Some(it) {
+        if classicuo.game.is_valid(it.container) {
+            if world.get_item(it.container.to_u64()) is .Some(container) {
+                if container.layer == .ShopBuy
+                    || container.layer == .ShopBuyRestock
+                    || container.layer == .ShopSell
+                {
+                    in_buy_list = true
+                }
+            }
+        }
+    }
+
+    // (cliloc, str, argcliloc)
+    let list: Vec<(i32, str, i32)> = Vec.new()
+    let player_strength: u16 = if world.player() is .Some(pl) {
+        pl.strength
+    } else {
+        0
+    }
+
+    while p.position() < p.length() {
+        let cliloc = p.read_u32_be().to_i32()
+        if cliloc == 0 {
+            break
+        }
+        let length = p.read_u16_be()
+        let argument = if length != 0 {
+            p.read_unicode_le(length.to_i64() / 2)
+        } else {
+            ""
+        }
+        let translated = clilocs.translate(cliloc, argument, true)
+        let argcliloc = p4_argcliloc(argument)
+
+        match cliloc {
+            1080418 => if ctx.client_version >= classicuo.utility.CV_60143 {
+                translated = p4_wrap_color("40a4fe", translated)
+            },
+            1061170 => if p4_parse_i32(argument) is .Some(strength) {
+                if player_strength.to_i32() < strength {
+                    translated = p4_wrap_color("FF0000", translated)
+                }
+            },
+            1062613 => translated = p4_wrap_color("FFCC33", translated),
+            1159561 => translated = p4_wrap_color("b66dff", translated),
+            _ => {}
+        }
+
+        for i in 0..list.len() {
+            if list[i].0 == cliloc && list[i].1 == translated {
+                let _ = list.try_remove(i)
+                break
+            }
+        }
+        list.push((cliloc, translated, argcliloc))
+    }
+
+    let first = true
+    let name = ""
+    let namecliloc: i32 = 0
+    let data = ""
+    if list.len() != 0 {
+        let sb = std.bytes.Bytes.new()
+        for idx in 0..list.len() {
+            let entry_str = list[idx].1.clone()
+            let entry_cliloc = list[idx].0
+            let entry_argcliloc = list[idx].2
+            if first {
+                name = entry_str
+                if entity_exists && !classicuo.game.is_mobile(serial) {
+                    actions.push(PacketAction.SetEntityName {
+                        serial,
+                        name: name.clone(),
+                    })
+                    namecliloc = if entry_argcliloc > 0 {
+                        entry_argcliloc
+                    } else {
+                        entry_cliloc
+                    }
+                }
+                first = false
+            } else {
+                if sb.len() != 0 {
+                    sb.push_byte('\n')
+                }
+                sb.push_str(entry_str)
+            }
+        }
+        data = std.text.from_utf8_lossy(sb.view_of())
+    }
+
+    let clilocs_out: Vec<i32> = Vec.with_capacity(list.len())
+    for idx in 0..list.len() {
+        clilocs_out.push(list[idx].0)
+    }
+
+    actions.push(PacketAction.OplAdd {
+        serial,
+        revision,
+        name: name.clone(),
+        data,
+        name_cliloc: namecliloc,
+        clilocs: clilocs_out,
+    })
+    actions.push(PacketAction.RefreshSpellbook { serial })
+
+    if in_buy_list {
+        if item_entity is .Some(it) {
+            if classicuo.game.is_valid(it.container) {
+                if world.get_item(it.container.to_u64()) is .Some(container) {
+                    if classicuo.game.is_valid(container.serial.to_u32()) {
+                        let root = p4_root_container(world, container)
+                        actions.push(PacketAction.SetShopName {
+                            container_serial: root,
+                            entity_serial: serial,
+                            name: name.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// 10-13: no-op, custom house, character transfer
+// ---------------------------------------------------------------------------
+
+/// Port of `GenericAOSCommandsR` (no body).
+pub fn generic_aos_commands_r(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `ReadUnsafeCustomHouseData` (planes of a custom house foundation).
+/// Adds decoded components to `house` using the headless `HouseState` model.
+pub fn read_unsafe_custom_house_data(
+    source: [u8],
+    source_position: i64,
+    dlen: i32,
+    clen: i32,
+    plane_z: i32,
+    plane_mode: i32,
+    min_x: i16,
+    min_y: i16,
+    max_y: i16,
+    foundation: CustomHouseFoundation,
+    component_data: classicuo.game.TileDataInfo,
+    mut house: classicuo.game.HouseState,
+) fails { classicuo.utility.ZLibError } {
+    if source_position < 0 || clen < 0 || source_position + clen.to_i64() > source.len().to_i64() {
+        fail classicuo.utility.ZLibError.BufferError
+    }
+    let start = source_position.to_u64()
+    let end = (source_position + clen.to_i64()).to_u64()
+    let bytes = p4_decompress_exact(source[start..end], dlen)?
+    let reader = classicuo.io.StackDataReader.new(bytes.view_of())
+    let is_movable = foundation.is_multi_movable
+    let flags = classicuo.game.HouseAddFlags { iscustom: true, ismovable: is_movable }
+
+    match plane_mode {
+        0 => {
+            let c = dlen / 5
+            let i: u64 = 0
+            while i < c.to_u64() {
+                let id = reader.read_u16_be()
+                let x = reader.read_i8()
+                let y = reader.read_i8()
+                let z = reader.read_i8()
+                if id != 0 {
+                    let _ = house.add(
+                        id,
+                        0,
+                        p4_u16_offset(foundation.x, x.to_i32()),
+                        p4_u16_offset(foundation.y, y.to_i32()),
+                        p4_i8_offset(foundation.z, z),
+                        flags,
+                        component_data,
+                    )
+                }
+                i += 1
+            }
+        },
+        1 => {
+            let z: i8 = if plane_z > 0 {
+                (((plane_z - 1) % 4) * 20 + 7).to_i8()
+            } else {
+                0
+            }
+            let c = dlen / 4
+            let i: u64 = 0
+            while i < c.to_u64() {
+                let id = reader.read_u16_be()
+                let x = reader.read_i8()
+                let y = reader.read_i8()
+                if id != 0 {
+                    let _ = house.add(
+                        id,
+                        0,
+                        p4_u16_offset(foundation.x, x.to_i32()),
+                        p4_u16_offset(foundation.y, y.to_i32()),
+                        p4_i8_offset(foundation.z, z),
+                        flags,
+                        component_data,
+                    )
+                }
+                i += 1
+            }
+        },
+        2 => {
+            let z: i8 = if plane_z > 0 {
+                (((plane_z - 1) % 4) * 20 + 7).to_i8()
+            } else {
+                0
+            }
+            let off_x: i16 = if plane_z <= 0 {
+                min_x
+            } else if plane_z <= 4 {
+                (min_x.to_i32() + 1).to_i16()
+            } else {
+                min_x
+            }
+            let off_y: i16 = if plane_z <= 0 {
+                min_y
+            } else if plane_z <= 4 {
+                (min_y.to_i32() + 1).to_i16()
+            } else {
+                min_y
+            }
+            let multi_height: i16 = if plane_z <= 0 {
+                (max_y.to_i32() - min_y.to_i32() + 2).to_i16()
+            } else if plane_z <= 4 {
+                (max_y.to_i32() - min_y.to_i32()).to_i16()
+            } else {
+                (max_y.to_i32() - min_y.to_i32() + 1).to_i16()
+            }
+            let c = dlen / 2
+            let i: u64 = 0
+            while i < c.to_u64() {
+                let id = reader.read_u16_be()
+                let x = (i.to_i64() / multi_height.to_i64() + off_x.to_i64()).to_i8()
+                let y = (i.to_i64() % multi_height.to_i64() + off_y.to_i64()).to_i8()
+                if id != 0 {
+                    let _ = house.add(
+                        id,
+                        0,
+                        p4_u16_offset(foundation.x, x.to_i32()),
+                        p4_u16_offset(foundation.y, y.to_i32()),
+                        p4_i8_offset(foundation.z, z),
+                        flags,
+                        component_data,
+                    )
+                }
+                i += 1
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Port of `CustomHouse` (0xD8). `ctx.foundation` replaces `world.Items.Get(serial)`,
+/// and the resulting house plus adapter actions are returned instead of mutating
+/// HouseManager/UIManager/scene/boat state.
+pub fn custom_house(
+    mut p: classicuo.io.StackDataReader,
+    ctx: CustomHouseContext,
+) -> Option<CustomHouseOutcome> fails { classicuo.utility.ZLibError } {
+    let compressed = p.read_u8() == 0x03
+    let enable_response = p.read_bool()
+    let _ = compressed
+    let _ = enable_response
+    let serial = p.read_u32_be()
+    let revision = p.read_u32_be()
+
+    let foundation_opt = ctx.foundation
+    if foundation_opt is .None {
+        return .None
+    }
+    let foundation = foundation_opt ?? CustomHouseFoundation { serial: 0 }
+    if foundation.serial != serial {
+        return .None
+    }
+    let multi_opt = foundation.multi_info
+    if !foundation.is_multi || multi_opt is .None {
+        return .None
+    }
+
+    p.skip(4)
+
+    let mut_house = classicuo.game.HouseState.new(foundation.serial, revision, true)
+    let created = true
+    let owner_needs_multi_update = false
+    if ctx.existing_house is .Some(existing) {
+        let h = existing.clone()
+        let cleared = h.clear_components(.Some(foundation.owner_item()), true)
+        owner_needs_multi_update = cleared.owner_needs_multi_update
+        h.revision = revision
+        h.is_custom = true
+        mut_house = h
+        created = false
+    }
+
+    let multi = multi_opt ?? classicuo.game.HouseRect.new(0, 0, 0, 0)
+    let min_x = multi.x.to_i16()
+    let min_y = multi.y.to_i16()
+    let max_y = multi.height.to_i16()
+
+    if min_x == 0 && min_y == 0 && max_y == 0 && multi.width == 0 {
+        let actions: Vec<PacketAction> = Vec.new()
+        actions.push(PacketAction.WarnLog {
+            message: "[CustomHouse (0xD8) - Invalid multi dimentions. Maybe missing some installation required files",
+        })
+        return .Some(CustomHouseOutcome {
+            house: mut_house,
+            created_house: created,
+            owner_needs_multi_update,
+            actions,
+        })
+    }
+
+    let planes = p.read_u8()
+    let _ = mut_house.clear_custom_house_components(.Some(foundation.owner_item()), 0)
+
+    let plane: u64 = 0
+    while plane < planes.to_u64() {
+        let header = p.read_u32_be()
+        let dlen = ((header & 0xFF_0000) >> 16) | ((header & 0xF0) << 4)
+        let clen = ((header & 0xFF00) >> 8) | ((header & 0x0F) << 8)
+        let plane_z = ((header & 0x0F00_0000) >> 24).to_i32()
+        let plane_mode = ((header & 0xF000_0000) >> 28).to_i32()
+        if clen != 0 {
+            read_unsafe_custom_house_data(
+                p.buffer(),
+                p.position(),
+                dlen.to_i32(),
+                clen.to_i32(),
+                plane_z,
+                plane_mode,
+                min_x,
+                min_y,
+                max_y,
+                foundation,
+                ctx.component_tile_data,
+                mut mut_house,
+            )?
+            p.skip(clen.to_i64())
+        }
+        plane += 1
+    }
+
+    let actions: Vec<PacketAction> = Vec.new()
+    if ctx.has_custom_house_manager {
+        actions.push(PacketAction.GenerateFloorPlace)
+        actions.push(PacketAction.RefreshHouseCustomizationGump { serial: foundation.serial })
+    }
+    actions.push(PacketAction.RefreshMiniMap)
+
+    let hm = classicuo.game.HouseManager.new()
+    hm.add(foundation.serial, revision.to_u64())
+    let item = classicuo.game.HouseItem {
+        x: foundation.x.to_i32(),
+        y: foundation.y.to_i32(),
+        multi_distance_bonus: 0,
+        multi_info: multi_opt,
+    }
+    if hm.entity_into_house(foundation.serial, ctx.player, .Some(item)) {
+        actions.push(PacketAction.SceneUpdateMaxDrawZ { enabled: true })
+    }
+    actions.push(PacketAction.ClearBoatSteps { serial: foundation.serial })
+
+    .Some(CustomHouseOutcome {
+        house: mut_house,
+        created_house: created,
+        owner_needs_multi_update,
+        actions,
+    })
+}
+
+/// Port of `CharacterTransferLog` (no body).
+pub fn character_transfer_log(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// 14-17: OPL info, compressed gump, mobile status, buffs
+// ---------------------------------------------------------------------------
+
+/// Port of `OPLInfo` (0xDC).
+pub fn opl_info(
+    mut p: classicuo.io.StackDataReader,
+    features: classicuo.game.ClientFeatures,
+    opl: classicuo.game.ObjectPropertiesListManager,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    if features.tooltips_enabled {
+        let serial = p.read_u32_be()
+        let revision = p.read_u32_be()
+        if !opl.is_revision_equals(serial, revision) {
+            actions.push(PacketAction.AddMegaClilocRequest { serial })
+        }
+    }
+    actions
+}
+
+/// Port of `OpenCompressedGump` (0xDD). Decompresses layout and lines and emits
+/// `CreateGump` instead of creating UI controls.
+pub fn open_compressed_gump(
+    mut p: classicuo.io.StackDataReader,
+) -> Vec<PacketAction> fails { classicuo.utility.ZLibError } {
+    let actions: Vec<PacketAction> = Vec.new()
+    let sender = p.read_u32_be()
+    let gump_id = p.read_u32_be()
+    let x = p.read_u32_be()
+    let y = p.read_u32_be()
+    let clen = p4_sub_u32(p.read_u32_be(), 4)
+    let dlen = p.read_u32_be().to_i32()
+
+    let layout = p4_read_compressed_utf8(mut p, clen, dlen)?
+    let lines_num = p.read_u32_be()
+    let lines: Vec<str> = Vec.with_capacity(lines_num.to_u64())
+
+    if lines_num != 0 {
+        let clen2 = p4_sub_u32(p.read_u32_be(), 4)
+        let dlen2 = p.read_u32_be().to_i32()
+        let decoded = p4_read_compressed_bytes(mut p, clen2, dlen2)?
+        let reader = classicuo.io.StackDataReader.new(decoded.view_of())
+        let idx: u64 = 0
+        while idx < lines_num.to_u64() {
+            let remaining = reader.remaining()
+            if remaining >= 2 {
+                let length = reader.read_u16_be()
+                if length > 0 {
+                    lines.push(reader.read_unicode_be(length.to_i64()))
+                } else {
+                    lines.push("")
+                }
+            } else {
+                lines.push("")
+            }
+            idx += 1
+        }
+        reader.release()
+    }
+
+    actions.push(PacketAction.CreateGump {
+        sender,
+        gump_id,
+        x: x.to_i32(),
+        y: y.to_i32(),
+        layout,
+        lines,
+    })
+    actions
+}
+
+priv fn p4_read_compressed_utf8(
+    mut p: classicuo.io.StackDataReader,
+    clen: u32,
+    dlen: i32,
+) -> str fails { classicuo.utility.ZLibError } {
+    let bytes = p4_read_compressed_bytes(mut p, clen, dlen)?
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn p4_read_compressed_bytes(
+    mut p: classicuo.io.StackDataReader,
+    clen: u32,
+    dlen: i32,
+) -> Vec<u8> fails { classicuo.utility.ZLibError } {
+    let pos = p.position()
+    let len_i = clen.to_i64()
+    let buffer = p.buffer()
+    if pos < 0 || len_i < 0 || pos + len_i > buffer.len().to_i64() {
+        fail classicuo.utility.ZLibError.BufferError
+    }
+    let start = pos.to_u64()
+    let end = (pos + len_i).to_u64()
+    let out = p4_decompress_exact(buffer[start..end], dlen)?
+    p.skip(len_i)
+    out
+}
+
+/// Port of `UpdateMobileStatus` (0xDE).
+pub fn update_mobile_status(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    let serial = p.read_u32_be()
+    let status = p.read_u8()
+    let attacker: Option<u32> = if status == 1 {
+        .Some(p.read_u32_be())
+    } else {
+        .None
+    }
+    actions.push(PacketAction.MobileStatus {
+        serial,
+        status,
+        attacker_serial: attacker,
+    })
+    actions
+}
+
+/// Port of `BuffDebuff` (0xDF).
+pub fn buff_debuff(
+    mut p: classicuo.io.StackDataReader,
+    clilocs: classicuo.assets.ClilocLoader,
+    ctx: BuffDebuffContext,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    if !ctx.has_player {
+        return actions
+    }
+
+    let buff_icon_start: u16 = 0x03E9
+    let buff_icon_start_new: u16 = 0x0466
+
+    let serial = p.read_u32_be()
+    let _ = serial
+    let icon_code = p.read_u16_be()
+    let icon_opt = classicuo.game.BuffIconType.from_code(icon_code.to_i16())
+    let icon_id: u16 = if icon_code >= buff_icon_start_new {
+        (icon_code.to_i32() - (buff_icon_start_new.to_i32() - 125)).to_u16()
+    } else {
+        (icon_code.to_i32() - buff_icon_start.to_i32()).to_u16()
+    }
+
+    if icon_id.to_u64() < classicuo.game.DEFAULT_BUFF_TABLE.len() {
+        let codes = ctx.existing_buff_codes.clone()
+        let count = p.read_u16_be()
+        if count == 0 {
+            actions.push(PacketAction.RemoveBuff { icon_raw: icon_code, icon: icon_opt })
+            let i: u64 = 0
+            while i < codes.len() {
+                if codes[i] == icon_code {
+                    let _ = codes.try_remove(i)
+                    break
+                }
+                i += 1
+            }
+            actions.push(PacketAction.RefreshBuffGump)
+        } else {
+            let entry: u64 = 0
+            while entry < count.to_u64() {
+                let _source_type = p.read_u16_be()
+                p.skip(2)
+                let _icon = p.read_u16_be()
+                let _queue_index = p.read_u16_be()
+                p.skip(4)
+                let timer = p.read_u16_be()
+                p.skip(3)
+
+                let title_cliloc = p.read_u32_be()
+                let description_cliloc = p.read_u32_be()
+                let wtf_cliloc = p.read_u32_be()
+
+                let _arg_length = p.read_u16_be()
+                let str2 = p.read_unicode_le(2)
+                let rest_args = p.read_unicode_le()
+                let args = "$str2$rest_args"
+                let title = clilocs.translate(title_cliloc.to_i32(), args, true)
+
+                let _arg_length2 = p.read_u16_be()
+                let args_2 = p.read_unicode_le()
+                let description0 = if description_cliloc != 0 {
+                    let chosen = if args_2.is_empty() { args.clone() } else { args_2 }
+                    "\n${clilocs.translate(description_cliloc.to_i32(), chosen, true)}"
+                } else {
+                    ""
+                }
+                let description = if description0.len() < 2 { "" } else { description0 }
+
+                let _arg_length3 = p.read_u16_be()
+                let args_3 = p.read_unicode_le()
+                let wtf0 = if wtf_cliloc != 0 {
+                    let chosen = if args_3.is_empty() { args.clone() } else { args_3 }
+                    clilocs.translate(wtf_cliloc.to_i32(), chosen, true)
+                } else {
+                    ""
+                }
+                let wtf = if !p4_is_null_or_whitespace(wtf0) {
+                    "\n$wtf0"
+                } else {
+                    wtf0
+                }
+                let text = "<left>$title$description$wtf</left>"
+                let already_exists = codes.contains(icon_code)
+                if !already_exists {
+                    codes.push(icon_code)
+                }
+                actions.push(PacketAction.AddBuff {
+                    icon_raw: icon_code,
+                    icon: icon_opt,
+                    graphic: classicuo.game.DEFAULT_BUFF_TABLE[icon_id.to_u64()],
+                    timer,
+                    text,
+                    already_exists,
+                })
+                if !already_exists {
+                    actions.push(PacketAction.RefreshBuffGump)
+                }
+                entry += 1
+            }
+        }
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// 18-24: animation, waypoints, Krrios, freeshard list, UpdateItemSA
+// ---------------------------------------------------------------------------
+
+/// Port of `NewCharacterAnimation` (0xE2). `GetObjectNewAnimation` is outside the
+/// ported range, so the raw type/action/mode and repeat flag are emitted.
+pub fn new_character_animation(
+    mut p: classicuo.io.StackDataReader,
+    world: classicuo.world.WorldState,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    if world.player().is_none() {
+        return actions
+    }
+    let serial = p.read_u32_be()
+    let mobile = world.get_mobile(serial.to_u64())
+    if mobile is .None {
+        return actions
+    }
+    let mob = mobile ?? classicuo.world.WorldMobile.new(0)
+    let anim_type = p.read_u16_be()
+    let action = p.read_u16_be()
+    let mode = p.read_u8()
+    let repeat = (anim_type == 1 || anim_type == 2) && mob.graphic == 0x0015
+    actions.push(PacketAction.NewCharacterAnimation {
+        serial,
+        anim_type,
+        action,
+        mode,
+        repeat,
+    })
+    actions
+}
+
+/// Port of `KREncryptionResponse` (no body).
+pub fn kr_encryption_response(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `DisplayWaypoint` (0xE5).
+pub fn display_waypoint(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    let serial = p.read_u32_be()
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let z = p.read_i8()
+    let map = p.read_u8()
+    let waypoint_type = p.read_u16_be()
+    let ignore_object = p.read_u16_be() != 0
+    let cliloc = p.read_u32_be()
+    let name = p.read_unicode_le()
+    actions.push(PacketAction.DisplayWaypoint {
+        serial,
+        x,
+        y,
+        z,
+        map,
+        waypoint_type,
+        ignore_object,
+        cliloc,
+        name,
+    })
+    actions
+}
+
+/// Port of `RemoveWaypoint` (0xE6).
+pub fn remove_waypoint(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    let serial = p.read_u32_be()
+    actions.push(PacketAction.RemoveWaypoint { serial })
+    actions
+}
+
+/// Port of `KrriosClientSpecial` (0xF0).
+pub fn krrios_client_special(
+    mut p: classicuo.io.StackDataReader,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    let packet_type = p.read_u8()
+    match packet_type {
+        0x00 => {
+            actions.push(PacketAction.WMapSetAckReceived)
+            actions.push(PacketAction.WMapSetEnable { enabled: true })
+        },
+        0x01 | 0x02 => {
+            let locations = packet_type == 0x01 || p.read_bool()
+            let serial = p.read_u32_be()
+            while serial != 0 {
+                if locations {
+                    let x = p.read_u16_be()
+                    let y = p.read_u16_be()
+                    let map = p.read_u8()
+                    let hits: i32 = if packet_type == 0x01 {
+                        0
+                    } else {
+                        p.read_u8().to_i32()
+                    }
+                    actions.push(PacketAction.WMapAddOrUpdate {
+                        serial,
+                        x,
+                        y,
+                        hits,
+                        map,
+                        is_guild: packet_type == 0x02,
+                    })
+                }
+                serial = p.read_u32_be()
+            }
+            actions.push(PacketAction.WMapRemoveUnupdated)
+        },
+        0x03 => {}
+        0x04 => {}
+        0xF0 => {}
+        0xFE => {
+            actions.push(PacketAction.EnqueueRazorAck { delay_ms: 5000 })
+        },
+        _ => {}
+    }
+    actions
+}
+
+/// Port of `FreeshardListR` (no body).
+pub fn freeshard_list_r(mut p: classicuo.io.StackDataReader) -> Vec<PacketAction> {
+    let _ = p
+    Vec.new()
+}
+
+/// Port of `UpdateItemSA` (0xF3 / 0xF7 subcommand). `UpdateGameObject` and
+/// `UpdatePlayer` are outside the ported range and become actions.
+pub fn update_item_sa(
+    mut p: classicuo.io.StackDataReader,
+    world: classicuo.world.WorldState,
+    auto_open_corpses: bool,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    let player_opt = world.player()
+    if player_opt is .None {
+        return actions
+    }
+    let player_serial = world.player_serial ?? 0
+
+    p.skip(2)
+    let update_type = p.read_u8()
+    let serial = p.read_u32_be()
+    let graphic = p.read_u16_be()
+    let graphic_inc = p.read_u8()
+    let amount = p.read_u16_be()
+    let unk = p.read_u16_be()
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let z = p.read_i8()
+    let direction_raw = p.read_u8()
+    let hue = p.read_u16_be()
+    let flags = p.read_u8()
+    let unk2 = p.read_u16_be()
+
+    if serial.to_u64() != player_serial {
+        actions.push(PacketAction.UpdateGameObject {
+            serial,
+            graphic,
+            graphic_inc,
+            amount,
+            x,
+            y,
+            z,
+            direction_raw,
+            hue,
+            flags,
+            unk,
+            update_type,
+            unk2,
+        })
+        if graphic == 0x2006 && auto_open_corpses {
+            actions.push(PacketAction.TryOpenCorpses)
+        }
+    } else {
+        let buffer = p.buffer()
+        if buffer.len() > 0 && buffer[0] == 0xF7 {
+            actions.push(PacketAction.UpdatePlayer {
+                serial,
+                graphic,
+                graphic_inc,
+                hue,
+                flags,
+                x,
+                y,
+                z,
+                server_id: 0,
+                direction_raw,
+            })
+        }
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// 25: BoatMoving
+// ---------------------------------------------------------------------------
+
+/// Port of `BoatMoving` (0xF6). Mutating BoatMovingManager, item tile, house
+/// generation, player range and range-size side effects become actions.
+pub fn boat_moving(
+    mut p: classicuo.io.StackDataReader,
+    world: classicuo.world.WorldState,
+    smooth_boat_movement: bool,
+) -> Vec<PacketAction> {
+    let actions: Vec<PacketAction> = Vec.new()
+    if !world.in_game() {
+        return actions
+    }
+
+    let serial = p.read_u32_be()
+    let boat_speed = p.read_u8()
+    let moving_direction = p4_direction_masked(p.read_u8())
+    let facing_direction = p4_direction_masked(p.read_u8())
+    let x = p.read_u16_be()
+    let y = p.read_u16_be()
+    let z = p.read_u16_be()
+
+    let multi = world.get_item(serial.to_u64())
+    if multi is .None {
+        return actions
+    }
+
+    if smooth_boat_movement {
+        actions.push(PacketAction.BoatAddStep {
+            serial,
+            speed: boat_speed,
+            moving_direction,
+            facing_direction,
+            x,
+            y,
+            z: z.to_i8(),
+        })
+    } else {
+        actions.push(PacketAction.SetItemTile { serial, x, y, z: z.to_i8() })
+        if world.house_manager.try_get_house(serial) is .Some(_) {
+            actions.push(PacketAction.GenerateHouse { serial })
+        }
+    }
+
+    let count = p.read_u16_be()
+    let idx: u64 = 0
+    while idx < count.to_u64() {
+        let c_serial = p.read_u32_be()
+        let cx = p.read_u16_be()
+        let cy = p.read_u16_be()
+        let cz = p.read_u16_be()
+
+        if world.player_serial == .Some(c_serial.to_u64()) {
+            actions.push(PacketAction.SetRangeSize { x: cx, y: cy })
+        }
+
+        let kind = world.get_entity_kind(c_serial.to_u64())
+        if kind is .Some(_) {
+            let mut_graphic: u16 = 0
+            let mut_hue: u16 = 0
+            let mut_flags: u8 = 0
+            let mut_direction_raw: u8 = 0
+            let mut_amount: u16 = 0
+            let mut_is_item = false
+            if kind == .Some(.Item) {
+                if world.get_item(c_serial.to_u64()) is .Some(it) {
+                    mut_graphic = it.graphic
+                    mut_hue = it.hue
+                    mut_flags = it.flags
+                    mut_amount = it.amount
+                    mut_is_item = true
+                }
+            } else {
+                if world.get_mobile(c_serial.to_u64()) is .Some(mob) {
+                    mut_graphic = mob.graphic
+                    mut_hue = mob.hue
+                    mut_flags = mob.flags
+                    mut_direction_raw = mob.direction.code()
+                }
+            }
+
+            if smooth_boat_movement {
+                actions.push(PacketAction.BoatPushItem {
+                    serial,
+                    entity_serial: c_serial,
+                    x: x.to_i32() - cx.to_i32(),
+                    y: y.to_i32() - cy.to_i32(),
+                    z: p4_i8_diff_u16(z, cz),
+                })
+            } else if world.player_serial == .Some(c_serial.to_u64()) {
+                let player_direction_raw = if world.player() is .Some(pl) {
+                    pl.direction.code()
+                } else {
+                    0
+                }
+                actions.push(PacketAction.UpdatePlayer {
+                    serial: c_serial,
+                    graphic: mut_graphic,
+                    graphic_inc: 0,
+                    hue: mut_hue,
+                    flags: mut_flags,
+                    x: cx,
+                    y: cy,
+                    z: cz.to_i8(),
+                    server_id: 0,
+                    direction_raw: player_direction_raw,
+                })
+            } else {
+                let amount = if mut_graphic == 0x2006 && mut_is_item {
+                    mut_amount
+                } else {
+                    0
+                }
+                let direction_raw = if classicuo.game.is_mobile(c_serial) {
+                    mut_direction_raw
+                } else {
+                    0
+                }
+                actions.push(PacketAction.UpdateGameObject {
+                    serial: c_serial,
+                    graphic: mut_graphic,
+                    graphic_inc: 0,
+                    amount,
+                    x: cx,
+                    y: cy,
+                    z: cz.to_i8(),
+                    direction_raw,
+                    hue: mut_hue,
+                    flags: mut_flags,
+                    unk: 0,
+                    update_type: 0,
+                    unk2: 1,
+                })
+            }
+        }
+        idx += 1
+    }
+    actions
+}
