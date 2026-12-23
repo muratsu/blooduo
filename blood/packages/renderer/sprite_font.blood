@@ -1,0 +1,322 @@
+// Pure layout/measurement and DXT3 decoding from ClassicUO.Renderer.SpriteFont.
+//
+// FNA Texture2D creation and GPU upload in `SpriteFont.Create` are omitted; the
+// XNB resource stream parsing itself also creates the texture in C#, so the
+// pure DXT3 block/image decoder and the string measurement/draw layout are kept.
+// Text is iterated as Unicode scalar values, matching C# for BMP input.
+
+namespace classicuo.renderer
+
+@derive(Copy, Eq)
+pub struct GlyphPlacement {
+    pub position: Vec2
+    pub glyph: Rect
+    pub source_index: u64
+}
+
+pub struct SpriteFont {
+    glyph_data: Vec<Rect>
+    cropping_data: Vec<Rect>
+    characters: Vec<u16>
+    kerning: Vec<Vec3>
+    line_spacing: i32
+    spacing: f32
+    default_character: Option<u16>
+}
+
+pub fn SpriteFont.new(
+    move glyph_data: Vec<Rect>,
+    move cropping_data: Vec<Rect>,
+    move characters: Vec<u16>,
+    line_spacing: i32,
+    spacing: f32,
+    move kerning: Vec<Vec3>,
+    default_character: Option<u16>,
+) -> SpriteFont {
+    SpriteFont {
+        glyph_data,
+        cropping_data,
+        characters,
+        kerning,
+        line_spacing,
+        spacing,
+        default_character,
+    }
+}
+
+pub fn SpriteFont.line_spacing(f: SpriteFont) -> i32 {
+    f.line_spacing
+}
+
+pub fn SpriteFont.spacing(f: SpriteFont) -> f32 {
+    f.spacing
+}
+
+pub fn SpriteFont.character_count(f: SpriteFont) -> u64 {
+    f.characters.len()
+}
+
+pub fn SpriteFont.glyph_count(f: SpriteFont) -> u64 {
+    f.glyph_data.len()
+}
+
+/// C# `MeasureString(ReadOnlySpan<char>)`.
+pub fn SpriteFont.measure_string(f: SpriteFont, text: str) -> Vec2 {
+    if text.len() == 0 {
+        return Vec2 { x: 0.0f32, y: 0.0f32 }
+    }
+
+    let result = Vec2 { x: 0.0f32, y: 0.0f32 }
+    let cur_line_width: f32 = 0.0f32
+    let final_line_height: f32 = f.line_spacing.to_f32()
+    let first_in_line = true
+
+    for c in text.chars() {
+        if c == '\r' {
+            continue
+        }
+        if c == '\n' {
+            result.x = std.f32.max(result.x, cur_line_width)
+            result.y += f.line_spacing.to_f32()
+            cur_line_width = 0.0f32
+            final_line_height = f.line_spacing.to_f32()
+            first_in_line = true
+            continue
+        }
+
+        let index = match resolve_glyph(f, c) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let c_kern = if index < f.kerning.len() { f.kerning[index] } else { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+        if first_in_line {
+            cur_line_width += std.f32.abs(c_kern.x)
+            first_in_line = false
+        } else {
+            cur_line_width += f.spacing + c_kern.x
+        }
+        cur_line_width += c_kern.y + c_kern.z
+
+        if index < f.cropping_data.len() {
+            let c_crop_height = f.cropping_data[index].height.to_f32()
+            if c_crop_height > final_line_height {
+                final_line_height = c_crop_height
+            }
+        }
+    }
+
+    result.x = std.f32.max(result.x, cur_line_width)
+    result.y += final_line_height
+    result
+}
+
+/// Pure placement pass from UltimaBatcher2D.DrawString: yields each glyph's
+/// screen position and atlas rectangle without issuing GPU draws.
+pub fn SpriteFont.layout_string(f: SpriteFont, text: str, position: Vec2) -> Vec<GlyphPlacement> {
+    let placements: Vec<GlyphPlacement> = []
+    if text.len() == 0 {
+        return placements
+    }
+
+    let cur_offset = Vec2 { x: 0.0f32, y: 0.0f32 }
+    let first_in_line = true
+
+    for c in text.chars() {
+        if c == '\r' {
+            continue
+        }
+        if c == '\n' {
+            cur_offset.x = 0.0f32
+            cur_offset.y += f.line_spacing.to_f32()
+            first_in_line = true
+            continue
+        }
+
+        let index = match resolve_glyph(f, c) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let c_kern = if index < f.kerning.len() { f.kerning[index] } else { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+        if first_in_line {
+            cur_offset.x += std.f32.abs(c_kern.x)
+            first_in_line = false
+        } else {
+            cur_offset.x += f.spacing + c_kern.x
+        }
+
+        let c_crop = if index < f.cropping_data.len() { f.cropping_data[index] } else { Rect.empty() }
+        let c_glyph = if index < f.glyph_data.len() { f.glyph_data[index] } else { Rect.empty() }
+        let offset_x = cur_offset.x + c_crop.x.to_f32()
+        let offset_y = cur_offset.y + c_crop.y.to_f32()
+        placements.push(GlyphPlacement {
+            position: Vec2 { x: position.x + offset_x, y: position.y + offset_y },
+            glyph: c_glyph,
+            source_index: index,
+        })
+        cur_offset.x += c_kern.y + c_kern.z
+    }
+    placements
+}
+
+priv fn resolve_glyph(f: SpriteFont, c: u32) -> Option<u64> {
+    if c <= 0xFFFF {
+        let target = c.to_u16()
+        let i: u64 = 0
+        while i < f.characters.len() {
+            if f.characters[i] == target {
+                return .Some(i)
+            }
+            i += 1
+        }
+    }
+    match f.default_character {
+        .None => index_of_char(f.characters, '?'),
+        .Some(d) => index_of_char(f.characters, d),
+    }
+}
+
+priv fn index_of_char(chars: Vec<u16>, target: u16) -> Option<u64> {
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// C# `ConvertRgb565ToRgb888`.
+pub fn convert_rgb565_to_rgb888(color: u16) -> (u8, u8, u8) {
+    let temp_r = (color >> 11).to_i32() * 255 + 16
+    let r = ((temp_r / 32 + temp_r) / 32).to_u8()
+    let temp_g = ((color & 0x07E0) >> 5).to_i32() * 255 + 32
+    let g = ((temp_g / 64 + temp_g) / 64).to_u8()
+    let temp_b = (color & 0x001F).to_i32() * 255 + 16
+    let b = ((temp_b / 32 + temp_b) / 32).to_u8()
+    (r, g, b)
+}
+
+/// C# `DecompressDxt3(byte[] imageData, int width, int height)` producing
+/// RGBA bytes in row order. Out-of-range source bytes read as zero.
+pub fn decompress_dxt3(data: [u8], width: i32, height: i32) -> Vec<u8> {
+    let total = width * height * 4
+    let image_data: Vec<u8> = Vec.with_capacity(total.to_u64())
+    let fill: i32 = 0
+    while fill < total {
+        image_data.push(0)
+        fill += 1
+    }
+    if width <= 0 || height <= 0 {
+        return image_data
+    }
+    let block_count_x = (width + 3) >> 2
+    let block_count_y = (height + 3) >> 2
+    let by: i32 = 0
+    while by < block_count_y {
+        let bx: i32 = 0
+        while bx < block_count_x {
+            let block_base = ((by * block_count_x + bx) * 16).to_u64()
+            decompress_dxt3_block(data, block_base, bx, by, width, height, mut image_data)
+            bx += 1
+        }
+        by += 1
+    }
+    image_data
+}
+
+priv fn decompress_dxt3_block(
+    data: [u8],
+    base: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    mut image_data: Vec<u8>,
+) {
+    let a0 = read_byte(data, base)
+    let a1 = read_byte(data, base + 1)
+    let a2 = read_byte(data, base + 2)
+    let a3 = read_byte(data, base + 3)
+    let a4 = read_byte(data, base + 4)
+    let a5 = read_byte(data, base + 5)
+    let a6 = read_byte(data, base + 6)
+    let a7 = read_byte(data, base + 7)
+    let alpha_bytes: [u8; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+    let c0 = read_u16_le(data, base + 8)
+    let c1 = read_u16_le(data, base + 10)
+    let (r0, g0, b0) = convert_rgb565_to_rgb888(c0)
+    let (r1, g1, b1) = convert_rgb565_to_rgb888(c1)
+    let lookup_table = read_u32_le(data, base + 12)
+
+    let alpha_index: i32 = 0
+    let block_y: i32 = 0
+    while block_y < 4 {
+        let block_x: i32 = 0
+        while block_x < 4 {
+            let raw_alpha = alpha_bytes[(alpha_index / 2).to_u64()]
+            let a: u8 = 0
+            if alpha_index % 2 == 0 {
+                let low = raw_alpha & 0x0F
+                a = low | (low << 4)
+            } else {
+                let high = raw_alpha & 0xF0
+                a = high | (high >> 4)
+            }
+            alpha_index += 1
+
+            let shift = (2 * (4 * block_y + block_x)).to_u32()
+            let index = (lookup_table >> shift) & 0x03
+            let r: u8 = 0
+            let g: u8 = 0
+            let b: u8 = 0
+            if index == 0 {
+                r = r0
+                g = g0
+                b = b0
+            } else if index == 1 {
+                r = r1
+                g = g1
+                b = b1
+            } else if index == 2 {
+                r = ((2 * r0.to_i32() + r1.to_i32()) / 3).to_u8()
+                g = ((2 * g0.to_i32() + g1.to_i32()) / 3).to_u8()
+                b = ((2 * b0.to_i32() + b1.to_i32()) / 3).to_u8()
+            } else {
+                r = ((r0.to_i32() + 2 * r1.to_i32()) / 3).to_u8()
+                g = ((g0.to_i32() + 2 * g1.to_i32()) / 3).to_u8()
+                b = ((b0.to_i32() + 2 * b1.to_i32()) / 3).to_u8()
+            }
+
+            let px = (x << 2) + block_x
+            let py = (y << 2) + block_y
+            if px < width && py < height {
+                let offset = ((py * width + px) << 2).to_u64()
+                image_data[offset] = r
+                image_data[offset + 1] = g
+                image_data[offset + 2] = b
+                image_data[offset + 3] = a
+            }
+            block_x += 1
+        }
+        block_y += 1
+    }
+}
+
+priv fn read_byte(data: [u8], at: u64) -> u8 {
+    if at < data.len() { data[at] } else { 0 }
+}
+
+priv fn read_u16_le(data: [u8], at: u64) -> u16 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    std.bytes.load_u16_le(data, at)
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    std.bytes.load_u32_le(data, at)
+}

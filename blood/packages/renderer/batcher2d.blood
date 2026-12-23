@@ -1,0 +1,454 @@
+// Pure geometry/batching bookkeeping from ClassicUO.Renderer.UltimaBatcher2D.
+//
+// GPU buffer creation, shader/state application, GraphicsDevice draws, texture
+// switching flushes and resource disposal are omitted. The UV formulas, sprite
+// vertex layout, stretched-land/shadow geometry, tiled quad enumeration, index
+// pattern, batch run segmentation and vertex offset helper are kept.
+
+namespace classicuo.renderer
+
+pub const MAX_SPRITES: u64 = 0x800
+pub const MAX_VERTICES: u64 = MAX_SPRITES * 4
+pub const MAX_INDICES: u64 = MAX_SPRITES * 6
+
+pub const CORNER_OFFSET_X: [f32; 4] = [0.0, 1.0, 0.0, 1.0]
+pub const CORNER_OFFSET_Y: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+
+/// XNA `SpriteEffects` bits.
+pub const SPRITE_EFFECT_NONE: u8 = 0
+pub const SPRITE_EFFECT_FLIP_HORIZONTALLY: u8 = 1
+pub const SPRITE_EFFECT_FLIP_VERTICALLY: u8 = 2
+
+const MACHINE_EPSILON_FLOAT: f32 = 5.9604645e-8
+
+@derive(Copy, Eq)
+pub struct Uvs {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy, Eq)
+pub struct YOffsets {
+    pub top: i32
+    pub right: i32
+    pub left: i32
+    pub bottom: i32
+}
+
+@derive(Copy, Eq)
+pub struct TiledQuad {
+    pub position: Vec2
+    pub source: Rect
+}
+
+@derive(Copy, Eq)
+pub struct DrawRun {
+    pub texture: u64
+    /// Global sprite index of the first sprite in this run.
+    pub start: u64
+    pub count: u64
+}
+
+pub fn DrawRun.vertex_base(r: DrawRun) -> u64 {
+    r.start * 4
+}
+
+pub fn DrawRun.primitive_count(r: DrawRun) -> u64 {
+    r.count * 2
+}
+
+pub fn calculate_uvs(source: Rect, texture_width: i32, texture_height: i32) -> Uvs {
+    let inv_w = 1.0f32 / texture_width.to_f32()
+    let inv_h = 1.0f32 / texture_height.to_f32()
+    Uvs {
+        x: source.x.to_f32() * inv_w,
+        y: source.y.to_f32() * inv_h,
+        w: source.width.to_f32() * inv_w,
+        h: source.height.to_f32() * inv_h,
+    }
+}
+
+pub fn calculate_uvs_safe(source: Rect, texture_width: i32, texture_height: i32) -> Uvs {
+    let inv_w = 1.0f32 / texture_width.to_f32()
+    let inv_h = 1.0f32 / texture_height.to_f32()
+    let safe_w = sign_i32(source.width).to_f32()
+        * std.f32.max(std.f32.abs(source.width.to_f32()), MACHINE_EPSILON_FLOAT)
+    let safe_h = sign_i32(source.height).to_f32()
+        * std.f32.max(std.f32.abs(source.height.to_f32()), MACHINE_EPSILON_FLOAT)
+    Uvs {
+        x: source.x.to_f32() * inv_w,
+        y: source.y.to_f32() * inv_h,
+        w: safe_w * inv_w,
+        h: safe_h * inv_h,
+    }
+}
+
+pub fn calculate_half_pixel_uvs(
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+) -> Uvs {
+    let inv_w = 1.0f32 / texture_width.to_f32()
+    let inv_h = 1.0f32 / texture_height.to_f32()
+    Uvs {
+        x: (source.x.to_f32() + 0.5f32) * inv_w,
+        y: (source.y.to_f32() + 0.5f32) * inv_h,
+        w: (source.width.to_f32() - 1.0f32) * inv_w,
+        h: (source.height.to_f32() - 1.0f32) * inv_h,
+    }
+}
+
+priv fn sign_i32(v: i32) -> i32 {
+    if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+}
+
+/// C# `SetVertex`: builds one rotated/scaled/placed sprite quad in the same
+/// corner order (top-left, top-right, bottom-left, bottom-right).
+pub fn build_sprite_vertex(
+    source_x: f32,
+    source_y: f32,
+    source_w: f32,
+    source_h: f32,
+    destination_x: f32,
+    destination_y: f32,
+    destination_w: f32,
+    destination_h: f32,
+    color: Vec3,
+    origin_x: f32,
+    origin_y: f32,
+    rotation_sin: f32,
+    rotation_cos: f32,
+    depth: f32,
+    effects: u8,
+) -> PositionNormalTextureColor4 {
+    let effects_mask = effects & 0x03
+
+    let corner_x0 = -origin_x * destination_w
+    let corner_y0 = -origin_y * destination_h
+    let p0 = Vec3 {
+        x: ((-rotation_sin * corner_y0) + (rotation_cos * corner_x0) + destination_x),
+        y: ((rotation_cos * corner_y0) + (rotation_sin * corner_x0) + destination_y),
+        z: depth,
+    }
+
+    let corner_x1 = (1.0f32 - origin_x) * destination_w
+    let corner_y1 = -origin_y * destination_h
+    let p1 = Vec3 {
+        x: ((-rotation_sin * corner_y1) + (rotation_cos * corner_x1) + destination_x),
+        y: ((rotation_cos * corner_y1) + (rotation_sin * corner_x1) + destination_y),
+        z: depth,
+    }
+
+    let corner_x2 = -origin_x * destination_w
+    let corner_y2 = (1.0f32 - origin_y) * destination_h
+    let p2 = Vec3 {
+        x: ((-rotation_sin * corner_y2) + (rotation_cos * corner_x2) + destination_x),
+        y: ((rotation_cos * corner_y2) + (rotation_sin * corner_x2) + destination_y),
+        z: depth,
+    }
+
+    let corner_x3 = (1.0f32 - origin_x) * destination_w
+    let corner_y3 = (1.0f32 - origin_y) * destination_h
+    let p3 = Vec3 {
+        x: ((-rotation_sin * corner_y3) + (rotation_cos * corner_x3) + destination_x),
+        y: ((rotation_cos * corner_y3) + (rotation_sin * corner_x3) + destination_y),
+        z: depth,
+    }
+
+    let u0 = Vec3 {
+        x: (CORNER_OFFSET_X[(0 ^ effects_mask).to_u64()] * source_w) + source_x,
+        y: (CORNER_OFFSET_Y[(0 ^ effects_mask).to_u64()] * source_h) + source_y,
+        z: 0.0f32,
+    }
+    let u1 = Vec3 {
+        x: (CORNER_OFFSET_X[(1 ^ effects_mask).to_u64()] * source_w) + source_x,
+        y: (CORNER_OFFSET_Y[(1 ^ effects_mask).to_u64()] * source_h) + source_y,
+        z: 0.0f32,
+    }
+    let u2 = Vec3 {
+        x: (CORNER_OFFSET_X[(2 ^ effects_mask).to_u64()] * source_w) + source_x,
+        y: (CORNER_OFFSET_Y[(2 ^ effects_mask).to_u64()] * source_h) + source_y,
+        z: 0.0f32,
+    }
+    let u3 = Vec3 {
+        x: (CORNER_OFFSET_X[(3 ^ effects_mask).to_u64()] * source_w) + source_x,
+        y: (CORNER_OFFSET_Y[(3 ^ effects_mask).to_u64()] * source_h) + source_y,
+        z: 0.0f32,
+    }
+
+    let n = Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    PositionNormalTextureColor4 {
+        position0: p0,
+        normal0: n,
+        texture_coordinate0: u0,
+        hue0: color,
+        position1: p1,
+        normal1: n,
+        texture_coordinate1: u1,
+        hue1: color,
+        position2: p2,
+        normal2: n,
+        texture_coordinate2: u2,
+        hue2: color,
+        position3: p3,
+        normal3: n,
+        texture_coordinate3: u3,
+        hue3: color,
+    }
+}
+
+/// C# `DrawStretchedLand` vertex construction (half-pixel UVs, custom normals).
+pub fn build_stretched_land_vertex(
+    position: Vec2,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    y_offsets: YOffsets,
+    normal_top: Vec3,
+    normal_right: Vec3,
+    normal_left: Vec3,
+    normal_bottom: Vec3,
+    hue: Vec3,
+    depth: f32,
+) -> PositionNormalTextureColor4 {
+    let uv = calculate_half_pixel_uvs(source, texture_width, texture_height)
+    let p0 = Vec3 {
+        x: position.x + 22.0f32,
+        y: position.y - y_offsets.top.to_f32(),
+        z: depth,
+    }
+    let p1 = Vec3 {
+        x: position.x + 44.0f32,
+        y: position.y + (22 - y_offsets.right).to_f32(),
+        z: depth,
+    }
+    let p2 = Vec3 {
+        x: position.x,
+        y: position.y + (22 - y_offsets.left).to_f32(),
+        z: depth,
+    }
+    let p3 = Vec3 {
+        x: position.x + 22.0f32,
+        y: position.y + (44 - y_offsets.bottom).to_f32(),
+        z: depth,
+    }
+    PositionNormalTextureColor4 {
+        position0: p0,
+        normal0: normal_top,
+        texture_coordinate0: Vec3 { x: uv.x, y: uv.y, z: 0.0f32 },
+        hue0: hue,
+        position1: p1,
+        normal1: normal_right,
+        texture_coordinate1: Vec3 { x: uv.w + uv.x, y: uv.y, z: 0.0f32 },
+        hue1: hue,
+        position2: p2,
+        normal2: normal_left,
+        texture_coordinate2: Vec3 { x: uv.x, y: uv.h + uv.y, z: 0.0f32 },
+        hue2: hue,
+        position3: p3,
+        normal3: normal_bottom,
+        texture_coordinate3: Vec3 { x: uv.w + uv.x, y: uv.h + uv.y, z: 0.0f32 },
+        hue3: hue,
+    }
+}
+
+/// C# `DrawShadow` vertex construction.
+pub fn build_shadow_vertex(
+    position: Vec2,
+    source: Rect,
+    texture_width: i32,
+    texture_height: i32,
+    flip: bool,
+    depth: f32,
+) -> PositionNormalTextureColor4 {
+    let width = source.width.to_f32()
+    let height = source.height.to_f32() * 0.5f32
+    let translated_y = position.y + height - 10.0f32
+    let ratio = height / width
+
+    let p0 = Vec3 {
+        x: position.x + width * ratio,
+        y: translated_y,
+        z: depth,
+    }
+    let p1 = Vec3 {
+        x: position.x + width * (ratio + 1.0f32),
+        y: translated_y,
+        z: depth,
+    }
+    let p2 = Vec3 {
+        x: position.x,
+        y: translated_y + height,
+        z: depth,
+    }
+    let p3 = Vec3 {
+        x: position.x + width,
+        y: translated_y + height,
+        z: depth,
+    }
+
+    let uv = calculate_half_pixel_uvs(source, texture_width, texture_height)
+    let effects = if flip { SPRITE_EFFECT_FLIP_HORIZONTALLY } else { SPRITE_EFFECT_NONE }
+    let u0 = Vec3 {
+        x: (CORNER_OFFSET_X[(0 ^ effects).to_u64()] * uv.w) + uv.x,
+        y: (CORNER_OFFSET_Y[(0 ^ effects).to_u64()] * uv.h) + uv.y,
+        z: 0.0f32,
+    }
+    let u1 = Vec3 {
+        x: (CORNER_OFFSET_X[(1 ^ effects).to_u64()] * uv.w) + uv.x,
+        y: (CORNER_OFFSET_Y[(1 ^ effects).to_u64()] * uv.h) + uv.y,
+        z: 0.0f32,
+    }
+    let u2 = Vec3 {
+        x: (CORNER_OFFSET_X[(2 ^ effects).to_u64()] * uv.w) + uv.x,
+        y: (CORNER_OFFSET_Y[(2 ^ effects).to_u64()] * uv.h) + uv.y,
+        z: 0.0f32,
+    }
+    let u3 = Vec3 {
+        x: (CORNER_OFFSET_X[(3 ^ effects).to_u64()] * uv.w) + uv.x,
+        y: (CORNER_OFFSET_Y[(3 ^ effects).to_u64()] * uv.h) + uv.y,
+        z: 0.0f32,
+    }
+    let n = Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let shadow_hue = Vec3 {
+        x: 0.0f32,
+        y: SHADER_SHADOW.to_f32(),
+        z: 1.0f32,
+    }
+    PositionNormalTextureColor4 {
+        position0: p0,
+        normal0: n,
+        texture_coordinate0: u0,
+        hue0: shadow_hue,
+        position1: p1,
+        normal1: n,
+        texture_coordinate1: u1,
+        hue1: shadow_hue,
+        position2: p2,
+        normal2: n,
+        texture_coordinate2: u2,
+        hue2: shadow_hue,
+        position3: p3,
+        normal3: n,
+        texture_coordinate3: u3,
+        hue3: shadow_hue,
+    }
+}
+
+/// C# `GenerateIndexArray`: 6 indices (two triangles) per sprite.
+pub fn generate_index_array() -> Vec<i16> {
+    let result: Vec<i16> = Vec.with_capacity(MAX_INDICES)
+    let j: u64 = 0
+    while j < MAX_SPRITES * 4 {
+        result.push(j.to_i16())
+        result.push((j + 1).to_i16())
+        result.push((j + 2).to_i16())
+        result.push((j + 1).to_i16())
+        result.push((j + 3).to_i16())
+        result.push((j + 2).to_i16())
+        j += 4
+    }
+    result
+}
+
+/// Pure bookkeeping from C# `DrawTiled`: enumerates the destination position
+/// and clipped source rectangle of every tiled sprite in draw order.
+pub fn tiled_quads(destination: Rect, source: Rect) -> Vec<TiledQuad> {
+    let quads: Vec<TiledQuad> = []
+    if destination.width <= 0 || destination.height <= 0 {
+        return quads
+    }
+    if source.width <= 0 || source.height <= 0 {
+        return quads
+    }
+    let h = destination.height
+    let y = destination.y
+    while h > 0 {
+        let x = destination.x
+        let w = destination.width
+        let tile_h = if h < source.height { h } else { source.height }
+        while w > 0 {
+            let tile_w = if w < source.width { w } else { source.width }
+            quads.push(TiledQuad {
+                position: Vec2 { x: x.to_f32(), y: y.to_f32() },
+                source: Rect { x: source.x, y: source.y, width: tile_w, height: tile_h },
+            })
+            w -= source.width
+            x += source.width
+        }
+        h -= source.height
+        y += source.height
+    }
+    quads
+}
+
+/// Pure texture-run segmentation of C# `Flush`: chunks of `max_sprites`
+/// sprites, each split into consecutive runs sharing the same texture id.
+pub fn flush_runs(texture_ids: [u64], max_sprites: u64 = MAX_SPRITES) -> Vec<DrawRun> {
+    let runs: Vec<DrawRun> = []
+    if max_sprites == 0 || texture_ids.len() == 0 {
+        return runs
+    }
+    let n = texture_ids.len()
+    let array_offset: u64 = 0
+    while array_offset < n {
+        let remaining = n - array_offset
+        let batch_size = if remaining < max_sprites { remaining } else { max_sprites }
+        let cur_texture = texture_ids[array_offset]
+        let offset: u64 = 0
+        let i: u64 = 1
+        while i < batch_size {
+            let tex = texture_ids[array_offset + i]
+            if tex != cur_texture {
+                runs.push(DrawRun {
+                    texture: cur_texture,
+                    start: array_offset + offset,
+                    count: i - offset,
+                })
+                cur_texture = tex
+                offset = i
+            }
+            i += 1
+        }
+        runs.push(DrawRun {
+            texture: cur_texture,
+            start: array_offset + offset,
+            count: batch_size - offset,
+        })
+        array_offset += batch_size
+    }
+    runs
+}
+
+/// C# `CopyBatchSprite` offset subtraction when the world offset is active.
+pub fn translate_vertex(v: PositionNormalTextureColor4, offset_x: f32, offset_y: f32) -> PositionNormalTextureColor4 {
+    let p0 = Vec3 { x: v.position0.x - offset_x, y: v.position0.y - offset_y, z: v.position0.z }
+    let p1 = Vec3 { x: v.position1.x - offset_x, y: v.position1.y - offset_y, z: v.position1.z }
+    let p2 = Vec3 { x: v.position2.x - offset_x, y: v.position2.y - offset_y, z: v.position2.z }
+    let p3 = Vec3 { x: v.position3.x - offset_x, y: v.position3.y - offset_y, z: v.position3.z }
+    PositionNormalTextureColor4 {
+        position0: p0,
+        normal0: v.normal0,
+        texture_coordinate0: v.texture_coordinate0,
+        hue0: v.hue0,
+        position1: p1,
+        normal1: v.normal1,
+        texture_coordinate1: v.texture_coordinate1,
+        hue1: v.hue1,
+        position2: p2,
+        normal2: v.normal2,
+        texture_coordinate2: v.texture_coordinate2,
+        hue2: v.hue2,
+        position3: p3,
+        normal3: v.normal3,
+        texture_coordinate3: v.texture_coordinate3,
+        hue3: v.hue3,
+    }
+}
+
+/// C# `DrawBatch(..., sbyte maxGroundZ)` skip predicate.
+pub fn should_draw_z(z_value: i8, max_ground_z: i8) -> bool {
+    z_value <= max_ground_z
+}

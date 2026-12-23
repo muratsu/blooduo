@@ -1,0 +1,393 @@
+// Pure bookkeeping from ClassicUO.Renderer.MeshLayer.
+//
+// GPU DynamicVertexBuffer/DynamicIndexBuffer uploads and GraphicsDevice calls
+// are omitted. Vertex arrays, visibility filtering, index generation, texture
+// runs, alpha/hue assignment and reset/pool state are ported. Texture handles
+// are opaque `u64` ids instead of FNA Texture2D references.
+
+namespace classicuo.renderer
+
+const INITIAL_CAPACITY: u64 = 64
+
+@derive(Copy, Eq)
+pub struct TextureRun {
+    pub texture: u64
+    pub start: u64
+    pub count: u64
+}
+
+pub struct MeshLayer {
+    vertices: Vec<PositionNormalTextureColor4>
+    textures: Vec<u64>
+    count: u64
+    visible: Vec<bool>
+    visible_index_data: Vec<i16>
+    visible_sprite_count: u64
+    visible_runs: Vec<TextureRun>
+    visibility_dirty: bool
+    alpha_dirty: bool
+    prev_visible: Vec<bool>
+    alpha_dirty_indices: Vec<u64>
+}
+
+pub fn MeshLayer.new() -> MeshLayer {
+    let vertices: Vec<PositionNormalTextureColor4> = Vec.with_capacity(INITIAL_CAPACITY)
+    let textures: Vec<u64> = Vec.with_capacity(INITIAL_CAPACITY)
+    let visible: Vec<bool> = Vec.with_capacity(INITIAL_CAPACITY)
+    let i: u64 = 0
+    while i < INITIAL_CAPACITY {
+        vertices.push(PositionNormalTextureColor4.zero())
+        textures.push(0)
+        visible.push(false)
+        i += 1
+    }
+    MeshLayer {
+        vertices,
+        textures,
+        count: 0,
+        visible,
+        visible_index_data: [],
+        visible_sprite_count: 0,
+        visible_runs: [],
+        visibility_dirty: true,
+        alpha_dirty: false,
+        prev_visible: [],
+        alpha_dirty_indices: [],
+    }
+}
+
+pub fn MeshLayer.count(m: MeshLayer) -> u64 {
+    m.count
+}
+
+pub fn MeshLayer.visible_sprite_count(m: MeshLayer) -> u64 {
+    m.visible_sprite_count
+}
+
+pub fn MeshLayer.visible_run_count(m: MeshLayer) -> u64 {
+    m.visible_runs.len()
+}
+
+pub fn MeshLayer.visible_run(m: MeshLayer, index: u64) -> Option<TextureRun> {
+    m.visible_runs.get_cloned(index)
+}
+
+pub fn MeshLayer.visible_runs(m: MeshLayer) -> [TextureRun] {
+    m.visible_runs.view_of()
+}
+
+pub fn MeshLayer.visible_indices(m: MeshLayer) -> [i16] {
+    let n = m.visible_sprite_count * 6
+    m.visible_index_data.view_of()[0..n]
+}
+
+pub fn MeshLayer.vertex(m: MeshLayer, index: u64) -> Option<PositionNormalTextureColor4> {
+    m.vertices.get_cloned(index)
+}
+
+pub fn MeshLayer.texture(m: MeshLayer, index: u64) -> Option<u64> {
+    m.textures.get_cloned(index)
+}
+
+pub fn MeshLayer.is_visibility_dirty(m: MeshLayer) -> bool {
+    m.visibility_dirty
+}
+
+pub fn MeshLayer.is_alpha_dirty(m: MeshLayer) -> bool {
+    m.alpha_dirty
+}
+
+pub fn MeshLayer.alpha_dirty_count(m: MeshLayer) -> u64 {
+    m.alpha_dirty_indices.len()
+}
+
+pub fn MeshLayer.set_count(mut m: MeshLayer, count: u64) {
+    ensure_capacity(mut m, count)
+    m.count = count
+}
+
+/// C# `EnsureCapacity`: doubles arrays up to at least `min_capacity`.
+pub fn MeshLayer.ensure_capacity(mut m: MeshLayer, min_capacity: u64) {
+    if min_capacity <= m.vertices.len() {
+        return
+    }
+    let new_size = m.vertices.len()
+    if new_size == 0 {
+        new_size = 1
+    }
+    while new_size < min_capacity {
+        new_size *= 2
+    }
+    while m.vertices.len() < new_size {
+        m.vertices.push(PositionNormalTextureColor4.zero())
+        m.textures.push(0)
+        m.visible.push(false)
+    }
+}
+
+pub fn MeshLayer.reset_visibility(mut m: MeshLayer) {
+    if m.count > 0 {
+        let i: u64 = 0
+        while i < m.count && i < m.visible.len() {
+            m.visible[i] = false
+            i += 1
+        }
+    }
+}
+
+pub fn MeshLayer.set_visible(
+    mut m: MeshLayer,
+    index: u64,
+    alpha_hue: u8,
+    circletrans: bool = false,
+) {
+    ensure_capacity(mut m, index + 1)
+    m.visible[index] = true
+
+    let alpha: f32 = if circletrans {
+        let base = if alpha_hue == 0 {
+            1.0f32
+        } else {
+            alpha_hue.to_f32() / 255.0f32
+        }
+        base + 1.0f32
+    } else if alpha_hue != 0 && alpha_hue != 255 {
+        alpha_hue.to_f32() / 255.0f32
+    } else {
+        return
+    }
+
+    let old = m.vertices[index]
+    let hue = Vec3 { x: old.hue0.x, y: old.hue0.y, z: alpha }
+    let v = old
+    v.hue0 = hue
+    v.hue1 = hue
+    v.hue2 = hue
+    v.hue3 = hue
+    m.vertices[index] = v
+    m.alpha_dirty_indices.push(index)
+    m.alpha_dirty = true
+}
+
+/// C# `ResetAlpha`: restores tracked sprites to opaque alpha 1.
+pub fn MeshLayer.reset_alpha(mut m: MeshLayer) {
+    if m.alpha_dirty_indices.len() == 0 {
+        return
+    }
+    let n = m.alpha_dirty_indices.len()
+    let i: u64 = 0
+    while i < n {
+        let index = m.alpha_dirty_indices[i]
+        if index < m.vertices.len() {
+            let old = m.vertices[index]
+            let hue = Vec3 { x: old.hue0.x, y: old.hue0.y, z: 1.0f32 }
+            let v = old
+            v.hue0 = hue
+            v.hue1 = hue
+            v.hue2 = hue
+            v.hue3 = hue
+            m.vertices[index] = v
+        }
+        i += 1
+    }
+    m.alpha_dirty = true
+    m.alpha_dirty_indices.clear()
+}
+
+/// C# `SetHue`: updates hue X/Y while preserving the existing alpha Z.
+pub fn MeshLayer.set_hue(mut m: MeshLayer, index: u64, hue_x: f32, hue_y: f32) {
+    if index >= m.vertices.len() {
+        return
+    }
+    let old = m.vertices[index].clone()
+    if old.hue0.x == hue_x && old.hue0.y == hue_y {
+        return
+    }
+    let alpha = old.hue0.z
+    let hue = Vec3 { x: hue_x, y: hue_y, z: alpha }
+    let v = old
+    v.hue0 = hue
+    v.hue1 = hue
+    v.hue2 = hue
+    v.hue3 = hue
+    m.vertices[index] = v
+    m.alpha_dirty = true
+}
+
+/// C# `WriteQuadAt`. Does not modify `count`.
+pub fn MeshLayer.write_quad_at(
+    mut m: MeshLayer,
+    index: u64,
+    texture: u64,
+    texture_width: i32,
+    texture_height: i32,
+    source_rect: Rect,
+    pos_x: f32,
+    pos_y: f32,
+    hue: Vec3,
+    depth: f32,
+    uv_inset: f32 = 0.0f32,
+) {
+    ensure_capacity(mut m, index + 1)
+    let tw = texture_width.to_f32()
+    let th = texture_height.to_f32()
+    let source_x = (source_rect.x.to_f32() + uv_inset) / tw
+    let source_y = (source_rect.y.to_f32() + uv_inset) / th
+    let source_w = (source_rect.width.to_f32() - uv_inset * 2.0f32) / tw
+    let source_h = (source_rect.height.to_f32() - uv_inset * 2.0f32) / th
+    let w = source_rect.width.to_f32()
+    let h = source_rect.height.to_f32()
+    let n = Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+    let v = PositionNormalTextureColor4 {
+        position0: Vec3 { x: pos_x, y: pos_y, z: depth },
+        normal0: n,
+        texture_coordinate0: Vec3 { x: source_x, y: source_y, z: 0.0f32 },
+        hue0: hue,
+        position1: Vec3 { x: pos_x + w, y: pos_y, z: depth },
+        normal1: n,
+        texture_coordinate1: Vec3 { x: source_w + source_x, y: source_y, z: 0.0f32 },
+        hue1: hue,
+        position2: Vec3 { x: pos_x, y: pos_y + h, z: depth },
+        normal2: n,
+        texture_coordinate2: Vec3 { x: source_x, y: source_h + source_y, z: 0.0f32 },
+        hue2: hue,
+        position3: Vec3 { x: pos_x + w, y: pos_y + h, z: depth },
+        normal3: n,
+        texture_coordinate3: Vec3 { x: source_w + source_x, y: source_h + source_y, z: 0.0f32 },
+        hue3: hue,
+    }
+    m.vertices[index] = v
+    m.textures[index] = texture
+}
+
+/// C# `BuildVisibleIndices`: filters visible sprites in texture-sorted order
+/// into 6 indices per visible sprite and records contiguous texture runs.
+pub fn MeshLayer.build_visible_indices(mut m: MeshLayer) -> bool {
+    if m.count == 0 {
+        m.visible_sprite_count = 0
+        m.visible_runs.clear()
+        return false
+    }
+
+    if !m.visibility_dirty {
+        if m.prev_visible.len() >= m.count {
+            let same = true
+            let i: u64 = 0
+            while i < m.count {
+                if m.visible[i] != m.prev_visible[i] {
+                    same = false
+                    break
+                }
+                i += 1
+            }
+            if same {
+                return m.visible_sprite_count > 0
+            }
+        }
+    }
+
+    if m.prev_visible.len() < m.count {
+        let next_prev: Vec<bool> = Vec.with_capacity(m.count)
+        let i: u64 = 0
+        while i < m.count {
+            next_prev.push(m.visible[i])
+            i += 1
+        }
+        m.prev_visible = next_prev
+    } else {
+        let i: u64 = 0
+        while i < m.count {
+            m.prev_visible[i] = m.visible[i]
+            i += 1
+        }
+    }
+    m.visibility_dirty = false
+
+    m.visible_sprite_count = 0
+    m.visible_runs.clear()
+
+    let max_indices = m.count * 6
+    if m.visible_index_data.len() < max_indices {
+        m.visible_index_data = Vec.filled<i16>(max_indices, 0)
+    }
+
+    let has_cur = false
+    let cur_texture: u64 = 0
+    let run_start: u64 = 0
+    let index_pos: u64 = 0
+
+    let i: u64 = 0
+    while i < m.count {
+        if !m.visible[i] {
+            i += 1
+            continue
+        }
+        let tex = m.textures[i]
+        if !has_cur || tex != cur_texture {
+            if has_cur && m.visible_sprite_count > run_start {
+                m.visible_runs.push(TextureRun {
+                    texture: cur_texture,
+                    start: run_start,
+                    count: m.visible_sprite_count - run_start,
+                })
+            }
+            cur_texture = tex
+            has_cur = true
+            run_start = m.visible_sprite_count
+        }
+
+        let base_u = i * 4
+        m.visible_index_data[index_pos] = base_u.to_i16()
+        m.visible_index_data[index_pos + 1] = (base_u + 1).to_i16()
+        m.visible_index_data[index_pos + 2] = (base_u + 2).to_i16()
+        m.visible_index_data[index_pos + 3] = (base_u + 1).to_i16()
+        m.visible_index_data[index_pos + 4] = (base_u + 3).to_i16()
+        m.visible_index_data[index_pos + 5] = (base_u + 2).to_i16()
+        index_pos += 6
+        m.visible_sprite_count += 1
+        i += 1
+    }
+
+    if has_cur && m.visible_sprite_count > run_start {
+        m.visible_runs.push(TextureRun {
+            texture: cur_texture,
+            start: run_start,
+            count: m.visible_sprite_count - run_start,
+        })
+    }
+    m.visible_sprite_count > 0
+}
+
+/// Bookkeeping half of C# `FlushAlphaChanges`: returns true when a GPU upload
+/// would run and consumes the dirty flag in that case.
+pub fn MeshLayer.flush_alpha_changes(mut m: MeshLayer) -> bool {
+    if !m.alpha_dirty || m.count == 0 {
+        return false
+    }
+    m.alpha_dirty = false
+    true
+}
+
+pub fn MeshLayer.reset(mut m: MeshLayer) {
+    m.count = 0
+    m.visible_sprite_count = 0
+    m.visible_runs.clear()
+    m.visibility_dirty = true
+    m.alpha_dirty = false
+    m.alpha_dirty_indices.clear()
+}
+
+/// C# `SoftReset`: also clears all texture handles while keeping arrays.
+pub fn MeshLayer.soft_reset(mut m: MeshLayer) {
+    m.count = 0
+    m.visible_sprite_count = 0
+    m.visible_runs.clear()
+    m.visibility_dirty = true
+    m.alpha_dirty = false
+    m.alpha_dirty_indices.clear()
+    let i: u64 = 0
+    while i < m.textures.len() {
+        m.textures[i] = 0
+        i += 1
+    }
+}

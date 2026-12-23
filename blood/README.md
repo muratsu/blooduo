@@ -25,6 +25,7 @@ blood lint          # finish gate
 | `packages/game` | `src/ClassicUO.Client/Game` | Started: SerialHelper, game data enums/flags/tables, Pathfinder, EntityCollection, ItemHold, Weather, LinkedObject, NewLegacySeason |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
+| `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core (geometry, camera, scissor stack, batching data, texture/font atlases, pixel picker, sprite/font layout, mesh layer) |
 
 ## Ported modules
 
