@@ -21,6 +21,7 @@ blood lint          # finish gate
 | `packages/collections` | `src/ClassicUO.Utility/Collections` | Started: CollectionHelper, ReadOnlyArrayView, Bag, Deque, PooledList, OrderedDictionary |
 | `packages/io` | `src/ClassicUO.IO` | Started: StackDataReader, StackDataWriter, UOFileIndex, UOP hash/index, DefReader, UOFilesOverrideMap |
 | `packages/assets` | `src/ClassicUO.Assets` | Started: headless decoders for URL cache, string dictionary, hues, lights, texmaps, skills, speeches |
+| `packages/network` | `src/ClassicUO.Client/Network` | Started: CircularBuffer, Huffman, NetStatistics, PacketsTable, LoginCrypt, encryption calibration |
 
 ## Ported modules
 
