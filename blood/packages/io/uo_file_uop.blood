@@ -1,0 +1,309 @@
+// Port of ClassicUO.IO.UOFileUop hashing and entry metadata parsing.
+//
+// UOFile inheritance and file I/O are not ported yet; parsing works on a borrowed byte slice
+// and entries leave `UOFileIndex.file_id` at 0 (the neutral replacement for C#'s null UOFile).
+
+namespace classicuo.io
+
+const UOP_MAGIC_NUMBER: u32 = 0x0050_594D
+const UOP_MIN_ENTRIES: u64 = 0xFFFF
+const UOP_ENTRY_SLACK: u64 = 0x4000
+
+@derive(Copy, Eq)
+pub enum UopError {
+    BadMagic
+    Truncated
+    BadBlock
+    BadOffset
+    DuplicateHash
+}
+
+/// Result of walking a UOP block chain.
+pub struct UopIndex {
+    pub hashes: Map<u64, UOFileIndex>
+    pub total: u64
+    pub real_total: u64
+}
+
+pub fn UopIndex.lookup(index: UopIndex, hash: u64) -> Option<UOFileIndex> {
+    index.hashes.get_cloned(hash)
+}
+
+pub fn UopIndex.contains(index: UopIndex, hash: u64) -> bool {
+    index.hashes.contains(hash)
+}
+
+priv fn uop_unit(units: [u16], i: u64) -> u32 {
+    units[i].to_u32()
+}
+
+/// ClassicUO's UOP filename hash (the `CreateHash` algorithm from `UOFileUop`).
+///
+/// Strings are hashed as UTF-16 code units like C# `string` indexing. Arithmetic wraps at
+/// 32 bits exactly like the original unchecked C# implementation.
+@overflow(wrap)
+pub fn create_hash(s: str) -> u64 {
+    let units = std.utf16.utf8_to_utf16(s)
+    let n = units.len()
+    let eax: u32 = 0
+    let ecx: u32 = 0
+    let edx: u32 = 0
+    let seed = n.to_u32() + 0xDEAD_BEEF
+    let ebx: u32 = seed
+    let esi: u32 = seed
+    let edi: u32 = seed
+    let i: u64 = 0
+
+    while i + 12 < n {
+        let v0 = (uop_unit(units, i + 7) << 24)
+            | (uop_unit(units, i + 6) << 16)
+            | (uop_unit(units, i + 5) << 8)
+            | uop_unit(units, i + 4)
+        let v1 = (uop_unit(units, i + 11) << 24)
+            | (uop_unit(units, i + 10) << 16)
+            | (uop_unit(units, i + 9) << 8)
+            | uop_unit(units, i + 8)
+        let v2 = (uop_unit(units, i + 3) << 24)
+            | (uop_unit(units, i + 2) << 16)
+            | (uop_unit(units, i + 1) << 8)
+            | uop_unit(units, i)
+        edi = v0 + edi
+        esi = v1 + esi
+        edx = v2 - esi
+        edx = (edx + ebx) ^ (esi >> 28) ^ (esi << 4)
+        esi = esi + edi
+        edi = (edi - edx) ^ (edx >> 26) ^ (edx << 6)
+        edx = edx + esi
+        esi = (esi - edi) ^ (edi >> 24) ^ (edi << 8)
+        edi = edi + edx
+        ebx = (edx - esi) ^ (esi >> 16) ^ (esi << 16)
+        esi = esi + edi
+        edi = (edi - ebx) ^ (ebx >> 13) ^ (ebx << 19)
+        ebx = ebx + esi
+        esi = (esi - edi) ^ (edi >> 28) ^ (edi << 4)
+        edi = edi + ebx
+        i += 12
+    }
+
+    let rem = n - i
+    if rem > 0 {
+        if rem >= 12 { esi = esi + (uop_unit(units, i + 11) << 24) }
+        if rem >= 11 { esi = esi + (uop_unit(units, i + 10) << 16) }
+        if rem >= 10 { esi = esi + (uop_unit(units, i + 9) << 8) }
+        if rem >= 9 { esi = esi + uop_unit(units, i + 8) }
+        if rem >= 8 { edi = edi + (uop_unit(units, i + 7) << 24) }
+        if rem >= 7 { edi = edi + (uop_unit(units, i + 6) << 16) }
+        if rem >= 6 { edi = edi + (uop_unit(units, i + 5) << 8) }
+        if rem >= 5 { edi = edi + uop_unit(units, i + 4) }
+        if rem >= 4 { ebx = ebx + (uop_unit(units, i + 3) << 24) }
+        if rem >= 3 { ebx = ebx + (uop_unit(units, i + 2) << 16) }
+        if rem >= 2 { ebx = ebx + (uop_unit(units, i + 1) << 8) }
+        if rem >= 1 { ebx = ebx + uop_unit(units, i) }
+
+        esi = (esi ^ edi) - ((edi >> 18) ^ (edi << 14))
+        ecx = (esi ^ ebx) - ((esi >> 21) ^ (esi << 11))
+        edi = (edi ^ ecx) - ((ecx >> 7) ^ (ecx << 25))
+        esi = (esi ^ edi) - ((edi >> 16) ^ (edi << 16))
+        edx = (esi ^ ecx) - ((esi >> 28) ^ (esi << 4))
+        edi = (edi ^ edx) - ((edx >> 18) ^ (edx << 14))
+        eax = (esi ^ edi) - ((edi >> 8) ^ (edi << 24))
+        return (edi.to_u64() << 32) | eax.to_u64()
+    }
+
+    (esi.to_u64() << 32) | eax.to_u64()
+}
+
+priv fn uop_ensure(r: StackDataReader, n: i64) -> () fails { UopError } {
+    if r.remaining() < n { fail UopError.Truncated }
+}
+
+priv fn uop_read_u32(mut r: StackDataReader) -> u32 fails { UopError } {
+    uop_ensure(r, 4)?
+    r.read_u32_le()
+}
+
+priv fn uop_read_i32(mut r: StackDataReader) -> i32 fails { UopError } {
+    uop_ensure(r, 4)?
+    r.read_i32_le()
+}
+
+priv fn uop_read_i64(mut r: StackDataReader) -> i64 fails { UopError } {
+    uop_ensure(r, 8)?
+    r.read_i64_le()
+}
+
+priv fn uop_read_u64(mut r: StackDataReader) -> u64 fails { UopError } {
+    uop_ensure(r, 8)?
+    r.read_u64_le()
+}
+
+priv fn uop_read_i16(mut r: StackDataReader) -> i16 fails { UopError } {
+    uop_ensure(r, 2)?
+    r.read_i16_le()
+}
+
+priv fn uop_compression_from_flag(flag: i16) -> CompressionType {
+    CompressionType.from_code(flag.to_u16()) ?? .None
+}
+
+/// Parses a UOP header and block chain into the same hash table `UOFileUop.FillEntries` builds.
+///
+/// Entries with offset 0 are skipped. With `has_extra`, entries whose flag is not 3 read the
+/// two extra `i32` dimensions at the entry offset and shift the data offset past them.
+@overflow(wrap)
+pub fn parse_entries(data: [u8], has_extra: bool = false) -> UopIndex fails { UopError } {
+    let r = StackDataReader.new(data)
+    if data.len() < 4 { fail UopError.Truncated }
+    let magic = r.read_u32_le()
+    if magic != UOP_MAGIC_NUMBER { fail UopError.BadMagic }
+
+    let _version = uop_read_u32(mut r)?
+    let _timestamp = uop_read_u32(mut r)?
+    let first_block = uop_read_i64(mut r)?
+    let _block_size = uop_read_u32(mut r)?
+    let _count = uop_read_i32(mut r)?
+
+    let hashes: Map<u64, UOFileIndex> = Map.new()
+    let total: u64 = 0
+    let real_total: u64 = 0
+    let block = first_block
+    let seen: Set<u64> = Set.new()
+
+    loop {
+        let data_len = data.len().to_i64()
+        if block < 0 || block > data_len { fail UopError.BadBlock }
+        if !seen.insert(block.to_u64()) { fail UopError.BadBlock }
+        r.seek(block)
+
+        let files_count = uop_read_i32(mut r)?
+        let next_block = uop_read_i64(mut r)?
+        if files_count < 0 { fail UopError.BadBlock }
+        total += files_count.to_u64()
+
+        for _ in 0..files_count.to_u64() {
+            let offset = uop_read_i64(mut r)?
+            let header_length = uop_read_i32(mut r)?
+            let compressed_length = uop_read_i32(mut r)?
+            let decompressed_length = uop_read_i32(mut r)?
+            let hash = uop_read_u64(mut r)?
+            let _data_hash = uop_read_u32(mut r)?
+            let flag = uop_read_i16(mut r)?
+
+            if offset == 0 { continue }
+            real_total += 1
+            let adjusted = offset + header_length.to_i64()
+            if hashes.contains(hash) { fail UopError.DuplicateHash }
+            let compression = uop_compression_from_flag(flag)
+
+            if has_extra && flag != 3 {
+                if adjusted < 0 || adjusted > data_len - 8 { fail UopError.BadOffset }
+                let saved = r.position()
+                r.seek(adjusted)
+                let extra1 = uop_read_i32(mut r)?
+                let extra2 = uop_read_i32(mut r)?
+                let entry = UOFileIndex.new(
+                    0,
+                    adjusted + 8,
+                    compressed_length - 8,
+                    decompressed_length,
+                    compression,
+                    extra1,
+                    extra2,
+                )
+                hashes.insert(hash, entry)
+                r.seek(saved)
+            } else {
+                let entry = UOFileIndex.new(
+                    0,
+                    adjusted,
+                    compressed_length,
+                    decompressed_length,
+                    compression,
+                )
+                hashes.insert(hash, entry)
+            }
+        }
+
+        block = next_block
+        if block == 0 { break }
+    }
+
+    UopIndex { hashes, total, real_total }
+}
+
+priv fn uop_find_byte(s: str, from: u64, target: u8) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn uop_parse_placeholder(inner: str) -> Option<u64> {
+    if inner == "0" { return .Some(0) }
+    if !inner.starts_with("0:") { return .None }
+    let spec = inner[2..]
+    if spec.is_empty() { return .None }
+    let kind = spec.byte(0)
+    if kind != 'D' && kind != 'd' { return .None }
+    let digits = spec[1..]
+    if digits.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Formats the simple C# composite patterns used by UOP loaders (`{0}`, `{0:D8}`, multiple uses).
+pub fn format_pattern(pattern: str, index: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = pattern.len()
+    let i: u64 = 0
+    while i < n {
+        let b = pattern.byte(i)
+        if b == '{' && i + 1 < n && pattern.byte(i + 1) == '{' {
+            out.push_byte('{')
+            i += 2
+            continue
+        }
+        if b == '}' && i + 1 < n && pattern.byte(i + 1) == '}' {
+            out.push_byte('}')
+            i += 2
+            continue
+        }
+        if b == '{' {
+            if uop_find_byte(pattern, i + 1, '}') is .Some(close) {
+                let inner = pattern[i + 1..close]
+                if uop_parse_placeholder(inner) is .Some(width) {
+                    let raw = std.text.show(index)
+                    let padding = if raw.len() < width { width - raw.len() } else { 0 }
+                    for _ in 0..padding { out.push_byte('0') }
+                    out.push_str(raw)
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds the sparse index array `UOFileUop.FillEntries` creates from the file pattern.
+@overflow(wrap)
+pub fn fill_entries(data: [u8], pattern: str, has_extra: bool = false) -> Vec<UOFileIndex> fails { UopError } {
+    let index = parse_entries(data, has_extra)?
+    let count = std.num.max(index.total, UOP_MIN_ENTRIES) + UOP_ENTRY_SLACK
+    let out: Vec<UOFileIndex> = Vec.with_capacity(count)
+    for i in 0..count {
+        let name = format_pattern(pattern, i)
+        let hash = create_hash(name)
+        out.push(index.hashes.get_cloned(hash).unwrap_or(UOFileIndex.invalid()))
+    }
+    out
+}
