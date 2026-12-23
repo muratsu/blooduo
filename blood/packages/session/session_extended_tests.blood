@@ -1,0 +1,897 @@
+// Extended end-to-end session tests covering character creation/deletion,
+// containers/grid loot, party/chat/journal, target/cursor, skills/stats/health bars,
+// houses/customization, season/weather/time, paperdoll/status/quest arrow, audio,
+// trade/buy/sell, OPL tooltips, map data/waypoints, UI tree events, dataset hooks and
+// unhandled action routing.
+
+namespace classicuo.session
+
+priv fn ses2_push_unicode_be_z(mut out: Vec<u8>, text: str) {
+    for c in text.chars() {
+        out.push_u16_be(c.to_u16())
+    }
+    out.push_u16_be(0)
+}
+
+priv fn ses2_push_unicode_le_z(mut out: Vec<u8>, text: str) {
+    for c in text.chars() {
+        out.push_u16_le(c.to_u16())
+    }
+    out.push_u16_le(0)
+}
+
+priv fn ses2_has_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> bool {
+    for packet in packets {
+        if packet.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses2_events_have_trade(events: Vec<SessionEvent>) -> bool {
+    for ev in events {
+        if ev is .Trade { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses2_stage_chars(mut s: Session) -> bool {
+    if !s.connect("alice", "secret") {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let list: Vec<u8> = []
+    list.push_byte(0)
+    list.push_u16_be(1)
+    list.push_u16_be(3)
+    ses_pad_ascii(mut list, "Atlantic", 32)
+    list.push_byte(50)
+    list.push_byte(1)
+    list.push_u32_be(0x0102_0304)
+    if ses_inject(mut s, 0xA8, list) != 1 {
+        return false
+    }
+    if !s.request_action(.SelectServer(1)) {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let relay: Vec<u8> = []
+    relay.push_u32_le(0x0102_0304)
+    relay.push_u16_be(2593)
+    relay.push_u32_be(0xDEAD_BEEF)
+    if ses_inject(mut s, 0x8C, relay) != 1 {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let chars: Vec<u8> = []
+    chars.push_byte(1)
+    ses_pad_ascii(mut chars, "Hero", 30)
+    for _ in 0..30 {
+        chars.push_byte(0)
+    }
+    if ses_inject(mut s, 0xA9, chars) != 1 {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    s.login.current_login_step == .CharacterSelection
+}
+
+priv fn ses2_synthetic_clilocs() -> classicuo.assets.ClilocLoader {
+    let payload: Vec<u8> = []
+    payload.push_u32_le(0)
+    payload.push_u16_le(0)
+    payload.push_u32_le(100)
+    payload.push_byte(0)
+    payload.push_u16_le(5)
+    payload.push_str("Sword")
+    payload.push_u32_le(0)
+    classicuo.assets.ClilocLoader.from_payload(payload.view_of())
+}
+
+priv fn ses2_cliloc_hook(number: i32) -> Option<str> {
+    if number == 999 {
+        .Some("hooked")
+    } else {
+        .None
+    }
+}
+
+priv fn ses2_tile_hook(graphic: u16) -> Option<str> {
+    if graphic == 0x0EED {
+        .Some("Gold")
+    } else {
+        .None
+    }
+}
+
+priv fn ses2_map_hook(map: u64) -> Option<(u16, u16)> {
+    if map == 0 {
+        .Some((7168, 4096))
+    } else {
+        .None
+    }
+}
+
+priv fn ses2_art_hook(graphic: u16, is_land: bool) -> Option<(i32, i32)> {
+    if graphic == 0x0EED && !is_land {
+        .Some((44, 33))
+    } else if is_land {
+        .Some((44, 44))
+    } else {
+        .None
+    }
+}
+
+test "ses2_character_creation_and_deletion_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses2_stage_chars(mut s)
+    assert s.snapshot().characters == 1
+
+    assert s.request_action(.StartCharacterCreation)
+    assert s.snapshot().login_step == .CharacterCreation
+
+    assert s.request_action(.CreateCharacter {
+        name: "Newbie",
+        city_index: 1,
+        profession: 0,
+    })
+    let snap = s.snapshot()
+    assert snap.login_step == .CharacterCreationDone
+    let out = s.drain_outgoing()
+    assert ses2_has_outgoing(out, 0x00)
+    let events = s.drain_events()
+    let requested = false
+    for ev in events {
+        if ev is .CharacterCreateRequested { name, slot } {
+            if name == "Newbie" && slot == 1 {
+                requested = true
+            }
+        }
+    }
+    assert requested
+
+    // Server character-list update (0x86) delivers creation/deletion responses.
+    let update: Vec<u8> = []
+    update.push_byte(2)
+    ses_pad_ascii(mut update, "Hero", 30)
+    for _ in 0..30 {
+        update.push_byte(0)
+    }
+    ses_pad_ascii(mut update, "Newbie", 30)
+    for _ in 0..30 {
+        update.push_byte(0)
+    }
+    assert ses_inject(mut s, 0x86, update) == 1
+    assert s.snapshot().characters == 2
+    assert s.snapshot().login_step == .CharacterSelection
+    let events2 = s.drain_events()
+    let saw_list = false
+    for ev in events2 {
+        if ev is .CharacterList { count } {
+            if count == 2 {
+                saw_list = true
+            }
+        }
+    }
+    assert saw_list
+
+    assert s.request_action(.DeleteCharacter { index: 1 })
+    let out2 = s.drain_outgoing()
+    assert ses2_has_outgoing(out2, 0x83)
+    let events3 = s.drain_events()
+    let saw_delete = false
+    for ev in events3 {
+        if ev is .CharacterDeleteRequested { index } {
+            if index == 1 {
+                saw_delete = true
+            }
+        }
+    }
+    assert saw_delete
+}
+
+test "ses2_container_update_and_grid_loot_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    // Create a corpse container and request grid loot (profile grid_loot_type=1).
+    let ground_corpse: Vec<u8> = []
+    ground_corpse.push_u32_be(0x4000_0040)
+    ground_corpse.push_u16_be(0x2006)
+    ground_corpse.push_u16_be(300)
+    ground_corpse.push_u16_be(310)
+    ground_corpse.push_byte(0)
+    assert ses_inject(mut s, 0x1A, ground_corpse) == 1
+    s.profile.grid_loot_type = 1
+    let open: Vec<u8> = []
+    open.push_u32_be(0x4000_0040)
+    open.push_u16_be(0x2006)
+    assert ses_inject(mut s, 0x24, open) == 1
+
+    let contained: Vec<u8> = []
+    contained.push_u32_be(0x4000_0041)
+    contained.push_u16_be(0x0EED)
+    contained.push_byte(0)
+    contained.push_u16_be(12)
+    contained.push_u16_be(10)
+    contained.push_u16_be(20)
+    contained.push_byte(0)
+    contained.push_u32_be(0x4000_0040)
+    contained.push_u16_be(0x0444)
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0x25, contained) == 1
+    assert s.snapshot().items >= 2
+    let events = s.drain_events()
+    let grid = false
+    for ev in events {
+        if ev is .GridLootOpened { serial, .. } {
+            if serial == 0x4000_0040 {
+                grid = true
+            }
+        }
+    }
+    assert grid
+    assert s.snapshot().gumps >= 1
+}
+
+test "ses2_contained_items_and_trade_buy_sell_requests_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    // 0x3C UpdateContainedItems batch.
+    let before_items = s.snapshot().items
+    let batch: Vec<u8> = []
+    batch.push_u16_be(1)
+    batch.push_u32_be(0x4000_0050)
+    batch.push_u16_be(0x0E75)
+    batch.push_byte(0)
+    batch.push_u16_be(1)
+    batch.push_u16_be(5)
+    batch.push_u16_be(6)
+    batch.push_byte(0)
+    batch.push_u32_be(0x4000_0051)
+    batch.push_u16_be(0x0444)
+    assert ses_inject(mut s, 0x3C, batch) == 1
+    assert s.snapshot().items >= before_items
+    let events = s.drain_events()
+    let added = false
+    for ev in events {
+        if ev is .ItemAdded { serial, .. } {
+            if serial == 0x4000_0050 {
+                added = true
+            }
+        }
+    }
+    assert added
+
+    // Secure trade open/update/gold/dispose packets (0x6F).
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    let mob_a: Vec<u8> = []
+    mob_a.push_u32_be(0x0000_0020)
+    mob_a.push_u16_be(0x0190)
+    mob_a.push_u16_be(500)
+    mob_a.push_u16_be(500)
+    mob_a.push_byte(0)
+    let _ = s2.state.world.ensure_mobile(0x4000_0020)
+    // Provide two entities for the trade ids via ground items.
+    let serial_list: [u32; 2] = [0x4000_0021, 0x4000_0022]
+    for serial in serial_list {
+        let it: Vec<u8> = []
+        it.push_u32_be(serial)
+        it.push_u16_be(0x0EED)
+        it.push_u16_be(600)
+        it.push_u16_be(600)
+        it.push_byte(0)
+        assert ses_inject(mut s2, 0x1A, it) == 1
+    }
+    let _ = mob_a
+    let _ = s2.drain_events()
+    let trade_open: Vec<u8> = []
+    trade_open.push_byte(0)
+    trade_open.push_u32_be(0x4000_0060)
+    trade_open.push_u32_be(0x4000_0021)
+    trade_open.push_u32_be(0x4000_0022)
+    trade_open.push_byte(1)
+    trade_open.push_str("Bob")
+    assert ses_inject(mut s2, 0x6F, trade_open) == 1
+    assert s2.snapshot().trading_gumps == 1
+    assert s2.trading_gump(0x4000_0060) is .Some(_)
+    let events2 = s2.drain_events()
+    assert ses2_events_have_trade(events2)
+    let gold: Vec<u8> = []
+    gold.push_byte(4)
+    gold.push_u32_be(0x4000_0060)
+    gold.push_u32_be(100)
+    gold.push_u32_be(2)
+    assert ses_inject(mut s2, 0x6F, gold) == 1
+    assert ses2_events_have_trade(s2.drain_events())
+
+    // Buy/sell request actions produce 0x3B and 0x9F packets.
+    let items: Vec<(u32, u16)> = [(0x4000_0001, 2)]
+    assert s2.request_action(.BuyItems { vendor: 0x4000_0060, items: items.clone() })
+    assert s2.request_action(.SellItems { vendor: 0x4000_0060, items: items })
+    let out = s2.drain_outgoing()
+    assert ses2_has_outgoing(out, 0x3B)
+    assert ses2_has_outgoing(out, 0x9F)
+    assert s2.request_action(.TradeAccept { serial: 0x4000_0060, accepted: true })
+    let out2 = s2.drain_outgoing()
+    assert ses2_has_outgoing(out2, 0x6F)
+    assert s2.request_action(.TradeCancel { serial: 0x4000_0060 })
+    let out3 = s2.drain_outgoing()
+    assert ses2_has_outgoing(out3, 0x6F)
+}
+
+test "ses2_party_chat_journal_and_message_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    // Server talk message updates messages and journal.
+    let talk: Vec<u8> = []
+    talk.push_u32_be(0xFFFF_FFFF)
+    talk.push_u16_be(0)
+    talk.push_byte(1)
+    talk.push_u16_be(0x0044)
+    talk.push_u16_be(3)
+    ses_pad_ascii(mut talk, "SYSTEM", 30)
+    talk.push_str("Journal hello")
+    assert ses_inject(mut s, 0x1C, talk) == 1
+    assert s.snapshot().journal_entries == 1
+    assert s.snapshot().messages == 1
+    let events = s.drain_events()
+    let saw_journal = false
+    for ev in events {
+        if ev is .JournalEntry { text, .. } {
+            if text == "Journal hello" {
+                saw_journal = true
+            }
+        }
+    }
+    assert saw_journal
+
+    // ChatMessage (0xB2) create channel 0x03E8.
+    let chat: Vec<u8> = []
+    chat.push_u16_be(0x03E8)
+    chat.push_u32_be(0)
+    ses2_push_unicode_be_z(mut chat, "General")
+    chat.push_u16_be(0x31)
+    assert ses_inject(mut s, 0xB2, chat) == 1
+    assert s.snapshot().chat_channels == 1
+    let events2 = s.drain_events()
+    let saw_chat = false
+    for ev in events2 {
+        if ev is .ChatEvent { kind, name } {
+            if kind == .ChannelAdded && name == "General" {
+                saw_chat = true
+            }
+        }
+    }
+    assert saw_chat
+
+    // Extended party add (0xBF subcommand 6) updates PartyManager and emits events.
+    let party: Vec<u8> = []
+    party.push_u16_be(6)
+    party.push_byte(1)
+    party.push_byte(2)
+    party.push_u32_be(0x10)
+    party.push_u32_be(0x20)
+    assert ses_inject(mut s, 0xBF, party) == 1
+    assert s.snapshot().party_members == 2
+    let events3 = s.drain_events()
+    let saw_party = false
+    for ev in events3 {
+        if ev is .PartyChanged { members, leader } {
+            if members == 2 && leader == 0x10 {
+                saw_party = true
+            }
+        }
+    }
+    assert saw_party
+
+    // Party invite (subcommand 7).
+    let invite: Vec<u8> = []
+    invite.push_u16_be(6)
+    invite.push_byte(7)
+    invite.push_u32_be(0x30)
+    assert ses_inject(mut s, 0xBF, invite) == 1
+    let events4 = s.drain_events()
+    let saw_invite = false
+    for ev in events4 {
+        if ev is .PartyInvite { inviter, show_gump } {
+            if inviter == 0x30 && !show_gump {
+                saw_invite = true
+            }
+        }
+    }
+    assert saw_invite
+}
+
+test "ses2_target_cursor_and_cancel_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    let cursor: Vec<u8> = []
+    cursor.push_byte(0)
+    cursor.push_u32_be(0x1234_5678)
+    cursor.push_byte(0)
+    assert ses_inject(mut s, 0x6C, cursor) == 1
+    assert s.state.world.target.is_targeting
+    let events = s.drain_events()
+    let saw_cursor = false
+    for ev in events {
+        if ev is .TargetCursor { state, cursor_id, target_type } {
+            if state == .Object && cursor_id == 0x1234_5678 && target_type == .Neutral {
+                saw_cursor = true
+            }
+        }
+    }
+    assert saw_cursor
+
+    // Explicit target object request uses active targeting state and emits 0x6C.
+    assert s.request_action(.TargetObject {
+        serial: 0x4000_0001,
+        cursor_id: 0x1234_5678,
+        target_type: .Neutral,
+    })
+    let out = s.drain_outgoing()
+    assert ses2_has_outgoing(out, 0x6C)
+    assert s.request_action(.CancelTarget {
+        state: .Object,
+        cursor_id: 0x1234_5678,
+        target_type: .Cancel,
+    })
+    let out2 = s.drain_outgoing()
+    assert ses2_has_outgoing(out2, 0x6C)
+}
+
+test "ses2_skills_stats_healthbar_and_paperdoll_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    // Skill single update 0x3A: skill 0 value 12.5, base 10.0, locked.
+    let skill: Vec<u8> = []
+    skill.push_byte(0xFF)
+    skill.push_u16_be(0)
+    skill.push_u16_be(125)
+    skill.push_u16_be(100)
+    skill.push_byte(2)
+    assert ses_inject(mut s, 0x3A, skill) == 1
+    assert s.skill_value(0) == .Some(125)
+    let events = s.drain_events()
+    let saw_skill = false
+    for ev in events {
+        if ev is .Skill { index, value, base, lock, .. } {
+            if index == 0 && value == 125 && base == 100 && lock == .Locked {
+                saw_skill = true
+            }
+        }
+    }
+    assert saw_skill
+
+    // Character status 0x11.
+    let status: Vec<u8> = []
+    status.push_u32_be(0x1122_3344)
+    ses_pad_ascii(mut status, "Hero", 30)
+    status.push_u16_be(80)
+    status.push_u16_be(100)
+    status.push_byte(0)
+    status.push_byte(0)
+    assert ses_inject(mut s, 0x11, status) == 1
+    let events2 = s.drain_events()
+    let saw_stats = false
+    for ev in events2 {
+        if ev is .Stats { hits, hits_max, .. } {
+            if hits == 80 && hits_max == 100 {
+                saw_stats = true
+            }
+        }
+    }
+    assert saw_stats
+
+    // Hitpoints/mana/stamina update packets.
+    let hp: Vec<u8> = []
+    hp.push_u32_be(0x1122_3344)
+    hp.push_u16_be(120)
+    hp.push_u16_be(90)
+    assert ses_inject(mut s, 0xA1, hp) == 1
+    let mana: Vec<u8> = []
+    mana.push_u32_be(0x1122_3344)
+    mana.push_u16_be(60)
+    mana.push_u16_be(30)
+    assert ses_inject(mut s, 0xA2, mana) == 1
+    let stam: Vec<u8> = []
+    stam.push_u32_be(0x1122_3344)
+    stam.push_u16_be(80)
+    stam.push_u16_be(50)
+    assert ses_inject(mut s, 0xA3, stam) == 1
+
+    // Health bar update 0x16 variable packet.
+    let hb: Vec<u8> = []
+    hb.push_u32_be(0x1122_3344)
+    hb.push_u16_be(1)
+    hb.push_u16_be(1)
+    hb.push_byte(1)
+    assert ses_inject(mut s, 0x16, hb) == 1
+    assert s.snapshot().health_bars == 1
+    assert s.health_bar(0x1122_3344) is .Some(_)
+    let events3 = s.drain_events()
+    let saw_hb = false
+    for ev in events3 {
+        if ev is .HealthBar { serial, status_type, enabled } {
+            if serial == 0x1122_3344 && status_type == 1 && enabled {
+                saw_hb = true
+            }
+        }
+    }
+    assert saw_hb
+
+    // Paperdoll open (0x88).
+    let pd: Vec<u8> = []
+    pd.push_u32_be(0x1122_3344)
+    ses_pad_ascii(mut pd, "Duke", 60)
+    pd.push_byte(0x02)
+    assert ses_inject(mut s, 0x88, pd) == 1
+    assert s.snapshot().gumps >= 1
+    let events4 = s.drain_events()
+    let saw_pd = false
+    for ev in events4 {
+        if ev is .Paperdoll { serial, open, title } {
+            if serial == 0x1122_3344 && open && title == "Duke" {
+                saw_pd = true
+            }
+        }
+    }
+    assert saw_pd
+
+    // Request actions produce a status request (0x34) and paperdoll request.
+    let _ = s.drain_outgoing()
+    assert s.request_action(.RequestStatus { serial: 0x1122_3344 })
+    let _ = s.request_action(.RequestPaperdoll { serial: 0x1122_3344 })
+    let out = s.drain_outgoing()
+    assert ses2_has_outgoing(out, 0x34)
+}
+
+test "ses2_house_season_weather_time_and_quest_arrow_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    // Season 0xBC: Fall (2), music 7.
+    let season: Vec<u8> = []
+    season.push_byte(2)
+    season.push_byte(7)
+    assert ses_inject(mut s, 0xBC, season) == 1
+    assert s.state.world.season == .Fall
+    let events = s.drain_events()
+    let saw_season = false
+    for ev in events {
+        if ev is .Season { season, music_index } {
+            if season == .Fall && music_index == 7 {
+                saw_season = true
+            }
+        }
+    }
+    assert saw_season
+
+    // Weather 0x65.
+    let weather: Vec<u8> = []
+    weather.push_byte(2)
+    weather.push_byte(50)
+    weather.push_byte(10)
+    assert ses_inject(mut s, 0x65, weather) == 1
+    assert s.snapshot().weather_count == 50
+    let events2 = s.drain_events()
+    let saw_weather = false
+    for ev in events2 {
+        if ev is .Weather { weather_type, count, temperature } {
+            if weather_type == .Snow && count == 50 && temperature == 10 {
+                saw_weather = true
+            }
+        }
+    }
+    assert saw_weather
+
+    // Time 0x5B.
+    let time: Vec<u8> = []
+    time.push_byte(13)
+    time.push_byte(45)
+    assert ses_inject(mut s, 0x5B, time) == 1
+    let snap = s.snapshot()
+    assert snap.time_hour == 13 && snap.time_minute == 45
+    let events3 = s.drain_events()
+    let saw_time = false
+    for ev in events3 {
+        if ev is .Time { hour, minute } {
+            if hour == 13 && minute == 45 {
+                saw_time = true
+            }
+        }
+    }
+    assert saw_time
+
+    // House customization open via extended command 0xBF subcommand 0x20.
+    let custom: Vec<u8> = []
+    custom.push_u16_be(0x20)
+    custom.push_u32_be(0x0064)
+    custom.push_byte(4)
+    custom.push_u16_be(0x0064)
+    custom.push_u16_be(10)
+    custom.push_u16_be(20)
+    custom.push_byte(0)
+    assert ses_inject(mut s, 0xBF, custom) == 1
+    assert s.snapshot().gumps >= 1
+    let events4 = s.drain_events()
+    let saw_custom = false
+    for ev in events4 {
+        if ev is .HouseCustomization { serial, open } {
+            if serial == 0x0064 && open {
+                saw_custom = true
+            }
+        }
+    }
+    assert saw_custom
+    // House request actions emit the 0xD7 custom house builders.
+    assert s.request_action(.HouseBackup)
+    let out = s.drain_outgoing()
+    assert ses2_has_outgoing(out, 0xD7)
+
+    // Quest arrow 0xBA (7.0.9 adds serial; default version uses serial 0).
+    let arrow: Vec<u8> = []
+    arrow.push_byte(1)
+    arrow.push_u16_be(100)
+    arrow.push_u16_be(200)
+    arrow.push_u32_be(0x55)
+    assert ses_inject(mut s, 0xBA, arrow) == 1
+    assert s.snapshot().quest_arrow
+    let events5 = s.drain_events()
+    let saw_arrow = false
+    for ev in events5 {
+        if ev is .QuestArrow { x, y, active, .. } {
+            if x == 100 && y == 200 && active {
+                saw_arrow = true
+            }
+        }
+    }
+    assert saw_arrow
+}
+
+test "ses2_audio_waypoint_map_and_opl_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    // Sound effect 0x54.
+    let sound: Vec<u8> = []
+    sound.push_byte(0)
+    sound.push_u16_be(16)
+    sound.push_u16_be(32)
+    sound.push_u16_be(100)
+    sound.push_u16_be(200)
+    sound.push_u16_be(0xFFFE)
+    assert ses_inject(mut s, 0x54, sound) == 1
+    let events = s.drain_events()
+    let saw_sound = false
+    let saw_pos = false
+    for ev in events {
+        if ev is .Sound { sound: id } {
+            if id == 16 {
+                saw_sound = true
+            }
+        }
+        if ev is .SoundPosition { sound: id, x, y, z } {
+            if id == 16 && x == 100 && y == 200 && z == -2 {
+                saw_pos = true
+            }
+        }
+    }
+    assert saw_sound && saw_pos
+
+    // Music 0x6D legacy 3-byte packet.
+    assert ses_inject(mut s, 0x6D, [0x10, 0x07]) == 1
+    let events2 = s.drain_events()
+    let saw_music = false
+    for ev in events2 {
+        if ev is .Music { index, looped } {
+            if index == 7 && !looped {
+                saw_music = true
+            }
+        }
+    }
+    assert saw_music
+
+    // Waypoint display/remove 0xE5/0xE6.
+    let wp: Vec<u8> = []
+    wp.push_u32_be(0x4000_0001)
+    wp.push_u16_be(100)
+    wp.push_u16_be(200)
+    wp.push_byte(0xFB)
+    wp.push_byte(3)
+    wp.push_u16_be(4)
+    wp.push_u16_be(1)
+    wp.push_u32_be(1_234_567)
+    ses2_push_unicode_le_z(mut wp, "Marker")
+    assert ses_inject(mut s, 0xE5, wp) == 1
+    assert s.waypoint(0x4000_0001) is .Some(_)
+    assert s.snapshot().waypoints == 1
+    let remove: Vec<u8> = []
+    remove.push_u32_be(0x4000_0001)
+    assert ses_inject(mut s, 0xE6, remove) == 1
+    assert s.waypoint(0x4000_0001) is .None
+    assert s.snapshot().waypoints == 0
+
+    // Map gump 0x90 and map data pins 0x56.
+    let ground: Vec<u8> = []
+    ground.push_u32_be(0x4000_0020)
+    ground.push_u16_be(0x0E75)
+    ground.push_u16_be(400)
+    ground.push_u16_be(410)
+    ground.push_byte(0)
+    assert ses_inject(mut s, 0x1A, ground) == 1
+    let map_open: Vec<u8> = []
+    map_open.push_u32_be(0x4000_0020)
+    map_open.push_u16_be(0x139D)
+    map_open.push_u16_be(10)
+    map_open.push_u16_be(20)
+    map_open.push_u16_be(30)
+    map_open.push_u16_be(40)
+    map_open.push_u16_be(80)
+    map_open.push_u16_be(60)
+    assert ses_inject(mut s, 0x90, map_open) == 1
+    assert s.snapshot().map_gumps == 1
+    let events_map = s.drain_events()
+    let saw_map = false
+    for ev in events_map {
+        if ev is .MapGump { serial, gump_id, .. } {
+            if serial == 0x4000_0020 && gump_id == 0x139D {
+                saw_map = true
+            }
+        }
+    }
+    assert saw_map
+    let pin: Vec<u8> = []
+    pin.push_u32_be(0x4000_0020)
+    pin.push_byte(1)
+    pin.push_byte(0)
+    pin.push_u16_be(111)
+    pin.push_u16_be(222)
+    assert ses_inject(mut s, 0x56, pin) == 1
+    assert s.snapshot().map_pins == 1
+    let events_pin = s.drain_events()
+    let saw_pin = false
+    for ev in events_pin {
+        if ev is .MapPin { serial, x, y } {
+            if serial == 0x4000_0020 && x == 111 && y == 222 {
+                saw_pin = true
+            }
+        }
+    }
+    assert saw_pin
+
+    // MegaCliloc OPL 0xD6 populates ObjectPropertiesListManager and emits Opl event.
+    s.clilocs = ses2_synthetic_clilocs()
+    let opl_item: Vec<u8> = []
+    opl_item.push_u32_be(0x4000_0005)
+    opl_item.push_u16_be(0x0E21)
+    opl_item.push_u16_be(500)
+    opl_item.push_u16_be(510)
+    opl_item.push_byte(0)
+    assert ses_inject(mut s, 0x1A, opl_item) == 1
+    let opl: Vec<u8> = []
+    opl.push_u16_be(0)
+    opl.push_u32_be(0x4000_0005)
+    opl.push_u16_be(0)
+    opl.push_u32_be(7)
+    opl.push_u32_be(100)
+    opl.push_u16_be(0)
+    opl.push_u32_be(0)
+    assert ses_inject(mut s, 0xD6, opl) == 1
+    assert s.snapshot().opl_properties == 1
+    if s.opl_lookup(0x4000_0005) is .Some(prop) {
+        assert prop.name == "Sword" && prop.revision == 7
+    } else {
+        assert false
+    }
+    let events_opl = s.drain_events()
+    let saw_opl = false
+    for ev in events_opl {
+        if ev is .Opl { serial, revision, name, .. } {
+            if serial == 0x4000_0005 && revision == 7 && name == "Sword" {
+                saw_opl = true
+            }
+        }
+    }
+    assert saw_opl
+}
+
+test "ses2_ui_tree_events_and_dataset_hooks_flow" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    assert s.ui_manager_gumps().len() == 0
+    let ground: Vec<u8> = []
+    ground.push_u32_be(0x4000_0040)
+    ground.push_u16_be(0x0E75)
+    ground.push_u16_be(100)
+    ground.push_u16_be(100)
+    ground.push_byte(0)
+    assert ses_inject(mut s, 0x1A, ground) == 1
+    let open: Vec<u8> = []
+    open.push_u32_be(0x4000_0040)
+    open.push_u16_be(0x0E75)
+    assert ses_inject(mut s, 0x24, open) == 1
+    assert s.snapshot().gumps >= 1
+    assert s.ui_manager_gumps().len() >= 1
+    assert s.snapshot().ui_manager_gumps >= 1
+    let events = s.drain_events()
+    let saw_tree = false
+    for ev in events {
+        if ev is .UiTree { kind, control, count } {
+            if kind == .Opened && count >= 1 {
+                let _ = control
+                saw_tree = true
+            }
+        }
+    }
+    assert saw_tree
+
+    // Dataset hooks provide cliloc/tile/map/art lookups.
+    let hooks = SessionDatasetHooks {
+        cliloc: .Some(ses2_cliloc_hook),
+        tile_name: .Some(ses2_tile_hook),
+        map_size: .Some(ses2_map_hook),
+        art_size: .Some(ses2_art_hook),
+    }
+    s.set_dataset_hooks(hooks)
+    assert s.cliloc_text(999) == "hooked"
+    assert s.tile_name(0x0EED) == .Some("Gold")
+    assert s.map_size(0) == .Some((7168, 4096))
+    assert s.art_size(0x0EED, false) == .Some((44, 33))
+    assert s.art_size(0x0001, true) == .Some((44, 44))
+    assert !s.has_dataset()
+    s.clilocs = ses2_synthetic_clilocs()
+    assert s.cliloc_text(100) == "Sword"
+}
+
+test "ses2_optional_dataset_load_and_unhandled_action_events_flow" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        s.load_dataset(opts)
+        assert s.has_dataset()
+        assert s.snapshot().dataset_loaded
+        assert s.map_size(0) is .Some(_)
+
+        // Unknown extended command 0xBF routes to typed Unhandled event.
+        let _ = s.drain_events()
+        let mut_cmd: Vec<u8> = []
+        mut_cmd.push_u16_be(0x1234)
+        assert ses_inject(mut s, 0xBF, mut_cmd) == 1
+        assert s.snapshot().unhandled_actions == 1
+        let events = s.drain_events()
+        let saw_unhandled = false
+        for ev in events {
+            if ev is .Unhandled { source, detail, .. } {
+                if source == .PacketAction3 && detail == "extended_command:4660" {
+                    saw_unhandled = true
+                }
+            }
+        }
+        assert saw_unhandled
+    }
+}

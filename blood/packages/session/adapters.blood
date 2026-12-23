@@ -36,6 +36,7 @@ priv fn ses_sync_all(mut s: Session) {
     s.ctx2.world = s.state.world.clone()
     s.p5.world = s.state.world.clone()
     s.p5.profile = s.profile.clone()
+    s.p5.requested_grid_loot = s.state.requested_grid_loot
     s.ctx3.version = s.version
     s.ctx3.in_game = s.state.world.in_game()
     s.ctx3.has_player = s.state.world.player_serial is .Some(_)
@@ -52,6 +53,9 @@ priv fn ses_sync_all(mut s: Session) {
     if player is .Some(p) {
         s.ctx3.player_is_dead = p.is_dead
     }
+    s.target = s.state.world.target
+    s.house_manager = s.state.world.house_manager.clone()
+    ses2_sync_ui_manager(mut s)
 }
 
 priv fn ses_queue_packet(mut s: Session, id: u8, bytes: Vec<u8>) {
@@ -140,13 +144,47 @@ priv fn ses_apply_login_actions(mut s: Session, move actions: Vec<classicuo.scen
                 )
                 ses_queue_packet(mut s, 0x5D, bytes)
             },
-            .SendCreateCharacter { .. } => {
-                s.events.push(SessionEvent.Log { message: "create_character is not wired" })
+            .SendCreateCharacter {
+                name,
+                city_index,
+                profession,
+                slot,
+                server_index,
+            } => {
+                let _ = server_index
+                let modern = s.version >= classicuo.utility.CV_70160
+                let packet_id: u8 = if modern { 0xF8 } else { 0x00 }
+                let len = s.net.packet_length(0x00).to_i64()
+                let skills: Vec<classicuo.network.CharacterSkill> = []
+                let bytes = classicuo.network.build_create_character(
+                    len,
+                    s.version,
+                    s.protocol,
+                    name,
+                    .Human,
+                    false,
+                    10,
+                    10,
+                    10,
+                    0,
+                    skills.view_of(),
+                    .None,
+                    .None,
+                    .None,
+                    .None,
+                    city_index,
+                    s.local_ip,
+                    slot,
+                    profession,
+                )
+                ses_queue_packet(mut s, packet_id, bytes)
+                s.events.push(SessionEvent.CharacterCreateRequested { name, slot })
             },
             .SendDeleteCharacter(index) => {
                 let len = s.net.packet_length(0x83).to_i64()
                 let bytes = classicuo.network.build_delete_character(len, index, s.local_ip)
                 ses_queue_packet(mut s, 0x83, bytes)
+                s.events.push(SessionEvent.CharacterDeleteRequested { index })
             },
             .SaveCredentials { username, password } => {
                 s.settings.username = username
@@ -165,14 +203,7 @@ priv fn ses_apply_login_actions(mut s: Session, move actions: Vec<classicuo.scen
             },
             .ShowPopupMessage(message) => {
                 s.login.popup_message = message.clone()
-                s.messages += 1
-                s.events.push(SessionEvent.Message {
-                    name: "SYSTEM",
-                    text: message,
-                    hue: 0,
-                    message_type: .System,
-                    font: 0,
-                })
+                ses2_message(mut s, "SYSTEM", message, 0, .System, 0)
             },
             .PlayLoginMusic => {},
             .StopAudio => {},
@@ -180,6 +211,15 @@ priv fn ses_apply_login_actions(mut s: Session, move actions: Vec<classicuo.scen
                 let _ = s.state.world.clear()
                 s.p5.world = s.state.world.clone()
                 s.ctx2.world = s.state.world.clone()
+                s.waypoints.clear()
+                s.map_pins.clear()
+                s.health_bars.clear()
+                s.buffs.clear()
+                s.quest_arrows.clear()
+                s.state.trading_gumps.clear()
+                s.journal.clear()
+                s.ctx3.party.clear()
+                s.ctx3.chat.clear()
             },
             .SetLoadingCursor(loading) => {
                 s.login.cursor_loading = loading
@@ -442,27 +482,56 @@ priv fn ses_apply_packet5_actions(
             .SetInWorldTile { serial, x, y, z } => {
                 if s.state.world.player_serial == .Some(serial) {
                     s.events.push(SessionEvent.PlayerEnteredWorld { serial, x, y, z })
+                    if s.state.world.mobiles.get_cloned(serial) is .Some(p) {
+                        p.x = x
+                        p.y = y
+                        p.z = z
+                        let _ = s.state.world.mobiles.insert(serial, p)
+                    }
+                } else {
+                    let _ = s.state.world.set_item_root_container(serial, 0)
+                    if s.state.world.items.get_cloned(serial) is .Some(it) {
+                        it.x = x
+                        it.y = y
+                        it.z = z
+                        let _ = s.state.world.items.insert(serial, it)
+                    }
                 }
             },
             .ChangeSeason { season, music_index } => {
                 s.state.world.season = season
                 s.state.world.old_music_index = music_index
+                s.events.push(SessionEvent.Season { season, music_index })
             },
             .ItemRemoved { serial } => {
-                let _ = serial
+                let _ = s.state.world.remove_item(serial, true)
+                s.state.item_extras.remove(serial.to_u32())
+                let _ = s.p5.item_extras.remove(serial)
             },
             .UpdateItemSA { id, payload } => {
                 let _ = id
-                let _ = payload
+                let reader = classicuo.io.StackDataReader.new(payload.view_of())
+                if payload.len() >= 4 {
+                    let update_serial = reader.read_u32_be().to_u64()
+                    s.events.push(SessionEvent.ItemUpdated {
+                        serial: update_serial,
+                        graphic: 0,
+                        amount: 0,
+                    })
+                }
+                let _ = s.p5.item_extras.insert(0, classicuo.packets.Packet5ItemExtra.new())
             },
             .CloseBank { serial } => {
-                let _ = serial
+                ses2_remove_gump_by_serial(mut s, serial.to_u32(), .Container)
             },
             .SingleClick { serial } => {
-                let _ = serial
+                let events = classicuo.world.single_click(mut s.state.world, serial)
+                ses_apply_game_events(mut s, events)
             },
             .RequestMobileStatus { serial } => {
-                let _ = serial
+                let ctx = ses_action_context(s)
+                let events = classicuo.world.request_mobile_status(mut s.state.world, serial, true, ctx)
+                ses_apply_game_events(mut s, events)
             },
             .MegaClilocRequest { serial } => {
                 classicuo.packets.add_mega_cliloc_request(mut s.state, serial)
@@ -470,7 +539,7 @@ priv fn ses_apply_packet5_actions(
             .CreateGridLootGump { serial } => {
                 let local = s.next_gump_serial
                 s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
-                let _ = ses_open_gump(
+                let gid = ses_open_gump(
                     mut s,
                     .None,
                     40,
@@ -480,8 +549,113 @@ priv fn ses_apply_packet5_actions(
                     local,
                     serial.to_u32(),
                 )
+                let _ = s.state.requested_grid_loot
+                s.events.push(SessionEvent.GridLootOpened { serial, gump: gid })
             },
-            _ => {},
+            .RequestGumpUpdate { gump_kind, serial } => {
+                let kind: classicuo.ui.GumpType = match gump_kind {
+                    .ContainerGump => .Container,
+                    .PaperDollGump => .PaperDoll,
+                    .TradingGump => .None,
+                    .GridLootGump => .None,
+                    .BulletinBoardGump => .None,
+                    .SpellbookGump => .SpellBook,
+                }
+                for i in 0..s.p5.ui.controls.len() {
+                    if s.p5.ui.controls[i].kind == .Gump
+                        && !s.p5.ui.controls[i].is_disposed
+                        && s.p5.ui.controls[i].server_serial == serial.to_u32()
+                        && (kind == .None || s.p5.ui.controls[i].gump_type == kind)
+                    {
+                        s.p5.ui.controls[i].invalidate_contents = true
+                    }
+                }
+                s.events.push(SessionEvent.Log { message: "gump_update_requested" })
+            },
+            .BulletinBoardSummaryRequest { container, serial } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_bulletin_board_request_message_summary(
+                    len,
+                    container.to_u32(),
+                    serial.to_u32(),
+                )
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .CheckItemControlPosition { container, item_serial } => {
+                if s.state.world.get_item(item_serial) is .Some(it) {
+                    if it.container == container.to_u32() {
+                        s.p5.ui.controls[s.p5.ui.root].tag = item_serial.to_i64()
+                    }
+                }
+                s.events.push(SessionEvent.Log { message: "item_position_checked" })
+            },
+            .MarkContainerOpened { serial } => {
+                let _ = s.p5.opened_items.insert(serial)
+                let _ = s.state.world.items.get_cloned(serial)
+                s.events.push(SessionEvent.Log { message: "container_opened" })
+            },
+            .OpenCorpses { player } => {
+                let events = classicuo.world.open_corpse(mut s.state.world, player, ses_action_context(s))
+                ses_apply_game_events(mut s, events.events)
+            },
+            .SetWalkerWalkingFailed { serial, value } => {
+                let _ = serial
+                let _ = value
+                s.state.walker.walking_failed = value
+            },
+            .WalkerDenyWalk { serial, sequence, x, y, z } => {
+                let _ = serial
+                s.walk_sequence = 0
+                if s.state.world.player_serial is .Some(ps) {
+                    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+                        p.x = x.to_u16()
+                        p.y = y.to_u16()
+                        p.z = z
+                        let _ = s.state.world.mobiles.insert(ps, p)
+                    }
+                }
+                s.events.push(SessionEvent.WalkDenied {
+                    sequence,
+                    x: x.to_u16(),
+                    y: y.to_u16(),
+                    z,
+                })
+            },
+            .ResetWeather => {
+                s.state.weather.reset()
+                s.ctx2.weather.reset()
+                s.events.push(SessionEvent.Weather {
+                    weather_type: s.state.weather.weather_type,
+                    count: s.state.weather.count,
+                    temperature: s.state.weather.temperature,
+                })
+            },
+            .SetUpdateDrawPosition { value } => {
+                let _ = value
+                s.events.push(SessionEvent.Log { message: "update_draw_position" })
+            },
+            .SetWalkerResendPacketResync { serial, value } => {
+                let _ = serial
+                let _ = value
+                if value {
+                    let len = s.net.packet_length(0x22)
+                    let bytes = classicuo.network.build_resync(len)
+                    ses_queue_packet(mut s, 0x22, bytes)
+                }
+            },
+            .CloseRangedGumps => {
+                ses2_dispose_gumps_of_type(mut s, .Container)
+            },
+            .UpdateAbilities { serial } => {
+                if s.state.world.mobiles.get_view(serial) is .Some(m) {
+                    let active = (m.abilities_primary & 0x80) != 0
+                    s.events.push(SessionEvent.Ability {
+                        serial,
+                        index: (m.abilities_primary & 0x7F),
+                        active,
+                    })
+                }
+            },
         }
     }
 }
@@ -602,14 +776,226 @@ priv fn ses_apply_packet_action(
                 s.events.push(SessionEvent.Log { message })
             },
             .MobileStatus { serial, status, attacker_serial } => {
-                let _ = serial
-                let _ = status
                 let _ = attacker_serial
+                s.events.push(SessionEvent.Status { serial, status })
             },
             .SetPrompt { prompt } => {
-                let _ = prompt
+                s.ctx2.prompt.prompt_data = prompt
+                s.events.push(SessionEvent.Prompt { prompt: prompt.prompt, data: prompt.data })
             },
-            _ => {},
+            .OplAdd { serial, revision, name, data, name_cliloc, clilocs } => {
+                s.ctx2.opl.add(serial, revision, name, data, name_cliloc, clilocs.view_of())
+                let _ = s.p5.opl_revisions.insert(serial, revision)
+                s.events.push(SessionEvent.Opl {
+                    serial,
+                    revision,
+                    name,
+                    data,
+                    name_cliloc,
+                })
+            },
+            .RefreshSpellbook { serial } => {
+                s.events.push(SessionEvent.Book {
+                    serial: serial.to_u64(),
+                    page_count: 0,
+                    title: "",
+                    author: "",
+                    open: true,
+                })
+            },
+            .SetShopName { container_serial, entity_serial, name } => {
+                let _ = entity_serial
+                let _ = s.ctx2.item_names.insert(container_serial.to_u64(), name)
+                s.events.push(SessionEvent.Log { message: "shop_name_set" })
+            },
+            .RemoveBuff { icon_raw, icon } => {
+                let _ = icon
+                let _ = s.buffs.remove(icon_raw)
+                s.events.push(SessionEvent.Buff {
+                    icon_raw,
+                    graphic: 0,
+                    timer: 0,
+                    text: "",
+                    removed: true,
+                })
+            },
+            .AddBuff { icon_raw, icon, graphic, timer, text, already_exists } => {
+                let _ = icon
+                let _ = already_exists
+                let _ = s.buffs.insert(icon_raw, SessionBuff {
+                    icon_raw,
+                    graphic,
+                    timer,
+                    text: text.clone(),
+                })
+                s.events.push(SessionEvent.Buff {
+                    icon_raw,
+                    graphic,
+                    timer,
+                    text,
+                    removed: false,
+                })
+            },
+            .RefreshBuffGump => {
+                s.events.push(SessionEvent.Log { message: "buff_gump_refreshed" })
+            },
+            .NewCharacterAnimation { serial, anim_type, action, mode, repeat } => {
+                let _ = anim_type
+                let _ = mode
+                let _ = repeat
+                s.events.push(SessionEvent.Animation {
+                    serial: serial.to_u64(),
+                    graphic: 0,
+                    action,
+                })
+            },
+            .DisplayWaypoint {
+                serial,
+                x,
+                y,
+                z,
+                map,
+                waypoint_type,
+                ignore_object,
+                cliloc,
+                name,
+            } => {
+                let _ = s.waypoints.insert(serial, SessionWaypoint {
+                    serial,
+                    x,
+                    y,
+                    z,
+                    map,
+                    waypoint_type,
+                    ignore_object,
+                    cliloc,
+                    name: name.clone(),
+                })
+                s.events.push(SessionEvent.Waypoint {
+                    serial,
+                    x,
+                    y,
+                    z,
+                    map,
+                    waypoint_type,
+                    name,
+                    active: true,
+                })
+            },
+            .RemoveWaypoint { serial } => {
+                let old = s.waypoints.get_cloned(serial)
+                let _ = s.waypoints.remove(serial)
+                if old is .Some(wp) {
+                    s.events.push(SessionEvent.Waypoint {
+                        serial,
+                        x: wp.x,
+                        y: wp.y,
+                        z: wp.z,
+                        map: wp.map,
+                        waypoint_type: wp.waypoint_type,
+                        name: wp.name,
+                        active: false,
+                    })
+                }
+            },
+            .WMapSetAckReceived => {
+                s.ctx2.wmap.set_ack_received()
+            },
+            .WMapSetEnable { enabled } => {
+                let _ = enabled
+                s.events.push(SessionEvent.Log { message: "wmap_set_enable" })
+            },
+            .WMapAddOrUpdate { serial, x, y, hits, map, is_guild } => {
+                let options = classicuo.game.WorldMapUpdateOptions {
+                    is_guild,
+                    from_packet: true,
+                    enabled: true,
+                }
+                let _ = s.ctx2.wmap.add_or_update(
+                    serial.to_u64(),
+                    x.to_i32(),
+                    y.to_i32(),
+                    hits,
+                    map.to_i32(),
+                    .None,
+                    s.now_ms.to_u64(),
+                    options,
+                )
+            },
+            .WMapRemoveUnupdated => {
+                let _ = s.ctx2.wmap.remove_unupdated(s.now_ms.to_u64())
+            },
+            .EnqueueRazorAck { delay_ms } => {
+                let _ = delay_ms
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_razor_ack(len)
+                let id: u8 = if bytes.len() > 0 { bytes[0] } else { 0xBF }
+                ses_queue_packet(mut s, id, bytes)
+            },
+            .TryOpenCorpses => {
+                s.events.push(SessionEvent.Log { message: "try_open_corpses" })
+            },
+            .BoatAddStep { serial, x, y, z, .. } => {
+                if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
+                    it.x = x
+                    it.y = y
+                    it.z = z
+                    let _ = s.state.world.items.insert(serial.to_u64(), it)
+                }
+            },
+            .SetItemTile { serial, x, y, z } => {
+                if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
+                    it.x = x
+                    it.y = y
+                    it.z = z
+                    let _ = s.state.world.items.insert(serial.to_u64(), it)
+                }
+            },
+            .GenerateHouse { serial } => {
+                s.events.push(SessionEvent.HouseData {
+                    serial: serial.to_u64(),
+                    custom: false,
+                    revision: 0,
+                })
+            },
+            .SetRangeSize { x, y } => {
+                s.state.world.range_x = x.to_i32()
+                s.state.world.range_y = y.to_i32()
+            },
+            .BoatPushItem { serial, entity_serial, x, y, z, .. } => {
+                let _ = serial
+                if s.state.world.items.get_cloned(entity_serial.to_u64()) is .Some(it) {
+                    it.x = x.to_u16()
+                    it.y = y.to_u16()
+                    it.z = z
+                    let _ = s.state.world.items.insert(entity_serial.to_u64(), it)
+                }
+            },
+            .GenerateFloorPlace => {
+                s.events.push(SessionEvent.Log { message: "generate_floor_place" })
+            },
+            .RefreshHouseCustomizationGump { serial } => {
+                s.events.push(SessionEvent.HouseCustomization {
+                    serial,
+                    open: s.house_customization_open,
+                })
+            },
+            .RefreshMiniMap => {
+                s.events.push(SessionEvent.UiTree {
+                    kind: .Updated,
+                    control: 0,
+                    gump_type: .MiniMap,
+                    count: s.ui_manager.gumps.len(),
+                })
+            },
+            .SceneUpdateMaxDrawZ { enabled } => {
+                let _ = enabled
+                s.events.push(SessionEvent.Log { message: "scene_max_draw_z" })
+            },
+            .ClearBoatSteps { serial } => {
+                let _ = serial
+                s.events.push(SessionEvent.Log { message: "boat_steps_cleared" })
+            },
         }
     }
 }
@@ -779,20 +1165,87 @@ priv fn ses_apply_packet1_actions(
             },
             .OpenShopGump { serial, buy, width, height } => {
                 let _ = buy
-                let local = s.next_gump_serial
-                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
-                let _ = ses_open_gump(mut s, .None, 40, 40, width, height, local, serial)
+                let gid = ses2_open_generic_gump(mut s, 40, 40, width, height, serial)
+                let _ = gid
+            },
+            .ShopAddItem {
+                vendor_serial,
+                serial,
+                graphic,
+                hue,
+                amount,
+                price,
+                name,
+                from_cliloc,
+            } => {
+                let _ = vendor_serial
+                s.events.push(SessionEvent.ShopItem {
+                    vendor: vendor_serial.to_u64(),
+                    serial: serial.to_u64(),
+                    graphic,
+                    hue,
+                    amount,
+                    price,
+                    name: name.clone(),
+                })
+                let _ = from_cliloc
+                let state = s.ctx2.ui.shops.get_cloned(vendor_serial.to_u64())
+                if state is .Some(shop) {
+                    shop.items.push(classicuo.packets.PacketShopItem {
+                        serial: serial.to_u64(),
+                        graphic,
+                        hue,
+                        amount,
+                        price,
+                        name,
+                        from_cliloc,
+                    })
+                    let _ = s.ctx2.ui.shops.insert(vendor_serial.to_u64(), shop)
+                }
             },
             .OpenTradingGump { serial, name, id1, id2 } => {
-                let _ = name
                 let _ = id1
                 let _ = id2
-                let local = s.next_gump_serial
-                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
-                let _ = ses_open_gump(mut s, .None, 60, 60, 220, 180, local, serial)
+                let gid = ses2_open_generic_gump(mut s, 60, 60, 220, 180, serial)
+                let _ = gid
+                s.events.push(SessionEvent.Trade {
+                    kind: .Opened,
+                    serial,
+                    name,
+                    gold: 0,
+                    platinum: 0,
+                })
             },
             .DisposeTradingGump { serial } => {
                 let _ = ses_dispose_gump_by_server(mut s, serial)
+                s.events.push(SessionEvent.Trade {
+                    kind: .Disposed,
+                    serial,
+                    name: "",
+                    gold: 0,
+                    platinum: 0,
+                })
+            },
+            .UpdateTradingGump { serial, im_accepting, he_is_accepting } => {
+                let _ = im_accepting
+                let _ = he_is_accepting
+                s.events.push(SessionEvent.Trade {
+                    kind: .Updated,
+                    serial,
+                    name: "",
+                    gold: 0,
+                    platinum: 0,
+                })
+            },
+            .TradingGold { serial, own, gold, platinum } => {
+                let _ = own
+                s.events.push(SessionEvent.Trade {
+                    kind: .Gold,
+                    serial,
+                    name: "",
+                    gold,
+                    platinum,
+                })
             },
             .ConfirmWalk { sequence, notoriety } => {
                 let _ = notoriety
@@ -801,34 +1254,29 @@ priv fn ses_apply_packet1_actions(
             .DenyWalk { sequence, x, y, direction, z } => {
                 let _ = direction
                 s.walk_sequence = 0
+                s.state.walker.reset()
+                if s.state.world.player_serial is .Some(ps) {
+                    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+                        p.x = x
+                        p.y = y
+                        p.z = z
+                        let _ = s.state.world.mobiles.insert(ps, p)
+                    }
+                }
                 s.events.push(SessionEvent.WalkDenied { sequence, x, y, z })
             },
             .PlaySound { sound } => {
-                s.events.push(SessionEvent.Sound { sound })
+                ses2_audio_sound(mut s, sound, 0, 0, 0)
             },
             .Print { message, hue, message_type, font, unicode } => {
                 let _ = unicode
-                s.messages += 1
-                s.events.push(SessionEvent.Message {
-                    name: "",
-                    text: message,
-                    hue,
-                    message_type,
-                    font,
-                })
+                ses2_message(mut s, "", message, hue, message_type, font)
             },
             .HandleMessage { parent, text, name, hue, message_type, font, text_type, cliloc } => {
                 let _ = parent
                 let _ = text_type
                 let _ = cliloc
-                s.messages += 1
-                s.events.push(SessionEvent.Message {
-                    name,
-                    text,
-                    hue,
-                    message_type,
-                    font,
-                })
+                ses2_message(mut s, name, text, hue, message_type, font)
             },
             .SetWindowTitle { name } => {
                 s.events.push(SessionEvent.Log { message: name })
@@ -839,14 +1287,27 @@ priv fn ses_apply_packet1_actions(
             .ChangeSeason { season, music } => {
                 s.state.world.season = season
                 s.state.world.old_music_index = music
+                s.events.push(SessionEvent.Season { season, music_index: music })
             },
             .PlayerAddToTile { serial } => {
                 if s.state.world.player_serial == .Some(serial) {
+                    let _ = s.state.world.mobiles.get_cloned(serial)
                 }
             },
             .SetInWorldTile { serial, x, y, z } => {
                 if s.state.world.player_serial == .Some(serial) {
+                    if s.state.world.mobiles.get_cloned(serial) is .Some(p) {
+                        p.x = x
+                        p.y = y
+                        p.z = z
+                        let _ = s.state.world.mobiles.insert(serial, p)
+                    }
                     s.events.push(SessionEvent.PlayerEnteredWorld { serial, x, y, z })
+                } else if s.state.world.items.get_cloned(serial) is .Some(it) {
+                    it.x = x
+                    it.y = y
+                    it.z = z
+                    let _ = s.state.world.items.insert(serial, it)
                 }
             },
             .CreatePlayer { serial } => {
@@ -860,14 +1321,225 @@ priv fn ses_apply_packet1_actions(
                 }
             },
             .RequestGumpUpdate { kind, serial } => {
-                let _ = kind
-                let _ = serial
+                let ui_kind: classicuo.ui.GumpType = match kind {
+                    .PaperDoll => .PaperDoll,
+                    .Container => .Container,
+                    .GridLoot => .None,
+                    .MiniMap => .MiniMap,
+                    .Trading => .None,
+                    .SplitMenu => .None,
+                    .Spellbook => .SpellBook,
+                    .Shop => .None,
+                    .BulletinBoard => .None,
+                    .BulletinBoardItem => .None,
+                }
+                for i in 0..s.p5.ui.controls.len() {
+                    let matches_serial = if serial is .Some(value) {
+                        s.p5.ui.controls[i].server_serial == value
+                    } else {
+                        true
+                    }
+                    if s.p5.ui.controls[i].kind == .Gump
+                        && !s.p5.ui.controls[i].is_disposed
+                        && matches_serial
+                        && (ui_kind == .None || s.p5.ui.controls[i].gump_type == ui_kind)
+                    {
+                        s.p5.ui.controls[i].invalidate_contents = true
+                    }
+                }
             },
             .RemoveItem { serial, force } => {
-                let _ = serial
-                let _ = force
+                let _ = s.state.world.remove_item(serial.to_u64(), force)
+                let _ = s.p5.item_extras.remove(serial.to_u64())
             },
-            _ => {},
+            .RemoveMobile { serial } => {
+                let _ = s.state.world.remove_mobile(serial.to_u64(), true)
+                let _ = s.p5.mobile_extras.remove(serial.to_u64())
+            },
+            .TargetCancel { state, cursor_id, target_type } => {
+                s.target = s.state.world.target
+                s.events.push(SessionEvent.TargetCursor { state, cursor_id, target_type })
+            },
+            .PartyHealTarget { serial } => {
+                s.state.context.party_heal_target = serial
+                s.ctx3.party.party_heal_target = serial
+                s.events.push(SessionEvent.Log { message: "party_heal_target" })
+            },
+            .ClientTalk { kind } => {
+                let _ = kind
+                let len = s.net.packet_length(0x03).to_i64()
+                let bytes = classicuo.network.build_ack_talk(len)
+                ses_queue_packet(mut s, 0x03, bytes)
+            },
+            .AddDamage { serial, damage } => {
+                s.state.world_text.add_damage(serial, damage.to_i32(), s.now_ms.to_u64(), .None, .None)
+            },
+            .SignalHits => {
+                s.events.push(SessionEvent.UoAssist { signal: .Hits })
+            },
+            .SignalStamina => {
+                s.events.push(SessionEvent.UoAssist { signal: .Stamina })
+            },
+            .SignalMana => {
+                s.events.push(SessionEvent.UoAssist { signal: .Mana })
+            },
+            .FollowTargetInfo { to_follow, is_following } => {
+                if is_following != 0 {
+                    s.game.start_following(is_following)
+                } else if to_follow == 0 {
+                    let _ = s.game.stop_following()
+                }
+                s.events.push(SessionEvent.Log { message: "follow_target_info" })
+            },
+            .HealthbarStatus { serial, status_type, enabled } => {
+                let bar = SessionHealthBar { serial, status_type, enabled }
+                if enabled {
+                    let _ = s.health_bars.insert(serial, bar)
+                } else {
+                    let _ = s.health_bars.remove(serial)
+                }
+                s.events.push(SessionEvent.HealthBar { serial, status_type, enabled })
+            },
+            .PlayerGraphicChange { serial, graphic } => {
+                if s.state.world.mobiles.get_cloned(serial.to_u64()) is .Some(m) {
+                    m.graphic = graphic
+                    let _ = s.state.world.mobiles.insert(serial.to_u64(), m)
+                }
+                s.events.push(SessionEvent.Animation {
+                    serial: serial.to_u64(),
+                    graphic,
+                    action: 0,
+                })
+            },
+            .UpdateCurrentMusicVolume => {
+                let idx = s.audio.get_current_music()
+                if idx >= 0 {
+                    s.events.push(SessionEvent.Music { index: idx.to_u16(), looped: true })
+                }
+            },
+            .SendPluginsAllSkills | .SendPluginsAllSpells => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_client_view_range(len, s.state.world.view_range)
+                let _ = bytes
+                s.events.push(SessionEvent.Log { message: "plugins_sync_requested" })
+            },
+            .DisableItemHold => {
+                s.state.cursor.item_hold.clear()
+                s.p5.cursor.item_hold.clear()
+            },
+            .ClearItemHold => {
+                s.state.cursor.item_hold.clear()
+                s.p5.cursor.item_hold.clear()
+            },
+            .RemoveBulletinObject { serial } => {
+                let keys = s.ctx2.ui.bulletin_boards.keys_view().to_vec()
+                for key in keys {
+                    if s.ctx2.ui.bulletin_boards.get_cloned(key) is .Some(board) {
+                        let keep: Vec<classicuo.packets.PacketBulletinObject> = Vec.new()
+                        for obj in board.objects {
+                            if obj.serial != serial.to_u64() {
+                                keep.push(obj.clone())
+                            }
+                        }
+                        board.objects = keep
+                        let _ = s.ctx2.ui.bulletin_boards.insert(key, board)
+                    }
+                }
+            },
+            .HouseRemove { serial } => {
+                let _ = s.state.world.house_manager.remove(serial)
+            },
+            .DetachChild { container_serial, item_serial } => {
+                let _ = s.state.world.set_item_root_container(item_serial.to_u64(), container_serial.to_u64())
+            },
+            .UpdatePlayerAbilities => {
+                if s.state.world.player_serial is .Some(ps) {
+                    let abilities: u16 = 0
+                    s.events.push(SessionEvent.Ability { serial: ps, index: abilities, active: false })
+                }
+            },
+            .CalculateContainerPosition { serial, graphic } => {
+                let _ = graphic
+                if s.p5.ui.controls.len() > s.p5.ui.root {
+                    s.p5.ui.controls[s.p5.ui.root].tag = serial.to_i64()
+                }
+            },
+            .RemoveGumpPosition { serial } => {
+                let _ = s.ctx2.ui.saved_positions.remove(serial.to_u64())
+                let _ = s.p5.gump_positions.remove(serial)
+            },
+            .WeatherReset => {
+                s.state.weather.reset()
+                s.ctx2.weather.reset()
+                s.events.push(SessionEvent.Weather {
+                    weather_type: s.state.weather.weather_type,
+                    count: s.state.weather.count,
+                    temperature: s.state.weather.temperature,
+                })
+            },
+            .SpawnEffect {
+                effect_type,
+                source,
+                target,
+                graphic,
+                hue,
+                source_x,
+                source_y,
+                source_z,
+                dest_x,
+                dest_y,
+                dest_z,
+                speed,
+                duration,
+                fixed_dir,
+                does_explode,
+                has_particles,
+                blend,
+            } => {
+                let req = classicuo.game.EffectRequest {
+                    effect_type,
+                    source,
+                    target,
+                    graphic,
+                    hue,
+                    src_x: source_x,
+                    src_y: source_y,
+                    src_z: source_z,
+                    target_x: dest_x,
+                    target_y: dest_y,
+                    target_z: dest_z,
+                    speed,
+                    duration: duration,
+                    fixed_dir,
+                    does_explode,
+                    has_particles,
+                    blend,
+                }
+                let _ = s.effects.create(req, s.now_ms.to_u64(), 1)
+                s.events.push(SessionEvent.Effect {
+                    source: source.to_u64(),
+                    target: target.to_u64(),
+                    graphic,
+                })
+            },
+            .CheckItemGraphicChange { serial } => {
+                let _ = serial
+                s.events.push(SessionEvent.Log { message: "item_graphic_checked" })
+            },
+            .PushToBack { container_serial, item_serial } => {
+                let _ = s.state.world.set_item_root_container(item_serial.to_u64(), container_serial.to_u64())
+            },
+            .DenyMoveItemBranch { branch, serial } => {
+                let _ = branch
+                let _ = serial
+                s.events.push(SessionEvent.Log { message: "deny_move_item" })
+            },
+            .EndDraggingItem => {
+                s.state.cursor.is_dragging_cursor_forced = false
+            },
+            .DropItemAccepted => {
+                s.events.push(SessionEvent.Log { message: "drop_item_accepted" })
+            },
         }
     }
 }
@@ -1021,10 +1693,7 @@ priv fn ses_apply_packet2_actions(
             },
             .PlaySound { index, audio, x, y, z } => {
                 let _ = audio
-                let _ = x
-                let _ = y
-                let _ = z
-                s.events.push(SessionEvent.Sound { sound: index })
+                ses2_audio_sound(mut s, index, x, y, z)
             },
             .LogWarning { message } => {
                 s.events.push(SessionEvent.Log { message })
@@ -1053,64 +1722,601 @@ priv fn ses_apply_packet2_actions(
                     6 => classicuo.game.MessageType.System,
                     _ => classicuo.game.MessageType.Regular,
                 }
-                s.messages += 1
-                s.events.push(SessionEvent.Message {
-                    name,
-                    text,
-                    hue,
-                    message_type: mtype,
-                    font,
-                })
+                ses2_message(mut s, name, text, hue, mtype, font)
             },
             .OpenShopGump { vendor, is_buy, x, y } => {
-                let _ = is_buy
                 let local = s.next_gump_serial
                 s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
                 let _ = ses_open_gump(mut s, .None, x, y, 300, 300, local, vendor.to_u32())
+                let shop = classicuo.packets.PacketShopState {
+                    vendor,
+                    is_buy,
+                    x,
+                    y,
+                    items: Vec.new(),
+                }
+                let _ = s.ctx2.ui.shops.insert(vendor, shop)
+                if !s.ctx2.ui.shop_order.contains(vendor) {
+                    s.ctx2.ui.shop_order.push(vendor)
+                }
             },
             .DisposeShopGump { serial } => {
                 let _ = ses_dispose_gump_by_server(mut s, serial.to_u32())
+                let _ = s.ctx2.ui.shops.remove(serial)
+                let idx: u64 = 0
+                while idx < s.ctx2.ui.shop_order.len() {
+                    if s.ctx2.ui.shop_order[idx] == serial {
+                        let _ = s.ctx2.ui.shop_order.try_remove(idx)
+                    } else {
+                        idx += 1
+                    }
+                }
             },
             .OpenPaperdoll { serial, can_lift, x, y, title, flags } => {
                 let _ = can_lift
-                let _ = title
                 let _ = flags
-                let local = s.next_gump_serial
-                s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
                 if ses_find_gump(s.p5.ui, .PaperDoll, serial.to_u32()) is .None {
-                    let _ = ses_open_gump(mut s, .PaperDoll, x, y, 260, 240, local, serial.to_u32())
+                    let _ = ses_open_gump(mut s, .PaperDoll, x, y, 260, 240, 0, serial.to_u32())
                 }
+                let _ = s.ctx2.ui.paperdolls.insert(serial, classicuo.packets.PacketPaperdollState {
+                    serial,
+                    can_lift,
+                    title: title.clone(),
+                    x,
+                    y,
+                })
+                s.events.push(SessionEvent.Paperdoll { serial, open: true, title })
             },
             .ChangeSeason { season, music_index } => {
                 s.state.world.season = season
                 s.state.world.old_music_index = music_index
+                s.events.push(SessionEvent.Season { season, music_index })
             },
             .ClientViewRangeChanged { range } => {
                 s.state.world.view_range = range
             },
             .PingReceived { index } => {
                 let _ = index
+                s.events.push(SessionEvent.Log { message: "ping_received" })
             },
             .RefreshContainerGump { serial } => {
-                let _ = serial
+                for i in 0..s.p5.ui.controls.len() {
+                    if s.p5.ui.controls[i].kind == .Gump
+                        && !s.p5.ui.controls[i].is_disposed
+                        && s.p5.ui.controls[i].server_serial == serial.to_u32()
+                        && s.p5.ui.controls[i].gump_type == .Container
+                    {
+                        s.p5.ui.controls[i].invalidate_contents = true
+                    }
+                }
             },
             .RefreshPaperdoll { serial } => {
-                let _ = serial
+                for i in 0..s.p5.ui.controls.len() {
+                    if s.p5.ui.controls[i].kind == .Gump
+                        && !s.p5.ui.controls[i].is_disposed
+                        && s.p5.ui.controls[i].server_serial == serial.to_u32()
+                        && s.p5.ui.controls[i].gump_type == .PaperDoll
+                    {
+                        s.p5.ui.controls[i].invalidate_contents = true
+                    }
+                }
             },
             .RefreshGridLoot { serial } => {
-                let _ = serial
+                s.events.push(SessionEvent.GridLootOpened { serial, gump: 0 })
             },
             .UpdatePlayerAbilities { serial } => {
-                let _ = serial
+                if s.state.world.mobiles.get_view(serial) is .Some(m) {
+                    s.events.push(SessionEvent.Ability {
+                        serial,
+                        index: (m.abilities_primary & 0x7F),
+                        active: (m.abilities_primary & 0x80) != 0,
+                    })
+                }
             },
             .SetWindowTitle { name } => {
                 s.events.push(SessionEvent.Log { message: name })
             },
             .SetPrompt { prompt, data } => {
-                let _ = prompt
-                let _ = data
+                s.ctx2.prompt.prompt_data = classicuo.game.PromptData.new(prompt, data)
+                s.events.push(SessionEvent.Prompt { prompt, data })
             },
-            _ => {},
+            .WeatherReset => {
+                s.state.weather.reset()
+                s.ctx2.weather.reset()
+                s.events.push(SessionEvent.Weather {
+                    weather_type: s.state.weather.weather_type,
+                    count: s.state.weather.count,
+                    temperature: s.state.weather.temperature,
+                })
+            },
+            .PlayMusic { index, looped } => {
+                ses2_play_music(mut s, index, looped)
+            },
+            .StopMusic => {
+                s.audio.stop_music()
+                s.events.push(SessionEvent.Music { index: 0, looped: false })
+            },
+            .StopWarMusic => {
+                let idx = s.audio.stop_war_music()
+                let _ = idx
+                s.audio.current_music[1] = -1
+                s.events.push(SessionEvent.Music { index: 0, looped: false })
+            },
+            .SetDeathScreenTimer { serial, timer } => {
+                s.ctx2.death_screen_timer = timer
+                if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
+                    m.is_dead = true
+                    let _ = s.state.world.mobiles.insert(serial, m)
+                }
+            },
+            .SignalUoAssist { signal } => {
+                s.events.push(SessionEvent.UoAssist { signal })
+            },
+            .PlayerWalk { serial, direction, run } => {
+                if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
+                    m.direction = direction
+                    let _ = s.state.world.mobiles.insert(serial, m)
+                }
+                let _ = run
+                s.events.push(SessionEvent.Log { message: "player_walk_animation" })
+            },
+            .WalkTo { serial, x, y, z, distance } => {
+                let _ = distance
+                s.events.push(SessionEvent.Log { message: "walk_to_requested" })
+                let _ = serial
+                let _ = x
+                let _ = y
+                let _ = z
+            },
+            .OpenStandardSkillsGump { x, y } => {
+                s.ctx2.ui.standard_skills_gump_open = true
+                let _ = ses2_open_generic_gump(mut s, x, y, 250, 250, 0)
+            },
+            .OpenAdvancedSkillsGump { x, y } => {
+                s.ctx2.ui.advanced_skills_gump_open = true
+                let _ = ses2_open_generic_gump(mut s, x, y, 300, 300, 0)
+            },
+            .UpdateStandardSkillsGump { skill_index } => {
+                let idx = skill_index.to_u64()
+                if idx < s.ctx2.skills.player_skills.len() {
+                    let slot = s.ctx2.skills.player_skills[idx]
+                    ses2_skill_event(
+                        mut s,
+                        skill_index,
+                        slot.value_fixed,
+                        slot.base_fixed,
+                        slot.cap_fixed,
+                        slot.lock,
+                    )
+                }
+            },
+            .UpdateAdvancedSkillsGump => {
+                s.events.push(SessionEvent.SkillsLoaded {
+                    count: s.ctx2.skills.definitions.len(),
+                })
+            },
+            .SkillsLoaded { count } => {
+                s.events.push(SessionEvent.SkillsLoaded { count })
+            },
+            .ShopItemAdded {
+                serial,
+                graphic,
+                hue,
+                amount,
+                price,
+                name,
+                from_cliloc,
+            } => {
+                let shop_keys = s.ctx2.ui.shop_order.clone()
+                if shop_keys.len() > 0 {
+                    let vendor = shop_keys[0]
+                    s.events.push(SessionEvent.ShopItem {
+                        vendor,
+                        serial,
+                        graphic,
+                        hue,
+                        amount,
+                        price,
+                        name: name.clone(),
+                    })
+                    if s.ctx2.ui.shops.get_cloned(vendor) is .Some(shop) {
+                        shop.items.push(classicuo.packets.PacketShopItem {
+                            serial,
+                            graphic,
+                            hue,
+                            amount,
+                            price,
+                            name,
+                            from_cliloc,
+                        })
+                        let _ = s.ctx2.ui.shops.insert(vendor, shop)
+                    }
+                } else {
+                    s.events.push(SessionEvent.ShopItem {
+                        vendor: 0,
+                        serial,
+                        graphic,
+                        hue,
+                        amount,
+                        price,
+                        name,
+                    })
+                }
+            },
+            .SetPersonalLight { real, personal } => {
+                s.state.context.light_overall = real.to_i32()
+                let _ = personal
+                s.events.push(SessionEvent.Log { message: "personal_light" })
+            },
+            .SetOverallLight { real, overall } => {
+                let value: u8 = overall ?? real
+                s.state.context.light_overall = value.to_i32()
+                let _ = real
+                s.events.push(SessionEvent.Log { message: "overall_light" })
+            },
+            .RestoreProfileGumps => {
+                s.events.push(SessionEvent.Log { message: "restore_profile_gumps" })
+            },
+            .MapAddPin { serial, x, y } => {
+                let _ = s.map_pins.insert(serial, SessionMapPin { serial, x, y })
+                s.events.push(SessionEvent.MapPin { serial, x, y })
+            },
+            .MapClearPins { serial } => {
+                let old = s.map_pins.get_cloned(serial)
+                let _ = s.map_pins.remove(serial)
+                if old is .Some(pin) {
+                    s.events.push(SessionEvent.MapPin {
+                        serial,
+                        x: pin.x,
+                        y: pin.y,
+                    })
+                }
+            },
+            .MapSetPlotState { serial, state } => {
+                if s.ctx2.ui.map_gumps.get_cloned(serial) is .Some(g) {
+                    g.plot_state = state
+                    let _ = s.ctx2.ui.map_gumps.insert(serial, g)
+                }
+            },
+            .OpenMapGump {
+                serial,
+                gump_id,
+                width,
+                height,
+                facet,
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                has_texture,
+                texture_width,
+                texture_height,
+            } => {
+                let _ = start_x
+                let _ = start_y
+                let _ = end_x
+                let _ = end_y
+                let state = classicuo.packets.PacketMapGumpState.new(serial, gump_id, width, height)
+                state.has_texture = has_texture
+                state.texture_width = texture_width
+                state.texture_height = texture_height
+                let _ = s.ctx2.ui.map_gumps.insert(serial, state)
+                s.events.push(SessionEvent.MapGump { serial, gump_id, width, height, facet })
+            },
+            .GenerateWeather { weather_type, count, temperature } => {
+                s.state.weather.weather_type = weather_type
+                s.state.weather.count = count
+                s.state.weather.temperature = temperature
+                s.state.weather.current_weather = .Some(weather_type)
+                s.events.push(SessionEvent.Weather { weather_type, count, temperature })
+            },
+            .BookPageReceived { serial, page, rows } => {
+                let _ = page
+                let _ = rows
+                let pages: u16 = 0
+                if s.ctx2.ui.books.get_view(serial) is .Some(b) {
+                    pages = b.page_count.to_u16()
+                }
+                s.events.push(SessionEvent.Book {
+                    serial,
+                    page_count: pages,
+                    title: "",
+                    author: "",
+                    open: true,
+                })
+            },
+            .BookRefreshPages { serial } => {
+                s.events.push(SessionEvent.Book {
+                    serial,
+                    page_count: 0,
+                    title: "",
+                    author: "",
+                    open: true,
+                })
+            },
+            .OpenBook {
+                serial,
+                page_count,
+                title,
+                author,
+                editable,
+                old_packet,
+                x,
+                y,
+            } => {
+                let _ = editable
+                let _ = old_packet
+                let mut_book = classicuo.packets.PacketBookState {
+                    serial,
+                    page_count: page_count.to_i64(),
+                    title: title.clone(),
+                    author: author.clone(),
+                    editable,
+                    old_packet,
+                    disposed: false,
+                    pages: Map.new(),
+                }
+                let _ = s.ctx2.ui.books.insert(serial, mut_book)
+                let _ = ses2_open_generic_gump(mut s, x, y, 300, 300, serial.to_u32())
+                s.events.push(SessionEvent.Book { serial, page_count, title, author, open: true })
+            },
+            .RequestVisiblePages { serial } => {
+                let len = s.net.packet_length(0x66)
+                let bytes = classicuo.network.build_book_page_data_request(len, serial.to_u32(), 0)
+                ses_queue_packet(mut s, 0x66, bytes)
+            },
+            .FocusBook { serial } => {
+                s.events.push(SessionEvent.Book {
+                    serial,
+                    page_count: 0,
+                    title: "",
+                    author: "",
+                    open: true,
+                })
+            },
+            .RefreshBookHeader { serial, page_count, title, author, editable, old_packet } => {
+                let _ = editable
+                let _ = old_packet
+                if s.ctx2.ui.books.get_cloned(serial) is .Some(b) {
+                    b.page_count = page_count.to_i64()
+                    b.title = title.clone()
+                    b.author = author.clone()
+                    let _ = s.ctx2.ui.books.insert(serial, b)
+                }
+                s.events.push(SessionEvent.Book {
+                    serial,
+                    page_count,
+                    title,
+                    author,
+                    open: true,
+                })
+            },
+            .SetAnimation { serial, graphic, action, .. } => {
+                s.events.push(SessionEvent.Animation { serial, graphic, action })
+            },
+            .SpawnEffect {
+                effect_type,
+                source,
+                target,
+                graphic,
+                hue,
+                src_x,
+                src_y,
+                src_z,
+                target_x,
+                target_y,
+                target_z,
+                speed,
+                duration,
+                fixed_direction,
+                does_explode,
+                blend_mode,
+                tile_id,
+                explode_effect,
+                explode_sound,
+                serial,
+                layer,
+            } => {
+                let _ = tile_id
+                let _ = explode_effect
+                let _ = explode_sound
+                let _ = serial
+                let _ = layer
+                let req = classicuo.game.EffectRequest {
+                    effect_type,
+                    source: source.to_u32(),
+                    target: target.to_u32(),
+                    graphic,
+                    hue,
+                    src_x,
+                    src_y,
+                    src_z,
+                    target_x,
+                    target_y,
+                    target_z,
+                    speed,
+                    duration: duration.to_i32(),
+                    fixed_dir: fixed_direction,
+                    does_explode,
+                    has_particles: false,
+                    blend: blend_mode,
+                }
+                let _ = s.effects.create(req, s.now_ms.to_u64(), 1)
+                s.events.push(SessionEvent.Effect { source, target, graphic })
+            },
+            .DisposeBulletinBoard { serial } => {
+                if s.ctx2.ui.bulletin_boards.get_cloned(serial) is .Some(b) {
+                    b.disposed = true
+                    let _ = s.ctx2.ui.bulletin_boards.insert(serial, b)
+                }
+                let _ = ses_dispose_gump_by_server(mut s, serial.to_u32())
+            },
+            .OpenBulletinBoard { serial, x, y, name } => {
+                let board = classicuo.packets.PacketBulletinBoardState {
+                    serial,
+                    name,
+                    x,
+                    y,
+                    objects: Vec.new(),
+                    items: Vec.new(),
+                    disposed: false,
+                }
+                let _ = s.ctx2.ui.bulletin_boards.insert(serial, board)
+                let _ = ses2_open_generic_gump(mut s, x, y, 400, 400, serial.to_u32())
+            },
+            .BulletinBoardObjectAdded { board, serial, parent_id, text } => {
+                let _ = parent_id
+                if s.ctx2.ui.bulletin_boards.get_cloned(board) is .Some(b) {
+                    b.objects.push(classicuo.packets.PacketBulletinObject {
+                        serial,
+                        text,
+                    })
+                    let _ = s.ctx2.ui.bulletin_boards.insert(board, b)
+                }
+            },
+            .BulletinBoardItemAdded {
+                board,
+                serial,
+                poster,
+                subject,
+                datatime,
+                message,
+                variant,
+                x,
+                y,
+            } => {
+                if s.ctx2.ui.bulletin_boards.get_cloned(board) is .Some(b) {
+                    b.items.push(classicuo.packets.PacketBulletinItem {
+                        serial,
+                        poster,
+                        subject,
+                        datatime,
+                        message,
+                        variant,
+                        x,
+                        y,
+                    })
+                    let _ = s.ctx2.ui.bulletin_boards.insert(board, b)
+                }
+            },
+            .SetItemOpened { serial, opened } => {
+                if opened {
+                    let _ = s.ctx2.opened_items.insert(serial)
+                    let _ = s.p5.opened_items.insert(serial)
+                } else {
+                    let _ = s.ctx2.opened_items.remove(serial)
+                    let _ = s.p5.opened_items.remove(serial)
+                }
+                if s.state.world.items.get_cloned(serial) is .Some(it) {
+                    let extra = s.state.item_extra(serial.to_u32())
+                    extra.opened = opened
+                    s.state.set_item_extra(serial.to_u32(), extra)
+                    let _ = s.state.world.items.insert(serial, it)
+                }
+            },
+            .OpenMenuGump { serial, server_id, name, x, y, items } => {
+                let _ = serial
+                let _ = server_id
+                let _ = name
+                let _ = items
+                let _ = ses2_open_generic_gump(mut s, x, y, 300, 300, serial.to_u32())
+            },
+            .OpenGrayMenuGump { serial, server_id, name, x, y, height, items, button_y } => {
+                let _ = serial
+                let _ = server_id
+                let _ = name
+                let _ = items
+                let _ = button_y
+                let _ = ses2_open_generic_gump(mut s, x, y, 300, height, serial.to_u32())
+            },
+            .UpdatePaperdoll { serial, can_lift, title, request_contents } => {
+                let _ = can_lift
+                let _ = request_contents
+                if s.ctx2.ui.paperdolls.get_cloned(serial) is .Some(p) {
+                    p.can_lift = can_lift
+                    p.title = title.clone()
+                    let _ = s.ctx2.ui.paperdolls.insert(serial, p)
+                }
+                s.events.push(SessionEvent.Paperdoll { serial, open: true, title })
+            },
+            .FocusPaperdoll { serial } => {
+                s.p5.ui.bring_on_top(serial)
+                s.events.push(SessionEvent.Paperdoll { serial, open: true, title: "" })
+            },
+            .OpenColorPicker { serial, graphic, x, y } => {
+                let state = classicuo.packets.PacketColorPickerState { serial, graphic, x, y }
+                let _ = s.ctx2.ui.color_pickers.insert(serial, state)
+                let _ = ses2_open_generic_gump(mut s, x, y, 250, 250, serial.to_u32())
+            },
+            .DisposeColorPicker { serial } => {
+                let _ = s.ctx2.ui.color_pickers.remove(serial)
+                let _ = ses_dispose_gump_by_server(mut s, serial.to_u32())
+            },
+            .RefreshNameOverhead { serial, name } => {
+                let _ = s.ctx2.ui.name_overheads.insert(serial)
+                if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
+                    m.name = name
+                    let _ = s.state.world.mobiles.insert(serial, m)
+                }
+            },
+            .SetTargetingMulti { deed_serial, model, x_off, y_off, z_off, hue } => {
+                let cancel = s.state.world.target.set_targeting_multi(
+                    deed_serial,
+                    model,
+                    x_off,
+                    y_off,
+                    z_off,
+                    hue,
+                )
+                if cancel is .Some(c) {
+                    let len = s.net.packet_length(0x6C).to_i64()
+                    let bytes = classicuo.network.build_target_cancel(
+                        len,
+                        classicuo.game.TargetType.code(c.target_type),
+                        c.cursor_id,
+                        classicuo.game.CursorTarget.code(c.state).to_u8(),
+                    )
+                    ses_queue_packet(mut s, 0x6C, bytes)
+                }
+                s.events.push(SessionEvent.TargetMulti {
+                    model,
+                    x_off,
+                    y_off,
+                    z_off,
+                    hue,
+                })
+            },
+            .LaunchBrowser { url } => {
+                s.events.push(SessionEvent.HtmlLink { url })
+            },
+            .ShowTipNotice { tip, flag, text, x, y } => {
+                let _ = tip
+                let _ = flag
+                let _ = x
+                let _ = y
+                s.events.push(SessionEvent.Log { message: text })
+            },
+            .OpenTextEntryDialog {
+                serial,
+                x,
+                y,
+                variant,
+                max_length,
+                text,
+                description,
+                button_id,
+                parent_id,
+                can_close_with_right_click,
+            } => {
+                let _ = variant
+                let _ = max_length
+                let _ = text
+                let _ = description
+                let _ = button_id
+                let _ = parent_id
+                let _ = can_close_with_right_click
+                let _ = ses2_open_generic_gump(mut s, x, y, 300, 200, serial.to_u32())
+            },
         }
     }
 }
@@ -1208,16 +2414,268 @@ priv fn ses_apply_game_events(
                 let _ = parent
                 let _ = unicode
                 let _ = text_type
-                s.messages += 1
-                s.events.push(SessionEvent.Message {
-                    name,
-                    text: message,
-                    hue,
-                    message_type: msg_type,
-                    font,
+                ses2_message(mut s, name, message, hue, msg_type, font)
+            },
+            .PlayWarMusic => {
+                ses2_play_music(mut s, 0, true)
+            },
+            .StopWarMusic => {
+                s.audio.current_music[1] = -1
+                s.events.push(SessionEvent.Music { index: 0, looped: false })
+            },
+            .OpenMacroGump { name } => {
+                let _ = name
+                s.events.push(SessionEvent.Log { message: "open_macro_gump" })
+            },
+            .OpenSettings { page, existing } => {
+                let _ = page
+                let _ = existing
+                s.events.push(SessionEvent.Log { message: "open_settings" })
+            },
+            .OpenStatusBar => {
+                s.events.push(SessionEvent.Status { serial: ses2_player_serial(s), status: 0 })
+            },
+            .OpenJournal { alternate, minimize } => {
+                let _ = alternate
+                let _ = minimize
+                s.events.push(SessionEvent.Log { message: "open_journal" })
+            },
+            .MinimizeSkillsGump => {
+                s.events.push(SessionEvent.Log { message: "minimize_skills_gump" })
+            },
+            .OpenMiniMap { toggle_size } => {
+                let _ = toggle_size
+                s.events.push(SessionEvent.UiTree {
+                    kind: .Updated,
+                    control: 0,
+                    gump_type: .MiniMap,
+                    count: s.ui_manager.gumps.len(),
                 })
             },
-            _ => {},
+            .OpenWorldMap { create } => {
+                let _ = create
+                s.events.push(SessionEvent.UiTree {
+                    kind: .Updated,
+                    control: 0,
+                    gump_type: .WorldMap,
+                    count: s.ui_manager.gumps.len(),
+                })
+            },
+            .OpenChat { choose_name } => {
+                let _ = choose_name
+                let len = s.net.packet_length(0xB5)
+                let bytes = classicuo.network.build_open_chat(len, "")
+                ses_queue_packet(mut s, 0xB5, bytes)
+            },
+            .ShowChatGump { choose_name } => {
+                let _ = choose_name
+                s.events.push(SessionEvent.Log { message: "show_chat_gump" })
+            },
+            .OpenBackpack { serial, minimize } => {
+                let _ = minimize
+                let _ = ses2_open_generic_gump(mut s, 40, 40, 220, 180, serial.to_u32())
+            },
+            .OpenAbilitiesBook => {
+                let _ = ses2_open_generic_gump(mut s, 100, 100, 300, 300, 0)
+            },
+            .DoubleClickQueued { serial } => {
+                s.game.double_click_delayed(serial.to_u32())
+            },
+            .ShowCriminalQuery { serial } => {
+                let _ = serial
+                s.events.push(SessionEvent.Log { message: "criminal_query" })
+            },
+            .ClosePartyInvite => {
+                s.events.push(SessionEvent.Log { message: "close_party_invite" })
+            },
+            .SendPartyRemove { serial } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_party_remove_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .SendPartyInvite => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_party_invite_request(len)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .SendPartyChangeLoot { lootable } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_party_change_loot_type_request(len, lootable)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .OpenSplitMenu { serial, x, y, amount } => {
+                let _ = serial
+                let _ = amount
+                let _ = ses2_open_generic_gump(mut s, x, y, 200, 120, serial.to_u32())
+            },
+            .PickUpRequest { serial, amount } => {
+                let len = s.net.packet_length(0x07).to_i64()
+                let bytes = classicuo.network.build_pick_up_request(len, serial.to_u32(), amount)
+                ses_queue_packet(mut s, 0x07, bytes)
+            },
+            .RemoveFromTile { serial } => {
+                if s.state.world.items.get_cloned(serial) is .Some(it) {
+                    it.x = 0
+                    it.y = 0
+                    it.z = 0
+                    let _ = s.state.world.items.insert(serial, it)
+                }
+            },
+            .ClearItemText { serial } => {
+                let _ = s.state.world.remove_item(serial, true)
+            },
+            .DropRequest { serial, x, y, z, container, old_protocol } => {
+                let len = s.net.packet_length(0x08).to_i64()
+                let bytes = if old_protocol {
+                    classicuo.network.build_drop_request_old(
+                        len,
+                        serial.to_u32(),
+                        x,
+                        y,
+                        z,
+                        container.to_u32(),
+                    )
+                } else {
+                    classicuo.network.build_drop_request(
+                        len,
+                        serial.to_u32(),
+                        x,
+                        y,
+                        z,
+                        0,
+                        container.to_u32(),
+                    )
+                }
+                ses_queue_packet(mut s, 0x08, bytes)
+            },
+            .EquipRequest { serial, layer, container } => {
+                let len = s.net.packet_length(0x13).to_i64()
+                let l = classicuo.game.Layer.from_code(layer) ?? .Invalid
+                let bytes = classicuo.network.build_equip_request(len, serial.to_u32(), l, container.to_u32())
+                ses_queue_packet(mut s, 0x13, bytes)
+            },
+            .HelpRequest => {
+                let len = s.net.packet_length(0x9B).to_i64()
+                let bytes = classicuo.network.build_help_request(len)
+                ses_queue_packet(mut s, 0x9B, bytes)
+            },
+            .QuestMenuRequest => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_quest_menu_request(len, ses2_player_serial(s))
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .ProfileRequest { serial } => {
+                ses2_send_profile_request(mut s, serial)
+            },
+            .SkillLockChange { skill_index, lock_state } => {
+                let len = s.net.packet_length(0x3A)
+                let bytes = classicuo.network.build_skill_status_change_request(len, skill_index, lock_state)
+                ses_queue_packet(mut s, 0x3A, bytes)
+            },
+            .StatusRequest { serial } => {
+                ses2_send_status_request(mut s, serial)
+            },
+            .CloseStatus { serial } => {
+                ses2_send_close_status(mut s, serial)
+            },
+            .CastSpellFromBook { index, book_serial } => {
+                let len = s.net.packet_length(0x12).to_i64()
+                let bytes = classicuo.network.build_cast_spell_from_book(len, index, book_serial.to_u32())
+                ses_queue_packet(mut s, 0x12, bytes)
+            },
+            .CastSpell { index } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_cast_spell(len, s.version, index)
+                let id: u8 = if bytes.len() > 0 { bytes[0] } else { 0xBF }
+                ses_queue_packet(mut s, id, bytes)
+            },
+            .GuildMenuRequest => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_guild_menu_request(len, ses2_player_serial(s))
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .StatLockChange { stat, state } => {
+                let len = s.net.packet_length(0xBF)
+                let lock_code: u8 = match state {
+                    .Up => 0,
+                    .Down => 1,
+                    .Locked => 2,
+                }
+                let bytes = classicuo.network.build_stat_lock_state_request(len, stat, lock_code)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .Rename { serial, name } => {
+                let len = s.net.packet_length(0x75).to_i64()
+                let bytes = classicuo.network.build_rename_request(len, serial.to_u32(), name)
+                ses_queue_packet(mut s, 0x75, bytes)
+            },
+            .UseSkill { index } => {
+                let len = s.net.packet_length(0x12).to_i64()
+                let bytes = classicuo.network.build_use_skill(len, index)
+                ses_queue_packet(mut s, 0x12, bytes)
+            },
+            .RequestPopupMenu { serial } => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_request_popup_menu(len, serial.to_u32())
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .PopupMenuSelection { serial, index } => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_popup_menu_selection(len, serial.to_u32(), index)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .TradeResponse { serial, button, accepted } => {
+                let len = s.net.packet_length(0x6F).to_i64()
+                let bytes = classicuo.network.build_trade_response(
+                    len,
+                    serial.to_u32(),
+                    button.to_i32(),
+                    accepted,
+                )
+                if bytes.len() > 0 {
+                    ses_queue_packet(mut s, 0x6F, bytes)
+                }
+            },
+            .OpenDoor => {
+                let len = s.net.packet_length(0x12).to_i64()
+                let bytes = classicuo.network.build_open_door(len)
+                ses_queue_packet(mut s, 0x12, bytes)
+            },
+            .Emote { action } => {
+                let len = s.net.packet_length(0x12).to_i64()
+                let bytes = classicuo.network.build_emote_action(len, action)
+                ses_queue_packet(mut s, 0x12, bytes)
+            },
+            .StunRequest => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_stun_request(len)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .DisarmRequest => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_disarm_request(len)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .UseCombatAbility { index } => {
+                let len = s.net.packet_length(0xD7)
+                let bytes = classicuo.network.build_use_combat_ability(len, ses2_player_serial(s), index)
+                ses_queue_packet(mut s, 0xD7, bytes)
+            },
+            .ClickQuestArrow { right_click } => {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_click_quest_arrow(len, right_click)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .ResetGrabBagSerial => {
+                s.events.push(SessionEvent.Log { message: "reset_grab_bag_serial" })
+            },
+            .ShowPaperdoll { serial, minimize } => {
+                let _ = minimize
+                if ses_find_gump(s.p5.ui, .PaperDoll, serial.to_u32()) is .None {
+                    let _ = ses_open_gump(mut s, .PaperDoll, 100, 100, 260, 240, 0, serial.to_u32())
+                }
+                s.events.push(SessionEvent.Paperdoll { serial, open: true, title: "" })
+            },
         }
     }
 }

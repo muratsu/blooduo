@@ -34,7 +34,7 @@ blood lint          # finish gate
 | `packages/asset_set` | full UO data loading | Unified `UODataSet.load` for all ported asset decoders with verdata/art.def/override/loose-file handling and diagnostics |
 | `packages/audio_engine` | audio playback backend | PCM/WAV decode+encode, mixer/voices/fades/streaming, AudioDevice adapters, WAV file backend, macOS CoreAudio AudioQueue backend |
 | `packages/netio` | real socket transport | Non-blocking TCP and RFC6455 WebSocket clients, NetClient/Socket driver integration, loopback tests |
-| `packages/session` | end-to-end client session | Unified packet dispatch, login/item/gump/talk/walk flows, frame tick, outgoing packet/render command collection |
+| `packages/session` | end-to-end client session | Unified dispatch for all 5 packet handler parts, UIManager/UODataSet hooks, login/character/container/party/chat/target/house/trade flows, frame tick, outgoing bytes/render commands |
 | `packages/app` | runnable integration | CLI app with `--self-check`, `--render-demo` (PNG frame pipeline), and `--window` (native `pkg/ui` window presentation) modes wiring config, assets, network, world, scenes, UI/gumps, graphics |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |

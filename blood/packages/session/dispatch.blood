@@ -85,20 +85,56 @@ priv fn ses_dispatch_packet(mut s: Session, packet: [u8], offset: i64) -> Packet
     let id = packet[0]
 
     if classicuo.packets.is_ported_packet(id) {
+        ses_sync_all(mut s)
+        let p5_grid_before = s.p5.requested_grid_loot
         let result = classicuo.packets.analyze_packet(mut s.state, packet, offset)
         let count = result.actions.len()
         ses_apply_packet1_actions(mut s, result.actions)
+        if p5_grid_before != 0 && s.p5.requested_grid_loot == 0 {
+            s.state.requested_grid_loot = 0
+        }
+        if id == 0x6C {
+            let t = s.state.world.target
+            s.target = t
+            if t.is_targeting {
+                s.events.push(SessionEvent.TargetCursor {
+                    state: t.targeting_state,
+                    cursor_id: t.target_cursor_id,
+                    target_type: t.targeting_type,
+                })
+            }
+        }
+        if id == 0x11 {
+            ses2_stats_event_from_state(mut s)
+        }
         ses_sync_all(mut s)
         return ses_record_dispatch(mut s, id, .Core, result.handled, count)
     }
 
     if ses_handlers2_id(id) {
         ses_sync_all(mut s)
+        let prev_skills = if id == 0x3A {
+            s.ctx2.skills.player_skills.clone()
+        } else {
+            Vec.new()
+        }
+        let time_body: Vec<u8> = if id == 0x5B { packet.to_vec() } else { Vec.new() }
         let normalized = ses_normalize_world2(packet, offset)
         let actions = ses_dispatch_world2(mut s, id, normalized.view_of())
         let count = actions.len()
         s.state.world = s.ctx2.world.clone()
         ses_apply_packet2_actions(mut s, actions)
+        if id == 0x5B && time_body.len() >= 3 {
+            s.time_hour = time_body[1]
+            s.time_minute = time_body[2]
+            s.events.push(SessionEvent.Time { hour: s.time_hour, minute: s.time_minute })
+        }
+        if id == 0x2D || id == 0xA1 || id == 0xA2 || id == 0xA3 || id == 0x20 || id == 0x77 {
+            ses2_stats_event_from_state(mut s)
+        }
+        if id == 0x3A {
+            ses2_skills_events(mut s, prev_skills)
+        }
         ses_sync_all(mut s)
         return ses_record_dispatch(mut s, id, .World, true, count)
     }
@@ -130,6 +166,7 @@ priv fn ses_dispatch_packet(mut s: Session, packet: [u8], offset: i64) -> Packet
         return ses_record_dispatch(mut s, id, .Login, true, count)
     }
 
+    ses2_unhandled(mut s, .Packet, "unknown_packet")
     ses_record_dispatch(mut s, id, .Unknown, false, 0)
 }
 
@@ -344,6 +381,9 @@ priv fn ses_dispatch_login(
     }
     let count = actions.len()
     ses_apply_login_actions(mut s, actions)
+    if id == 0x86 || id == 0xA9 {
+        s.events.push(SessionEvent.CharacterList { count: s.login.characters.len() })
+    }
     ses_emit_login_step(mut s)
     count
 }
@@ -380,14 +420,14 @@ priv fn ses_apply_packet3_actions(
             },
             .PrintMessage(message) => {
                 let mtype = message.message_type() ?? .Regular
-                s.messages += 1
-                s.events.push(SessionEvent.Message {
-                    name: message.name,
-                    text: message.text,
-                    hue: message.hue,
-                    message_type: mtype,
-                    font: message.font,
-                })
+                ses2_message(
+                    mut s,
+                    message.name,
+                    message.text,
+                    message.hue,
+                    mtype,
+                    message.font,
+                )
             },
             .SetLockedFeatures { flags } => {
                 s.state.world.locked_features = flags
@@ -397,6 +437,7 @@ priv fn ses_apply_packet3_actions(
                 s.state.world.old_season = old_season
                 s.state.world.old_music_index = music_index
                 let _ = old_music_index
+                s.events.push(SessionEvent.Season { season, music_index })
             },
             .SetMobileDead { serial, is_dead } => {
                 if s.state.world.mobiles.get_cloned(serial.to_u64()) is .Some(m) {
@@ -408,6 +449,11 @@ priv fn ses_apply_packet3_actions(
                 if s.state.world.mobiles.get_cloned(serial.to_u64()) is .Some(m) {
                     m.name = name
                     let _ = s.state.world.mobiles.insert(serial.to_u64(), m)
+                } else if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
+                    let extra = s.state.item_extra(serial)
+                    extra.name = name
+                    s.state.set_item_extra(serial, extra)
+                    let _ = s.state.world.items.insert(serial.to_u64(), it)
                 }
             },
             .ItemNameUpdated { item_serial, name } => {
@@ -430,12 +476,293 @@ priv fn ses_apply_packet3_actions(
                 let _ = ses_dispose_gump_by_server(mut s, server_serial)
             },
             .DisposeContainerGump { serial } => {
-                let _ = ses_dispose_gump_by_server(mut s, serial)
+                ses2_remove_gump_by_serial(mut s, serial, .Container)
             },
             .DisposePaperDollGump { serial } => {
+                ses2_remove_gump_by_serial(mut s, serial, .PaperDoll)
+            },
+            .MobileCorpseSerialChanged { old_serial, new_serial, item_serials } => {
+                let _ = old_serial
+                let _ = new_serial
+                for serial in item_serials {
+                    let _ = s.state.world.remove_item(serial.to_u64(), false)
+                }
+            },
+            .CorpseAddRequest { corpse_serial, object_serial, direction, is_running } => {
+                let _ = s.state.corpses.add(corpse_serial, object_serial, direction, is_running)
+            },
+            .MobileDeathAnimation { serial, animation_group, frame_count, repeat, .. } => {
+                let _ = repeat
+                s.events.push(SessionEvent.Animation {
+                    serial: serial.to_u64(),
+                    graphic: animation_group.to_u16(),
+                    action: frame_count.to_u16(),
+                })
+            },
+            .AutoOpenCorpsesRequest => {
+                s.events.push(SessionEvent.Log { message: "auto_open_corpses" })
+            },
+            .SetChatCurrentChannelName { name } => {
+                s.ctx3.chat.current_channel_name = name.clone()
+                ses2_chat_event(mut s, .ChannelChanged, name)
+            },
+            .ChatAddChannel { name, has_password } => {
+                s.ctx3.chat.add_channel(name, has_password)
+                ses2_chat_event(mut s, .ChannelAdded, name)
+            },
+            .ChatRemoveChannel { name } => {
+                s.ctx3.chat.remove_channel(name)
+                ses2_chat_event(mut s, .ChannelRemoved, name)
+            },
+            .SetChatStatus { status } => {
+                s.ctx3.chat.chat_is_enabled = status
+                let text = match status {
+                    .Disabled => "disabled",
+                    .Enabled => "enabled",
+                    .EnabledUserRequest => "enabled_user_request",
+                }
+                ses2_chat_event(mut s, .StatusChanged, text)
+            },
+            .ChatClear => {
+                s.ctx3.chat.clear()
+                ses2_chat_event(mut s, .Cleared, "")
+            },
+            .ChatGumpUpdateRequest => {
+                ses2_chat_event(mut s, .GumpUpdate, "")
+            },
+            .ChatGumpUpdateConferenceRequest => {
+                ses2_chat_event(mut s, .ConferenceUpdated, s.ctx3.chat.current_channel_name.clone())
+            },
+            .ChatGumpDisposeRequest => {
+                ses2_chat_event(mut s, .GumpDispose, "")
+            },
+            .ChatUsernameAccepted { username } => {
+                ses2_chat_event(mut s, .UsernameAccepted, username)
+            },
+            .SendChatJoinCommand { channel_name } => {
+                let len = s.net.packet_length(0xAD)
+                let bytes = classicuo.network.build_chat_join_command(len, "ENU", channel_name, "")
+                ses_queue_packet(mut s, 0xAD, bytes)
+                ses2_chat_event(mut s, .JoinSent, channel_name)
+            },
+            .ChatUserAdded { user_type, username } => {
+                let _ = user_type
+                ses2_chat_event(mut s, .UserAdded, username)
+            },
+            .ChatUserRemoved { username } => {
+                ses2_chat_event(mut s, .UserRemoved, username)
+            },
+            .ProfileGumpDisposeRequest { serial } => {
                 let _ = ses_dispose_gump_by_server(mut s, serial)
             },
-            _ => {},
+            .ProfileGumpOpenRequest { serial, header, footer, body, is_own_profile } => {
+                let _ = header
+                let _ = footer
+                let _ = body
+                let _ = is_own_profile
+                let _ = ses2_open_generic_gump(mut s, 100, 100, 320, 320, serial)
+            },
+            .UpdateAnimationTable { flags } => {
+                let _ = flags
+                s.events.push(SessionEvent.Log { message: "animation_table_updated" })
+            },
+            .QuestArrowCreate { serial, x, y } => {
+                ses2_quest_arrow_set(mut s, serial, x, y, true)
+            },
+            .QuestArrowSetPosition { serial, x, y } => {
+                if s.quest_arrows.contains(serial) {
+                    ses2_quest_arrow_set(mut s, serial, x, y, true)
+                }
+            },
+            .QuestArrowDispose { serial } => {
+                ses2_quest_arrow_set(mut s, serial, 0, 0, false)
+            },
+            .FastWalkStackSet { index, value } => {
+                s.state.walker.fast_walk_stack.set_value(index.to_i64(), value)
+            },
+            .FastWalkStackAdd { value } => {
+                s.state.walker.fast_walk_stack.add_value(value)
+            },
+            .PartyPacket(events) => {
+                for ev in move events {
+                    match ev {
+                        .HealthBarUpdate { serial } => {
+                            let _ = serial
+                            let _ = ses2_party_member_count(s)
+                        },
+                        .PartyGumpUpdate => {
+                            s.events.push(SessionEvent.PartyChanged {
+                                members: ses2_party_member_count(s),
+                                leader: s.ctx3.party.leader,
+                            })
+                        },
+                        .PartyMessage { member_serial, member_name, text, hue } => {
+                            ses2_journal(mut s, member_name, text, hue, .Party)
+                            s.events.push(SessionEvent.PartyMessage {
+                                member_serial,
+                                member_name,
+                                text,
+                                hue,
+                            })
+                        },
+                        .Invite { inviter, show_gump } => {
+                            s.events.push(SessionEvent.PartyInvite { inviter, show_gump })
+                        },
+                    }
+                }
+            },
+            .SetMapIndex { map_index } => {
+                let report = s.state.world.set_map_index(map_index, 6)
+                let _ = report
+                s.events.push(SessionEvent.Log { message: "map_index_changed" })
+            },
+            .DisposeHealthBarGump { serial } => {
+                let _ = s.health_bars.remove(serial)
+                let _ = ses_dispose_gump_by_server(mut s, serial)
+            },
+            .ShowPopupMenu { serial, items, x, y } => {
+                let _ = serial
+                let _ = items
+                let _ = x
+                let _ = y
+                s.events.push(SessionEvent.Log { message: "show_popup_menu" })
+            },
+            .DisposeStatusGump => {
+                ses2_dispose_gumps_of_type(mut s, .StatusGump)
+            },
+            .DisposeProfileGump => {
+                s.events.push(SessionEvent.Log { message: "dispose_profile_gump" })
+            },
+            .MapPatchesApplied { map_index } => {
+                s.state.world.map_index = .Some(map_index)
+                s.events.push(SessionEvent.Log { message: "map_patches_applied" })
+            },
+            .PlayerLocksSet { serial, update_gump, str_lock, dex_lock, int_lock } => {
+                let _ = serial
+                let _ = update_gump
+                let _ = str_lock
+                let _ = dex_lock
+                let _ = int_lock
+                s.events.push(SessionEvent.Log { message: "player_locks_set" })
+            },
+            .StatusGumpUpdateRequest => {
+                s.events.push(SessionEvent.Status {
+                    serial: ses2_player_serial(s),
+                    status: 0,
+                })
+            },
+            .MobileAnimationOverride { serial, source_animation, execute_animation, .. } => {
+                if execute_animation {
+                    s.events.push(SessionEvent.Animation {
+                        serial: serial.to_u64(),
+                        graphic: source_animation,
+                        action: source_animation,
+                    })
+                }
+            },
+            .SpellbookContent { serial, graphic, book_type, spell_ids, created_item } => {
+                let _ = graphic
+                let _ = book_type
+                let _ = spell_ids
+                let _ = created_item
+                s.events.push(SessionEvent.Book {
+                    serial: serial.to_u64(),
+                    page_count: 0,
+                    title: "",
+                    author: "",
+                    open: true,
+                })
+            },
+            .SpellbookGumpUpdateRequest { serial } => {
+                s.events.push(SessionEvent.Book {
+                    serial: serial.to_u64(),
+                    page_count: 0,
+                    title: "",
+                    author: "",
+                    open: true,
+                })
+            },
+            .HouseManagerRemove { serial } => {
+                let _ = s.state.world.house_manager.remove(serial)
+                let _ = s.house_manager.remove(serial)
+            },
+            .CustomHouseRequest { serial } => {
+                let len = s.net.packet_length(0xBF)
+                let bytes = classicuo.network.build_custom_house_data_request(len, serial)
+                ses_queue_packet(mut s, 0xBF, bytes)
+            },
+            .HouseGenerate { serial } => {
+                s.events.push(SessionEvent.HouseData {
+                    serial: serial.to_u64(),
+                    custom: false,
+                    revision: 0,
+                })
+            },
+            .BoatMovingClearSteps { serial } => {
+                let _ = serial
+                s.events.push(SessionEvent.Log { message: "boat_steps_cleared" })
+            },
+            .MiniMapUpdateRequest => {
+                s.events.push(SessionEvent.UiTree {
+                    kind: .Updated,
+                    control: 0,
+                    gump_type: .MiniMap,
+                    count: s.ui_manager.gumps.len(),
+                })
+            },
+            .SceneUpdateMaxDrawZ { enabled } => {
+                let _ = enabled
+                s.events.push(SessionEvent.Log { message: "scene_max_draw_z" })
+            },
+            .HouseCustomizationOpen { serial, width, height } => {
+                let _ = ses2_open_generic_gump(mut s, 100, 100, width, height, serial)
+                s.house_customization_serial = .Some(serial)
+                s.house_customization_open = true
+                s.ctx3.has_house_customization_gump = true
+                s.events.push(SessionEvent.HouseCustomization { serial, open: true })
+            },
+            .HouseCustomizationDispose { serial } => {
+                ses2_remove_gump_by_serial(mut s, serial, .None)
+                s.house_customization_serial = .None
+                s.house_customization_open = false
+                s.ctx3.has_house_customization_gump = false
+                s.events.push(SessionEvent.HouseCustomization { serial, open: false })
+            },
+            .MaskPlayerAbilities { mask, count } => {
+                let _ = mask
+                let _ = count
+                s.events.push(SessionEvent.Log { message: "player_abilities_masked" })
+            },
+            .WorldTextDamage { serial, damage } => {
+                s.state.world_text.add_damage(serial, damage.to_i32(), s.now_ms.to_u64(), .None, .None)
+            },
+            .SpellButtonSetActive { spell, active, hue } => {
+                let _ = hue
+                s.events.push(SessionEvent.Ability { serial: 0, index: spell, active })
+            },
+            .SetPlayerSpeedMode { mode } => {
+                let _ = mode
+                s.events.push(SessionEvent.Log { message: "player_speed_mode" })
+            },
+            .RaceChangeGumpDisposeRequest => {
+                s.events.push(SessionEvent.Log { message: "race_change_dispose" })
+            },
+            .RaceChangeGumpOpenRequest { is_female, race } => {
+                let _ = is_female
+                let _ = race
+                let _ = ses2_open_generic_gump(mut s, 120, 120, 300, 300, 0)
+            },
+            .ClassicUoCommand { command } => {
+                let _ = command
+                s.events.push(SessionEvent.Log { message: "classicuo_command" })
+            },
+            .UnhandledExtendedCommand { cmd } => {
+                let detail = "extended_command:$cmd"
+                ses2_unhandled(mut s, .PacketAction3, detail)
+            },
+            .DisposePartyInviteGumps => {
+                s.events.push(SessionEvent.Log { message: "dispose_party_invite_gumps" })
+            },
         }
     }
 }
