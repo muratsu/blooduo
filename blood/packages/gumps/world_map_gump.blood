@@ -1,0 +1,586 @@
+// Headless state machine for WorldMapGump.cs.
+//
+// Ported: settings <-> Profile mapping, context menu options and action events,
+// GoToMarker, map switching guard, pan/zoom/double-click input handling,
+// marker file toggles, user marker creation events and positional targeting.
+// Omitted: FNA drawing, texture/font loading, file I/O and network calls.
+
+namespace classicuo.gumps
+
+@derive(Copy, Eq)
+pub struct MapMouseModifiers {
+    pub alt: bool = false
+    pub ctrl: bool = false
+    pub item_hold_enabled: bool = false
+    pub targeting_position: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum WorldMapEvent {
+    GoToMarker { x: i32, y: i32, manual: bool }
+    ChangeMap { index: i32 }
+    OpenLocationGoGump
+    MarkersManager
+    AddMarkerOnPlayer
+    OpenUserMarkers { x: i32, y: i32 }
+    PositionalTarget { x: i32, y: i32 }
+    ResetMapCache
+    ReloadMarkers
+    ReloadZones
+    SaveClose
+    SettingsChanged
+    PartyMembersChanged { enabled: bool }
+}
+
+pub struct WorldMapState {
+    pub settings: WorldMapSettings
+    pub center: classicuo.renderer.Point
+    pub last_scroll: classicuo.renderer.Point
+    pub mouse_center: classicuo.renderer.Point
+    pub scroll: classicuo.renderer.Point
+    pub last_mouse_position: Option<classicuo.renderer.Point>
+    pub is_scrolling: bool
+    pub can_move: bool
+    pub map_index: i32
+    pub map_width: i32
+    pub map_height: i32
+    pub marker_files: Vec<MarkerFile>
+    pub goto_marker: Option<MapMarker>
+    pub map_markers_loaded: bool
+    pub zone_sets: Vec<MapZoneSet>
+    pub events: Vec<WorldMapEvent>
+    /// `WorldMapGump._last_position`: remembered screen position for new gumps.
+    pub last_position: classicuo.renderer.Point
+}
+
+pub fn WorldMapState.new(
+    settings: WorldMapSettings,
+    map_index: i32,
+    map_width: i32,
+    map_height: i32,
+) -> WorldMapState {
+    WorldMapState {
+        settings: settings.clone(),
+        center: classicuo.renderer.Point.zero(),
+        last_scroll: classicuo.renderer.Point.zero(),
+        mouse_center: classicuo.renderer.Point.zero(),
+        scroll: classicuo.renderer.Point.zero(),
+        last_mouse_position: .None,
+        is_scrolling: false,
+        can_move: true,
+        map_index,
+        map_width,
+        map_height,
+        marker_files: Vec.new(),
+        goto_marker: .None,
+        map_markers_loaded: false,
+        zone_sets: Vec.new(),
+        events: Vec.new(),
+        last_position: classicuo.renderer.Point.new(MAP_DEFAULT_POSITION_X, MAP_DEFAULT_POSITION_Y),
+    }
+}
+
+pub fn WorldMapState.zoom(st: WorldMapState) -> f32 {
+    map_zoom(st.settings.zoom_index)
+}
+
+/// `TopMost` setter: toggles border visibility and layer order; saves when changed.
+pub fn WorldMapState.set_top_most(mut st: WorldMapState, value: bool) -> bool {
+    if st.settings.top_most == value {
+        return false
+    }
+    st.settings.top_most = value
+    st.events.push(.SettingsChanged)
+    true
+}
+
+/// `ShowBorder = !TopMost`; `LayerOrder = TopMost ? Over : Under`.
+pub fn map_show_border(st: WorldMapState) -> bool {
+    !st.settings.top_most
+}
+
+pub fn map_layer_order(st: WorldMapState) -> classicuo.ui.UILayer {
+    if st.settings.top_most { .Over } else { .Under }
+}
+
+/// `FreeView` setter: leaving free view stops scrolling and re-enables moving.
+pub fn WorldMapState.set_free_view(mut st: WorldMapState, value: bool) -> bool {
+    if st.settings.free_view == value {
+        return false
+    }
+    st.settings.free_view = value
+    st.events.push(.SettingsChanged)
+    if !st.settings.free_view {
+        st.is_scrolling = false
+        st.can_move = true
+    }
+    true
+}
+
+/// `ChangeMap`: sets the displayed facet and lets the host load the map data.
+pub fn WorldMapState.change_map(mut st: WorldMapState, index: i32) {
+    st.map_index = index
+    st.events.push(.ChangeMap(index))
+}
+
+/// `Update` map-follow guard: follows the player's map unless free view is on.
+pub fn WorldMapState.update(mut st: WorldMapState, active_map_index: i32) -> bool {
+    if st.map_index != active_map_index && !st.settings.free_view {
+        st.change_map(active_map_index)
+        return true
+    }
+    false
+}
+
+/// `GoToMarker`: switches to free view and centres on the destination marker.
+pub fn WorldMapState.go_to_marker(mut st: WorldMapState, x: i32, y: i32, is_manual_type: bool) {
+    st.set_free_view(true)
+    let name = if is_manual_type { "Go to: $x, $y" } else { "" }
+    st.goto_marker = .Some(MapMarker {
+        name: name,
+        x,
+        y,
+        map_id: st.map_index,
+        color: map_color_packed("aquamarine"),
+        icon_name: "",
+        zoom_index: 1,
+        color_name: "aquamarine",
+    })
+    st.center = classicuo.renderer.Point.new(x, y)
+    st.events.push(.GoToMarker { x: x, y: y, manual: is_manual_type })
+}
+
+/// `HandlePositionTarget`: gump-local point -> map point for positional targeting.
+pub fn WorldMapState.handle_position_target(st: WorldMapState, local_x: i32, local_y: i32) -> classicuo.renderer.Point {
+    map_canvas_to_world(st.settings, st.center, local_x, local_y)
+}
+
+/// `OnMouseUp`: positional target, scroll end and saved centre snapshot.
+pub fn WorldMapState.mouse_up(
+    mut st: WorldMapState,
+    local_x: i32,
+    local_y: i32,
+    button: classicuo.input.MouseButtonType,
+    mods: MapMouseModifiers,
+) -> Option<classicuo.renderer.Point> {
+    let targeted: Option<classicuo.renderer.Point> = .None
+    let allow_target = st.settings.allow_positional_target && mods.targeting_position
+    if allow_target && button == .Left {
+        let point = st.handle_position_target(local_x, local_y)
+        st.events.push(.PositionalTarget { x: point.x, y: point.y })
+        targeted = .Some(point)
+    }
+    if button == .Left && !mods.alt {
+        st.is_scrolling = false
+        st.can_move = true
+    }
+    if button == .Left || button == .Middle {
+        st.last_scroll = st.center
+    }
+    targeted
+}
+
+/// `OnMouseDown`: starts panning, middle-click forces free view, Ctrl-click opens
+/// the user markers gump at the clicked map coordinate.
+pub fn WorldMapState.mouse_down(
+    mut st: WorldMapState,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+    mods: MapMouseModifiers,
+) -> bool {
+    if mods.item_hold_enabled {
+        return false
+    }
+    if (button == .Left && (mods.alt || st.settings.free_view)) || button == .Middle {
+        if x > 4 && x < st.settings.width - 8 && y > 4 && y < st.settings.height - 8 {
+            if button == .Middle {
+                st.set_free_view(true)
+            }
+            st.last_scroll = st.center
+            st.is_scrolling = true
+            st.can_move = false
+        }
+    }
+    if button == .Left && mods.ctrl {
+        st.mouse_center = map_canvas_to_world(st.settings, st.center, x, y)
+        let found = g7_has_user_marker_file(st.marker_files.view_of())
+        if !found {
+            return false
+        }
+        st.events.push(.OpenUserMarkers { x: st.mouse_center.x, y: st.mouse_center.y })
+        return true
+    }
+    false
+}
+
+priv fn g7_has_user_marker_file(files: [MarkerFile]) -> bool {
+    for file in files {
+        if file.name == USER_MARKERS_FILE {
+            return true
+        }
+    }
+    false
+}
+
+/// `OnMouseOver`: drag-pans the map using the current mouse drag snapshot.
+pub fn WorldMapState.mouse_over(
+    mut st: WorldMapState,
+    x: i32,
+    y: i32,
+    mouse: classicuo.input.MouseState,
+    gump_x: i32,
+    gump_y: i32,
+) {
+    st.last_mouse_position = .Some(classicuo.renderer.Point.new(x, y))
+    let off_x = if mouse.l_button_pressed {
+        mouse.position.x - mouse.l_click_position.x
+    } else if mouse.m_button_pressed {
+        mouse.position.x - mouse.m_click_position.x
+    } else {
+        0
+    }
+    let off_y = if mouse.l_button_pressed {
+        mouse.position.y - mouse.l_click_position.y
+    } else if mouse.m_button_pressed {
+        mouse.position.y - mouse.m_click_position.y
+    } else {
+        0
+    }
+    if st.is_scrolling && (off_x != 0 || off_y != 0) {
+        st.scroll = classicuo.renderer.Point.zero()
+        if mouse.l_button_pressed {
+            st.scroll = classicuo.renderer.Point.new(
+                x - (mouse.l_click_position.x - gump_x),
+                y - (mouse.l_click_position.y - gump_y),
+            )
+        } else if mouse.m_button_pressed {
+            st.scroll = classicuo.renderer.Point.new(
+                x - (mouse.m_click_position.x - gump_x),
+                y - (mouse.m_click_position.y - gump_y),
+            )
+        }
+        if st.scroll.x == 0 && st.scroll.y == 0 {
+            return
+        }
+        let angle: f32 = if st.settings.flip_map { 45.0f32 } else { 0.0f32 }
+        let rotated = map_rotate_point(st.scroll.x, st.scroll.y, 1.0f32 / st.zoom(), -1, angle)
+        st.scroll = rotated
+        let moved = classicuo.renderer.Point.new(
+            st.last_scroll.x - st.scroll.x,
+            st.last_scroll.y - st.scroll.y,
+        )
+        st.center = map_clamp_center(moved, st.map_width, st.map_height)
+    }
+}
+
+/// `OnMouseWheel`: any non-up event zooms out (mirrors the C# else branch).
+pub fn WorldMapState.mouse_wheel(mut st: WorldMapState, delta: classicuo.input.MouseEventType) {
+    if delta == .WheelScrollUp {
+        map_wheel_zoom(mut st.settings, true)
+    } else {
+        map_wheel_zoom(mut st.settings, false)
+    }
+}
+
+/// `OnMouseDoubleClick`: toggles top-most when not scrolling and Alt is up.
+pub fn WorldMapState.mouse_double_click(
+    mut st: WorldMapState,
+    button: classicuo.input.MouseButtonType,
+    alt: bool,
+) -> bool {
+    if button != .Left || st.is_scrolling || alt {
+        return false
+    }
+    st.set_top_most(!st.settings.top_most)
+    true
+}
+
+pub fn WorldMapState.mouse_exit(mut st: WorldMapState) {
+    st.last_mouse_position = .None
+}
+
+/// `OnMove`: remembers the screen coordinate for the next gump instance.
+pub fn WorldMapState.on_move(mut st: WorldMapState, screen_x: i32, screen_y: i32) {
+    st.last_position = classicuo.renderer.Point.new(screen_x, screen_y)
+}
+
+/// C# `ParseBool` equivalent (`bool.TryParse` is case-insensitive).
+pub fn map_parse_bool(text: str) -> bool {
+    std.text.lower(text.trim()) == "true"
+}
+
+/// Resolves a marker icon name against the available icon names (lowercase keys).
+pub fn marker_icon_index(icons: [str], name: str) -> Option<u64> {
+    let lowered = std.text.lower(name)
+    for i in 0..icons.len() {
+        if std.text.lower(icons[i]) == lowered {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads a boolean context-menu option's current value.
+pub fn WorldMapState.get_option(st: WorldMapState, key: str) -> Option<bool> {
+    let s = st.settings
+    if key == MAP_OPT_SHOW_ALL_MARKERS { return .Some(s.show_markers) }
+    if key == MAP_OPT_SHOW_MARKER_NAMES { return .Some(s.show_marker_names) }
+    if key == MAP_OPT_SHOW_MARKER_ICONS { return .Some(s.show_marker_icons) }
+    if key == MAP_OPT_FLIP_MAP { return .Some(s.flip_map) }
+    if key == MAP_OPT_TOP_MOST { return .Some(s.top_most) }
+    if key == MAP_OPT_FREE_VIEW { return .Some(s.free_view) }
+    if key == MAP_OPT_SHOW_PARTY_MEMBERS { return .Some(s.show_party_members) }
+    if key == MAP_OPT_SHOW_MOBILES { return .Some(s.show_mobiles) }
+    if key == MAP_OPT_SHOW_MULTIS { return .Some(s.show_multis) }
+    if key == MAP_OPT_SHOW_YOUR_NAME { return .Some(s.show_player_name) }
+    if key == MAP_OPT_SHOW_YOUR_HEALTHBAR { return .Some(s.show_player_bar) }
+    if key == MAP_OPT_SHOW_PARTY_NAME { return .Some(s.show_group_name) }
+    if key == MAP_OPT_SHOW_PARTY_HEALTHBAR { return .Some(s.show_group_bar) }
+    if key == MAP_OPT_SHOW_COORDINATES { return .Some(s.show_coordinates) }
+    if key == MAP_OPT_SHOW_SEXTANT_COORDINATES { return .Some(s.show_sextant_coordinates) }
+    if key == MAP_OPT_SHOW_MOUSE_COORDINATES { return .Some(s.show_mouse_coordinates) }
+    if key == MAP_OPT_ALLOW_POSITIONAL_TARGET { return .Some(s.allow_positional_target) }
+    if key == MAP_OPT_SHOW_GRID_IF_ZOOMED { return .Some(s.show_grid_if_zoomed) }
+    .None
+}
+
+/// `SetOptionValue`: sets a boolean option without running its action.
+pub fn WorldMapState.set_option(mut st: WorldMapState, key: str, value: bool) -> bool {
+    if st.get_option(key) is .None {
+        return false
+    }
+    if key == MAP_OPT_SHOW_ALL_MARKERS { st.settings.show_markers = value }
+    else if key == MAP_OPT_SHOW_MARKER_NAMES { st.settings.show_marker_names = value }
+    else if key == MAP_OPT_SHOW_MARKER_ICONS { st.settings.show_marker_icons = value }
+    else if key == MAP_OPT_FLIP_MAP { st.settings.flip_map = value }
+    else if key == MAP_OPT_TOP_MOST { st.settings.top_most = value }
+    else if key == MAP_OPT_FREE_VIEW { st.settings.free_view = value }
+    else if key == MAP_OPT_SHOW_PARTY_MEMBERS { st.settings.show_party_members = value }
+    else if key == MAP_OPT_SHOW_MOBILES { st.settings.show_mobiles = value }
+    else if key == MAP_OPT_SHOW_MULTIS { st.settings.show_multis = value }
+    else if key == MAP_OPT_SHOW_YOUR_NAME { st.settings.show_player_name = value }
+    else if key == MAP_OPT_SHOW_YOUR_HEALTHBAR { st.settings.show_player_bar = value }
+    else if key == MAP_OPT_SHOW_PARTY_NAME { st.settings.show_group_name = value }
+    else if key == MAP_OPT_SHOW_PARTY_HEALTHBAR { st.settings.show_group_bar = value }
+    else if key == MAP_OPT_SHOW_COORDINATES { st.settings.show_coordinates = value }
+    else if key == MAP_OPT_SHOW_SEXTANT_COORDINATES { st.settings.show_sextant_coordinates = value }
+    else if key == MAP_OPT_SHOW_MOUSE_COORDINATES { st.settings.show_mouse_coordinates = value }
+    else if key == MAP_OPT_ALLOW_POSITIONAL_TARGET { st.settings.allow_positional_target = value }
+    else if key == MAP_OPT_SHOW_GRID_IF_ZOOMED { st.settings.show_grid_if_zoomed = value }
+    true
+}
+
+/// Context menu activation: bool entries toggle, action entries emit an event.
+/// Returns true when the key is known.
+pub fn WorldMapState.trigger_option(mut st: WorldMapState, key: str) -> bool {
+    if st.get_option(key) is .Some(current) {
+        if key == MAP_OPT_TOP_MOST {
+            let _ = st.set_top_most(!current)
+        } else if key == MAP_OPT_FREE_VIEW {
+            let _ = st.set_free_view(!current)
+        } else {
+            let _ = st.set_option(key, !current)
+            st.events.push(.SettingsChanged)
+        }
+        if key == MAP_OPT_SHOW_PARTY_MEMBERS {
+            let enabled = st.settings.show_party_members
+            st.events.push(.PartyMembersChanged(enabled))
+        }
+        return true
+    }
+    if key == MAP_OPT_GOTO_LOCATION {
+        st.events.push(.OpenLocationGoGump)
+        return true
+    }
+    if key == MAP_OPT_MARKERS_MANAGER {
+        st.events.push(.MarkersManager)
+        return true
+    }
+    if key == MAP_OPT_ADD_MARKER_ON_PLAYER {
+        st.events.push(.AddMarkerOnPlayer)
+        return true
+    }
+    if key == MAP_OPT_SAVE_CLOSE {
+        st.events.push(.SaveClose)
+        return true
+    }
+    if key == MAP_OPT_RESET_MAP_CACHE {
+        st.events.push(.ResetMapCache)
+        return true
+    }
+    if key == MAP_OPT_RELOAD_MARKERS {
+        st.events.push(.ReloadMarkers)
+        return true
+    }
+    if key == MAP_OPT_RELOAD_ZONES {
+        st.events.push(.ReloadZones)
+        return true
+    }
+    if key.starts_with("free_view_map_") {
+        let tail: view str = key[14..]
+        let index = std.num.parse_i64(tail) catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        if index < 0 {
+            return false
+        }
+        let _ = st.set_free_view(true)
+        st.change_map(index.to_i32())
+        return true
+    }
+    false
+}
+
+/// Context menu `show_marker_<name>` toggle.
+pub fn WorldMapState.toggle_marker_file(mut st: WorldMapState, file_index: u64) -> bool {
+    if file_index >= st.marker_files.len() {
+        return false
+    }
+    let hidden_now = !st.marker_files[file_index].hidden
+    st.marker_files[file_index].hidden = hidden_now
+    let name = st.marker_files[file_index].name.clone()
+    let updated = Vec.new<str>()
+    if hidden_now {
+        for entry in st.settings.hidden_marker_files {
+            updated.push(entry.clone())
+        }
+        updated.push(name)
+    } else {
+        for entry in st.settings.hidden_marker_files {
+            if entry != name {
+                updated.push(entry.clone())
+            }
+        }
+    }
+    st.settings.hidden_marker_files = updated
+    true
+}
+
+/// Context menu zone toggle by zone-set index.
+pub fn WorldMapState.toggle_zone_set(mut st: WorldMapState, set_index: u64) -> bool {
+    if set_index >= st.zone_sets.len() {
+        return false
+    }
+    let hidden_now = !st.zone_sets[set_index].hidden
+    st.zone_sets[set_index].hidden = hidden_now
+    let filename = st.zone_sets[set_index].filename.clone()
+    let updated = Vec.new<str>()
+    if hidden_now {
+        for entry in st.settings.hidden_zone_files {
+            updated.push(entry.clone())
+        }
+        updated.push(filename)
+    } else {
+        for entry in st.settings.hidden_zone_files {
+            if entry != filename {
+                updated.push(entry.clone())
+            }
+        }
+    }
+    st.settings.hidden_zone_files = updated
+    true
+}
+
+/// `SaveMakerOnPlayer`'s in-memory add to the user marker file.
+pub fn WorldMapState.add_marker_to_user_file(mut st: WorldMapState, marker: MapMarker) -> bool {
+    for i in 0..st.marker_files.len() {
+        if st.marker_files[i].name == USER_MARKERS_FILE {
+            st.marker_files[i].markers.push(marker.clone())
+            return true
+        }
+    }
+    false
+}
+
+/// `ReloadUserMarkers`: replaces the user marker file's markers in place.
+pub fn WorldMapState.reload_user_markers(mut st: WorldMapState, markers: Vec<MapMarker>) -> bool {
+    for i in 0..st.marker_files.len() {
+        if st.marker_files[i].name == USER_MARKERS_FILE {
+            st.marker_files[i].markers = markers.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// `LoadSettings` profile projection.
+pub fn world_map_settings_from_profile(p: classicuo.configuration.Profile) -> WorldMapSettings {
+    let s = WorldMapSettings {
+        width: p.world_map_width.to_i32(),
+        height: p.world_map_height.to_i32(),
+        font_index: p.world_map_font.to_i32(),
+        flip_map: p.world_map_flip_map,
+        zoom_index: p.world_map_zoom_index.to_i32(),
+        show_coordinates: p.world_map_show_coordinates,
+        show_sextant_coordinates: p.world_map_show_sextant_coordinates,
+        show_mouse_coordinates: p.world_map_show_mouse_coordinates,
+        show_mobiles: p.world_map_show_mobiles,
+        show_marker_icons: true,
+        show_marker_names: p.world_map_show_markers_names,
+        show_markers: p.world_map_show_markers,
+        show_multis: p.world_map_show_multis,
+        show_party_members: p.world_map_show_party,
+        show_player_bar: p.world_map_show_player_bar,
+        show_player_name: p.world_map_show_player_name,
+        show_group_bar: p.world_map_show_group_bar,
+        show_group_name: p.world_map_show_group_name,
+        show_grid_if_zoomed: p.world_map_show_grid_if_zoomed,
+        allow_positional_target: p.world_map_allow_positional_target,
+        top_most: p.world_map_top_most,
+        free_view: p.world_map_free_view,
+        hidden_marker_files: Vec.new(),
+        hidden_zone_files: Vec.new(),
+    }
+    let marker_hidden = p.world_map_hidden_marker_files
+    if !marker_hidden.is_empty() {
+        for item in marker_hidden.split(",") {
+            s.hidden_marker_files.push(item.clone())
+        }
+    }
+    let zone_hidden = p.world_map_hidden_zone_files
+    if !zone_hidden.is_empty() {
+        for item in zone_hidden.split(",") {
+            s.hidden_zone_files.push(item.clone())
+        }
+    }
+    s
+}
+
+/// `SaveSettings`: profile projection back to the mutable profile.
+pub fn world_map_apply_settings_to_profile(mut p: classicuo.configuration.Profile, s: WorldMapSettings) {
+    p.world_map_width = s.width.to_i64()
+    p.world_map_height = s.height.to_i64()
+    p.world_map_flip_map = s.flip_map
+    p.world_map_top_most = s.top_most
+    p.world_map_free_view = s.free_view
+    p.world_map_show_party = s.show_party_members
+    p.world_map_zoom_index = s.zoom_index.to_i64()
+    p.world_map_show_coordinates = s.show_coordinates
+    p.world_map_show_sextant_coordinates = s.show_sextant_coordinates
+    p.world_map_show_mouse_coordinates = s.show_mouse_coordinates
+    p.world_map_show_mobiles = s.show_mobiles
+    p.world_map_show_player_name = s.show_player_name
+    p.world_map_show_player_bar = s.show_player_bar
+    p.world_map_show_group_name = s.show_group_name
+    p.world_map_show_group_bar = s.show_group_bar
+    p.world_map_show_markers = s.show_markers
+    p.world_map_show_multis = s.show_multis
+    p.world_map_show_markers_names = s.show_marker_names
+    p.world_map_hidden_marker_files = g7_join_strings(s.hidden_marker_files.view_of(), ",")
+    p.world_map_hidden_zone_files = g7_join_strings(s.hidden_zone_files.view_of(), ",")
+    p.world_map_show_grid_if_zoomed = s.show_grid_if_zoomed
+    p.world_map_allow_positional_target = s.allow_positional_target
+}
+
+priv fn g7_join_strings(items: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(sep)
+        }
+        out.push(items[i])
+    }
+    out
+}

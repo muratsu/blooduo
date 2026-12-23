@@ -28,7 +28,7 @@ blood lint          # finish gate
 | `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core (geometry, camera, scissor stack, batching data, texture/font atlases, pixel picker, sprite/font layout, mesh layer) |
 | `packages/textedit` | `src/ClassicUO.Utility/StbTextedit` + book/text controls | Started: text editing state machine, BookDocument/BookPages, StbTextBox, LongTextBox |
 | `packages/ui` | `src/ClassicUO.Client/Game/UI` | Started: headless control tree, layout/hit testing/events, gump lifecycle, basic controls, scrollbars/scroll areas, combobox, tooltips |
-| `packages/gumps` | `src/ClassicUO.Client/Game/UI/Gumps` | Started: headless gump state/layout/event models (OptionsGump, etc.) |
+| `packages/gumps` | `src/ClassicUO.Client/Game/UI/Gumps` | Started: headless gump state/layout/event models (OptionsGump, WorldMapGump, HouseCustomizationGump, etc.) |
 
 ## Ported modules
 
