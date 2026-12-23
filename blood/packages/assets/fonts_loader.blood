@@ -1,0 +1,1713 @@
+// Port of the headless text logic in ClassicUO.Assets.FontsLoader.
+//
+// Loads `fonts.mul` + optional `unifont*.mul` byte buffers, exposes glyph metadata,
+// width measurement, word wrapping, cropping, caret placement, HTML-aware layout and
+// single-glyph composition. File-path discovery and XNA/FNA texture rendering stay outside.
+
+namespace classicuo.assets
+
+const FL_OFFSET_CHAR_TABLE: [i64; 10] = [2, 0, 2, 2, 0, 0, 2, 2, 0, 0]
+const FL_OFFSET_SYMBOL_TABLE: [i64; 10] = [1, 0, 1, 1, -1, 0, 1, 1, 0, 0]
+
+/// Loaded UO bitmap font tables with the reference's layout and HTML helpers.
+pub struct FontsLoader {
+    ascii: AsciiFonts
+    unicode: Vec<Option<UnicodeFont>>
+    unuse_partial_hue: bool
+    recalculate_width_by_info: bool
+    is_using_html: bool
+    html_color: u32
+    html_background_can_be_colored: bool
+    visited_urls: VisitedUrlCache
+}
+
+priv fn fl_empty_unicode_slots() -> Vec<Option<UnicodeFont>> {
+    let slots: Vec<Option<UnicodeFont>> = Vec.with_capacity(UNICODE_FONT_SLOTS)
+    for _ in 0..UNICODE_FONT_SLOTS {
+        slots.push(Option<UnicodeFont>.None)
+    }
+    slots
+}
+
+/// Parses `fonts.mul` with no Unicode font slots filled.
+pub fn FontsLoader.from_bytes(fonts_mul: [u8]) -> FontsLoader {
+    FontsLoader {
+        ascii: AsciiFonts.from_bytes(fonts_mul),
+        unicode: fl_empty_unicode_slots(),
+        unuse_partial_hue: false,
+        recalculate_width_by_info: false,
+        is_using_html: false,
+        html_color: 0xFFFFFFFF,
+        html_background_can_be_colored: false,
+        visited_urls: VisitedUrlCache.new(1024),
+    }
+}
+
+/// Parses `fonts.mul` plus `(font_slot, unifont_bytes)` entries in one call.
+pub fn FontsLoader.from_files(
+    fonts_mul: [u8],
+    unifonts: Vec<(u8, Vec<u8>)>,
+) -> FontsLoader {
+    let loader = FontsLoader.from_bytes(fonts_mul)
+    for entry in unifonts {
+        let slot = entry.0
+        loader.set_unicode_font(slot, entry.1.view_of())
+    }
+    loader
+}
+
+/// Attaches a decoded `unifont*.mul` buffer to slot `font` (0..19).
+pub fn FontsLoader.set_unicode_font(mut self_: FontsLoader, font: u8, data: [u8]) {
+    if font >= UNICODE_FONT_SLOTS.to_u8() {
+        return
+    }
+    let parsed = UnicodeFont.from_bytes(data)
+    self_.unicode[font.to_u64()] = .Some(parsed)
+}
+
+/// Resolves the backing slot, including C#'s `unifont` -> `unifont1` fallback.
+priv fn FontsLoader.unicode_slot(self_: FontsLoader, font: u8) -> Option<u64> {
+    if font >= UNICODE_FONT_SLOTS.to_u8() {
+        return .None
+    }
+    let idx = font.to_u64()
+    if self_.unicode[idx].is_some() {
+        return .Some(idx)
+    }
+    if font == 1 && self_.unicode[0].is_some() {
+        return .Some(0)
+    }
+    .None
+}
+
+pub fn FontsLoader.font_count(self_: FontsLoader) -> u64 {
+    self_.ascii.len()
+}
+
+pub fn FontsLoader.unicode_font_exists(self_: FontsLoader, font: u8) -> bool {
+    self_.unicode_slot(font).is_some()
+}
+
+pub fn FontsLoader.unicode_mask(self_: FontsLoader) -> u32 {
+    let mask: u32 = 0
+    for i in 0..UNICODE_FONT_SLOTS {
+        if self_.unicode_font_exists(i.to_u8()) {
+            let bit: u32 = 1 << i.to_u32()
+            mask |= bit
+        }
+    }
+    mask
+}
+
+pub fn FontsLoader.ascii_font(self_: FontsLoader, font: u64) -> Option<AsciiFont> {
+    self_.ascii.try_get(font)
+}
+
+pub fn FontsLoader.unicode_font(self_: FontsLoader, font: u8) -> Option<UnicodeFont> {
+    let .Some(slot) = self_.unicode_slot(font) else { return .None }
+    if self_.unicode[slot] is .Some(uf) {
+        return .Some(uf.clone())
+    }
+    .None
+}
+
+pub fn FontsLoader.unuse_partial_hue(self_: FontsLoader) -> bool {
+    self_.unuse_partial_hue
+}
+
+pub fn FontsLoader.set_unuse_partial_hue(mut self_: FontsLoader, value: bool) {
+    self_.unuse_partial_hue = value
+}
+
+pub fn FontsLoader.recalculate_width_by_info(self_: FontsLoader) -> bool {
+    self_.recalculate_width_by_info
+}
+
+pub fn FontsLoader.set_recalculate_width_by_info(mut self_: FontsLoader, value: bool) {
+    self_.recalculate_width_by_info = value
+}
+
+pub fn FontsLoader.is_using_html(self_: FontsLoader) -> bool {
+    self_.is_using_html
+}
+
+/// C# `SetUseHTML`: remembers the default HTML color.
+pub fn FontsLoader.set_use_html(
+    mut self_: FontsLoader,
+    value: bool,
+    html_start_color: u32 = 0xFFFFFFFF,
+) {
+    self_.is_using_html = value
+    self_.html_color = html_start_color
+}
+
+/// C# `SetUseHTML(backgroundCanBeColored: ...)`: toggles HTML background color support.
+pub fn FontsLoader.set_html_background_can_be_colored(mut self_: FontsLoader, value: bool) {
+    self_.html_background_can_be_colored = value
+}
+
+/// Marks a URL visited so later HTML anchor parses use the visited link color.
+pub fn FontsLoader.mark_visited(mut self_: FontsLoader, url: str) {
+    if !url.is_empty() {
+        self_.visited_urls.mark(url)
+    }
+}
+
+/// C# `GetASCIIIndex`: low byte mapped to the 224-entry glyph table.
+pub fn ascii_glyph_index(c: u32) -> u64 {
+    let ch = (c & 0xFF).to_u64()
+    let noprint = NOPRINT_CHARS.to_u64()
+    if ch < noprint {
+        0
+    } else {
+        ch - noprint
+    }
+}
+
+priv fn fl_chars_of(text: str) -> Vec<u32> {
+    let chars: Vec<u32> = Vec.with_capacity(text.len())
+    for c: u32 in text.chars() {
+        chars.push(c)
+    }
+    chars
+}
+
+/// C# `GetFontOffsetY` using the fixed per-font character/symbol tables.
+pub fn get_font_offset_y(font: u8, index: u8) -> i64 {
+    if index == 0xB8 {
+        return 1
+    }
+    let upper = index >= 0x41 && index <= 0x5A
+    let accented = index >= 0xC0 && index <= 0xDF
+    if !upper && !accented && index != 0xA8 {
+        if font < 10 {
+            if index >= 0x61 && index <= 0x7A {
+                return FL_OFFSET_CHAR_TABLE[font.to_u64()]
+            }
+            return FL_OFFSET_SYMBOL_TABLE[font.to_u64()]
+        }
+        return 2
+    }
+    0
+}
+
+/// Borrowed glyph lookup for an ASCII code point (`None` only when font/internals missing).
+pub fn FontsLoader.ascii_glyph(
+    self_: FontsLoader,
+    font: u8,
+    c: u32,
+) -> Option<FontCharacterData> {
+    if font.to_u64() >= self_.ascii.len() {
+        return .None
+    }
+    let idx = ascii_glyph_index(c)
+    self_.ascii.fonts[font.to_u64()].try_get(idx)
+}
+
+/// Gets a Unicode glyph by BMP code point (cloned; missing/font absent is `.None`).
+pub fn FontsLoader.get_unicode_char(
+    self_: FontsLoader,
+    font: u8,
+    code: u16,
+) -> Option<FontCharacterDataUnicode> {
+    let .Some(slot) = self_.unicode_slot(font) else { return .None }
+    if self_.unicode[slot] is .Some(uf) {
+        if uf.glyphs.lookup(code) is .Some(glyph) {
+            return .Some(glyph)
+        }
+    }
+    .None
+}
+
+priv fn FontsLoader.fl_unicode_metrics(
+    self_: FontsLoader,
+    font: u8,
+    code: u16,
+) -> Option<(i64, i64, i64, i64)> {
+    let .Some(slot) = self_.unicode_slot(font) else { return .None }
+    if self_.unicode[slot] is .Some(uf) {
+        if uf.glyphs.get_view(code) is .Some(glyph) {
+            return .Some((
+                glyph.offset_x.to_i64(),
+                glyph.offset_y.to_i64(),
+                glyph.width.to_i64(),
+                glyph.height.to_i64(),
+            ))
+        }
+    }
+    .None
+}
+
+priv fn fl_wrap_i8(value: i64) -> i64 {
+    value.to_i8().to_i64()
+}
+
+pub fn FontsLoader.get_char_width_ascii(self_: FontsLoader, font: u8, c: u32) -> i64 {
+    if font.to_u64() >= self_.ascii.len() || c == 0 || c == 13 {
+        return 0
+    }
+    let glyphs = self_.ascii.fonts[font.to_u64()].glyphs.view_of()
+    if c < NOPRINT_CHARS.to_u32() {
+        return glyphs[0].width.to_i64()
+    }
+    let index = c - NOPRINT_CHARS.to_u32()
+    if index < ASCII_GLYPH_COUNT.to_u32() {
+        return glyphs[index.to_u64()].width.to_i64()
+    }
+    0
+}
+
+priv fn fl_width_ascii_chars(self_: FontsLoader, font: u8, chars: [u32]) -> i64 {
+    if font.to_u64() >= self_.ascii.len() {
+        return 0
+    }
+    let total: i64 = 0
+    let glyphs = self_.ascii.fonts[font.to_u64()].glyphs.view_of()
+    for c in chars {
+        total += glyphs[ascii_glyph_index(c)].width.to_i64()
+    }
+    total
+}
+
+pub fn FontsLoader.get_width_ascii(self_: FontsLoader, font: u8, text: str) -> i64 {
+    if font.to_u64() >= self_.ascii.len() || text.is_empty() {
+        return 0
+    }
+    let chars = fl_chars_of(text)
+    fl_width_ascii_chars(self_, font, chars.view_of())
+}
+
+priv fn fl_width_unicode_chars(self_: FontsLoader, font: u8, chars: [u32]) -> i64 {
+    if !self_.unicode_font_exists(font) || chars.is_empty() {
+        return 0
+    }
+    let text_length: i64 = 0
+    let max_text_length: i64 = 0
+    for c in chars {
+        if c <= 0xFFFF {
+            let code = c.to_u16()
+            if self_.fl_unicode_metrics(font, code) is .Some((off_x, _off_y, width, _height)) {
+                if c != 13 {
+                    text_length += fl_wrap_i8(off_x + width + 1)
+                }
+            } else if c == 32 {
+                text_length += UNICODE_SPACE_WIDTH
+            } else if c == 10 {
+                if text_length > max_text_length {
+                    max_text_length = text_length
+                }
+                text_length = 0
+            }
+        }
+    }
+    if max_text_length > text_length {
+        max_text_length
+    } else {
+        text_length
+    }
+}
+
+pub fn FontsLoader.get_width_unicode(self_: FontsLoader, font: u8, text: str) -> i64 {
+    if font >= UNICODE_FONT_SLOTS.to_u8() || !self_.unicode_font_exists(font) || text.is_empty()
+    {
+        return 0
+    }
+    let chars = fl_chars_of(text)
+    fl_width_unicode_chars(self_, font, chars.view_of())
+}
+
+pub fn FontsLoader.get_char_width_unicode(self_: FontsLoader, font: u8, c: u32) -> i64 {
+    if font >= UNICODE_FONT_SLOTS.to_u8()
+        || !self_.unicode_font_exists(font)
+        || c == 0
+        || c == 13
+    {
+        return 0
+    }
+    if c <= 0xFFFF {
+        if self_.fl_unicode_metrics(font, c.to_u16()) is .Some((off_x, _off_y, width, _height)) {
+            return fl_wrap_i8(off_x + width + 1)
+        }
+    }
+    if c == 32 {
+        return UNICODE_SPACE_WIDTH
+    }
+    0
+}
+
+priv fn fl_set_data_count(mut data: Vec<MultilinesFontData>, target: i64) {
+    let count = data.len().to_i64()
+    if target > count {
+        let extra = (target - count).to_u64()
+        for _ in 0..extra {
+            data.push(MultilinesFontData.new(0, 0, 0, 0, 0))
+        }
+    } else if target < count {
+        let keep = if target > 0 { target.to_u64() } else { 0 }
+        data.truncate(keep)
+    }
+}
+
+/// C# `GetInfoASCII` line wrapping. Returns `.None` for an out-of-range font.
+pub fn FontsLoader.get_info_ascii(
+    self_: FontsLoader,
+    font: u8,
+    text: str,
+    align: TextAlignType,
+    flags: u16,
+    width: i64,
+    options: WrapOptions = WrapOptions.none(),
+) -> Option<MultilinesFontInfo> {
+    if font.to_u64() >= self_.ascii.len() {
+        return .None
+    }
+    let chars = fl_chars_of(text)
+    let len = chars.len().to_i64()
+    fl_get_info_ascii_chars(
+        self_,
+        font,
+        chars.view_of(),
+        len,
+        align,
+        flags,
+        width,
+        options.count_ret,
+        options.count_spaces,
+    )
+}
+
+priv fn fl_get_info_ascii_chars(
+    self_: FontsLoader,
+    font: u8,
+    chars: [u32],
+    len_in: i64,
+    align: TextAlignType,
+    flags: u16,
+    width: i64,
+    countret: bool,
+    countspaces: bool,
+) -> Option<MultilinesFontInfo> {
+    if font.to_u64() >= self_.ascii.len() {
+        return .None
+    }
+    let glyphs = self_.ascii.fonts[font.to_u64()].glyphs.view_of()
+    let len = len_in
+    let lines: Vec<FontLine> = Vec.new()
+    lines.push(FontLine.new(align))
+    let cur: u64 = 0
+    let is_fixed = (flags & UOFONT_FIXED) != 0
+    let is_cropped = (flags & UOFONT_CROPPED) != 0
+    let indention_offset: i64 = 0
+    let char_count: i64 = 0
+    let last_space: i64 = 0
+    let read_width: i64 = 0
+    let newlineval: i64 = if countret { 1 } else { 0 }
+    let i: i64 = 0
+    while i < len {
+        let si = chars[i.to_u64()]
+        if si == 10 {
+            if si == 13 || is_fixed || is_cropped {
+                i += 1
+                continue
+            }
+        }
+        if si == 32 {
+            last_space = i
+            lines[cur].width += read_width
+            read_width = 0
+            lines[cur].char_count += char_count
+            char_count = 0
+        }
+        let glyph = glyphs[ascii_glyph_index(si)]
+        let fcd_w = glyph.width.to_i64()
+        let fcd_h = glyph.height.to_i64()
+        let eval = lines[cur].char_start
+        if si == 10 || lines[cur].width + read_width + fcd_w > width {
+            if last_space == lines[cur].char_start && last_space == 0 && si != 10 {
+                eval = eval + 1
+            }
+            if si == 10 {
+                lines[cur].width += read_width
+                lines[cur].char_count += char_count + newlineval
+                last_space = i
+                if lines[cur].width == 0 {
+                    lines[cur].width = 1
+                }
+                if lines[cur].max_height == 0 {
+                    lines[cur].max_height = 14
+                }
+                fl_set_data_count(
+                    mut lines[cur].data,
+                    lines[cur].char_count - newlineval,
+                )
+                lines.push(FontLine.new(align))
+                cur = lines.len() - 1
+                lines[cur].char_start = i + 1
+                read_width = 0
+                char_count = 0
+                indention_offset = 0
+                lines[cur].indention_offset = 0
+                i += 1
+                continue
+            }
+            if last_space + 1 == eval && !is_fixed && !is_cropped {
+                lines[cur].width += read_width
+                lines[cur].char_count += char_count
+                if lines[cur].width == 0 {
+                    lines[cur].width = 1
+                }
+                if lines[cur].max_height == 0 {
+                    lines[cur].max_height = 14
+                }
+                lines.push(FontLine.new(align))
+                cur = lines.len() - 1
+                lines[cur].char_start = i
+                last_space = i - 1
+                char_count = 0
+                if lines[cur].align == .Left && (flags & UOFONT_INDENTION) != 0 {
+                    indention_offset = 14
+                }
+                lines[cur].indention_offset = indention_offset
+                read_width = indention_offset
+            } else {
+                if is_fixed {
+                    lines[cur].data.push(MultilinesFontData.new(
+                        0xFFFFFFFF,
+                        flags,
+                        font,
+                        si,
+                        0,
+                    ))
+                    read_width += fcd_w
+                    if fcd_h > lines[cur].max_height {
+                        lines[cur].max_height = fcd_h
+                    }
+                    char_count += 1
+                    lines[cur].width += read_width
+                    lines[cur].char_count += char_count
+                } else if is_cropped {
+                    lines[cur].width += read_width
+                    lines[cur].char_count += char_count
+                }
+                i = last_space + 1
+                if i < len {
+                    si = chars[i.to_u64()]
+                } else {
+                    si = 0
+                }
+                if lines[cur].width == 0 {
+                    lines[cur].width = 1
+                } else if countspaces && si != 0 && last_space - eval == lines[cur].char_count {
+                    lines[cur].char_count += 1
+                }
+                if lines[cur].max_height == 0 {
+                    lines[cur].max_height = 14
+                }
+                char_count = 0
+                fl_set_data_count(mut lines[cur].data, lines[cur].char_count)
+                if is_fixed || is_cropped {
+                    break
+                }
+                lines.push(FontLine.new(align))
+                cur = lines.len() - 1
+                lines[cur].char_start = i
+                if lines[cur].align == .Left && (flags & UOFONT_INDENTION) != 0 {
+                    indention_offset = 14
+                }
+                lines[cur].indention_offset = indention_offset
+                read_width = indention_offset
+            }
+        }
+        lines[cur].data.push(MultilinesFontData.new(0xFFFFFFFF, flags, font, si, 0))
+        if si == 13 {
+            read_width += 0
+        } else {
+            read_width += fcd_w
+        }
+        if fcd_h > lines[cur].max_height {
+            lines[cur].max_height = fcd_h
+        }
+        char_count += 1
+        i += 1
+    }
+    lines[cur].width += read_width
+    lines[cur].char_count += char_count
+    if read_width == 0 && len > 0 {
+        let lastc = chars[(len - 1).to_u64()]
+        if lastc == 10 || lastc == 13 {
+            lines[cur].width = 1
+            lines[cur].max_height = 14
+        }
+    }
+    if font == 4 {
+        for idx in 0..lines.len() {
+            if lines[idx].width > 1 {
+                lines[idx].max_height += 2
+            } else {
+                lines[idx].max_height += 6
+            }
+        }
+    }
+    .Some(MultilinesFontInfo {
+        lines,
+        web_links: Vec.new<str>(),
+    })
+}
+
+priv fn fl_get_info_unicode_plain(
+    self_: FontsLoader,
+    font: u8,
+    chars: [u32],
+    len_in: i64,
+    align: TextAlignType,
+    flags: u16,
+    width: i64,
+    countret: bool,
+    countspaces: bool,
+) -> MultilinesFontInfo {
+    let len = len_in
+    let lines: Vec<FontLine> = Vec.new()
+    lines.push(FontLine.new(align))
+    let cur: u64 = 0
+    let indention_offset: i64 = 0
+    let char_count: i64 = 0
+    let last_space: i64 = 0
+    let read_width: i64 = 0
+    let newlineval: i64 = if countret { 1 } else { 0 }
+    let extraheight: i64 = if (flags & UOFONT_EXTRAHEIGHT) != 0 { 4 } else { 0 }
+    let is_fixed = (flags & UOFONT_FIXED) != 0
+    let is_cropped = (flags & UOFONT_CROPPED) != 0
+    let current_align = align
+    let current_flags = flags
+    let current_font = font
+    let charcolor: u32 = 0xFFFFFFFF
+    let current_charcolor: u32 = 0xFFFFFFFF
+    let lastspace_charcolor: u32 = 0xFFFFFFFF
+    let i: i64 = 0
+    while i < len {
+        let si = chars[i.to_u64()]
+        if si == 10 {
+            if is_fixed || is_cropped {
+                si = 0
+            }
+        }
+        let metrics: Option<(i64, i64, i64, i64)> = if si <= 0xFFFF {
+            self_.fl_unicode_metrics(font, si.to_u16())
+        } else {
+            .None
+        }
+        let char_width: i64 = 1
+        let char_height: i64 = 0
+        let has_data = metrics.is_some()
+        if metrics is .Some((off_x, off_y, w, h)) {
+            char_width = off_x + w + 1
+            char_height = off_y + h
+        }
+        if !has_data && si != 32 && si != 10 && si != 13 {
+            i += 1
+            continue
+        }
+        if si == 32 {
+            last_space = i
+            lines[cur].width += read_width
+            read_width = 0
+            lines[cur].char_count += char_count
+            char_count = 0
+            lastspace_charcolor = charcolor
+        }
+        let eval = lines[cur].char_start
+        if lines[cur].width + read_width + char_width > width || si == 10 {
+            let eval2 = if last_space == lines[cur].char_start
+                && last_space == 0
+                && si != 10
+            {
+                eval + 1
+            } else {
+                eval
+            }
+            if si == 10 {
+                lines[cur].width += read_width
+                lines[cur].char_count += char_count + newlineval
+                last_space = i
+                if lines[cur].width == 0 {
+                    lines[cur].width = 1
+                }
+                if lines[cur].max_height == 0 {
+                    lines[cur].max_height = 14 + extraheight
+                }
+                fl_set_data_count(
+                    mut lines[cur].data,
+                    lines[cur].char_count - newlineval,
+                )
+                lines.push(FontLine.new(current_align))
+                cur = lines.len() - 1
+                lines[cur].char_start = i + 1
+                read_width = 0
+                char_count = 0
+                indention_offset = 0
+                lines[cur].indention_offset = 0
+                i += 1
+                continue
+            }
+            if last_space + 1 == eval2 && !is_fixed && !is_cropped {
+                lines[cur].width += read_width
+                lines[cur].char_count += char_count
+                if lines[cur].width == 0 {
+                    lines[cur].width = 1
+                }
+                if lines[cur].max_height == 0 {
+                    lines[cur].max_height = 14 + extraheight
+                }
+                lines.push(FontLine.new(current_align))
+                cur = lines.len() - 1
+                lines[cur].char_start = i
+                last_space = i - 1
+                char_count = 0
+                if lines[cur].align == .Left && (current_flags & UOFONT_INDENTION) != 0 {
+                    indention_offset = 14
+                }
+                lines[cur].indention_offset = indention_offset
+                read_width = indention_offset
+            } else {
+                if is_fixed {
+                    lines[cur].data.push(MultilinesFontData.new(
+                        current_charcolor,
+                        current_flags,
+                        current_font,
+                        si,
+                        0,
+                    ))
+                    if si == 13 {
+                        read_width += 0
+                    } else {
+                        read_width += char_width
+                    }
+                    if char_height > lines[cur].max_height {
+                        lines[cur].max_height = char_height + extraheight
+                    }
+                    char_count += 1
+                    lines[cur].width += read_width
+                    lines[cur].char_count += char_count
+                } else if is_cropped {
+                    lines[cur].width += read_width
+                    lines[cur].char_count += char_count
+                }
+                i = last_space + 1
+                charcolor = lastspace_charcolor
+                current_charcolor = lastspace_charcolor
+                let all_len = chars.len().to_i64()
+                if i < all_len {
+                    si = chars[i.to_u64()]
+                } else {
+                    si = 0
+                }
+                if lines[cur].width == 0 {
+                    lines[cur].width = 1
+                } else if countspaces && si != 0 && last_space - eval2 == lines[cur].char_count {
+                    lines[cur].char_count += 1
+                }
+                if lines[cur].max_height == 0 {
+                    lines[cur].max_height = 14 + extraheight
+                }
+                char_count = 0
+                fl_set_data_count(mut lines[cur].data, lines[cur].char_count)
+                if is_fixed || is_cropped {
+                    break
+                }
+                lines.push(FontLine.new(current_align))
+                cur = lines.len() - 1
+                lines[cur].char_start = i
+                char_count = 0
+                if lines[cur].align == .Left && (current_flags & UOFONT_INDENTION) != 0 {
+                    indention_offset = 14
+                }
+                lines[cur].indention_offset = indention_offset
+                read_width = indention_offset
+            }
+        }
+        lines[cur].data.push(MultilinesFontData.new(
+            current_charcolor,
+            current_flags,
+            current_font,
+            si,
+            0,
+        ))
+        if si == 32 {
+            read_width += UNICODE_SPACE_WIDTH
+            if lines[cur].max_height <= 0 {
+                lines[cur].max_height = 5 + extraheight
+            }
+        } else {
+            if si == 13 {
+                read_width += 0
+            } else {
+                read_width += char_width
+            }
+            if char_height > lines[cur].max_height {
+                lines[cur].max_height = char_height + extraheight
+            }
+        }
+        char_count += 1
+        i += 1
+    }
+    lines[cur].width += read_width
+    lines[cur].char_count += char_count
+    if read_width == 0 && len != 0 {
+        let lastc = chars[(len - 1).to_u64()]
+        if lastc == 10 {
+            lines[cur].char_count += newlineval
+            lines[cur].width = 1
+            lines[cur].max_height = 14
+        } else if lastc == 13 {
+            lines[cur].width = 1
+            lines[cur].max_height = 14
+        }
+    }
+    MultilinesFontInfo { lines, web_links: Vec.new<str>() }
+}
+
+priv fn FontsLoader.fl_get_info_html_chars(
+    mut self_: FontsLoader,
+    font: u8,
+    chars_in: [u32],
+    align: TextAlignType,
+    flags: u16,
+    width: i64,
+) -> Option<MultilinesFontInfo> {
+    let len_in = chars_in.len().to_i64()
+    if len_in <= 0 {
+        return .None
+    }
+    let mask = self_.unicode_mask()
+    let config = HtmlParseConfig {
+        start_color: self_.html_color,
+        background_can_be_colored: self_.html_background_can_be_colored,
+        unicode_mask: mask,
+        collect_urls: true,
+    }
+    let parsed = parse_html_chars(
+        chars_in,
+        font,
+        align,
+        flags,
+        config,
+        mut self_.visited_urls,
+    )
+    let html_data = parsed.chars()
+    let len = html_data.len().to_i64()
+    if len <= 0 {
+        return .None
+    }
+    let web_links = Vec.new<str>()
+    for u in parsed.urls() {
+        web_links.push(u.clone())
+    }
+    let is_fixed = (flags & UOFONT_FIXED) != 0
+    let is_cropped = (flags & UOFONT_CROPPED) != 0
+    let lines: Vec<FontLine> = Vec.new()
+    lines.push(FontLine.new(html_data[0].align))
+    let cur: u64 = 0
+    let indention_offset: i64 = 0
+    lines[cur].indention_offset = 0
+    let char_count: i64 = 0
+    let last_space: i64 = 0
+    let read_width: i64 = 0
+    let i: i64 = 0
+    while i < len {
+        let hd = html_data[i.to_u64()]
+        let si = hd.character
+        let metrics: Option<(i64, i64, i64, i64)> = if si <= 0xFFFF {
+            self_.fl_unicode_metrics(hd.font, si.to_u16())
+        } else {
+            .None
+        }
+        let char_width: i64 = 1
+        let has_data = metrics.is_some()
+        if metrics is .Some((off_x, _off_y, w, _h)) {
+            char_width = off_x + w + 1
+        }
+        if si == 13 || si == 10 {
+            if si == 13 || is_fixed || is_cropped {
+                si = 0
+            } else {
+                si = 10
+            }
+        }
+        if !has_data && si != 32 && si != 10 {
+            i += 1
+            continue
+        }
+        if si == 32 {
+            last_space = i
+            lines[cur].width += read_width
+            read_width = 0
+            lines[cur].char_count += char_count
+            char_count = 0
+        }
+        let solid_width = (hd.flags & UOFONT_SOLID).to_i64()
+        if lines[cur].width + read_width + char_width + solid_width > width || si == 10 {
+            if last_space == lines[cur].char_start && last_space == 0 && si != 10 {
+                lines[cur].char_start = 1
+            }
+            if si == 10 {
+                lines[cur].width += read_width
+                lines[cur].char_count += char_count
+                last_space = i
+                if lines[cur].width <= 0 {
+                    lines[cur].width = 1
+                }
+                lines[cur].max_height = MAX_HTML_TEXT_HEIGHT
+                fl_set_data_count(mut lines[cur].data, lines[cur].char_count)
+                lines.push(FontLine.new(html_data[i.to_u64()].align))
+                cur = lines.len() - 1
+                lines[cur].align = html_data[i.to_u64()].align
+                lines[cur].char_start = i + 1
+                read_width = 0
+                char_count = 0
+                indention_offset = 0
+                lines[cur].indention_offset = indention_offset
+                i += 1
+                continue
+            }
+            if last_space + 1 == lines[cur].char_start && !is_fixed && !is_cropped {
+                lines[cur].width += read_width
+                lines[cur].char_count += char_count
+                if lines[cur].width <= 0 {
+                    lines[cur].width = 1
+                }
+                lines[cur].max_height = MAX_HTML_TEXT_HEIGHT
+                lines.push(FontLine.new(html_data[i.to_u64()].align))
+                cur = lines.len() - 1
+                lines[cur].align = html_data[i.to_u64()].align
+                lines[cur].char_start = i
+                last_space = i - 1
+                char_count = 0
+                if lines[cur].align == .Left
+                    && (html_data[i.to_u64()].flags & UOFONT_INDENTION) != 0
+                {
+                    indention_offset = 14
+                }
+                lines[cur].indention_offset = indention_offset
+                read_width = indention_offset
+            } else {
+                if is_fixed {
+                    lines[cur].data.push(MultilinesFontData.new(
+                        hd.color,
+                        hd.flags,
+                        hd.font,
+                        si,
+                        hd.link_id,
+                    ))
+                    read_width += char_width
+                    lines[cur].max_height = MAX_HTML_TEXT_HEIGHT
+                    char_count += 1
+                    lines[cur].width += read_width
+                    lines[cur].char_count += char_count
+                } else if is_cropped {
+                    lines[cur].width += read_width
+                    lines[cur].char_count += char_count
+                }
+                i = last_space + 1
+                if i >= len {
+                    break
+                }
+                si = html_data[i.to_u64()].character
+                solid_width = (html_data[i.to_u64()].flags & UOFONT_SOLID).to_i64()
+                if lines[cur].width <= 0 {
+                    lines[cur].width = 1
+                }
+                lines[cur].max_height = MAX_HTML_TEXT_HEIGHT
+                fl_set_data_count(mut lines[cur].data, lines[cur].char_count)
+                char_count = 0
+                if is_fixed || is_cropped {
+                    break
+                }
+                lines.push(FontLine.new(html_data[i.to_u64()].align))
+                cur = lines.len() - 1
+                lines[cur].align = html_data[i.to_u64()].align
+                lines[cur].char_start = i
+                if lines[cur].align == .Left
+                    && (html_data[i.to_u64()].flags & UOFONT_INDENTION) != 0
+                {
+                    indention_offset = 14
+                }
+                lines[cur].indention_offset = indention_offset
+                read_width = indention_offset
+            }
+        }
+        let hd2 = html_data[i.to_u64()]
+        lines[cur].data.push(MultilinesFontData.new(
+            hd2.color,
+            hd2.flags,
+            hd2.font,
+            si,
+            hd2.link_id,
+        ))
+        if si == 32 {
+            read_width += UNICODE_SPACE_WIDTH
+        } else {
+            read_width += char_width + solid_width
+        }
+        char_count += 1
+        i += 1
+    }
+    lines[cur].width += read_width
+    lines[cur].char_count += char_count
+    lines[cur].max_height = MAX_HTML_TEXT_HEIGHT
+    .Some(MultilinesFontInfo { lines, web_links })
+}
+
+/// C# `GetInfoUnicode` (dispatches to HTML layout when `IsUsingHTML`).
+pub fn FontsLoader.get_info_unicode(
+    mut self_: FontsLoader,
+    font: u8,
+    text: str,
+    align: TextAlignType,
+    flags: u16,
+    width: i64,
+    options: WrapOptions = WrapOptions.none(),
+) -> Option<MultilinesFontInfo> {
+    if font >= UNICODE_FONT_SLOTS.to_u8() || !self_.unicode_font_exists(font) {
+        return .None
+    }
+    let chars = fl_chars_of(text)
+    let len = chars.len().to_i64()
+    if self_.is_using_html {
+        return self_.fl_get_info_html_chars(font, chars.view_of(), align, flags, width)
+    }
+    .Some(fl_get_info_unicode_plain(
+        self_,
+        font,
+        chars.view_of(),
+        len,
+        align,
+        flags,
+        width,
+        options.count_ret,
+        options.count_spaces,
+    ))
+}
+
+pub fn FontsLoader.get_width_ex_ascii(
+    self_: FontsLoader,
+    font: u8,
+    text: str,
+    maxwidth: i64,
+    align: TextAlignType,
+    flags: u16,
+) -> i64 {
+    if font.to_u64() > self_.ascii.len() || text.is_empty() {
+        return 0
+    }
+    let info = self_.get_info_ascii(font, text, align, flags, maxwidth)
+    if info is .Some(found) {
+        let max: i64 = 0
+        for line in found.lines() {
+            if line.width() > max {
+                max = line.width()
+            }
+        }
+        return max
+    }
+    0
+}
+
+pub fn FontsLoader.get_height_ascii(
+    self_: FontsLoader,
+    font: u8,
+    text: str,
+    width_in: i64,
+    align: TextAlignType,
+    flags: u16,
+) -> i64 {
+    let width = if width_in == 0 {
+        self_.get_width_ascii(font, text)
+    } else {
+        width_in
+    }
+    let info = self_.get_info_ascii(font, text, align, flags, width)
+    if info is .Some(found) {
+        let total: i64 = 0
+        for line in found.lines() {
+            if self_.is_using_html {
+                total += MAX_HTML_TEXT_HEIGHT
+            } else {
+                total += line.max_height()
+            }
+        }
+        return total
+    }
+    0
+}
+
+pub fn FontsLoader.get_width_ex_unicode(
+    mut self_: FontsLoader,
+    font: u8,
+    text: str,
+    maxwidth: i64,
+    align: TextAlignType,
+    flags: u16,
+) -> i64 {
+    if font >= UNICODE_FONT_SLOTS.to_u8()
+        || !self_.unicode_font_exists(font)
+        || text.is_empty()
+    {
+        return 0
+    }
+    let info = self_.get_info_unicode(font, text, align, flags, maxwidth)
+    let max: i64 = 0
+    if info is .Some(found) {
+        for line in found.lines() {
+            if line.width() > max {
+                max = line.width()
+            }
+        }
+    }
+    max + 4
+}
+
+pub fn FontsLoader.get_height_unicode(
+    mut self_: FontsLoader,
+    font: u8,
+    text: str,
+    width_in: i64,
+    align: TextAlignType,
+    flags: u16,
+) -> i64 {
+    if font >= UNICODE_FONT_SLOTS.to_u8()
+        || !self_.unicode_font_exists(font)
+        || text.is_empty()
+    {
+        return 0
+    }
+    let width = if width_in <= 0 {
+        self_.get_width_unicode(font, text)
+    } else {
+        width_in
+    }
+    let info = self_.get_info_unicode(font, text, align, flags, width)
+    if info is .Some(found) {
+        let total: i64 = 0
+        for line in found.lines() {
+            if self_.is_using_html {
+                total += MAX_HTML_TEXT_HEIGHT
+            } else {
+                total += line.max_height()
+            }
+        }
+        return total
+    }
+    0
+}
+
+/// C# `GetTextByWidthASCII`: crops to `width`, optionally appending `"..."`.
+pub fn FontsLoader.get_text_by_width_ascii(
+    mut self_: FontsLoader,
+    font: u8,
+    text: str,
+    width_in: i64,
+    is_cropped_in: bool,
+    align: TextAlignType,
+    flags: u16,
+) -> str {
+    if font.to_u64() >= self_.ascii.len() || text.is_empty() {
+        return ""
+    }
+    let original = fl_chars_of(text)
+    let orig_len = original.len()
+    let prefix_len: u64 = 0
+    let tail_start: u64 = 0
+    let tail_len = orig_len
+    let is_cropped = is_cropped_in
+    if self_.is_using_html {
+        let mask = self_.unicode_mask()
+        let config = HtmlParseConfig {
+            start_color: self_.html_color,
+            background_can_be_colored: self_.html_background_can_be_colored,
+            unicode_mask: mask,
+            collect_urls: false,
+        }
+        let parsed = parse_html_chars(
+            original.view_of(),
+            font,
+            align,
+            flags,
+            config,
+            mut self_.visited_urls,
+        )
+        let new_len = parsed.char_count()
+        if orig_len >= new_len {
+            let size = orig_len - new_len
+            if size > 0 {
+                prefix_len = size
+                tail_start = orig_len - new_len
+                tail_len = new_len
+                if fl_width_ascii_chars(
+                    self_,
+                    font,
+                    original.view_of()[tail_start..tail_start + tail_len],
+                ) < width_in
+                {
+                    is_cropped = false
+                }
+            }
+        }
+    }
+    let width = width_in
+    if is_cropped {
+        let dot_width = self_.ascii.fonts[font.to_u64()].glyphs[14].width.to_i64()
+        width -= dot_width * 3
+    }
+    let out = ""
+    for k in 0..prefix_len {
+        out.push_scalar(original[k])
+    }
+    let tail = original.view_of()[tail_start..tail_start + tail_len]
+    let glyphs = self_.ascii.fonts[font.to_u64()].glyphs.view_of()
+    let text_length: i64 = 0
+    for c in tail {
+        text_length += glyphs[ascii_glyph_index(c)].width.to_i64()
+        if text_length > width {
+            break
+        }
+        out.push_scalar(c)
+    }
+    if is_cropped {
+        out.push_ascii('.')
+        out.push_ascii('.')
+        out.push_ascii('.')
+    }
+    out
+}
+
+/// C# `GetTextByWidthUnicode`: crops to `width`, optionally appending `"..."`.
+pub fn FontsLoader.get_text_by_width_unicode(
+    mut self_: FontsLoader,
+    font: u8,
+    text: str,
+    width_in: i64,
+    is_cropped_in: bool,
+    align: TextAlignType,
+    flags: u16,
+) -> str {
+    if font >= UNICODE_FONT_SLOTS.to_u8()
+        || !self_.unicode_font_exists(font)
+        || text.is_empty()
+    {
+        return ""
+    }
+    let original = fl_chars_of(text)
+    let orig_len = original.len()
+    let prefix_len: u64 = 0
+    let tail_start: u64 = 0
+    let tail_len = orig_len
+    let is_cropped = is_cropped_in
+    if self_.is_using_html {
+        let mask = self_.unicode_mask()
+        let config = HtmlParseConfig {
+            start_color: self_.html_color,
+            background_can_be_colored: self_.html_background_can_be_colored,
+            unicode_mask: mask,
+            collect_urls: false,
+        }
+        let parsed = parse_html_chars(
+            original.view_of(),
+            font,
+            align,
+            flags,
+            config,
+            mut self_.visited_urls,
+        )
+        let new_len = parsed.char_count()
+        if orig_len >= new_len {
+            let size = orig_len - new_len
+            if size > 0 {
+                prefix_len = size
+                tail_start = orig_len - new_len
+                tail_len = new_len
+                if fl_width_unicode_chars(
+                    self_,
+                    font,
+                    original.view_of()[tail_start..tail_start + tail_len],
+                ) < width_in
+                {
+                    is_cropped = false
+                }
+            }
+        }
+    }
+    let width = width_in
+    if is_cropped {
+        if self_.fl_unicode_metrics(font, 46) is .Some((_ox, _oy, gw, _gh)) {
+            width -= gw * 3 + 3
+        }
+    }
+    let out = ""
+    for k in 0..prefix_len {
+        out.push_scalar(original[k])
+    }
+    let tail = original.view_of()[tail_start..tail_start + tail_len]
+    let text_length: i64 = 0
+    for c in tail {
+        let char_width: i64 = if c <= 0xFFFF
+            && self_.fl_unicode_metrics(font, c.to_u16()) is .Some((off_x, _oy, gw, _gh))
+        {
+            fl_wrap_i8(off_x + gw + 1)
+        } else if c == 32 {
+            UNICODE_SPACE_WIDTH
+        } else {
+            0
+        }
+        if char_width != 0 {
+            text_length += char_width
+            if text_length > width {
+                break
+            }
+            out.push_scalar(c)
+        }
+    }
+    if is_cropped {
+        out.push_ascii('.')
+        out.push_ascii('.')
+        out.push_ascii('.')
+    }
+    out
+}
+
+/// C# `GetCaretPosASCII` -> `(x, y)`.
+pub fn FontsLoader.get_caret_pos_ascii(
+    self_: FontsLoader,
+    font: u8,
+    text: str,
+    pos: i64,
+    width_in: i64,
+    align: TextAlignType,
+    flags: u16,
+) -> (i64, i64) {
+    let x: i64 = 0
+    let y: i64 = 0
+    match align {
+        .Center => x = width_in >> 1,
+        .Right => x = width_in,
+        .Left => {}
+    }
+    if font.to_u64() >= self_.ascii.len() || text.is_empty() {
+        return (x, y)
+    }
+    let width = if width_in == 0 {
+        self_.get_width_ascii(font, text)
+    } else {
+        width_in
+    }
+    let info = self_.get_info_ascii(font, text, align, flags, width)
+    if info is .None {
+        return (x, y)
+    }
+    let found = info ?? MultilinesFontInfo.empty()
+    let lines = found.lines()
+    let glyphs = self_.ascii.fonts[font.to_u64()].glyphs.view_of()
+    for idx in 0..lines.len() {
+        let line = lines[idx]
+        match line.align() {
+            .Center => {
+                x = (width - line.width()) >> 1
+                if x < 0 {
+                    x = 0
+                }
+            }
+            .Right => x = width,
+            .Left => x = 0,
+        }
+        let len = line.char_count()
+        if line.char_start() == pos {
+            return (x, y)
+        }
+        if pos <= line.char_start() + len && line.data_len().to_i64() >= len && len >= 0 {
+            let data = line.data()
+            for k in 0..len.to_u64() {
+                let ch = data[k].item()
+                x += glyphs[ascii_glyph_index(ch)].width.to_i64()
+                if line.char_start() + k.to_i64() + 1 == pos {
+                    return (x, y)
+                }
+            }
+        } else {
+            x = width
+        }
+        if idx + 1 < lines.len() {
+            y += line.max_height()
+        }
+    }
+    (x, y)
+}
+
+/// C# `GetCaretPosUnicode` -> `(x, y)`.
+pub fn FontsLoader.get_caret_pos_unicode(
+    mut self_: FontsLoader,
+    font: u8,
+    text: str,
+    pos: i64,
+    width_in: i64,
+    align: TextAlignType,
+    flags: u16,
+) -> (i64, i64) {
+    let x: i64 = 0
+    let y: i64 = 0
+    match align {
+        .Center => x = width_in >> 1,
+        .Right => x = width_in,
+        .Left => {}
+    }
+    if font >= UNICODE_FONT_SLOTS.to_u8()
+        || !self_.unicode_font_exists(font)
+        || text.is_empty()
+    {
+        return (x, y)
+    }
+    let width = if width_in == 0 {
+        self_.get_width_unicode(font, text)
+    } else {
+        width_in
+    }
+    let info = self_.get_info_unicode(font, text, align, flags, width)
+    if info is .None {
+        return (x, y)
+    }
+    let found = info ?? MultilinesFontInfo.empty()
+    let lines = found.lines()
+    for idx in 0..lines.len() {
+        let line = lines[idx]
+        match line.align() {
+            .Center => {
+                x = (width - line.width()) >> 1
+                if x < 0 {
+                    x = 0
+                }
+            }
+            .Right => x = width,
+            .Left => x = 0,
+        }
+        let len = line.char_count()
+        if line.char_start() == pos {
+            return (x, y)
+        }
+        if pos <= line.char_start() + len && line.data_len().to_i64() >= len && len >= 0 {
+            let data = line.data()
+            for k in 0..len.to_u64() {
+                let ch = data[k].item()
+                if ch <= 0xFFFF
+                    && self_.fl_unicode_metrics(font, ch.to_u16())
+                        is .Some((off_x, _oy, gw, _gh))
+                {
+                    if ch != 13 {
+                        x += fl_wrap_i8(off_x + gw + 1)
+                    }
+                } else if ch == 32 {
+                    x += UNICODE_SPACE_WIDTH
+                }
+                if line.char_start() + k.to_i64() + 1 == pos {
+                    return (x, y)
+                }
+            }
+        } else {
+            x = width
+        }
+        if idx + 1 < lines.len() {
+            y += line.max_height()
+        }
+    }
+    (x, y)
+}
+
+/// Single-glyph Unicode bitmap composition (border/solid/italic) without texture upload.
+pub fn FontsLoader.render_single_glyph_unicode(
+    self_: FontsLoader,
+    font: u8,
+    c: u32,
+    style: GlyphStyle,
+    charcolor: u32,
+) -> SingleGlyphInfo {
+    if font >= UNICODE_FONT_SLOTS.to_u8() || !self_.unicode_font_exists(font) {
+        return SingleGlyphInfo.empty()
+    }
+    if c == 32 {
+        return SingleGlyphInfo {
+            data: Vec.new<u32>(),
+            width: 0,
+            height: 0,
+            bearing_x: 0,
+            bearing_y: 0,
+            advance_width: UNICODE_SPACE_WIDTH,
+        }
+    }
+    if c > 0xFFFF {
+        return SingleGlyphInfo.empty()
+    }
+    if self_.get_unicode_char(font, c.to_u16()) is .Some(glyph) {
+        if glyph.width <= 0 || glyph.height <= 0 {
+            return SingleGlyphInfo.empty()
+        }
+        return classicuo.assets.render_single_glyph_unicode(glyph, style, charcolor)
+    }
+    SingleGlyphInfo.empty()
+}
+
+/// C# `GeneratePixelsASCII`: renders wrapped ASCII text into a packed ARGB buffer.
+///
+/// `width` is increased by 4 like the reference; hues come from the supplied
+/// `HuesLoader` (`hues.get_partial_hue_color` / `hues.get_color`).
+pub fn FontsLoader.generate_pixels_ascii(
+    self_: FontsLoader,
+    font: u8,
+    text: str,
+    color: u16,
+    width_in: i64,
+    align: TextAlignType,
+    flags: u16,
+    save_hitmap: bool,
+    hues: HuesLoader,
+) -> FontInfo {
+    if font.to_u64() >= self_.ascii.len() || text.is_empty() {
+        return FontInfo.empty()
+    }
+    let width = width_in
+    if width <= 0 {
+        width = self_.get_width_ascii(font, text)
+    }
+    if width <= 0 {
+        return FontInfo.empty()
+    }
+    let info = self_.get_info_ascii(font, text, align, flags, width)
+    if info is .None {
+        return FontInfo.empty()
+    }
+    let found = info ?? MultilinesFontInfo.empty()
+    width += 4
+    let height: i64 = 0
+    for line in found.lines() {
+        height += line.max_height()
+    }
+    if height <= 0 {
+        return FontInfo.empty()
+    }
+    let total = (height * width).to_u64()
+    let pixels: Vec<u32> = Vec.with_capacity(total)
+    for _ in 0..total {
+        pixels.push(0)
+    }
+    let is_partial = font != 5 && font != 8 && !self_.unuse_partial_hue
+    let font6_offset_y: i64 = if font == 6 { 7 } else { 0 }
+    let glyphs = self_.ascii.fonts[font.to_u64()].glyphs.view_of()
+    let lines = found.lines()
+    let line_offs_y: i64 = 0
+    let lines_count: i64 = 0
+    for line in lines {
+        lines_count += 1
+        let w: i64 = 0
+        match line.align() {
+            .Center => {
+                w = (width - line.width()) >> 1
+                if w < 0 {
+                    w = 0
+                }
+            }
+            .Right => {
+                w = width - 10 - line.width()
+                if w < 0 {
+                    w = width
+                }
+            }
+            .Left => {
+                if (flags & UOFONT_INDENTION) != 0 {
+                    w = line.indention_offset()
+                }
+            }
+        }
+        let data_items = line.data()
+        for item in data_items {
+            let index = (item.item() & 0xFF).to_u8()
+            let offs_y = get_font_offset_y(font, index)
+            let glyph = glyphs[ascii_glyph_index(item.item())]
+            let dw = glyph.width.to_i64()
+            let dh = glyph.height.to_i64()
+            let gdata = glyph.data.view_of()
+            let y: i64 = 0
+            while y < dh {
+                let test_y = y + line_offs_y + offs_y
+                if test_y >= height {
+                    break
+                }
+                let x: i64 = 0
+                while x < dw {
+                    if x + w >= width {
+                        break
+                    }
+                    let pic = gdata[(y * dw + x).to_u64()]
+                    if pic != 0 {
+                        let pcl: u32 = if is_partial {
+                            hues.get_partial_hue_color(pic, color)
+                        } else {
+                            hues.get_color(pic, color)
+                        }
+                        let block = test_y * width + x + w
+                        if block >= 0 {
+                            pixels[block.to_u64()] = pcl | 0xFF000000
+                        }
+                    }
+                    x += 1
+                }
+                y += 1
+            }
+            w += dw
+        }
+        line_offs_y += line.max_height() - font6_offset_y
+    }
+    FontInfo {
+        data: pixels,
+        width,
+        height,
+        line_count: lines_count,
+        links: Vec.new<WebLinkRect>(),
+        html_background_color: 0,
+    }
+}
+
+/// C# `GenerateASCII`: optional crop/crop-texture pre-pass then pixel rendering.
+pub fn FontsLoader.generate_ascii(
+    mut self_: FontsLoader,
+    font: u8,
+    text: str,
+    color: u16,
+    width: i64,
+    align: TextAlignType,
+    flags: u16,
+    save_hitmap: bool,
+    height: i64,
+    hues: HuesLoader,
+) -> FontInfo {
+    if text.is_empty() {
+        return FontInfo.empty()
+    }
+    if (flags & (UOFONT_FIXED | UOFONT_CROPPED | UOFONT_CROPTEXTURE)) != 0 {
+        if width == 0 {
+            return FontInfo.empty()
+        }
+        let real_width = self_.get_width_ascii(font, text)
+        if real_width > width {
+            let is_cropped = (flags & UOFONT_CROPPED) != 0
+            let new_text = self_.get_text_by_width_ascii(
+                font,
+                text,
+                width,
+                is_cropped,
+                align,
+                flags,
+            )
+            if (flags & UOFONT_CROPTEXTURE) != 0 && !new_text.is_empty() {
+                let total_height: i64 = 0
+                let text_chars = fl_chars_of(text)
+                while total_height < height {
+                    total_height += self_.get_height_ascii(font, new_text, width, align, flags)
+                    let new_len = fl_chars_of(new_text).len()
+                    if text_chars.len() > new_len {
+                        let suffix = ""
+                        for k in new_len..text_chars.len() {
+                            suffix.push_scalar(text_chars[k])
+                        }
+                        let extra = self_.get_text_by_width_ascii(
+                            font,
+                            suffix,
+                            width,
+                            is_cropped,
+                            align,
+                            flags,
+                        )
+                        new_text.push(extra)
+                    } else {
+                        break
+                    }
+                }
+            }
+            return self_.generate_pixels_ascii(
+                font,
+                new_text,
+                color,
+                width,
+                align,
+                flags,
+                save_hitmap,
+                hues,
+            )
+        }
+    }
+    self_.generate_pixels_ascii(
+        font,
+        text,
+        color,
+        width,
+        align,
+        flags,
+        save_hitmap,
+        hues,
+    )
+}
+
+/// Single-glyph ASCII render with hue lookup (same logic as `RenderSingleGlyphASCII`).
+pub fn FontsLoader.render_single_glyph_ascii(
+    self_: FontsLoader,
+    font: u8,
+    c: u32,
+    hue: u16,
+    hues: HuesLoader,
+) -> SingleGlyphInfo {
+    if font.to_u64() >= self_.ascii.len() {
+        return SingleGlyphInfo.empty()
+    }
+    let idx = ascii_glyph_index(c)
+    let glyph = self_.ascii.fonts[font.to_u64()].glyphs.view_of()[idx]
+    let dw = glyph.width.to_i64()
+    let dh = glyph.height.to_i64()
+    let bearing_y = get_font_offset_y(font, c.to_u8())
+    if dw <= 0 || dh <= 0 || glyph.data.is_empty() {
+        return SingleGlyphInfo {
+            data: Vec.new<u32>(),
+            width: 0,
+            height: 0,
+            bearing_x: 0,
+            bearing_y,
+            advance_width: dw,
+        }
+    }
+    let is_partial = font != 5 && font != 8 && !self_.unuse_partial_hue
+    let total = (dw * dh).to_u64()
+    let pixels: Vec<u32> = Vec.with_capacity(total)
+    for _ in 0..total {
+        pixels.push(0)
+    }
+    let gdata = glyph.data.view_of()
+    let y: i64 = 0
+    while y < dh {
+        let x: i64 = 0
+        while x < dw {
+            let pic = gdata[(y * dw + x).to_u64()]
+            if pic != 0 {
+                let pcl: u32 = if is_partial {
+                    hues.get_partial_hue_color(pic, hue)
+                } else {
+                    hues.get_color(pic, hue)
+                }
+                pixels[(y * dw + x).to_u64()] = pcl | 0xFF000000
+            }
+            x += 1
+        }
+        y += 1
+    }
+    SingleGlyphInfo {
+        data: pixels,
+        width: dw,
+        height: dh,
+        bearing_x: 0,
+        bearing_y,
+        advance_width: dw,
+    }
+}

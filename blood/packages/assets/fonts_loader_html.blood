@@ -1,0 +1,834 @@
+// Port of FontsLoader's HTML tag/attribute parser.
+//
+// The reference mutates `_htmlStatus` and a visited-URL LRU while walking a UTF-16
+// string. This port works on a `Vec<u32>` scalar stream (or a `str` convenience
+// wrapper), returns the styled character stream, link table and final status, and
+// threads the existing package `VisitedUrlCache` for link color checks.
+
+namespace classicuo.assets
+
+/// Configuration for one HTML parse pass (mirrors `SetUseHTML` plus URL collection).
+@derive(Copy, Eq)
+pub struct HtmlParseConfig {
+    pub start_color: u32
+    pub background_can_be_colored: bool
+    pub unicode_mask: u32
+    pub collect_urls: bool
+}
+
+pub fn HtmlParseConfig.new(start_color: u32, unicode_mask: u32) -> HtmlParseConfig {
+    HtmlParseConfig {
+        start_color,
+        background_can_be_colored: false,
+        unicode_mask,
+        collect_urls: true,
+    }
+}
+
+/// Result of one HTML parse pass over a character stream.
+pub struct HtmlParseResult {
+    chars: Vec<HTMLChar>
+    urls: Vec<str>
+    status: HtmlStatus
+    collect_urls: bool
+    unicode_mask: u32
+}
+
+pub fn HtmlParseResult.chars(self_: HtmlParseResult) -> [HTMLChar] {
+    self_.chars.view_of()
+}
+
+pub fn HtmlParseResult.urls(self_: HtmlParseResult) -> [str] {
+    self_.urls.view_of()
+}
+
+pub fn HtmlParseResult.status(self_: HtmlParseResult) -> HtmlStatus {
+    self_.status
+}
+
+pub fn HtmlParseResult.char_count(self_: HtmlParseResult) -> u64 {
+    self_.chars.len()
+}
+
+pub fn HtmlParseResult.url_count(self_: HtmlParseResult) -> u64 {
+    self_.urls.len()
+}
+
+@derive(Copy)
+priv struct fl_ParsedTag {
+    tag: HtmlTagType
+    end_tag: bool
+    info: HTMLDataInfo
+    next_i: i64
+}
+
+priv fn fl_is_html_space(c: u32) -> bool {
+    c == 0x09
+        || c == 0x0A
+        || c == 0x0B
+        || c == 0x0C
+        || c == 0x0D
+        || c == 0x20
+        || c == 0x85
+        || c == 0xA0
+        || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028
+        || c == 0x2029
+        || c == 0x202F
+        || c == 0x205F
+        || c == 0x3000
+}
+
+priv fn fl_ascii_lower_u32(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+priv fn fl_slice_eq_ignore_case(chars: [u32], start: u64, end: u64, needle: str) -> bool {
+    if end < start || end - start != needle.len() || end > chars.len() {
+        return false
+    }
+    let count = end - start
+    for k in 0..count {
+        let c = fl_ascii_lower_u32(chars[start + k])
+        if c != needle.byte(k).to_u32() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fl_find_ignore_case(chars: [u32], needle: str) -> Option<i64> {
+    let n = chars.len()
+    let m = needle.len()
+    if m == 0 {
+        return .Some(0)
+    }
+    if m > n {
+        return .None
+    }
+    let at: u64 = 0
+    while at + m <= n {
+        if fl_slice_eq_ignore_case(chars, at, at + m, needle) {
+            return .Some(at.to_i64())
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn fl_skip_html_space(chars: [u32], at_in: u64) -> u64 {
+    let at = at_in
+    while at < chars.len() && fl_is_html_space(chars[at]) {
+        at += 1
+    }
+    at
+}
+
+priv fn fl_chars_to_str(chars: [u32]) -> str {
+    let out = ""
+    for c in chars {
+        if c <= 0x10FFFF && !(c >= 0xD800 && c <= 0xDFFF) {
+            out.push_scalar(c)
+        } else {
+            out.push_ascii('?')
+        }
+    }
+    out
+}
+
+/// Converts the C# `HTML_TAG_TYPE` styling into a fresh `HTMLDataInfo`.
+pub fn get_html_info_from_tag(tag: HtmlTagType) -> HTMLDataInfo {
+    let info = HTMLDataInfo.new(tag, .Left, 0, 0xFF, 0, 0)
+    match tag {
+        .B => info.flags = UOFONT_SOLID,
+        .I => info.flags = UOFONT_ITALIC,
+        .U => info.flags = UOFONT_UNDERLINE,
+        .P => info.flags = UOFONT_INDENTION,
+        .Big => info.font = 0,
+        .Small => info.font = 2,
+        .H1 => {
+            info.flags = UOFONT_SOLID | UOFONT_UNDERLINE
+            info.font = 0
+        }
+        .H2 => {
+            info.flags = UOFONT_SOLID
+            info.font = 0
+        }
+        .H3 => info.font = 0,
+        .H4 => {
+            info.flags = UOFONT_SOLID
+            info.font = 2
+        }
+        .H5 => {
+            info.flags = UOFONT_ITALIC
+            info.font = 2
+        }
+        .H6 => info.font = 2,
+        .Bq => {
+            info.flags = UOFONT_BQ
+            info.color = 0x008000FF
+        }
+        .Left => info.align = .Left,
+        .Center => info.align = .Center,
+        .Right => info.align = .Right,
+        _ => {}
+    }
+    info
+}
+
+priv fn fl_unicode_font_available(mask: u32, font: u8) -> bool {
+    if font >= 20 {
+        return false
+    }
+    let one: u32 = 1
+    (mask & (one << font.to_u32())) != 0
+}
+
+/// Port of `GetCurrentHTMLInfo`: folds the active tag stack into one style.
+pub fn get_current_html_info(list: [HTMLDataInfo], unicode_mask: u32) -> HTMLDataInfo {
+    let info = HTMLDataInfo.new(.None, .Left, 0, 0xFF, 0, 0)
+    for current in list {
+        match current.tag {
+            .None => info = current,
+            .B | .I | .U | .P => {
+                info.flags |= current.flags
+                info.align = current.align
+            }
+            .A => {
+                info.flags |= current.flags
+                info.color = current.color
+                info.link = current.link
+            }
+            .Big | .Small => {
+                if current.font != 0xFF && fl_unicode_font_available(unicode_mask, current.font) {
+                    info.font = current.font
+                }
+            }
+            .Basefont => {
+                if current.font != 0xFF && fl_unicode_font_available(unicode_mask, current.font) {
+                    info.font = current.font
+                }
+                if current.color != 0 {
+                    info.color = current.color
+                }
+            }
+            .H1 | .H2 | .H4 | .H5 => {
+                info.flags |= current.flags
+                if current.font != 0xFF && fl_unicode_font_available(unicode_mask, current.font) {
+                    info.font = current.font
+                }
+            }
+            .H3 | .H6 => {
+                if current.font != 0xFF && fl_unicode_font_available(unicode_mask, current.font) {
+                    info.font = current.font
+                }
+            }
+            .Bq => {
+                info.color = current.color
+                info.flags |= current.flags
+            }
+            .Left | .Center | .Right | .Div => info.align = current.align,
+            _ => {}
+        }
+    }
+    info
+}
+
+priv fn fl_hex_digit(c: u32) -> Option<u32> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+priv fn fl_parse_hex_chars(chars: [u32]) -> Option<u32> {
+    let start: u64 = 0
+    let end = chars.len()
+    while start < end && fl_is_html_space(chars[start]) {
+        start += 1
+    }
+    while end > start && fl_is_html_space(chars[end - 1]) {
+        end -= 1
+    }
+    if start >= end {
+        return .None
+    }
+    let value: u64 = 0
+    for k in start..end {
+        if fl_hex_digit(chars[k]) is .Some(d) {
+            value = value * 16 + d.to_u64()
+            if value > 0xFFFFFFFF {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(value.to_u32())
+}
+
+priv fn fl_parse_decimal_i64(chars: [u32]) -> Option<i64> {
+    if chars.is_empty() {
+        return .None
+    }
+    let at: u64 = 0
+    let negative = false
+    if chars[0] == '-' {
+        negative = true
+        at = 1
+    } else if chars[0] == '+' {
+        at = 1
+    }
+    if at >= chars.len() {
+        return .None
+    }
+    let value: i64 = 0
+    while at < chars.len() {
+        let c = chars[at]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        value = value * 10 + (c - '0').to_i64()
+        at += 1
+    }
+    if negative {
+        .Some(-value)
+    } else {
+        .Some(value)
+    }
+}
+
+priv fn fl_parse_decimal_u8(chars: [u32]) -> Option<u8> {
+    if chars.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for c in chars {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        value = value * 10 + (c - '0').to_u64()
+        if value > 255 {
+            return .None
+        }
+    }
+    .Some(value.to_u8())
+}
+
+/// Port of `ReadColorFromTextBuffer`: `#hex`, bare hex digits, or named color.
+pub fn parse_html_color(text: str) -> u32 {
+    let chars: Vec<u32> = Vec.with_capacity(text.len())
+    for c: u32 in text.chars() {
+        chars.push(c)
+    }
+    fl_read_color_from_chars(chars.view_of())
+}
+
+fn fl_read_color_from_chars(buffer: [u32]) -> u32 {
+    if buffer.is_empty() {
+        return 0
+    }
+    if buffer[0] == '#' {
+        if buffer.len() > 1 {
+            let start: u64 = 1
+            if buffer.len() >= 3 && buffer[1] == '0' && buffer[2] == 'x' {
+                start = 3
+            }
+            let parsed = fl_parse_hex_chars(buffer[start..])
+            let cc: u32 = parsed ?? 0
+            let b0 = cc & 0xFF
+            let b1 = (cc >> 8) & 0xFF
+            let b2 = (cc >> 16) & 0xFF
+            return (b0 << 24) | (b1 << 16) | (b2 << 8) | 0xFF
+        }
+        return 0
+    }
+    if buffer[0] >= '0' && buffer[0] <= '9' {
+        return fl_parse_hex_chars(buffer) ?? 0
+    }
+    let named: [str; 18] = [
+        "red", "cyan", "blue", "darkblue", "lightblue", "purple", "yellow", "lime",
+        "magenta", "white", "silver", "grey", "gray", "black", "orange", "brown",
+        "maroon", "olive",
+    ]
+    let colors: [u32; 18] = [
+        0x0000FFFF,
+        0xFFFF00FF,
+        0xFF0000FF,
+        0xA00000FF,
+        0xE6D8ADFF,
+        0x800080FF,
+        0x00FFFFFF,
+        0x00FF00FF,
+        0xFF00FFFF,
+        0xFFFEFEFF,
+        0xC0C0C0FF,
+        0x808080FF,
+        0x808080FF,
+        0x010101FF,
+        0x00A5FFFF,
+        0x2A2AA5FF,
+        0x000080FF,
+        0x008080FF,
+    ]
+    for i in 0..18 {
+        if fl_slice_eq_ignore_case(buffer, 0, buffer.len(), named[i]) {
+            return colors[i]
+        }
+    }
+    if fl_slice_eq_ignore_case(buffer, 0, buffer.len(), "green") {
+        return 0x008000FF
+    }
+    0
+}
+
+priv fn fl_register_parse_url(
+    value: [u32],
+    info_in: HTMLDataInfo,
+    mut result: HtmlParseResult,
+    mut visited: VisitedUrlCache,
+) -> HTMLDataInfo {
+    let info = info_in
+    if !result.collect_urls {
+        info.link = 0
+        return info
+    }
+    let url = fl_chars_to_str(value)
+    if visited.is_visited(url) {
+        info.color = result.status.visited_web_link_color
+    }
+    if result.urls.len() >= 65535 {
+        info.link = 0
+        return info
+    }
+    result.urls.push(url)
+    info.link = result.urls.len().to_u16()
+    info
+}
+
+priv fn fl_get_html_info_from_content(
+    content: [u32],
+    info_in: HTMLDataInfo,
+    mut result: HtmlParseResult,
+    mut visited: VisitedUrlCache,
+) -> HTMLDataInfo {
+    let info = info_in
+    if content.is_empty() {
+        return info
+    }
+    let n = content.len()
+    let pos: u64 = 0
+    while pos < n {
+        pos = fl_skip_html_space(content, pos)
+        if pos >= n {
+            break
+        }
+        let cmd_start = pos
+        let scan = pos
+        let delimited = false
+        while scan < n {
+            let c = content[scan]
+            if fl_is_html_space(c) || c == '=' || c == '\\' {
+                delimited = true
+                break
+            }
+            scan += 1
+        }
+        if !delimited {
+            break
+        }
+        let cmd_end = scan
+        if cmd_end == cmd_start {
+            break
+        }
+        pos = fl_skip_html_space(content, cmd_end)
+
+        let val_start = pos
+        let val_end = pos
+        if pos < n && content[pos] == '=' {
+            pos += 1
+            pos = fl_skip_html_space(content, pos)
+            if pos < n && content[pos] == '"' {
+                let q = pos + 1
+                let close: i64 = -1
+                while q < n {
+                    if content[q] == '"' {
+                        close = q.to_i64()
+                        break
+                    }
+                    q += 1
+                }
+                if close > 0 {
+                    let close_u = close.to_u64()
+                    val_start = pos + 1
+                    val_end = close_u
+                    pos = close_u + 1
+                } else {
+                    val_start = pos
+                    val_end = pos
+                }
+            } else {
+                val_start = pos
+                let v = pos
+                while v < n {
+                    let c = content[v]
+                    if fl_is_html_space(c) || c == '\\' || c == '<' || c == '>' || c == '=' {
+                        break
+                    }
+                    v += 1
+                }
+                val_end = v
+                pos = v
+            }
+        }
+
+        let command = content[cmd_start..cmd_end]
+        let value = content[val_start..val_end]
+        let is_text = fl_slice_eq_ignore_case(command, 0, command.len(), "text")
+        let is_bgcolor = fl_slice_eq_ignore_case(command, 0, command.len(), "bgcolor")
+        let is_link = fl_slice_eq_ignore_case(command, 0, command.len(), "link")
+        let is_vlink = fl_slice_eq_ignore_case(command, 0, command.len(), "vlink")
+        let is_left = fl_slice_eq_ignore_case(command, 0, command.len(), "leftmargin")
+        let is_top = fl_slice_eq_ignore_case(command, 0, command.len(), "topmargin")
+        let is_right = fl_slice_eq_ignore_case(command, 0, command.len(), "rightmargin")
+        let is_bottom = fl_slice_eq_ignore_case(command, 0, command.len(), "bottommargin")
+        let is_color = fl_slice_eq_ignore_case(command, 0, command.len(), "color")
+        let is_size = fl_slice_eq_ignore_case(command, 0, command.len(), "size")
+        let is_href = fl_slice_eq_ignore_case(command, 0, command.len(), "href")
+        let is_align = fl_slice_eq_ignore_case(command, 0, command.len(), "align")
+
+        match info.tag {
+            .Body | .BodyBgColor => {
+                if is_text {
+                    info.color = fl_read_color_from_chars(value)
+                } else if is_bgcolor {
+                    if result.status.is_html_background_colored {
+                        result.status.background_color = fl_read_color_from_chars(value)
+                    }
+                } else if is_link {
+                    result.status.web_link_color = fl_read_color_from_chars(value)
+                } else if is_vlink {
+                    result.status.visited_web_link_color = fl_read_color_from_chars(value)
+                } else if is_left {
+                    if fl_parse_decimal_i64(value) is .Some(v) {
+                        result.status.margins.x = v
+                    }
+                } else if is_top {
+                    if fl_parse_decimal_i64(value) is .Some(v) {
+                        result.status.margins.y = v
+                    }
+                } else if is_right {
+                    if fl_parse_decimal_i64(value) is .Some(v) {
+                        result.status.margins.width = v
+                    }
+                } else if is_bottom {
+                    if fl_parse_decimal_i64(value) is .Some(v) {
+                        result.status.margins.height = v
+                    }
+                }
+            }
+            .Basefont => {
+                if is_color {
+                    info.color = fl_read_color_from_chars(value)
+                } else if is_size {
+                    if fl_parse_decimal_u8(value) is .Some(font) {
+                        if font == 0 || font == 4 {
+                            info.font = 1
+                        } else if font < 4 {
+                            info.font = 2
+                        } else {
+                            info.font = 0
+                        }
+                    } else if fl_slice_eq_ignore_case(value, 0, value.len(), "big") {
+                        info.font = 4
+                    } else if fl_slice_eq_ignore_case(value, 0, value.len(), "small") {
+                        info.font = 0
+                    } else {
+                        info.font = 1
+                    }
+                }
+            }
+            .A => {
+                if is_href {
+                    info.flags = UOFONT_UNDERLINE
+                    info.color = result.status.web_link_color
+                    info = fl_register_parse_url(value, info, mut result, mut visited)
+                }
+            }
+            .P | .Div => {
+                if is_align {
+                    if fl_slice_eq_ignore_case(value, 0, value.len(), "left") {
+                        info.align = .Left
+                    } else if fl_slice_eq_ignore_case(value, 0, value.len(), "center") {
+                        info.align = .Center
+                    } else if fl_slice_eq_ignore_case(value, 0, value.len(), "right") {
+                        info.align = .Right
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos = fl_skip_html_space(content, pos)
+    }
+    info
+}
+
+priv fn fl_parse_html_tag(
+    chars: [u32],
+    len: i64,
+    start_i: i64,
+    mut result: HtmlParseResult,
+    mut visited: VisitedUrlCache,
+) -> fl_ParsedTag {
+    let tag = HtmlTagType.None
+    let end_tag = false
+    let info = HTMLDataInfo.new(.None, .Left, 0, 0xFF, 0, 0)
+    let i = start_i
+    i += 1
+    if i < len && chars[i.to_u64()] == '/' {
+        end_tag = true
+        i += 1
+    }
+    while i < len && chars[i.to_u64()] == ' ' {
+        i += 1
+    }
+    let j = i
+    while i < len {
+        let c = chars[i.to_u64()]
+        if c == '/' {
+            end_tag = true
+            break
+        }
+        if c == ' ' || c == '>' {
+            break
+        }
+        i += 1
+    }
+    if j != i && i < len {
+        let cmd_len = i - j
+        let start_index = j
+        j = i
+        while i < len && chars[i.to_u64()] != '>' {
+            i += 1
+        }
+        let s = start_index.to_u64()
+        let e = (start_index + cmd_len).to_u64()
+        if fl_slice_eq_ignore_case(chars, s, e, "b") {
+            tag = .B
+        } else if fl_slice_eq_ignore_case(chars, s, e, "i") {
+            tag = .I
+        } else if fl_slice_eq_ignore_case(chars, s, e, "a") {
+            tag = .A
+        } else if fl_slice_eq_ignore_case(chars, s, e, "u") {
+            tag = .U
+        } else if fl_slice_eq_ignore_case(chars, s, e, "p") {
+            tag = .P
+        } else if fl_slice_eq_ignore_case(chars, s, e, "big") {
+            tag = .Big
+        } else if fl_slice_eq_ignore_case(chars, s, e, "small") {
+            tag = .Small
+        } else if fl_slice_eq_ignore_case(chars, s, e, "body") {
+            tag = .Body
+        } else if fl_slice_eq_ignore_case(chars, s, e, "basefont") {
+            tag = .Basefont
+        } else if fl_slice_eq_ignore_case(chars, s, e, "h1") {
+            tag = .H1
+        } else if fl_slice_eq_ignore_case(chars, s, e, "h2") {
+            tag = .H2
+        } else if fl_slice_eq_ignore_case(chars, s, e, "h3") {
+            tag = .H3
+        } else if fl_slice_eq_ignore_case(chars, s, e, "h4") {
+            tag = .H4
+        } else if fl_slice_eq_ignore_case(chars, s, e, "h5") {
+            tag = .H5
+        } else if fl_slice_eq_ignore_case(chars, s, e, "h6") {
+            tag = .H6
+        } else if fl_slice_eq_ignore_case(chars, s, e, "br") {
+            tag = .Br
+        } else if fl_slice_eq_ignore_case(chars, s, e, "bq") {
+            tag = .Bq
+        } else if fl_slice_eq_ignore_case(chars, s, e, "left") {
+            tag = .Left
+        } else if fl_slice_eq_ignore_case(chars, s, e, "center") {
+            tag = .Center
+        } else if fl_slice_eq_ignore_case(chars, s, e, "right") {
+            tag = .Right
+        } else if fl_slice_eq_ignore_case(chars, s, e, "div") {
+            tag = .Div
+        } else {
+            if fl_find_ignore_case(chars, "bodybgcolor") is .Some(_) {
+                tag = .BodyBgColor
+                j = fl_find_ignore_case(chars, "bgcolor") ?? -1
+                end_tag = false
+            } else if fl_find_ignore_case(chars, "basefont") is .Some(_) {
+                tag = .Basefont
+                j = fl_find_ignore_case(chars, "color") ?? -1
+                end_tag = false
+            } else if fl_find_ignore_case(chars, "bodytext") is .Some(_) {
+                tag = .Body
+                j = fl_find_ignore_case(chars, "text") ?? -1
+                end_tag = false
+            }
+        }
+
+        if !end_tag {
+            info = get_html_info_from_tag(tag)
+            if i < len && j != i {
+                let content_tag = tag is .BodyBgColor
+                    | .Body
+                    | .Basefont
+                    | .A
+                    | .Div
+                    | .P
+                if content_tag {
+                    let content_len = i - j
+                    let total = chars.len().to_i64()
+                    if total != 0 && content_len >= 0 && total > j && total >= content_len && j >= 0 {
+                        let from = j.to_u64()
+                        let to = (j + content_len).to_u64()
+                        if to <= chars.len() {
+                            info = fl_get_html_info_from_content(
+                                chars[from..to],
+                                info,
+                                mut result,
+                                mut visited,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fl_ParsedTag { tag, end_tag, info, next_i: i }
+}
+
+/// Parses HTML markup from a scalar character list.
+///
+/// `config.start_color` corresponds to `_htmlStatus.Color` set by `SetUseHTML`
+/// (use `0xFFFFFFFF` for the reference default). `config.unicode_mask` has bit
+/// `font` set for each available `unifont` slot; `config.collect_urls` mirrors a
+/// non-null URL list.
+pub fn parse_html_chars(
+    chars: [u32],
+    font: u8,
+    align: TextAlignType,
+    flags: u16,
+    config: HtmlParseConfig,
+    mut visited: VisitedUrlCache,
+) -> HtmlParseResult {
+    let status = HtmlStatus.new(config.start_color, config.background_can_be_colored)
+    status.web_link_color = 0xFF0000FF
+    status.visited_web_link_color = 0x0000FFFF
+    status.background_color = 0
+    status.margins = Margin.empty()
+    let result = HtmlParseResult {
+        chars: Vec.new<HTMLChar>(),
+        urls: Vec.new<str>(),
+        status,
+        collect_urls: config.collect_urls,
+        unicode_mask: config.unicode_mask,
+    }
+    let len = chars.len().to_i64()
+    let newline: u32 = '\n'
+    let base_info = HTMLDataInfo.new(.None, align, flags, font, config.start_color, 0)
+    let stack = Vec.new<HTMLDataInfo>()
+    stack.push(base_info)
+    let current_info = base_info
+    let i: i64 = 0
+    while i < len {
+        let si = chars[i.to_u64()]
+        if si == '<' {
+            let parsed = fl_parse_html_tag(chars, len, i, mut result, mut visited)
+            i = parsed.next_i
+            let tag = parsed.tag
+            let end_tag = parsed.end_tag
+            let new_info = parsed.info
+            if tag is .None {
+                i += 1
+                continue
+            }
+            if !end_tag {
+                if new_info.font == 0xFF {
+                    new_info.font = stack[stack.len() - 1].font
+                }
+                if tag != .Body {
+                    stack.push(new_info)
+                } else {
+                    stack.clear()
+                    result.chars.clear()
+                    if new_info.color != 0 {
+                        base_info.color = new_info.color
+                    }
+                    stack.push(base_info)
+                }
+            } else if stack.len() > 1 {
+                let j = stack.len().to_i64() - 1
+                while j >= 1 {
+                    let idx = j.to_u64()
+                    if stack[idx].tag == tag {
+                        let _ = stack.try_remove(idx)
+                        break
+                    }
+                    j -= 1
+                }
+            }
+            current_info = get_current_html_info(stack.view_of(), result.unicode_mask)
+            match tag {
+                .Left | .Center | .Right => {
+                    if result.chars.len() != 0 {
+                        end_tag = true
+                    }
+                    si = if end_tag { newline } else { 0 }
+                }
+                .P => {
+                    si = if end_tag { newline } else { 0 }
+                }
+                .BodyBgColor | .Br | .Bq => {
+                    si = newline
+                }
+                _ => {
+                    si = 0
+                }
+            }
+        }
+        if si != 0 {
+            result.chars.push(HTMLChar.new(
+                si,
+                current_info.font,
+                current_info.align,
+                current_info.flags,
+                current_info.color,
+                current_info.link,
+            ))
+        }
+        i += 1
+    }
+    result
+}
+
+/// Convenience wrapper over `parse_html_chars` taking UTF-8 text.
+pub fn parse_html_text(
+    text: str,
+    font: u8,
+    align: TextAlignType,
+    flags: u16,
+    config: HtmlParseConfig,
+    mut visited: VisitedUrlCache,
+) -> HtmlParseResult {
+    let chars: Vec<u32> = Vec.with_capacity(text.len())
+    for c: u32 in text.chars() {
+        chars.push(c)
+    }
+    parse_html_chars(chars.view_of(), font, align, flags, config, mut visited)
+}

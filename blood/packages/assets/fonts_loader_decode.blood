@@ -1,0 +1,477 @@
+// Port of the byte-level font decoders from ClassicUO.Assets.FontsLoader.
+//
+// Covers:
+//   * `fonts.mul`: font counting and 224-glyph ASCII table loading (u16 pixels)
+//   * `unifont*.mul`: 65536-entry lookup table and signed 4-byte glyph header
+//   * 1-bit Unicode glyph scanline decoding/packing
+//   * pure single-glyph bitmap composition (solid/italic/border effects)
+//
+// File discovery (`GetUOFilePath`, `File.Exists`) and GPU texture upload stay outside.
+
+namespace classicuo.assets
+
+const FONT_HEADER_SIZE: i64 = 3
+
+/// Parses the three-byte `FontHeader` at `offset`, or `.None` when truncated.
+pub fn parse_font_header(data: [u8], offset: u64) -> Option<FontHeader> {
+    if offset + 3 > data.len() {
+        return .None
+    }
+    .Some(FontHeader.new(data[offset], data[offset + 1], data[offset + 2]))
+}
+
+/// Counts ASCII fonts exactly like the reference `Load()` scan before table loading.
+pub fn count_ascii_fonts(data: [u8]) -> u64 {
+    let len = data.len().to_i64()
+    let pos: i64 = 0
+    let font_count: u64 = 0
+    while pos < len {
+        let exit = false
+        pos += 1
+        let i: u64 = 0
+        while i < ASCII_GLYPH_COUNT {
+            if pos + FONT_HEADER_SIZE >= len {
+                break
+            }
+            let p = pos.to_u64()
+            let w = data[p]
+            let h = data[p + 1]
+            pos += FONT_HEADER_SIZE
+            let bcount = w.to_i64() * h.to_i64() * 2
+            if pos + bcount > len {
+                exit = true
+                break
+            }
+            pos += bcount
+            i += 1
+        }
+        if exit {
+            break
+        }
+        font_count += 1
+    }
+    font_count
+}
+
+/// One ASCII font table: always 224 glyph slots indexed by byte value minus 32.
+pub struct AsciiFont {
+    glyphs: Vec<FontCharacterData>
+}
+
+pub fn AsciiFont.len(self_: AsciiFont) -> u64 {
+    self_.glyphs.len()
+}
+
+pub fn AsciiFont.is_empty(self_: AsciiFont) -> bool {
+    self_.glyphs.is_empty()
+}
+
+pub fn AsciiFont.glyphs(self_: AsciiFont) -> [FontCharacterData] {
+    self_.glyphs.view_of()
+}
+
+pub fn AsciiFont.try_get(self_: AsciiFont, index: u64) -> Option<FontCharacterData> {
+    if index >= self_.glyphs.len() {
+        return .None
+    }
+    .Some(self_.glyphs[index].clone())
+}
+
+/// Decoded `fonts.mul` file: one `AsciiFont` per detected font.
+pub struct AsciiFonts {
+    fonts: Vec<AsciiFont>
+}
+
+pub fn AsciiFonts.from_bytes(data: [u8]) -> AsciiFonts {
+    let font_count = count_ascii_fonts(data)
+    let len = data.len().to_i64()
+    let fonts = Vec.with_capacity(font_count)
+    let pos: i64 = 0
+    for _ in 0..font_count {
+        // Match `fonts.ReadUInt8()` at the start of each font.
+        if pos < len {
+            pos += 1
+        } else {
+            pos += 1
+        }
+        let glyphs = Vec.with_capacity(ASCII_GLYPH_COUNT)
+        for _ in 0..ASCII_GLYPH_COUNT {
+            if pos + FONT_HEADER_SIZE >= len {
+                glyphs.push(FontCharacterData.from_pixels(0, 0, []))
+                continue
+            }
+            let p = pos.to_u64()
+            let w = data[p]
+            let h = data[p + 1]
+            pos += FONT_HEADER_SIZE
+            let count = w.to_u64() * h.to_u64()
+            let pixels: Vec<u16> = Vec.with_capacity(count)
+            for _ in 0..count {
+                pixels.push(0)
+            }
+            let byte_count = count * 2
+            let available = if pos < len {
+                let remaining = (len - pos).to_u64()
+                if byte_count < remaining { byte_count } else { remaining }
+            } else {
+                0
+            }
+            let base = if pos < len { pos.to_u64() } else { data.len() }
+            let pairs = available / 2
+            for k in 0..pairs {
+                pixels[k] = std.bytes.load_u16_le(data, base + k * 2)
+            }
+            if available % 2 == 1 {
+                let b = data[base + pairs * 2]
+                pixels[pairs] = b.to_u16()
+            }
+            pos += available.to_i64()
+            glyphs.push(FontCharacterData {
+                width: w,
+                height: h,
+                data: pixels,
+            })
+        }
+        fonts.push(AsciiFont { glyphs })
+    }
+    AsciiFonts { fonts }
+}
+
+/// Convenience alias for `AsciiFonts.from_bytes`.
+pub fn parse_ascii_fonts(data: [u8]) -> AsciiFonts {
+    AsciiFonts.from_bytes(data)
+}
+
+pub fn AsciiFonts.len(self_: AsciiFonts) -> u64 {
+    self_.fonts.len()
+}
+
+pub fn AsciiFonts.is_empty(self_: AsciiFonts) -> bool {
+    self_.fonts.is_empty()
+}
+
+pub fn AsciiFonts.fonts(self_: AsciiFonts) -> [AsciiFont] {
+    self_.fonts.view_of()
+}
+
+pub fn AsciiFonts.try_get(self_: AsciiFonts, font: u64) -> Option<AsciiFont> {
+    if font >= self_.fonts.len() {
+        return .None
+    }
+    .Some(self_.fonts[font].clone())
+}
+
+/// Decoded `unifont*.mul` lookup table: present BMP glyphs keyed by code point.
+pub struct UnicodeFont {
+    glyphs: Map<u16, FontCharacterDataUnicode>
+}
+
+/// Decodes one Unicode glyph from its table offset (`lookup` in the reference).
+pub fn decode_unicode_glyph_at(data: [u8], lookup: i64) -> Option<FontCharacterDataUnicode> {
+    if lookup <= 0 {
+        return .None
+    }
+    let at = lookup.to_u64()
+    if at + 4 > data.len() {
+        return .None
+    }
+    let offset_x = data[at].to_i8()
+    let offset_y = data[at + 1].to_i8()
+    let width = data[at + 2].to_i8()
+    let height = data[at + 3].to_i8()
+    if width <= 0 || height <= 0 {
+        return .None
+    }
+    let scanline = ((width.to_i64() - 1) / 8) + 1
+    let total = (scanline * height.to_i64()).to_u64()
+    let bytes = Vec.with_capacity(total)
+    let payload_start = at + 4
+    let available = if payload_start < data.len() {
+        let remaining = data.len() - payload_start
+        if total < remaining { total } else { remaining }
+    } else {
+        0
+    }
+    for k in 0..available {
+        bytes.push(data[payload_start + k])
+    }
+    for _ in available..total {
+        bytes.push(0)
+    }
+    .Some(FontCharacterDataUnicode.from_parts(
+        offset_x,
+        offset_y,
+        width,
+        height,
+        bytes,
+    ))
+}
+
+/// Decodes one character via the code point's 4-byte lookup entry.
+pub fn decode_unicode_char(data: [u8], code: u16) -> Option<FontCharacterDataUnicode> {
+    let table_pos = code.to_u64() * 4
+    if table_pos + 4 > data.len() {
+        return .None
+    }
+    let lookup = std.bytes.load_i32_le(data, table_pos).to_i64()
+    decode_unicode_glyph_at(data, lookup)
+}
+
+pub fn UnicodeFont.from_bytes(data: [u8]) -> UnicodeFont {
+    let glyphs: Map<u16, FontCharacterDataUnicode> = Map.new()
+    let len = data.len()
+    let index: u64 = 0
+    while index < UNICODE_CODE_POINT_COUNT {
+        let table_pos = index * 4
+        if table_pos + 4 > len {
+            break
+        }
+        let lookup = std.bytes.load_i32_le(data, table_pos).to_i64()
+        if lookup != 0 {
+            if decode_unicode_glyph_at(data, lookup) is .Some(glyph) {
+                glyphs.insert(index.to_u16(), glyph)
+            }
+        }
+        index += 1
+    }
+    UnicodeFont { glyphs }
+}
+
+/// Convenience alias for `UnicodeFont.from_bytes`.
+pub fn parse_unicode_font(data: [u8]) -> UnicodeFont {
+    UnicodeFont.from_bytes(data)
+}
+
+pub fn UnicodeFont.len(self_: UnicodeFont) -> u64 {
+    self_.glyphs.len()
+}
+
+pub fn UnicodeFont.is_empty(self_: UnicodeFont) -> bool {
+    self_.glyphs.is_empty()
+}
+
+pub fn UnicodeFont.contains(self_: UnicodeFont, code: u16) -> bool {
+    self_.glyphs.lookup(code).is_some()
+}
+
+pub fn UnicodeFont.try_get(self_: UnicodeFont, code: u16) -> Option<FontCharacterDataUnicode> {
+    self_.glyphs.lookup(code)
+}
+
+pub fn UnicodeFont.code_points(self_: UnicodeFont) -> Vec<u16> {
+    let out = Vec.with_capacity(self_.glyphs.len())
+    for key in self_.glyphs.keys_view() {
+        out.push(key)
+    }
+    out
+}
+
+/// Expands a glyph's 1-bit scanlines to a row-major `width * height` 0/1 mask.
+pub fn decode_unicode_bitmap(glyph: FontCharacterDataUnicode) -> Vec<u8> {
+    if glyph.width <= 0 || glyph.height <= 0 {
+        return Vec.new<u8>()
+    }
+    let w = glyph.width.to_i64()
+    let h = glyph.height.to_i64()
+    let out = Vec.with_capacity((w * h).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            if glyph.bit_at(x, y) {
+                out.push(1)
+            } else {
+                out.push(0)
+            }
+        }
+    }
+    out
+}
+
+/// Packs a row-major 0/non-zero mask into MSB-first Unicode scanlines.
+pub fn pack_unicode_scanlines(width: u8, height: u8, mask: [u8]) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec.new<u8>()
+    }
+    let w = width.to_i64()
+    let h = height.to_i64()
+    let stride = ((w - 1) / 8) + 1
+    let total = (stride * h).to_u64()
+    let out = Vec.with_capacity(total)
+    for _ in 0..total {
+        out.push(0)
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x).to_u64()
+            if src < mask.len() && mask[src] != 0 {
+                let byte_index = (y * stride + (x >> 3)).to_u64()
+                let bit: u8 = (7 - (x & 7)).to_u8()
+                out[byte_index] |= 1 << bit
+            }
+        }
+    }
+    out
+}
+
+/// Pure port of `RenderSingleGlyphUnicode`'s glyph composition (no FNA texture upload).
+///
+/// `charcolor == 0` renders neutral white (`0xFEFFFFFF`) for shader recoloring;
+/// a non-zero value is baked directly into glyph pixels.
+pub fn render_single_glyph_unicode(
+    glyph: FontCharacterDataUnicode,
+    style: GlyphStyle,
+    charcolor_in: u32,
+) -> SingleGlyphInfo {
+    if glyph.width <= 0 || glyph.height <= 0 {
+        return SingleGlyphInfo.empty()
+    }
+    let has_border = style.has_border
+    let is_solid = style.is_solid
+    let is_italic = style.is_italic
+    let dw = glyph.width.to_i64()
+    let dh = glyph.height.to_i64()
+    let italic_extra = if is_italic {
+        (dh.to_f32() / ITALIC_FONT_KOEFFICIENT).to_i64()
+    } else {
+        0
+    }
+    let pad: i64 = if has_border { 1 } else { 0 }
+    let solid_shift: i64 = if is_solid { 1 } else { 0 }
+    let buf_w = dw + italic_extra + solid_shift + pad * 2
+    let buf_h = dh + pad * 2
+    let total = (buf_w * buf_h).to_u64()
+    let pixels: Vec<u32> = Vec.with_capacity(total)
+    for _ in 0..total {
+        pixels.push(0)
+    }
+    let charcolor = if charcolor_in == 0 { 0xFEFFFFFF } else { charcolor_in }
+    let black_color: u32 = 0xFF010101
+    let stride = ((dw - 1) >> 3) + 1
+
+    for y in 0..dh {
+        let italic_offset = if is_italic {
+            ((dh - y).to_f32() / ITALIC_FONT_KOEFFICIENT).to_i64()
+        } else {
+            0
+        }
+        let sc: i64 = 0
+        while sc < stride {
+            let coff = sc * 8
+            let j: i64 = 0
+            while j < 8 {
+                let x = coff + j
+                if x >= dw {
+                    break
+                }
+                if glyph.bit_at(x, y) {
+                    let dst_x = x + italic_offset + solid_shift + pad
+                    let dst_y = y + pad
+                    let idx = (dst_y * buf_w + dst_x).to_u64()
+                    if idx < pixels.len() {
+                        pixels[idx] = charcolor
+                    }
+                }
+                j += 1
+            }
+            sc += 1
+        }
+    }
+
+    if is_solid {
+        let solid_color = black_color
+        if solid_color == charcolor {
+            solid_color += 1
+        }
+        for cy in 0..dh {
+            let italic_offset = if is_italic {
+                ((dh - cy).to_f32() / ITALIC_FONT_KOEFFICIENT).to_i64()
+            } else {
+                0
+            }
+            for cx in -1..(dw + 1) {
+                let bx = cx + italic_offset + solid_shift + pad
+                let by = cy + pad
+                if bx < 0 || bx >= buf_w || by < 0 || by >= buf_h {
+                    continue
+                }
+                let block = (by * buf_w + bx).to_u64()
+                if pixels[block] == 0 && pixels[block] != solid_color {
+                    let end_x: i64 = if cx < dw { 2 } else { 1 }
+                    if end_x == 2 && bx + 1 >= buf_w {
+                        end_x -= 1
+                    }
+                    let x: i64 = 0
+                    while x < end_x {
+                        let now_x = bx + x
+                        let test_index = by * buf_w + now_x
+                        if test_index >= 0 && test_index.to_u64() < pixels.len() {
+                            let test_block = test_index.to_u64()
+                            if pixels[test_block] != 0 && pixels[test_block] != solid_color {
+                                pixels[block] = solid_color
+                                break
+                            }
+                        }
+                        x += 1
+                    }
+                }
+            }
+        }
+        for cy in 0..dh {
+            let italic_offset = if is_italic {
+                ((dh - cy).to_f32() / ITALIC_FONT_KOEFFICIENT).to_i64()
+            } else {
+                0
+            }
+            for cx in 0..dw {
+                let bx = cx + italic_offset + solid_shift + pad
+                let by = cy + pad
+                if bx < 0 || bx >= buf_w || by < 0 || by >= buf_h {
+                    continue
+                }
+                let block = (by * buf_w + bx).to_u64()
+                if pixels[block] == solid_color {
+                    pixels[block] = charcolor
+                }
+            }
+        }
+    }
+
+    if has_border {
+        for cy in 0..buf_h {
+            for cx in 0..buf_w {
+                let block = (cy * buf_w + cx).to_u64()
+                if pixels[block] == 0 {
+                    let found = false
+                    let start_y: i64 = if cy > 0 { -1 } else { 0 }
+                    let end_y: i64 = if cy < buf_h - 1 { 2 } else { 1 }
+                    let start_x: i64 = if cx > 0 { -1 } else { 0 }
+                    let end_x: i64 = if cx < buf_w - 1 { 2 } else { 1 }
+                    let ny = start_y
+                    while ny < end_y && !found {
+                        let nx = start_x
+                        while nx < end_x && !found {
+                            let test_index = (cy + ny) * buf_w + (cx + nx)
+                            if test_index >= 0 && test_index.to_u64() < pixels.len() {
+                                let test_block = test_index.to_u64()
+                                if pixels[test_block] != 0 && pixels[test_block] != black_color {
+                                    pixels[block] = black_color
+                                    found = true
+                                }
+                            }
+                            nx += 1
+                        }
+                        ny += 1
+                    }
+                }
+            }
+        }
+    }
+
+    SingleGlyphInfo {
+        data: pixels,
+        width: buf_w,
+        height: buf_h,
+        bearing_x: glyph.offset_x.to_i64() + 1 - solid_shift - pad,
+        bearing_y: glyph.offset_y.to_i64() - pad,
+        advance_width: dw + glyph.offset_x.to_i64() + 1 + solid_shift,
+    }
+}
