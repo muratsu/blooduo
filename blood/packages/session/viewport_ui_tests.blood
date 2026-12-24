@@ -1,0 +1,528 @@
+// Tests for the session-level WorldViewportGump, SystemChatControl placement and
+// AnchorableGump/AnchorManager wiring.
+
+namespace classicuo.session
+
+priv fn vp_test_find_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for i in 0..packets.len() {
+        if packets[i].id == id {
+            return .Some(packets[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn vp_test_has_gump_disposed(events: [SessionEvent], gump: u64) -> bool {
+    for ev in events {
+        if ev is .GumpDisposed { gump: g } {
+            if g == gump {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn vp_test_new_anchor_gump(
+    mut s: Session,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    serial: u32,
+) -> u64 {
+    let id = s.p5.ui.new_gump(
+        s.p5.ui.root,
+        x,
+        y,
+        width,
+        height,
+        .SpellButton,
+        serial,
+        0,
+    )
+    s.p5.ui.controls[id].can_move = true
+    s.p5.ui.controls[id].accept_mouse_input = true
+    s.p5.ui.controls[id].can_close_with_right_click = true
+    id
+}
+
+priv fn vp_test_anchor_pair(
+    mut s: Session,
+    g1: u64,
+    g2: u64,
+) -> bool {
+    let _ = s.anchorable_register_gump(g1, .Spell, 44, 44, 1, 1)
+    let _ = s.anchorable_register_gump(g2, .Spell, 44, 44, 1, 1)
+    s.p5.ui.controls[g1].x = 100
+    s.p5.ui.controls[g1].y = 100
+    s.p5.ui.controls[g2].x = 180
+    s.p5.ui.controls[g2].y = 120
+    s.anchor_update_geometry(g1)
+    s.anchor_update_geometry(g2)
+    s.anchor_attach(g2)
+    s.anchor_group_for(g2) is .Some(_) && s.anchor_group_for(g1) == s.anchor_group_for(g2)
+}
+
+test "viewport build uses profile values and places chat and controls" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let state = s.viewport_build()
+    assert s.viewport_state() is .Some(_)
+    assert s.viewport_gump_id() == .Some(state.id)
+    let g = s.p5.ui.controls[state.id]
+    assert g.kind == .Gump
+    assert g.parent == .Some(s.p5.ui.root)
+    assert g.x == 5 && g.y == 5 && g.width == 610 && g.height == 490
+    assert g.layer_order == .Under
+    assert !g.accept_mouse_input
+    assert g.can_move
+    assert !g.can_close_with_esc && !g.can_close_with_right_click
+    assert s.p5.ui.controls[state.border_control].can_move
+    assert s.p5.ui.controls[state.border_control].accept_mouse_input
+    assert s.p5.ui.controls[state.border_control].width == 610
+    assert s.p5.ui.controls[state.border_control].height == 490
+    assert s.p5.ui.controls[state.border_control].parent == .Some(state.id)
+    assert s.p5.ui.controls[state.button].x == 598
+    assert s.p5.ui.controls[state.button].y == 478
+    assert s.p5.ui.controls[state.button].width == 24
+    assert s.p5.ui.controls[state.button].height == 24
+    assert s.p5.ui.controls[state.button].button.graphic_normal == 0x0837
+    assert s.p5.ui.controls[state.button].button.graphic_pressed == 0x0838
+    assert s.p5.ui.controls[state.button].button.graphic_over == 0x0838
+    if s.p5.ui.controls[state.button].tooltip is .Some(tip) {
+        assert tip.kind == .Text && tip.text == "Resize Game Window"
+    } else {
+        assert false
+    }
+    assert state.camera_bounds == classicuo.renderer.Rect.new(10, 10, 600, 480)
+    assert state.update_draw_position
+    assert state.chat_active
+    assert state.chat_box_height == 18
+
+    // Scene camera bounds and draw flag follow the viewport state.
+    assert s.game.scene.camera.bounds == state.camera_bounds
+    assert s.game.update_draw_position
+
+    // SystemChatControl is a child placed at the border and tracks the camera size.
+    if s.viewport_chat() is .Some(chat) {
+        assert s.viewport_chat_id() == .Some(chat.id)
+        assert s.p5.ui.controls[chat.id].parent == .Some(state.id)
+        assert s.p5.ui.controls[chat.id].x == 5 && s.p5.ui.controls[chat.id].y == 5
+        assert s.p5.ui.controls[chat.id].width == 600
+        assert s.p5.ui.controls[chat.id].height == 480
+        assert chat.is_active
+        assert s.ui_manager.system_chat == .Some(chat.id)
+        assert s.ui_manager.system_chat_textbox == .Some(chat.textbox_ui)
+    } else {
+        assert false
+    }
+    assert s.ui_gumps().contains(state.id)
+    assert s.ui_snapshot().gumps.contains(state.id)
+
+    // Render commands include the viewport gump and its controls.
+    let _ = s.tick(16.0f32);
+    let commands = s.render_commands()
+    let saw_viewport = false
+    for cmd in commands {
+        if cmd is .Gump { control, gump_type, width, height, .. } {
+            if control == state.id && gump_type == .None && width == 610 && height == 490 {
+                saw_viewport = true
+            }
+        }
+    }
+    assert saw_viewport
+
+    // Play area is transparent to the viewport border; active chat box overlays bottom.
+    assert !s.viewport_contains(10, 10)
+    assert s.viewport_contains(2, 2)
+    assert !s.viewport_contains(10, 450)
+    assert s.viewport_contains(10, 470)
+    s.viewport_toggle_chat()
+    assert !s.viewport_chat_active()
+    assert s.viewport_state() is .Some(_)
+    if s.viewport_state() is .Some(st) {
+        assert !st.chat_active
+    }
+    assert !s.viewport_contains(10, 470)
+    s.viewport_toggle_chat()
+    assert s.viewport_chat_active()
+
+    // Close/dispose clears the runtime state, chat registry and UI control.
+    s.viewport_close()
+    assert s.viewport_state().is_none()
+    assert s.viewport_chat().is_none()
+    assert s.ui_manager.system_chat.is_none()
+    assert s.ui_manager.system_chat_textbox.is_none()
+    assert s.p5.ui.controls[state.id].is_disposed
+
+    // Raw UI disposal is cleaned up on the next tick as well.
+    let state2 = s.viewport_build()
+    s.p5.ui.dispose(state2.id)
+    let _ = s.tick(16.0f32)
+    assert s.viewport_state().is_none()
+    assert s.viewport_chat().is_none()
+    assert s.ui_manager.system_chat.is_none()
+}
+
+test "viewport reflects profile lock, full size, dpi and session resize" {
+    let p = classicuo.configuration.Profile.new()
+    p.game_window_lock = true
+    p.game_window_position = classicuo.configuration.Point.new(0, 0)
+    p.game_window_size = classicuo.configuration.Point.new(700, 500)
+    let s = Session.new(classicuo.configuration.Settings.new())
+    s.set_profile(p)
+    let state = s.viewport_build()
+    assert state.locked
+    assert !s.p5.ui.controls[state.id].can_move
+    assert !s.viewport_button_down()
+    assert s.viewport_button_up().is_none()
+    assert s.p5.ui.controls[state.id].x == -5 && s.p5.ui.controls[state.id].y == -5
+
+    let p2 = classicuo.configuration.Profile.new()
+    s.set_profile(p2)
+    assert s.p5.ui.controls[state.id].can_move
+    if s.viewport_state() is .Some(unlocked) {
+        assert !unlocked.locked
+        assert unlocked.camera_bounds.width == 700 && unlocked.camera_bounds.height == 500
+    } else {
+        assert false
+    }
+
+    // ResizeGameWindow applies DPI and min clamps, updating chat and profile.
+    s.set_viewport_dpi_scale(2.0f32)
+    assert s.viewport_dpi_scale() == 2.0f32
+    let (nw, nh) = s.viewport_resize_game_window(1600, 1000)
+    assert nw == 800 && nh == 500
+    assert s.profile.game_window_size == classicuo.configuration.Point.new(800, 500)
+    if s.viewport_state() is .Some(st) {
+        assert st.camera_bounds == classicuo.renderer.Rect.new(0, 0, 800, 500)
+        assert s.p5.ui.controls[st.id].width == 810
+        assert s.p5.ui.controls[st.id].height == 510
+    }
+    let (cw, ch) = s.viewport_resize_game_window(100, 100)
+    assert cw == 640 && ch == 480
+    s.set_viewport_dpi_scale(1.0f32)
+    let _ = s.viewport_resize_game_window(600, 480)
+
+    // Full-size profile resize paths the viewport to the real client dimensions.
+    let p3 = classicuo.configuration.Profile.new()
+    p3.game_window_full_size = true
+    s.set_profile(p3)
+    s.resize(800, 600)
+    assert s.profile.window_client_bounds == classicuo.configuration.Point.new(800, 600)
+    if s.viewport_state() is .Some(st) {
+        assert st.camera_bounds.width == 800 && st.camera_bounds.height == 600
+        assert s.p5.ui.controls[st.id].x == -5 && s.p5.ui.controls[st.id].y == -5
+        assert s.p5.ui.controls[st.id].width == 810
+        assert s.p5.ui.controls[st.id].height == 610
+    } else {
+        assert false
+    }
+    if s.viewport_chat() is .Some(chat) {
+        assert chat.width == 800 && chat.height == 600
+    } else {
+        assert false
+    }
+}
+
+test "viewport mouse resize button drag move and 0xBF packet" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let state = s.viewport_build()
+    let bx = s.p5.ui.screen_x(state.button) + 4
+    let by = s.p5.ui.screen_y(state.button) + 4
+    s.ui_mouse_down(bx, by, .Left)
+    if s.viewport_state() is .Some(st) {
+        assert st.clicked
+    } else {
+        assert false
+    }
+    // Drag 30x20; the 630x500 target clamps to the 640x480 minimum width.
+    s.ui_mouse_move(bx + 30, by + 20)
+    if s.viewport_state() is .Some(st) {
+        assert st.camera_bounds.width == 640 && st.camera_bounds.height == 500
+        assert s.p5.ui.controls[st.id].width == 650
+        assert s.p5.ui.controls[st.id].height == 510
+        assert s.p5.ui.controls[st.border_control].width == 650
+        assert s.p5.ui.controls[st.button].x == 638
+        assert s.p5.ui.controls[st.button].y == 498
+    } else {
+        assert false
+    }
+    if s.viewport_chat() is .Some(chat) {
+        assert chat.width == 640 && chat.height == 500
+        assert s.p5.ui.controls[chat.id].width == 640
+        assert s.p5.ui.controls[chat.id].height == 500
+    } else {
+        assert false
+    }
+    assert s.profile.game_window_size == classicuo.configuration.Point.new(640, 500)
+
+
+    let _ = s.drain_outgoing()
+    s.ui_mouse_up(bx + 30, by + 20, .Left)
+    if s.viewport_state() is .Some(st) {
+        assert !st.clicked
+    } else {
+        assert false
+    }
+    let out = s.drain_outgoing()
+    if vp_test_find_outgoing(out, 0xBF) is .Some(packet) {
+        assert packet.bytes.len() == 13
+        assert packet.bytes[0] == 0xBF
+        assert packet.bytes[5] == 0 && packet.bytes[6] == 0
+        // 640 = 0x280, 500 = 0x1F4
+        assert packet.bytes[7] == 0x02 && packet.bytes[8] == 0x80
+        assert packet.bytes[11] == 0x01 && packet.bytes[12] == 0xF4
+    } else {
+        assert false
+    }
+
+    // Drag end clamps the gump to real client bounds and syncs camera/profile.
+    s.viewport_set_game_window_position(1000, 700)
+    let (px, py) = s.viewport_on_drag_end()
+    let gw = s.p5.ui.controls[state.id].width
+    let gh = s.p5.ui.controls[state.id].height
+    assert px == 1024 - (gw - 5)
+    assert py == 768 - (gh - 5)
+    if s.viewport_state() is .Some(st) {
+        assert st.camera_bounds.x == px + 5 && st.camera_bounds.y == py + 5
+    } else {
+        assert false
+    }
+    assert s.profile.game_window_position == classicuo.configuration.Point.new(px, py)
+
+    // Move updates camera bounds from screen coordinates.
+    s.viewport_set_game_window_position(30, 40)
+    if s.viewport_state() is .Some(st) {
+        assert st.camera_bounds.x == 35 && st.camera_bounds.y == 45
+        assert st.update_draw_position
+    }
+    s.p5.ui.set_location(state.id, 50, 60)
+    s.viewport_on_move()
+    if s.viewport_state() is .Some(st) {
+        assert st.camera_bounds.x == 55 && st.camera_bounds.y == 65
+    }
+    assert s.profile.game_window_position == classicuo.configuration.Point.new(50, 60)
+
+    // Direct button activation clicks through the UI tree.
+    let _ = s.drain_outgoing()
+    if s.viewport_state() is .Some(st) {
+        assert s.ui_click_control(st.button)
+    }
+    let out2 = s.drain_outgoing()
+    assert vp_test_find_outgoing(out2, 0xBF) is .Some(_)
+}
+
+test "viewport border drag moves gump and camera" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let state = s.viewport_build()
+    // Press on the top border (child border control) and drag.
+    s.ui_mouse_down(state.camera_bounds.x + 100, 6, .Left)
+    s.ui_mouse_move(state.camera_bounds.x + 130, 26)
+    s.ui_mouse_up(state.camera_bounds.x + 130, 26, .Left)
+    if s.viewport_state() is .Some(st) {
+        assert s.p5.ui.controls[st.id].x == 35
+        assert s.p5.ui.controls[st.id].y == 25
+        assert st.camera_bounds.x == 40 && st.camera_bounds.y == 30
+        assert s.profile.game_window_position == classicuo.configuration.Point.new(35, 25)
+        assert s.game.scene.camera.bounds == st.camera_bounds
+    } else {
+        assert false
+    }
+}
+
+test "anchorable session registration drag attach detach and lock" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let g1 = vp_test_new_anchor_gump(mut s, 100, 100, 100, 100, 1001)
+    let g2 = vp_test_new_anchor_gump(mut s, 200, 150, 50, 50, 1002)
+    assert s.anchorable_register_gump(g1, .Spell, 44, 44, 1, 1)
+    assert s.anchorable_register_gump(g2, .Spell, 44, 44, 1, 1)
+    assert !s.anchorable_register_gump(g2, .Spell, 44, 44, 1, 1)
+    assert s.anchorable_state(g1) is .Some(_)
+    assert s.anchorable_state(g2) is .Some(_)
+    assert s.anchor_manager().control(g1.to_u32()) is .Some(_)
+    assert s.anchor_group_for(g1).is_none()
+    assert !s.anchorable_show_lock(g2, true)
+
+    // Drag g2 over g1 through normal session mouse input.
+    s.ui_mouse_down(210, 160, .Left)
+    s.ui_mouse_move(180, 130)
+    assert s.anchor_group_for(g2).is_none()
+    s.ui_mouse_up(180, 130, .Left)
+    assert s.anchor_group_for(g2) is .Some(_)
+    assert s.anchor_group_for(g2) == s.anchor_group_for(g1)
+    assert s.anchor_group_members(g2).len() == 2
+    assert s.p5.ui.controls[g2].x == 144 && s.p5.ui.controls[g2].y == 100
+    assert s.anchorable_show_lock(g2, true)
+    assert !s.anchorable_show_lock(g2, false)
+
+    // Dragging an anchored gump moves the rest of the group.
+    s.ui_mouse_down(150, 105, .Left)
+    s.ui_mouse_move(160, 115)
+    s.ui_mouse_up(160, 115, .Left)
+    assert s.p5.ui.controls[g1].x == 110 && s.p5.ui.controls[g1].y == 110
+    assert s.p5.ui.controls[g2].x == 154 && s.p5.ui.controls[g2].y == 110
+    assert s.anchor_manager().control(g2.to_u32()) is .Some(classicuo.game.AnchorControl { x: 154, y: 110, .. })
+
+    // Alt-drag with HoldAltToMoveGumps=false detaches instead of moving the group.
+    s.p5.ui.alt_down = true
+    s.ui_mouse_down(160, 115, .Left)
+    s.ui_mouse_move(250, 200)
+    s.ui_mouse_up(250, 200, .Left)
+    assert s.anchor_group_for(g2).is_none()
+    assert s.anchor_group_for(g1).is_none()
+    assert s.p5.ui.controls[g1].x == 110 && s.p5.ui.controls[g1].y == 110
+    assert s.p5.ui.controls[g2].x == 244 && s.p5.ui.controls[g2].y == 195
+    s.p5.ui.alt_down = false
+
+    // Re-anchor, then Alt + left click on the lock corner detaches.
+    s.p5.ui.controls[g2].x = 180
+    s.p5.ui.controls[g2].y = 120
+    s.anchor_update_geometry(g2)
+    s.anchor_attach(g2)
+    assert s.anchor_group_for(g2) is .Some(_)
+    s.p5.ui.alt_down = true
+    let lock_x = s.p5.ui.screen_x(g2) + s.p5.ui.controls[g2].width - 5
+    let lock_y = s.p5.ui.screen_y(g2) + 5
+    s.ui_mouse_down(lock_x, lock_y, .Left)
+    s.ui_mouse_up(lock_x, lock_y, .Left)
+    assert s.anchor_group_for(g2).is_none()
+    assert s.anchor_group_for(g1).is_none()
+    s.p5.ui.alt_down = false
+}
+
+test "anchorable right click group close dispose and cleanup" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let g1 = vp_test_new_anchor_gump(mut s, 100, 100, 100, 100, 2001)
+    let g2 = vp_test_new_anchor_gump(mut s, 180, 120, 50, 50, 2002)
+    assert vp_test_anchor_pair(mut s, g1, g2)
+
+    // Default profile keeps an anchored gump open on right click without Alt.
+    let _ = s.drain_events()
+    s.ui_mouse_down(190, 130, .Right)
+    s.ui_mouse_up(190, 130, .Right)
+    assert !s.p5.ui.controls[g2].is_disposed
+    assert s.anchor_group_for(g2) is .Some(_)
+
+    // With HoldDownKeyAltToCloseAnchored disabled, right click closes and detaches.
+    let p = classicuo.configuration.Profile.new()
+    p.hold_down_key_alt_to_close_anchored = false
+    s.set_profile(p)
+    s.ui_mouse_down(190, 130, .Right)
+    s.ui_mouse_up(190, 130, .Right)
+    assert s.p5.ui.controls[g2].is_disposed
+    assert !s.p5.ui.controls[g1].is_disposed
+    assert s.anchor_group_for(g1).is_none()
+    let events = s.drain_events()
+    assert vp_test_has_gump_disposed(events, g2)
+
+    // CloseAllAnchoredGumpsInGroupWithRightClick disposes the whole group.
+    let g3 = vp_test_new_anchor_gump(mut s, 300, 100, 50, 50, 2003)
+    let g4 = vp_test_new_anchor_gump(mut s, 340, 120, 50, 50, 2004)
+    let _ = s.anchorable_register_gump(g3, .Spell, 44, 44, 1, 1)
+    let _ = s.anchorable_register_gump(g4, .Spell, 44, 44, 1, 1)
+    s.p5.ui.controls[g3].x = 300
+    s.p5.ui.controls[g3].y = 100
+    s.p5.ui.controls[g4].x = 340
+    s.p5.ui.controls[g4].y = 120
+    s.anchor_update_geometry(g3)
+    s.anchor_update_geometry(g4)
+    s.anchor_attach(g4)
+    assert s.anchor_group_for(g4) is .Some(_)
+    let p2 = classicuo.configuration.Profile.new()
+    p2.hold_down_key_alt_to_close_anchored = true
+    p2.close_all_anchored_gumps_in_group_with_right_click = true
+    s.set_profile(p2)
+    let _ = s.drain_events()
+    // Alt + right click takes the CloseWithRightClick branch which disposes the group.
+    s.p5.ui.alt_down = true
+    s.ui_mouse_down(370, 130, .Right)
+    s.ui_mouse_up(370, 130, .Right)
+    s.p5.ui.alt_down = false
+    assert s.p5.ui.controls[g3].is_disposed
+    assert s.p5.ui.controls[g4].is_disposed
+    let events2 = s.drain_events()
+    assert vp_test_has_gump_disposed(events2, g3)
+    assert vp_test_has_gump_disposed(events2, g4)
+
+    // Explicit dispose detaches and disposes the UI gump.
+    let g5 = vp_test_new_anchor_gump(mut s, 10, 10, 50, 50, 2005)
+    let _ = s.anchorable_register_gump(g5, .Spell, 44, 44, 1, 1)
+    s.anchorable_dispose(g5)
+    assert s.p5.ui.controls[g5].is_disposed
+    assert s.anchorable_state(g5).is_none()
+    assert s.anchor_manager().control(g5.to_u32()) is .Some(_)
+
+    // Raw disposal is reconciled on tick.
+    let g6 = vp_test_new_anchor_gump(mut s, 20, 20, 50, 50, 2006)
+    let g7 = vp_test_new_anchor_gump(mut s, 70, 30, 50, 50, 2007)
+    let _ = s.anchorable_register_gump(g6, .Spell, 44, 44, 1, 1)
+    let _ = s.anchorable_register_gump(g7, .Spell, 44, 44, 1, 1)
+    s.p5.ui.controls[g6].x = 20
+    s.p5.ui.controls[g6].y = 20
+    s.p5.ui.controls[g7].x = 70
+    s.p5.ui.controls[g7].y = 30
+    s.anchor_update_geometry(g6)
+    s.anchor_update_geometry(g7)
+    s.anchor_attach(g7)
+    assert s.anchor_group_for(g6) is .Some(_)
+    s.p5.ui.dispose(g7)
+    let _ = s.tick(16.0f32)
+    assert s.anchorable_state(g7).is_none()
+    assert s.anchor_group_for(g6).is_none()
+}
+
+test "anchor save restore xml and health bar registration" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let g1 = vp_test_new_anchor_gump(mut s, 100, 100, 100, 100, 3001)
+    let g2 = vp_test_new_anchor_gump(mut s, 180, 120, 50, 50, 3002)
+    assert vp_test_anchor_pair(mut s, g1, g2)
+    let xml = s.anchor_save_xml()
+    assert xml.contains("<anchored_group_gump matrix_w=\"2\" matrix_h=\"1\">")
+    assert xml.contains("type=\"15\"")
+    assert xml.contains("serial=\"3001\"")
+    assert xml.contains("serial=\"3002\"")
+    assert xml.contains("matrix_x=\"1\" matrix_y=\"0\"")
+
+    // Detach both and restore the saved group onto the same live gumps.
+    s.anchor_detach(g2)
+    assert s.anchor_group_for(g2).is_none()
+    let restored = s.anchor_restore_xml(xml)
+    assert restored == 1
+    assert s.anchor_group_for(g1) is .Some(_)
+    assert s.anchor_group_for(g2) == s.anchor_group_for(g1)
+    assert s.p5.ui.controls[g2].x == 144 && s.p5.ui.controls[g2].y == 100
+    let gid = s.anchor_group_for(g1) ?? 0
+    assert gid != 0
+    if s.anchor_manager().get_group(gid) is .Some(group) {
+        assert group.matrix_w == 2 && group.matrix_h == 1
+        assert group.cell(0, 0) == g1.to_u32() && group.cell(1, 0) == g2.to_u32()
+    } else {
+        assert false
+    }
+
+    // Health bar gump registration uses the gump size as matrix units.
+    let s3 = Session.new(classicuo.configuration.Settings.new())
+    let hb_entity = classicuo.gumps.HealthBarEntity.new(0x4000_0100, "Hero")
+    let hb = classicuo.gumps.HealthBarGump.new(
+        mut s3.p5.ui,
+        0x4000_0100,
+        20,
+        30,
+        .Some(hb_entity),
+        .Classic,
+        classicuo.gumps.HealthBarSettings {},
+        false,
+    )
+    let hb_id = hb.id
+    vpui_anchor_register_health_bar(mut s3, hb_id)
+    assert s3.anchorable_state(hb_id) is .Some(_)
+    if s3.anchorable_state(hb_id) is .Some(st) {
+        assert st.anchor_type == .HealthBar
+        assert st.group_matrix_width == s3.p5.ui.controls[hb_id].width
+        assert st.group_matrix_height == s3.p5.ui.controls[hb_id].height
+    } else {
+        assert false
+    }
+    assert s3.anchor_manager().control(hb_id.to_u32()) is .Some(_)
+}

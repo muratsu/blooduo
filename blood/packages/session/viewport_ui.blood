@@ -1,0 +1,1617 @@
+// Session integration for WorldViewportGump and AnchorableGump/AnchorManager.
+//
+// The headless gump/manager ports keep their logic in classicuo.gumps and
+// classicuo.game; this module owns the per-session instances, their UI controls,
+// the SystemChatControl placement inside the viewport and the mouse/drag wiring
+// that mirrors GameScene.Load + WorldViewportGump + AnchorableGump.
+
+namespace classicuo.session
+
+pub struct SessionViewportRuntime {
+    pub viewport: Option<classicuo.gumps.WorldViewportGumpState>
+    pub chat: Option<classicuo.gumps.SystemChatControl>
+    pub anchor_manager: classicuo.game.AnchorManager
+    pub anchor_states: Map<u64, classicuo.gumps.AnchorableState>
+    pub left_press_x: i32
+    pub left_press_y: i32
+    pub suppress_viewport_click: bool
+    pub dpi_scale: f32
+    pub right_click_gump: u64
+    pub right_click_control: u64
+    pub right_click_old_can_close: bool
+    pub right_click_old_shift: bool
+    pub right_click_alt: bool
+}
+
+pub fn SessionViewportRuntime.new() -> SessionViewportRuntime {
+    SessionViewportRuntime {
+        viewport: .None,
+        chat: .None,
+        anchor_manager: classicuo.game.AnchorManager.new(),
+        anchor_states: Map.new(),
+        left_press_x: 0,
+        left_press_y: 0,
+        suppress_viewport_click: false,
+        dpi_scale: 1.0f32,
+        right_click_gump: 0u64,
+        right_click_control: 0u64,
+        right_click_old_can_close: false,
+        right_click_old_shift: false,
+        right_click_alt: false,
+    }
+}
+
+// ── Small helpers ───────────────────────────────────────────────────────────
+
+priv fn vpui_parent_gump(ui: classicuo.ui.Ui, id: u64) -> Option<u64> {
+    let cur = id
+    while cur < ui.controls.len() {
+        if ui.controls[cur].kind == .Gump {
+            return .Some(cur)
+        }
+        let .Some(parent) = ui.controls[cur].parent else { return .None }
+        if parent == ui.root {
+            return .None
+        }
+        cur = parent
+    }
+    .None
+}
+
+pub fn Session.vpui_control_id(gump: u64) -> u32 {
+    gump.to_u32()
+}
+
+// ── World viewport gump ─────────────────────────────────────────────────────
+
+pub fn Session.viewport_state(s: Session) -> Option<classicuo.gumps.WorldViewportGumpState> {
+    s.viewport_runtime.viewport
+}
+
+pub fn Session.world_viewport_state(s: Session) -> Option<classicuo.gumps.WorldViewportGumpState> {
+    s.viewport_state()
+}
+
+pub fn Session.viewport_gump_id(s: Session) -> Option<u64> {
+    if s.viewport_runtime.viewport.clone() is .Some(state) {
+        return .Some(state.id)
+    }
+    .None
+}
+
+pub fn Session.viewport_camera_bounds(s: Session) -> Option<classicuo.renderer.Rect> {
+    if s.viewport_runtime.viewport.clone() is .Some(state) {
+        return .Some(state.camera_bounds)
+    }
+    .None
+}
+
+pub fn Session.viewport_chat(s: Session) -> Option<classicuo.gumps.SystemChatControl> {
+    s.viewport_runtime.chat.clone()
+}
+
+pub fn Session.viewport_chat_control(s: Session) -> Option<classicuo.gumps.SystemChatControl> {
+    s.viewport_chat()
+}
+
+pub fn Session.system_chat(s: Session) -> Option<classicuo.gumps.SystemChatControl> {
+    s.viewport_chat()
+}
+
+pub fn Session.viewport_chat_id(s: Session) -> Option<u64> {
+    if s.viewport_runtime.chat.clone() is .Some(chat) {
+        return .Some(chat.id)
+    }
+    .None
+}
+
+pub fn Session.viewport_chat_active(s: Session) -> bool {
+    if s.viewport_runtime.chat.clone() is .Some(chat) {
+        return chat.is_active
+    }
+    false
+}
+
+pub fn Session.viewport_contains(s: Session, x: i32, y: i32) -> bool {
+    if s.viewport_runtime.viewport.clone() is .Some(state) {
+        if state.id < s.p5.ui.controls.len() && !s.p5.ui.controls[state.id].is_disposed {
+            return classicuo.gumps.world_viewport_contains(s.p5.ui, state, x, y)
+        }
+    }
+    false
+}
+
+pub fn Session.viewport_dpi_scale(s: Session) -> f32 {
+    s.viewport_runtime.dpi_scale
+}
+
+pub fn Session.set_viewport_dpi_scale(mut s: Session, scale: f32) {
+    if scale > 0.0f32 {
+        s.viewport_runtime.dpi_scale = scale
+    }
+}
+
+priv fn vpui_sync_ui_manager_state(mut s: Session) {
+    if s.viewport_runtime.chat.clone() is .Some(chat) {
+        if chat.id < s.p5.ui.controls.len() && !s.p5.ui.controls[chat.id].is_disposed {
+            s.ui_manager.system_chat = .Some(chat.id)
+            s.ui_manager.system_chat_textbox = .Some(chat.textbox_ui)
+            return
+        }
+    }
+    s.ui_manager.system_chat = .None
+    s.ui_manager.system_chat_textbox = .None
+}
+
+priv fn vpui_sync_chat_and_camera(mut s: Session) {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        if state.id >= s.p5.ui.controls.len() || s.p5.ui.controls[state.id].is_disposed {
+            return
+        }
+        if s.viewport_runtime.chat.clone() is .Some(chat_base) {
+            let chat = chat_base
+            if chat.id >= s.p5.ui.controls.len() || s.p5.ui.controls[chat.id].is_disposed {
+                s.viewport_runtime.chat = .None
+            } else {
+                chat.x = classicuo.gumps.VIEWPORT_BORDER_WIDTH
+                chat.y = classicuo.gumps.VIEWPORT_BORDER_WIDTH
+                chat.width = state.camera_bounds.width
+                chat.height = state.camera_bounds.height
+                s.p5.ui.controls[chat.id].x = chat.x
+                s.p5.ui.controls[chat.id].y = chat.y
+                s.p5.ui.controls[chat.id].width = chat.width
+                s.p5.ui.controls[chat.id].height = chat.height
+                classicuo.gumps.SystemChatControl.resize(mut chat, mut s.p5.ui)
+                let mut_tb_h: i32 = 0
+                if chat.textbox_ui < s.p5.ui.controls.len()
+                    && !s.p5.ui.controls[chat.textbox_ui].is_disposed
+                {
+                    mut_tb_h = s.p5.ui.controls[chat.textbox_ui].height
+                }
+                classicuo.gumps.world_viewport_set_chat_box(
+                    mut state,
+                    mut_tb_h,
+                    chat.is_active,
+                )
+                s.viewport_runtime.chat = .Some(chat)
+            }
+        }
+        // Keep the gump geometry pinned to the camera bounds (the resize button
+        // overhangs the border, so base Control auto-sizing would grow the gump).
+        let gw = state.camera_bounds.width + classicuo.gumps.VIEWPORT_BORDER_WIDTH * 2
+        let gh = state.camera_bounds.height + classicuo.gumps.VIEWPORT_BORDER_WIDTH * 2
+        s.p5.ui.controls[state.id].width = gw
+        s.p5.ui.controls[state.id].height = gh
+        s.p5.ui.controls[state.id].want_update_size = false
+        if state.border_control < s.p5.ui.controls.len()
+            && !s.p5.ui.controls[state.border_control].is_disposed
+        {
+            classicuo.ui.Ui.set_bounds(
+                mut s.p5.ui,
+                state.border_control,
+                0,
+                0,
+                gw,
+                gh,
+            )
+        }
+        if state.button < s.p5.ui.controls.len()
+            && !s.p5.ui.controls[state.button].is_disposed
+        {
+            let bx = gw - (classicuo.gumps.VIEWPORT_BUTTON_WIDTH >> 1)
+            let by = gh - (classicuo.gumps.VIEWPORT_BUTTON_HEIGHT >> 1)
+            classicuo.ui.Ui.set_location(mut s.p5.ui, state.button, bx, by)
+        }
+        s.game.scene.camera.bounds = state.camera_bounds
+        if state.update_draw_position {
+            s.game.update_draw_position = true
+        }
+        s.viewport_runtime.viewport = .Some(state)
+    }
+}
+
+priv fn vpui_cleanup_viewport(mut s: Session, emit_event: bool) {
+    let vid: u64 = if s.viewport_runtime.viewport.clone() is .Some(state) { state.id } else { 0u64 }
+    let chat_id: u64 = if s.viewport_runtime.chat.clone() is .Some(chat) { chat.id } else { 0u64 }
+    s.viewport_runtime.viewport = .None
+    s.viewport_runtime.chat = .None
+    if s.ui_manager.system_chat is .Some(id) {
+        if chat_id == id || id == vid {
+            s.ui_manager.system_chat = .None
+            s.ui_manager.system_chat_textbox = .None
+        }
+    }
+    if vid != 0u64 && vid < s.p5.ui.controls.len() {
+        if !s.p5.ui.controls[vid].is_disposed {
+            s.p5.ui.dispose(vid)
+            if emit_event {
+                s.events.push(SessionEvent.GumpDisposed { gump: vid })
+            }
+        }
+    }
+}
+
+pub fn Session.viewport_ensure(mut s: Session) -> classicuo.gumps.WorldViewportGumpState {
+    s.viewport_build()
+}
+
+pub fn Session.viewport_build(mut s: Session) -> classicuo.gumps.WorldViewportGumpState {
+    if s.viewport_runtime.viewport.clone() is .Some(existing) {
+        if existing.id < s.p5.ui.controls.len() && !s.p5.ui.controls[existing.id].is_disposed {
+            return existing
+        }
+        vpui_cleanup_viewport(mut s, false)
+    }
+    let cx = s.profile.game_window_position.x
+    let cy = s.profile.game_window_position.y
+    let cw = s.profile.game_window_size.x
+    let ch = s.profile.game_window_size.y
+    if cx < 0 { cx = 0 }
+    if cy < 0 { cy = 0 }
+    if cw < 0 { cw = 0 }
+    if ch < 0 { ch = 0 }
+    let camera = classicuo.renderer.Rect.new(cx, cy, cw, ch)
+    let state = classicuo.gumps.world_viewport_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        camera,
+        s.profile.game_window_lock,
+    )
+    s.game.scene.camera.bounds = state.camera_bounds
+    let settings = classicuo.gumps.ChatSettings.from_profile(s.profile)
+    let chat = classicuo.gumps.SystemChatControl.new(
+        mut s.p5.ui,
+        state.id,
+        classicuo.gumps.VIEWPORT_BORDER_WIDTH,
+        classicuo.gumps.VIEWPORT_BORDER_WIDTH,
+        state.camera_bounds.width,
+        state.camera_bounds.height,
+        settings,
+    )
+    let chat_h: i32 = 0
+    if chat.textbox_ui < s.p5.ui.controls.len() {
+        chat_h = s.p5.ui.controls[chat.textbox_ui].height
+    }
+    classicuo.gumps.world_viewport_set_chat_box(mut state, chat_h, chat.is_active)
+    s.viewport_runtime.viewport = .Some(state)
+    s.viewport_runtime.chat = .Some(chat)
+    s.game.update_draw_position = true
+    s.events.push(SessionEvent.GumpOpened {
+        gump: state.id,
+        gump_type: .None,
+        local_serial: 0,
+        server_serial: 0,
+    })
+    if s.profile.game_window_full_size {
+        let (nw, nh) = s.viewport_resize_game_window(
+            s.p5.ui.client_width,
+            s.p5.ui.client_height,
+        )
+        let _ = nw
+        let _ = nh
+        s.viewport_set_game_window_position(-classicuo.gumps.VIEWPORT_BORDER_WIDTH, -classicuo.gumps.VIEWPORT_BORDER_WIDTH)
+    }
+    vpui_sync_chat_and_camera(mut s)
+    ses_sync_all(mut s)
+    vpui_sync_ui_manager_state(mut s)
+    if s.viewport_runtime.viewport.clone() is .Some(latest) {
+        return latest
+    }
+    state
+}
+
+pub fn Session.viewport_close(mut s: Session) {
+    vpui_cleanup_viewport(mut s, true)
+    ses_sync_all(mut s)
+}
+
+pub fn Session.viewport_dispose(mut s: Session) {
+    s.viewport_close()
+}
+
+pub fn Session.viewport_set_chat_box(mut s: Session, height: i32, active: bool) {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        classicuo.gumps.world_viewport_set_chat_box(mut state, height, active)
+        s.viewport_runtime.viewport = .Some(state)
+    }
+}
+
+pub fn Session.viewport_set_chat_active(mut s: Session, active: bool) {
+    if s.viewport_runtime.chat.clone() is .Some(chat_base) {
+        let chat = chat_base
+        if chat.id < s.p5.ui.controls.len() && !s.p5.ui.controls[chat.id].is_disposed {
+            classicuo.gumps.SystemChatControl.set_active(mut chat, mut s.p5.ui, active)
+            s.viewport_runtime.chat = .Some(chat)
+            vpui_sync_chat_and_camera(mut s)
+        }
+    }
+}
+
+pub fn Session.viewport_toggle_chat(mut s: Session) {
+    let next = !s.viewport_chat_active()
+    s.viewport_set_chat_active(next)
+}
+
+pub fn Session.viewport_update(
+    mut s: Session,
+    dragging: bool,
+    drag_offset_x: i32,
+    drag_offset_y: i32,
+) -> bool {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        if state.id >= s.p5.ui.controls.len() || s.p5.ui.controls[state.id].is_disposed {
+            vpui_cleanup_viewport(mut s, false)
+            return false
+        }
+        let resized = classicuo.gumps.world_viewport_update(
+            mut s.p5.ui,
+            mut state,
+            s.p5.ui.client_width,
+            s.p5.ui.client_height,
+            dragging,
+            drag_offset_x,
+            drag_offset_y,
+        )
+        s.viewport_runtime.viewport = .Some(state)
+        if resized {
+            s.profile.game_window_size = classicuo.configuration.Point.new(
+                state.camera_bounds.width,
+                state.camera_bounds.height,
+            )
+            vpui_sync_chat_and_camera(mut s)
+            ses_sync_all(mut s)
+        }
+        return resized
+    }
+    false
+}
+
+pub fn Session.viewport_on_drag_end(mut s: Session) -> (i32, i32) {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        if state.id < s.p5.ui.controls.len() && !s.p5.ui.controls[state.id].is_disposed {
+            let (px, py) = classicuo.gumps.world_viewport_on_drag_end(
+                mut s.p5.ui,
+                mut state,
+                s.p5.ui.client_width,
+                s.p5.ui.client_height,
+            )
+            s.profile.game_window_position = classicuo.configuration.Point.new(px, py)
+            s.viewport_runtime.viewport = .Some(state)
+            vpui_sync_chat_and_camera(mut s)
+            ses_sync_all(mut s)
+            return (px, py)
+        }
+    }
+    (0, 0)
+}
+
+pub fn Session.viewport_on_move(mut s: Session) {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        if state.id < s.p5.ui.controls.len() && !s.p5.ui.controls[state.id].is_disposed {
+            classicuo.gumps.world_viewport_on_move(mut s.p5.ui, mut state)
+            s.profile.game_window_position = classicuo.configuration.Point.new(
+                s.p5.ui.controls[state.id].x,
+                s.p5.ui.controls[state.id].y,
+            )
+            s.viewport_runtime.viewport = .Some(state)
+            vpui_sync_chat_and_camera(mut s)
+            ses_sync_all(mut s)
+        }
+    }
+}
+
+pub fn Session.viewport_set_game_window_position(mut s: Session, x: i32, y: i32) {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        if state.id < s.p5.ui.controls.len() && !s.p5.ui.controls[state.id].is_disposed {
+            classicuo.gumps.world_viewport_set_game_window_position(
+                mut s.p5.ui,
+                mut state,
+                x,
+                y,
+            )
+            s.profile.game_window_position = classicuo.configuration.Point.new(x, y)
+            s.viewport_runtime.viewport = .Some(state)
+            vpui_sync_chat_and_camera(mut s)
+            ses_sync_all(mut s)
+        }
+    }
+}
+
+pub fn Session.viewport_resize_game_window(
+    mut s: Session,
+    new_width: i32,
+    new_height: i32,
+) -> (i32, i32) {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        if state.id < s.p5.ui.controls.len() && !s.p5.ui.controls[state.id].is_disposed {
+            let (nw, nh) = classicuo.gumps.world_viewport_resize_game_window(
+                mut s.p5.ui,
+                mut state,
+                new_width,
+                new_height,
+                s.viewport_runtime.dpi_scale,
+            )
+            s.profile.game_window_size = classicuo.configuration.Point.new(nw, nh)
+            s.viewport_runtime.viewport = .Some(state)
+            vpui_sync_chat_and_camera(mut s)
+            ses_sync_all(mut s)
+            return (nw, nh)
+        }
+    }
+    (new_width, new_height)
+}
+
+pub fn Session.viewport_button_down(mut s: Session) -> bool {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        let clicked = classicuo.gumps.world_viewport_on_button_down(
+            mut state,
+            s.profile.game_window_lock,
+        )
+        s.viewport_runtime.viewport = .Some(state)
+        return clicked
+    }
+    false
+}
+
+pub fn Session.viewport_button_up(mut s: Session) -> Option<classicuo.gumps.ViewportResizeResult> {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        let result = classicuo.gumps.world_viewport_on_button_up(
+            mut s.p5.ui,
+            mut state,
+            s.profile.game_window_lock,
+            s.viewport_runtime.dpi_scale,
+            s.version,
+        )
+        s.viewport_runtime.viewport = .Some(state)
+        if result is .Some(res) {
+            if res.send_game_window_size {
+                let len = s.net.packet_length(0xBF).to_i64()
+                let bytes = classicuo.network.build_game_window_size(
+                    len,
+                    res.x.to_u32(),
+                    res.y.to_u32(),
+                )
+                ses_queue_packet(mut s, 0xBF, bytes)
+            }
+            s.profile.game_window_size = classicuo.configuration.Point.new(res.x, res.y)
+            vpui_sync_chat_and_camera(mut s)
+            ses_sync_all(mut s)
+        }
+        return result
+    }
+    .None
+}
+
+// ── Profile / resize / tick hooks ───────────────────────────────────────────
+
+pub fn vpui_on_profile_changed(mut s: Session) {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        if state.id < s.p5.ui.controls.len() && !s.p5.ui.controls[state.id].is_disposed {
+            s.p5.ui.controls[state.id].can_move = !s.profile.game_window_lock
+            state.locked = s.profile.game_window_lock
+            s.viewport_runtime.viewport = .Some(state)
+        }
+    }
+    if s.viewport_runtime.chat.clone() is .Some(chat_base) {
+        let chat = chat_base
+        if chat.id < s.p5.ui.controls.len() && !s.p5.ui.controls[chat.id].is_disposed {
+            chat.settings = classicuo.gumps.ChatSettings.from_profile(s.profile)
+            classicuo.gumps.SystemChatControl.recalculate_hues_and_sizes(
+                mut chat,
+                mut s.p5.ui,
+            )
+            s.viewport_runtime.chat = .Some(chat)
+            vpui_sync_chat_and_camera(mut s)
+        }
+    }
+}
+
+pub fn vpui_on_session_resize(mut s: Session, width: i32, height: i32) {
+    s.profile.window_client_bounds = classicuo.configuration.Point.new(width, height)
+    if s.viewport_runtime.viewport.clone() is .Some(_) {
+        if s.profile.game_window_full_size {
+            let _ = s.viewport_resize_game_window(width, height)
+            s.viewport_set_game_window_position(
+                -classicuo.gumps.VIEWPORT_BORDER_WIDTH,
+                -classicuo.gumps.VIEWPORT_BORDER_WIDTH,
+            )
+            return
+        }
+        vpui_sync_chat_and_camera(mut s)
+    }
+}
+
+pub fn vpui_update_key_modifiers(
+    mut s: Session,
+    key: u32,
+    mods: u32,
+    down: bool,
+) {
+    let _ = key
+    if down {
+        s.p5.ui.alt_down = (mods & classicuo.input.MOD_ALT) != 0
+        s.p5.ui.shift_down = (mods & classicuo.input.MOD_SHIFT) != 0
+        s.p5.ui.ctrl_down = (mods & classicuo.input.MOD_CTRL) != 0
+    } else {
+        s.p5.ui.alt_down = false
+        s.p5.ui.shift_down = false
+        s.p5.ui.ctrl_down = false
+    }
+}
+
+priv fn vpui_sync_disposal(mut s: Session) {
+    if s.viewport_runtime.viewport.clone() is .Some(state) {
+        if state.id >= s.p5.ui.controls.len() || s.p5.ui.controls[state.id].is_disposed {
+            vpui_cleanup_viewport(mut s, false)
+        }
+    }
+    let keys = s.viewport_runtime.anchor_states.keys_view().to_vec()
+    for gump in keys {
+        let mut_remove = gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed
+        if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state) {
+            if state.is_disposed {
+                mut_remove = true
+            }
+            if mut_remove {
+                s.viewport_runtime.anchor_manager.detach_control(state.control_id)
+                let _ = s.viewport_runtime.anchor_states.remove(gump)
+            } else {
+                // Keep the manager geometry in sync with the live gump.
+                if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+                    let ui_x = s.p5.ui.controls[gump].x
+                    let ui_y = s.p5.ui.controls[gump].y
+                    let ui_w = s.p5.ui.controls[gump].width
+                    let ui_h = s.p5.ui.controls[gump].height
+                    if s.viewport_runtime.anchor_manager.control(state.control_id) is .Some(c) {
+                        if c.x != ui_x || c.y != ui_y || c.width != ui_w || c.height != ui_h {
+                            let updated = c
+                            updated.x = ui_x
+                            updated.y = ui_y
+                            updated.width = ui_w
+                            updated.height = ui_h
+                            s.viewport_runtime.anchor_manager.add_control(updated)
+                        }
+                        if state.anchor_type == .HealthBar
+                            && (state.group_matrix_width != ui_w
+                                || state.group_matrix_height != ui_h)
+                        {
+                            let updated_state = state
+                            updated_state.group_matrix_width = ui_w
+                            updated_state.group_matrix_height = ui_h
+                            let _ = s.viewport_runtime.anchor_states.insert(gump, updated_state)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn vpui_tick(mut s: Session, now: u64) {
+    let _ = now
+    vpui_sync_disposal(mut s)
+    if s.viewport_runtime.viewport.clone() is .Some(state) {
+        if state.id < s.p5.ui.controls.len() && !s.p5.ui.controls[state.id].is_disposed {
+            if state.clicked && s.p5.ui.left_pressed {
+                let x = s.p5.ui.mouse_position.x
+                let y = s.p5.ui.mouse_position.y
+                vpui_viewport_drag_update(mut s, x, y)
+            }
+            // Reconcile camera bounds if the gump was moved directly in the UI tree.
+            if s.viewport_runtime.viewport.clone() is .Some(latest) {
+                let c = s.p5.ui.controls[latest.id]
+                if c.x + classicuo.gumps.VIEWPORT_BORDER_WIDTH != latest.camera_bounds.x
+                    || c.y + classicuo.gumps.VIEWPORT_BORDER_WIDTH != latest.camera_bounds.y
+                {
+                    let moved = latest
+                    classicuo.gumps.world_viewport_set_game_window_position(
+                        mut s.p5.ui,
+                        mut moved,
+                        c.x,
+                        c.y,
+                    )
+                    s.viewport_runtime.viewport = .Some(moved)
+                }
+            }
+            vpui_sync_chat_and_camera(mut s)
+        }
+    }
+    // Mirror the anchored state onto the live health bar gump.
+    let keys = s.viewport_runtime.anchor_states.keys_view().to_vec()
+    for gump in keys {
+        if s.health_bar_state.clone() is .Some(hb_base) {
+            if hb_base.id == gump {
+                let hb = hb_base
+                let anchored = if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(st) {
+                    s.viewport_runtime.anchor_manager.group_for(st.control_id).is_some()
+                } else {
+                    false
+                }
+                if hb.anchored != anchored {
+                    classicuo.gumps.HealthBarGump.set_anchored(mut hb, anchored)
+                    s.health_bar_state = .Some(hb)
+                }
+            }
+        }
+    }
+}
+
+priv fn vpui_viewport_drag_update(mut s: Session, x: i32, y: i32) -> bool {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        let state = state_base
+        if state.id >= s.p5.ui.controls.len() || s.p5.ui.controls[state.id].is_disposed {
+            return false
+        }
+        let dx = x - s.viewport_runtime.left_press_x
+        let dy = y - s.viewport_runtime.left_press_y
+        let resized = classicuo.gumps.world_viewport_update(
+            mut s.p5.ui,
+            mut state,
+            s.p5.ui.client_width,
+            s.p5.ui.client_height,
+            true,
+            dx,
+            dy,
+        )
+        s.viewport_runtime.viewport = .Some(state)
+        if resized {
+            s.profile.game_window_size = classicuo.configuration.Point.new(
+                state.camera_bounds.width,
+                state.camera_bounds.height,
+            )
+            vpui_sync_chat_and_camera(mut s)
+            ses_sync_all(mut s)
+        }
+        return resized
+    }
+    false
+}
+
+// ── Viewport/Anchor mouse routing hooks ────────────────────────────────────
+
+pub fn vpui_on_mouse_down(
+    mut s: Session,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) {
+    if button == .Left {
+        s.viewport_runtime.left_press_x = x
+        s.viewport_runtime.left_press_y = y
+    }
+    let hit = s.p5.ui.mouse_down
+    let .Some(hit_id) = hit else { return }
+    if hit_id >= s.p5.ui.controls.len() {
+        return
+    }
+    let gump_opt = vpui_parent_gump(s.p5.ui, hit_id)
+    let .Some(gump) = gump_opt else { return }
+
+    // Resize button inside the viewport gump.
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        if gump == state_base.id && hit_id == state_base.button {
+            let state = state_base
+            let clicked = classicuo.gumps.world_viewport_on_button_down(
+                mut state,
+                s.profile.game_window_lock,
+            )
+            s.viewport_runtime.viewport = .Some(state)
+            s.viewport_runtime.suppress_viewport_click = false
+            let _ = clicked
+            return
+        }
+    }
+
+    // Anchorable gump OnMouseDown: snapshot location and raise group members.
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state_base) {
+        let state = state_base
+        classicuo.gumps.anchorable_on_mouse_down(
+            mut state,
+            s.p5.ui.controls[gump].x,
+            s.p5.ui.controls[gump].y,
+        )
+        let gid_opt = s.viewport_runtime.anchor_manager.group_for(state.control_id)
+        if gid_opt is .Some(gid) {
+            let members = s.viewport_runtime.anchor_manager.group_members(gid)
+            for mid in members {
+                let mg = mid.to_u64()
+                if mg < s.p5.ui.controls.len() && !s.p5.ui.controls[mg].is_disposed {
+                    s.p5.ui.make_top_most_gump(mg)
+                }
+            }
+        }
+        let _ = s.viewport_runtime.anchor_states.insert(gump, state)
+    }
+}
+
+pub fn vpui_on_mouse_move(mut s: Session, x: i32, y: i32) {
+    if s.viewport_runtime.viewport.clone() is .Some(state) {
+        if state.clicked && s.p5.ui.left_pressed {
+            let _ = vpui_viewport_drag_update(mut s, x, y)
+        }
+    }
+}
+
+pub fn vpui_on_gump_drag_move(mut s: Session, target: u64) {
+    if target >= s.p5.ui.controls.len() || s.p5.ui.controls[target].is_disposed {
+        return
+    }
+    // Viewport border drag moves the camera bounds with the gump.
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        if target == state_base.id {
+            let state = state_base
+            classicuo.gumps.world_viewport_on_move(mut s.p5.ui, mut state)
+            s.profile.game_window_position = classicuo.configuration.Point.new(
+                s.p5.ui.controls[target].x,
+                s.p5.ui.controls[target].y,
+            )
+            s.viewport_runtime.viewport = .Some(state)
+            vpui_sync_chat_and_camera(mut s)
+            return
+        }
+    }
+    // Anchorable gump OnMove.
+    if s.viewport_runtime.anchor_states.get_cloned(target) is .Some(state_base) {
+        let state = state_base
+        let alt = s.p5.ui.alt_down
+        let profile = classicuo.gumps.AnchorProfile.from_profile(s.profile)
+        let gx = s.p5.ui.controls[target].x
+        let gy = s.p5.ui.controls[target].y
+        // Make sure the manager snapshot uses the gump's current size too.
+        if s.viewport_runtime.anchor_manager.control(state.control_id) is .Some(c) {
+            let updated = c
+            updated.x = gx
+            updated.y = gy
+            updated.width = s.p5.ui.controls[target].width
+            updated.height = s.p5.ui.controls[target].height
+            s.viewport_runtime.anchor_manager.add_control(updated)
+        }
+        // anchorable_on_move expects to produce the delta from its prev location.
+        let _detached = classicuo.gumps.anchorable_on_move(
+            mut state,
+            mut s.viewport_runtime.anchor_manager,
+            gx,
+            gy,
+            alt,
+            profile,
+        )
+        classicuo.gumps.anchorable_on_mouse_over(
+            mut state,
+            s.viewport_runtime.anchor_manager,
+            true,
+            .Some(state.control_id),
+        )
+        vpui_sync_group_controls_from_manager(mut s, state.control_id)
+        let _ = s.viewport_runtime.anchor_states.insert(target, state)
+    }
+}
+
+pub fn vpui_on_drag_end(mut s: Session, target: u64, x: i32, y: i32) {
+    let _ = x
+    let _ = y
+    if target >= s.p5.ui.controls.len() || s.p5.ui.controls[target].is_disposed {
+        return
+    }
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        if target == state_base.id {
+            let state = state_base
+            let (px, py) = classicuo.gumps.world_viewport_on_drag_end(
+                mut s.p5.ui,
+                mut state,
+                s.p5.ui.client_width,
+                s.p5.ui.client_height,
+            )
+            s.profile.game_window_position = classicuo.configuration.Point.new(px, py)
+            s.viewport_runtime.viewport = .Some(state)
+            vpui_sync_chat_and_camera(mut s)
+            ses_sync_all(mut s)
+            return
+        }
+    }
+    if s.viewport_runtime.anchor_states.get_cloned(target) is .Some(state_base) {
+        let state = state_base
+        // Sync the final clamped gump position before the overlap query.
+        if s.viewport_runtime.anchor_manager.control(state.control_id) is .Some(c) {
+            let updated = c
+            updated.x = s.p5.ui.controls[target].x
+            updated.y = s.p5.ui.controls[target].y
+            updated.width = s.p5.ui.controls[target].width
+            updated.height = s.p5.ui.controls[target].height
+            s.viewport_runtime.anchor_manager.add_control(updated)
+        }
+        classicuo.gumps.anchorable_try_attach_to_exist(
+            mut state,
+            mut s.viewport_runtime.anchor_manager,
+        )
+        if s.viewport_runtime.anchor_manager.control(state.control_id) is .Some(c) {
+            if s.p5.ui.controls[target].x != c.x || s.p5.ui.controls[target].y != c.y {
+                s.p5.ui.controls[target].x = c.x
+                s.p5.ui.controls[target].y = c.y
+            }
+        }
+        vpui_sync_group_controls_from_manager(mut s, state.control_id)
+        let _ = s.viewport_runtime.anchor_states.insert(target, state);
+        vpui_sync_healthbar_anchored(mut s, target)
+    }
+}
+
+priv fn vpui_sync_group_controls_from_manager(mut s: Session, moved_control_id: u32) {
+    let members: Vec<u32> = Vec.new()
+    if s.viewport_runtime.anchor_manager.group_for(moved_control_id) is .Some(gid) {
+        let group_members = s.viewport_runtime.anchor_manager.group_members(gid)
+        for m in group_members {
+            members.push(m)
+        }
+    } else {
+        members.push(moved_control_id)
+    }
+    for mid in members {
+        let mg = mid.to_u64()
+        if mg >= s.p5.ui.controls.len() || s.p5.ui.controls[mg].is_disposed {
+            continue
+        }
+        if s.viewport_runtime.anchor_manager.control(mid) is .Some(c) {
+            if s.p5.ui.controls[mg].x != c.x || s.p5.ui.controls[mg].y != c.y {
+                s.p5.ui.controls[mg].x = c.x
+                s.p5.ui.controls[mg].y = c.y
+            }
+        }
+    }
+}
+
+priv fn vpui_lock_size(s: Session) -> (i32, i32) {
+    if s.dataset is .Some(ds) {
+        if ds.gump(classicuo.gumps.ANCHOR_LOCK_GRAPHIC.to_u64()) is .Some(info) {
+            if !info.is_empty() && info.width() > 0 && info.height() > 0 {
+                return (info.width().to_i32(), info.height().to_i32())
+            }
+        }
+    }
+    (20, 20)
+}
+
+/// Handle left MouseUp: resize-button release and anchor lock-corner clicks.
+pub fn vpui_on_left_mouse_up_pre(
+    mut s: Session,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) {
+    if button != .Left {
+        return
+    }
+    // Viewport resize button release.
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        if state_base.clicked {
+            let result = s.viewport_button_up()
+            if result is .Some(_) {
+                if s.p5.ui.hit_test(x, y) == .Some(state_base.button) {
+                    s.viewport_runtime.suppress_viewport_click = true
+                }
+            }
+        }
+    }
+    // Anchor lock corner.
+    let hit = s.p5.ui.mouse_down
+    if hit is .Some(hit_id) {
+        if hit_id < s.p5.ui.controls.len() && !s.p5.ui.controls[hit_id].is_disposed {
+            if vpui_parent_gump(s.p5.ui, hit_id) is .Some(gump) {
+                if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state_base) {
+                    let alt = s.p5.ui.alt_down
+                    let (lw, lh) = vpui_lock_size(s)
+                    let local_x = x - s.p5.ui.screen_x(gump)
+                    let local_y = y - s.p5.ui.screen_y(gump)
+                    let state = state_base
+                    let detached = classicuo.gumps.anchorable_on_mouse_up_lock(
+                        mut state,
+                        mut s.viewport_runtime.anchor_manager,
+                        local_x,
+                        local_y,
+                        s.p5.ui.controls[gump].width,
+                        lw,
+                        lh,
+                        button,
+                        alt,
+                    )
+                    if detached {
+                        let _ = s.viewport_runtime.anchor_states.insert(gump, state);
+                        vpui_sync_healthbar_anchored(mut s, gump)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Direct activation / ButtonClick event from the UI tree for the resize button.
+pub fn vpui_handle_viewport_button_click(
+    mut s: Session,
+    target: u64,
+    source: u64,
+) -> bool {
+    if s.viewport_runtime.viewport.clone() is .Some(state_base) {
+        if target == state_base.id || source == state_base.button {
+            if s.viewport_runtime.suppress_viewport_click {
+                s.viewport_runtime.suppress_viewport_click = false
+                return true
+            }
+            let _ = s.viewport_button_down()
+            let _ = s.viewport_button_up()
+            return true
+        }
+    }
+    false
+}
+
+/// Suppress the UI tree's default right-click close while AnchorableGump decides.
+pub fn vpui_begin_anchorable_right_click(mut s: Session, x: i32, y: i32) -> bool {
+    let _ = x
+    let _ = y
+    let .Some(down) = s.p5.ui.mouse_down else { return false }
+    if down >= s.p5.ui.controls.len() || s.p5.ui.controls[down].is_disposed {
+        return false
+    }
+    let .Some(gump) = vpui_parent_gump(s.p5.ui, down) else { return false }
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .None {
+        return false
+    }
+    s.viewport_runtime.right_click_gump = gump
+    s.viewport_runtime.right_click_control = down
+    s.viewport_runtime.right_click_old_can_close = s.p5.ui.controls[down].can_close_with_right_click
+    s.viewport_runtime.right_click_old_shift = s.p5.ui.shift_down
+    s.viewport_runtime.right_click_alt = s.p5.ui.alt_down
+    s.p5.ui.controls[down].can_close_with_right_click = false
+    s.p5.ui.shift_down = true
+    true
+}
+
+pub fn vpui_finish_anchorable_right_click(mut s: Session) {
+    let gump = s.viewport_runtime.right_click_gump
+    let down = s.viewport_runtime.right_click_control
+    if gump == 0u64 && down == 0u64 {
+        return
+    }
+    s.viewport_runtime.right_click_gump = 0u64
+    s.viewport_runtime.right_click_control = 0u64
+    if down < s.p5.ui.controls.len() && !s.p5.ui.controls[down].is_disposed {
+        s.p5.ui.controls[down].can_close_with_right_click = s.viewport_runtime.right_click_old_can_close
+    }
+    s.p5.ui.shift_down = s.viewport_runtime.right_click_old_shift
+    let alt = s.viewport_runtime.right_click_alt
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        return
+    }
+    let plan = s.anchorable_close_with_right_click(gump, alt)
+    let _ = plan
+}
+
+// ── Anchor manager session API ──────────────────────────────────────────────
+
+pub fn Session.anchor_manager(s: Session) -> classicuo.game.AnchorManager {
+    s.viewport_runtime.anchor_manager.clone()
+}
+
+pub fn Session.anchorable_state(s: Session, gump: u64) -> Option<classicuo.gumps.AnchorableState> {
+    s.viewport_runtime.anchor_states.get_cloned(gump)
+}
+
+pub fn Session.anchorable_registered(s: Session, gump: u64) -> bool {
+    s.viewport_runtime.anchor_states.contains(gump)
+}
+
+pub fn Session.anchorable_register_gump(
+    mut s: Session,
+    gump: u64,
+    anchor_type: classicuo.gumps.AnchorType,
+    group_matrix_width: i32 = -1,
+    group_matrix_height: i32 = -1,
+    width_multiplier: i32 = 1,
+    height_multiplier: i32 = 1,
+) -> bool {
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        return false
+    }
+    if s.viewport_runtime.anchor_states.contains(gump) {
+        return false
+    }
+    let mut_gw = group_matrix_width
+    let mut_gh = group_matrix_height
+    if mut_gw <= 0 { mut_gw = s.p5.ui.controls[gump].width }
+    if mut_gh <= 0 { mut_gh = s.p5.ui.controls[gump].height }
+    let mut_wm = width_multiplier
+    let mut_hm = height_multiplier
+    if mut_wm <= 0 { mut_wm = 1 }
+    if mut_hm <= 0 { mut_hm = 1 }
+    let state = classicuo.gumps.AnchorableState.new(
+        gump.to_u32(),
+        anchor_type,
+        mut_gw,
+        mut_gh,
+        mut_wm,
+        mut_hm,
+    )
+    classicuo.gumps.anchorable_register(
+        mut s.viewport_runtime.anchor_manager,
+        state,
+        s.p5.ui.controls[gump].x,
+        s.p5.ui.controls[gump].y,
+        s.p5.ui.controls[gump].width,
+        s.p5.ui.controls[gump].height,
+    )
+    let _ = s.viewport_runtime.anchor_states.insert(gump, state)
+    true
+}
+
+pub fn Session.anchorable_register(
+    mut s: Session,
+    gump: u64,
+    anchor_type: classicuo.gumps.AnchorType,
+    group_matrix_width: i32 = -1,
+    group_matrix_height: i32 = -1,
+    width_multiplier: i32 = 1,
+    height_multiplier: i32 = 1,
+) -> bool {
+    s.anchorable_register_gump(
+        gump,
+        anchor_type,
+        group_matrix_width,
+        group_matrix_height,
+        width_multiplier,
+        height_multiplier,
+    )
+}
+
+pub fn Session.anchorable_register_health_bar(mut s: Session, gump: u64) {
+    vpui_anchor_register_health_bar(mut s, gump)
+}
+
+pub fn Session.anchorable_unregister(mut s: Session, gump: u64) {
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state) {
+        s.viewport_runtime.anchor_manager.detach_control(state.control_id)
+        let _ = s.viewport_runtime.anchor_states.remove(gump)
+    }
+}
+
+pub fn Session.anchorable_show_lock(s: Session, gump: u64, alt: bool) -> bool {
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state) {
+        return classicuo.gumps.anchorable_show_lock(
+            state,
+            alt,
+            s.viewport_runtime.anchor_manager,
+        )
+    }
+    false
+}
+
+pub fn Session.anchorable_show_lock_alt(s: Session, gump: u64) -> bool {
+    s.anchorable_show_lock(gump, s.p5.ui.alt_down)
+}
+
+pub fn Session.anchor_group_for(s: Session, gump: u64) -> Option<u64> {
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state) {
+        return s.viewport_runtime.anchor_manager.group_for(state.control_id)
+    }
+    .None
+}
+
+pub fn Session.anchor_group_members(s: Session, gump: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state) {
+        if s.viewport_runtime.anchor_manager.group_for(state.control_id) is .Some(gid) {
+            let members = s.viewport_runtime.anchor_manager.group_members(gid)
+            for m in members {
+                out.push(m.to_u64())
+            }
+        }
+    }
+    out
+}
+
+pub fn Session.anchor_candidate(s: Session, gump: u64) -> Option<u64> {
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state) {
+        if state.anchor_candidate is .Some(c) {
+            return .Some(c.to_u64())
+        }
+    }
+    .None
+}
+
+pub fn Session.anchor_detach(mut s: Session, gump: u64) {
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state_base) {
+        let state = state_base
+        s.viewport_runtime.anchor_manager.detach_control(state.control_id)
+        state.anchor_candidate = .None
+        let _ = s.viewport_runtime.anchor_states.insert(gump, state);
+        vpui_sync_healthbar_anchored(mut s, gump)
+    }
+}
+
+pub fn Session.anchorable_detach(mut s: Session, gump: u64) {
+    s.anchor_detach(gump)
+}
+
+pub fn Session.anchorable_attach(mut s: Session, gump: u64) {
+    s.anchor_attach(gump)
+}
+
+pub fn Session.anchor_attach(mut s: Session, gump: u64) {
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state_base) {
+        let state = state_base
+        if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+            if s.viewport_runtime.anchor_manager.control(state.control_id) is .Some(c) {
+                let updated = c
+                updated.x = s.p5.ui.controls[gump].x
+                updated.y = s.p5.ui.controls[gump].y
+                updated.width = s.p5.ui.controls[gump].width
+                updated.height = s.p5.ui.controls[gump].height
+                s.viewport_runtime.anchor_manager.add_control(updated)
+            }
+        }
+        classicuo.gumps.anchorable_try_attach_to_exist(
+            mut state,
+            mut s.viewport_runtime.anchor_manager,
+        )
+        if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+            if s.viewport_runtime.anchor_manager.control(state.control_id) is .Some(c) {
+                s.p5.ui.controls[gump].x = c.x
+                s.p5.ui.controls[gump].y = c.y
+            }
+        }
+        vpui_sync_group_controls_from_manager(mut s, state.control_id)
+        let _ = s.viewport_runtime.anchor_states.insert(gump, state);
+        vpui_sync_healthbar_anchored(mut s, gump)
+    }
+}
+
+pub fn Session.anchor_update_geometry(mut s: Session, gump: u64) {
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        return
+    }
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state) {
+        if s.viewport_runtime.anchor_manager.control(state.control_id) is .Some(c) {
+            let updated = c
+            updated.x = s.p5.ui.controls[gump].x
+            updated.y = s.p5.ui.controls[gump].y
+            updated.width = s.p5.ui.controls[gump].width
+            updated.height = s.p5.ui.controls[gump].height
+            s.viewport_runtime.anchor_manager.add_control(updated)
+        }
+    }
+}
+
+pub fn Session.anchorable_close_with_right_click(
+    mut s: Session,
+    gump: u64,
+    alt: bool,
+) -> classicuo.gumps.AnchorClosePlan {
+    let .Some(state) = s.viewport_runtime.anchor_states.get_cloned(gump) else {
+        return .CloseSelf
+    }
+    let profile = classicuo.gumps.AnchorProfile.from_profile(s.profile)
+    let plan = classicuo.gumps.anchorable_close_plan(
+        state,
+        s.viewport_runtime.anchor_manager,
+        alt,
+        profile,
+    )
+    match plan {
+        .CloseSelf => {
+            s.viewport_runtime.anchor_manager.detach_control(state.control_id)
+            let _ = s.viewport_runtime.anchor_states.remove(gump)
+            if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+                s.p5.ui.close_with_right_click(gump)
+                if s.p5.ui.controls[gump].is_disposed {
+                    s.events.push(SessionEvent.GumpDisposed { gump })
+                }
+            }
+        },
+        .DisposeGroup => {
+            let members: Vec<u64> = Vec.new()
+            if s.viewport_runtime.anchor_manager.group_for(state.control_id) is .Some(gid) {
+                let raw = s.viewport_runtime.anchor_manager.group_members(gid)
+                for m in raw {
+                    members.push(m.to_u64())
+                }
+            }
+            if members.len() == 0u64 {
+                members.push(gump)
+            }
+            s.viewport_runtime.anchor_manager.dispose_all_controls(state.control_id)
+            for mg in members {
+                if mg < s.p5.ui.controls.len() && !s.p5.ui.controls[mg].is_disposed {
+                    s.p5.ui.dispose(mg)
+                    s.events.push(SessionEvent.GumpDisposed { gump: mg })
+                }
+                if s.viewport_runtime.anchor_states.get_cloned(mg) is .Some(st) {
+                    let st2 = st
+                    st2.is_disposed = true
+                    let _ = s.viewport_runtime.anchor_states.insert(mg, st2);
+                }
+                let _ = s.viewport_runtime.anchor_states.remove(mg)
+            }
+        },
+        .KeepOpen => {},
+    }
+    plan
+}
+
+pub fn Session.anchorable_dispose(mut s: Session, gump: u64) {
+    if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(state_base) {
+        let state = state_base
+        let was_disposed = gump < s.p5.ui.controls.len() && s.p5.ui.controls[gump].is_disposed
+        if gump < s.p5.ui.controls.len() {
+            classicuo.gumps.anchorable_dispose(
+                mut state,
+                mut s.viewport_runtime.anchor_manager,
+                mut s.p5.ui,
+                gump,
+            )
+            if !was_disposed {
+                s.events.push(SessionEvent.GumpDisposed { gump })
+            }
+        }
+        let _ = s.viewport_runtime.anchor_states.remove(gump);
+        vpui_sync_healthbar_anchored(mut s, gump)
+    }
+}
+
+pub fn vpui_anchor_register_health_bar(mut s: Session, gump: u64) {
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        return
+    }
+    let gump_w = s.p5.ui.controls[gump].width
+    let gump_h = s.p5.ui.controls[gump].height
+    let _ = s.anchorable_register_gump(
+        gump,
+        .HealthBar,
+        gump_w,
+        gump_h,
+        1,
+        1,
+    )
+}
+
+priv fn vpui_sync_healthbar_anchored(mut s: Session, gump: u64) {
+    if s.health_bar_state.clone() is .Some(hb_base) {
+        if hb_base.id != gump {
+            return
+        }
+        let hb = hb_base
+        let anchored = if s.viewport_runtime.anchor_states.get_cloned(gump) is .Some(st) {
+            s.viewport_runtime.anchor_manager.group_for(st.control_id).is_some()
+        } else {
+            false
+        }
+        classicuo.gumps.HealthBarGump.set_anchored(mut hb, anchored)
+        s.health_bar_state = .Some(hb)
+    }
+}
+
+// ── Anchor save/restore (gumps.xml anchored_group_gump shape) ───────────────
+
+priv fn vpui_gump_type_code(t: classicuo.ui.GumpType) -> i32 {
+    match t {
+        .None => 0,
+        .Buff => 1,
+        .Container => 2,
+        .CounterBar => 3,
+        .HealthBar => 4,
+        .InfoBar => 5,
+        .Journal => 6,
+        .MacroButton => 7,
+        .MiniMap => 8,
+        .PaperDoll => 9,
+        .SkillMenu => 10,
+        .SpellBook => 11,
+        .StatusGump => 12,
+        .TipNotice => 13,
+        .AbilityButton => 14,
+        .SpellButton => 15,
+        .SkillButton => 16,
+        .RacialButton => 17,
+        .WorldMap => 18,
+        .Debug => 19,
+        .NetStats => 20,
+        .NameOverHeadHandler => 21,
+    }
+}
+
+priv fn vpui_gump_type_from_code(code: i32) -> classicuo.ui.GumpType {
+    match code {
+        1 => .Buff,
+        2 => .Container,
+        3 => .CounterBar,
+        4 => .HealthBar,
+        5 => .InfoBar,
+        6 => .Journal,
+        7 => .MacroButton,
+        8 => .MiniMap,
+        9 => .PaperDoll,
+        10 => .SkillMenu,
+        11 => .SpellBook,
+        12 => .StatusGump,
+        13 => .TipNotice,
+        14 => .AbilityButton,
+        15 => .SpellButton,
+        16 => .SkillButton,
+        17 => .RacialButton,
+        18 => .WorldMap,
+        19 => .Debug,
+        20 => .NetStats,
+        21 => .NameOverHeadHandler,
+        _ => .None,
+    }
+}
+
+priv fn vpui_xml_attr(tag: str, name: str) -> Option<str> {
+    let needle = "${name}=\""
+    let pos = tag.find(needle) ?? return .None
+    let start = pos + needle.len()
+    if start >= tag.len() {
+        return .None
+    }
+    let rest = tag[start..]
+    let end = rest.find("\"") ?? return .None
+    .Some(rest[0..end].clone())
+}
+
+priv fn vpui_xml_i32(tag: str, name: str, fallback: i32) -> i32 {
+    let .Some(text) = vpui_xml_attr(tag, name) else { return fallback }
+    let value = std.num.parse_i64(text.trim()) catch {
+        std.Malformed { .. } => return fallback,
+        std.Overflow { .. } => return fallback,
+    }
+    value.to_i32()
+}
+
+pub fn Session.anchor_save_xml(s: Session) -> str {
+    let out = ""
+    let gids: Vec<u64> = Vec.new()
+    let keys = s.viewport_runtime.anchor_manager.reverse_map.keys_view().to_vec()
+    for key in keys {
+        if s.viewport_runtime.anchor_manager.reverse_map.get_cloned(key) is .Some(gid) {
+            if !gids.contains(gid) {
+                gids.push(gid)
+            }
+        }
+    }
+    for gid in gids {
+        let .Some(group) = s.viewport_runtime.anchor_manager.groups.get_cloned(gid) else {
+            continue
+        }
+        if group.matrix_w <= 0 || group.matrix_h <= 0 {
+            continue
+        }
+        let group_out = "<anchored_group_gump matrix_w=\"${group.matrix_w}\" matrix_h=\"${group.matrix_h}\">"
+        let seen: Set<u32> = Set.new()
+        for y in 0..group.matrix_h {
+            for x in 0..group.matrix_w {
+                let cid = group.cell(x, y)
+                if cid == 0 || seen.contains(cid) {
+                    continue
+                }
+                let _ = seen.insert(cid)
+                let gump = cid.to_u64()
+                let gtype: classicuo.ui.GumpType = if gump < s.p5.ui.controls.len() {
+                    s.p5.ui.controls[gump].gump_type
+                } else {
+                    classicuo.ui.GumpType.None
+                }
+                let serial = if gump < s.p5.ui.controls.len() {
+                    s.p5.ui.controls[gump].local_serial
+                } else {
+                    0u32
+                }
+                let gx = if gump < s.p5.ui.controls.len() { s.p5.ui.controls[gump].x } else { 0 }
+                let gy = if gump < s.p5.ui.controls.len() { s.p5.ui.controls[gump].y } else { 0 }
+                group_out.push("\n<gump type=\"${vpui_gump_type_code(gtype)}\" x=\"${gx}\" y=\"${gy}\" serial=\"${serial}\" matrix_x=\"${x}\" matrix_y=\"${y}\"/>")
+            }
+        }
+        group_out.push("\n</anchored_group_gump>\n")
+        out.push(group_out)
+    }
+    out
+}
+
+pub fn Session.anchor_save(s: Session) -> str {
+    s.anchor_save_xml()
+}
+
+priv fn vpui_alloc_anchor_group_id(mut manager: classicuo.game.AnchorManager) -> Option<u64> {
+    let base: u32 = 0x7000_0000u32
+    while manager.controls.contains(base) || manager.controls.contains(base + 1u32) {
+        base = base + 2u32
+        if base > 0x7FFF_FFF0u32 {
+            return .None
+        }
+    }
+    let host = classicuo.game.AnchorControl.simple(base, 0, 0, 100, 100, 0)
+    let drag = classicuo.game.AnchorControl.simple(base + 1u32, 90, 0, 50, 50, 0)
+    manager.add_control(host)
+    manager.add_control(drag)
+    if !manager.drop_control(base + 1u32, base) {
+        let _ = manager.controls.remove(base)
+        let _ = manager.controls.remove(base + 1u32)
+        return .None
+    }
+    let .Some(gid) = manager.group_for(base) else {
+        let _ = manager.controls.remove(base)
+        let _ = manager.controls.remove(base + 1u32)
+        return .None
+    }
+    let _ = manager.reverse_map.remove(base)
+    let _ = manager.reverse_map.remove(base + 1u32)
+    let _ = manager.controls.remove(base)
+    let _ = manager.controls.remove(base + 1u32)
+    let _ = manager.groups.remove(gid)
+    .Some(gid)
+}
+
+priv fn vpui_find_anchor_gump(
+    s: Session,
+    gtype: classicuo.ui.GumpType,
+    serial: u32,
+) -> Option<u64> {
+    for i in 0..s.p5.ui.controls.len() {
+        let c = s.p5.ui.controls[i]
+        if c.kind == .Gump && !c.is_disposed && c.gump_type == gtype && c.local_serial == serial {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Restores `<anchored_group_gump>` fragments produced by `anchor_save_xml` onto
+/// existing gumps (matched by GumpType + local serial). Returns restored groups.
+pub fn Session.anchor_restore_xml(mut s: Session, xml: str) -> u64 {
+    let restored: u64 = 0
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let rel_open = xml[pos..].find("<anchored_group_gump") ?? break
+        let open = pos + rel_open
+        let rel_open_end = xml[open..].find(">") ?? break
+        let open_end = open + rel_open_end
+        let open_tag = xml[open..open_end + 1u64]
+        let matrix_w = vpui_xml_i32(open_tag, "matrix_w", 0)
+        let matrix_h = vpui_xml_i32(open_tag, "matrix_h", 0)
+        let close_needle = "</anchored_group_gump>"
+        let body_start = open_end + 1u64
+        let rel_close = xml[body_start..].find(close_needle) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+        let body_end = if rel_close != 0xFFFF_FFFF_FFFF_FFFFu64 {
+            body_start + rel_close
+        } else {
+            xml.len()
+        }
+        let body = xml[body_start..body_end].clone()
+        pos = if rel_close != 0xFFFF_FFFF_FFFF_FFFFu64 {
+            body_end + close_needle.len()
+        } else {
+            xml.len()
+        }
+        if matrix_w <= 0 || matrix_h <= 0 {
+            continue
+        }
+        let .Some(gid) = vpui_alloc_anchor_group_id(mut s.viewport_runtime.anchor_manager) else {
+            continue
+        }
+        let group = classicuo.game.AnchorGroup.new(matrix_w, matrix_h)
+        let added: Vec<u32> = Vec.new()
+        let bpos: u64 = 0
+        while bpos < body.len() {
+            let rel_g = body[bpos..].find("<gump") ?? break
+            let gstart = bpos + rel_g
+            let rel_gend = body[gstart..].find(">") ?? break
+            let gend = gstart + rel_gend
+            let tag = body[gstart..gend + 1u64]
+            bpos = gend + 1u64
+            let gtype = vpui_gump_type_from_code(vpui_xml_i32(tag, "type", 0))
+            if gtype == .None {
+                continue
+            }
+            let serial = vpui_xml_i32(tag, "serial", 0).to_u32()
+            let gx = vpui_xml_i32(tag, "x", 0)
+            let gy = vpui_xml_i32(tag, "y", 0)
+            let mx = vpui_xml_i32(tag, "matrix_x", 0)
+            let my = vpui_xml_i32(tag, "matrix_y", 0)
+            let .Some(gump) = vpui_find_anchor_gump(s, gtype, serial) else {
+                continue
+            }
+            if s.viewport_runtime.anchor_states.get_cloned(gump) is .None {
+                let anchor_type: classicuo.gumps.AnchorType = match gtype {
+                    .HealthBar => .HealthBar,
+                    .MacroButton | .SkillButton | .AbilityButton | .SpellButton => .Spell,
+                    _ => .None,
+                }
+                if anchor_type == .None {
+                    continue
+                }
+                let default_w = if anchor_type == .HealthBar {
+                    s.p5.ui.controls[gump].width
+                } else {
+                    classicuo.gumps.ANCHOR_DEFAULT_MATRIX_SIZE
+                }
+                let default_h = if anchor_type == .HealthBar {
+                    s.p5.ui.controls[gump].height
+                } else {
+                    classicuo.gumps.ANCHOR_DEFAULT_MATRIX_SIZE
+                }
+                let _ = s.anchorable_register_gump(
+                    gump,
+                    anchor_type,
+                    default_w,
+                    default_h,
+                    1,
+                    1,
+                )
+            }
+            let .Some(state) = s.viewport_runtime.anchor_states.get_cloned(gump) else {
+                continue
+            }
+            if s.viewport_runtime.anchor_manager.reverse_map.contains(state.control_id) {
+                continue
+            }
+            let wm = state.width_multiplier
+            let hm = state.height_multiplier
+            let empty = true
+            for ox in 0..wm {
+                for oy in 0..hm {
+                    if !group.is_empty_direction(mx + ox, my + oy) {
+                        empty = false
+                    }
+                }
+            }
+            if !empty {
+                continue
+            }
+            for ox in 0..wm {
+                for oy in 0..hm {
+                    let cx = mx + ox
+                    let cy = my + oy
+                    if cx >= 0 && cy >= 0 && cx < group.matrix_w && cy < group.matrix_h {
+                        let idx = (cy.to_i64() * group.matrix_w.to_i64() + cx.to_i64()).to_u64()
+                        if idx < group.cells.len() {
+                            group.cells[idx] = state.control_id
+                        }
+                    }
+                }
+            }
+            s.p5.ui.controls[gump].x = gx
+            s.p5.ui.controls[gump].y = gy
+            s.viewport_runtime.anchor_manager.add_control(
+                classicuo.game.AnchorControl.new(
+                    state.control_id,
+                    gx,
+                    gy,
+                    s.p5.ui.controls[gump].width,
+                    s.p5.ui.controls[gump].height,
+                    state.width_multiplier,
+                    state.height_multiplier,
+                    state.group_matrix_width,
+                    state.group_matrix_height,
+                    state.anchor_type.code(),
+                ),
+            )
+            added.push(state.control_id)
+        }
+        if added.len() == 0u64 {
+            continue
+        }
+        let _ = s.viewport_runtime.anchor_manager.groups.insert(gid, group)
+        for cid in added {
+            let _ = s.viewport_runtime.anchor_manager.reverse_map.insert(cid, gid)
+        }
+        restored += 1
+    }
+    restored
+}
+
