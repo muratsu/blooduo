@@ -1,0 +1,130 @@
+// Tick-driven follow, auto-walk and UseItemQueue corpse filtering tests.
+
+namespace classicuo.session
+
+priv fn motion_add_mobile(mut s: Session, serial: u64, x: u16, y: u16) {
+    let mob = classicuo.world.WorldMobile.new(serial)
+    mob.x = x
+    mob.y = y
+    mob.graphic = 0x0190
+    let _ = s.state.world.add_mobile(mob)
+}
+
+priv fn motion_add_corpse(mut s: Session, serial: u64) {
+    let item = classicuo.world.WorldItem.new(serial)
+    item.graphic = 0x2006
+    item.amount = 1
+    if s.state.world.player() is .Some(p) {
+        item.x = p.x
+        item.y = p.y
+        item.z = p.z
+    }
+    let _ = s.state.world.add_item(move item)
+}
+
+test "session_tick_follow_steers_toward_target_and_stops_when_gone" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    motion_add_mobile(mut s, 0x0000_0022, 1005, 1000)
+    s.game.start_following(0x0000_0022)
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0x02) is .Some(walk) {
+        assert walk.bytes[1] == 0x02
+    } else {
+        assert false
+    }
+
+    // Walk timing blocks another step until the movement delay elapses.
+    let _ = s.drain_outgoing()
+    let _ = s.tick(16.0f32)
+    assert ses_find_outgoing(s.drain_outgoing(), 0x02) is .None
+
+    // Moving the target outside view range stops following on the next tick.
+    if s.state.world.mobiles.get_cloned(0x0000_0022) is .Some(m) {
+        m.x = 1100
+        let _ = s.state.world.mobiles.insert(0x0000_0022, m)
+    }
+    let _ = s.tick(500.0f32)
+    assert !s.game.following_mode
+    let events = s.drain_events()
+    let stopped = false
+    for ev in events {
+        if ev is .Log { message } {
+            if message == "Stopped following.." {
+                stopped = true
+            }
+        }
+    }
+    assert stopped
+}
+
+test "session_tick_auto_walk_from_packet_and_request" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // 0x38 Pathfinding walks toward the target tile.
+    let path: Vec<u8> = []
+    path.push_u16_be(1004)
+    path.push_u16_be(1000)
+    path.push_u16_be(0)
+    assert ses_inject(mut s, 0x38, path) == 1
+    assert s.auto_walk_target() is .Some(_)
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0x02) is .Some(walk) {
+        assert walk.bytes[1] == 0x02
+    } else {
+        assert false
+    }
+
+    // Immediate request API sets the same target state.
+    assert s.request_action(.WalkTo { x: 1000, y: 1004, z: 0, distance: 1 })
+    assert s.auto_walk_target() is .Some(_)
+    // Reaching the target clears auto-walk.
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        p.x = 1000
+        p.y = 1003
+        let _ = s.state.world.mobiles.insert(0x1122_3344, p)
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.tick(500.0f32)
+    assert s.auto_walk_target() is .None
+}
+
+test "session_delayed_item_queue_drops_corpses_when_targeting" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let corpse: u64 = 0x4000_0060
+    motion_add_corpse(mut s, corpse)
+    s.game.use_item_queue.clear()
+    s.game.use_item_queue.add(corpse.to_u32())
+    s.profile.corpse_open_options = 1
+    let _ = s.state.world.target.set_targeting(
+        .Object,
+        classicuo.game.TARGET_CURSOR_TYPE_TARGET,
+        .Neutral,
+    )
+    let _ = s.tick(1100.0f32)
+    assert ses_find_outgoing(s.drain_outgoing(), 0x06) is .None
+    assert s.game.use_item_queue.len() == 0
+
+    // Without targeting the same queued corpse opens normally.
+    s.profile.corpse_open_options = 0
+    s.game.use_item_queue.add(corpse.to_u32())
+    let _ = s.tick(1100.0f32)
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0x06) is .Some(pkt) {
+        assert pkt.bytes[0] == 0x06
+    } else {
+        assert false
+    }
+}

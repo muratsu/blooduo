@@ -1,0 +1,154 @@
+// Tick-driven auto-walk and follow stepping for `Session`.
+//
+// The full map-aware pathfinder lives in `classicuo.game.pathfinder`; the headless
+// session has no loaded map grid, so auto-walk and follow issue one timed cardinal
+// step toward the target using the existing walker request path. This mirrors the
+// C# `Pathfinder.ProcessAutoWalk` / `GameScene.Update` follow branches closely
+// enough to keep movement timing, max queued steps, stop conditions and outgoing
+// 0x02 packets deterministic.
+
+namespace classicuo.session
+
+@derive(Copy, Eq)
+pub struct SessionAutoWalkTarget {
+    pub x: u16
+    pub y: u16
+    pub z: i8
+    pub distance: i32
+}
+
+pub fn Session.set_auto_walk(mut s: Session, x: u16, y: u16, z: i8, distance: i32) -> bool {
+    if s.phase != .InGame || s.state.world.player() is .None {
+        return false
+    }
+    s.auto_walk_target = .Some(SessionAutoWalkTarget {
+        x,
+        y,
+        z,
+        distance: if distance < 0 { 0 } else { distance },
+    })
+    s.events.push(SessionEvent.Log { message: "walk_to_requested" })
+    true
+}
+
+pub fn Session.cancel_auto_walk(mut s: Session) {
+    s.auto_walk_target = .None
+}
+
+pub fn Session.auto_walk_target(s: Session) -> Option<SessionAutoWalkTarget> {
+    s.auto_walk_target
+}
+
+priv fn ses_walk_ready(s: Session) -> bool {
+    s.state.walker.steps_count < classicuo.game.MAX_STEP_COUNT
+        && s.state.walker.last_step_request_time <= s.now_ms
+}
+
+priv fn ses_step_toward(
+    mut s: Session,
+    target_x: i32,
+    target_y: i32,
+    stop_distance: i32,
+) -> bool {
+    if !ses_walk_ready(s) {
+        return false
+    }
+    let .Some(player) = s.state.world.player() else { return false }
+    let px = player.x.to_i32()
+    let py = player.y.to_i32()
+    if classicuo.utility.distance(px, py, target_x, target_y) <= stop_distance {
+        return false
+    }
+    let .Some(dir_code) = classicuo.game.direction_between(px, py, target_x, target_y) else {
+        return false
+    }
+    let direction = classicuo.game.Direction.from_code(dir_code) ?? .North
+    let hidden = (player.flags & classicuo.game.FLAG_HIDDEN) != 0
+    let run = s.profile.always_run
+        && !(s.profile.always_run_unless_hidden && hidden)
+    ses_request_walk(mut s, direction, run)
+}
+
+/// Mirrors the follow branch of `GameScene.Update`. Returns true when a step was
+/// requested or following stopped.
+pub fn ses_process_following(mut s: Session) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    if !s.game.following_mode {
+        return false
+    }
+    let target_opt = s.state.world.mobiles.get_cloned(s.game.following_target.to_u64())
+    let follow: Option<classicuo.scenes.FollowTarget> = if target_opt is .Some(m) {
+        let dist = if m.distance > 0 {
+            m.distance
+        } else {
+            classicuo.utility.distance(
+                s.state.world.range_x,
+                s.state.world.range_y,
+                m.x.to_i32(),
+                m.y.to_i32(),
+            )
+        }
+        if m.is_destroyed {
+            .None
+        } else {
+            .Some(classicuo.scenes.FollowTarget {
+                serial: m.serial.to_u32(),
+                exists: true,
+                distance: dist,
+                x: m.x.to_i32(),
+                y: m.y.to_i32(),
+                z: m.z,
+            })
+        }
+    } else {
+        .None
+    }
+    let auto_walking = !ses_walk_ready(s)
+    let update = s.game.update_following(
+        follow,
+        auto_walking,
+        s.state.world.view_range.to_i32(),
+    )
+    if update.stop_following {
+        s.events.push(SessionEvent.Log { message: "Stopped following.." })
+        return true
+    }
+    if update.walk_to is .Some(point) {
+        if ses_step_toward(mut s, point.x, point.y, 3) {
+            return true
+        }
+    }
+    false
+}
+
+/// Advances a queued `WalkTo` target (0x38 Pathfinding / `SessionRequest.WalkTo`).
+pub fn ses_process_auto_walk(mut s: Session) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let target_opt = s.auto_walk_target
+    let .Some(target) = target_opt else { return false }
+    if s.state.world.player() is .None {
+        s.auto_walk_target = .None
+        return false
+    }
+    let stepped = ses_step_toward(mut s, target.x.to_i32(), target.y.to_i32(), target.distance)
+    if stepped {
+        return true
+    }
+    if ses_walk_ready(s) {
+        let .Some(player) = s.state.world.player() else { return false }
+        let dist = classicuo.utility.distance(
+            player.x.to_i32(),
+            player.y.to_i32(),
+            target.x.to_i32(),
+            target.y.to_i32(),
+        )
+        if dist <= target.distance {
+            s.auto_walk_target = .None
+        }
+    }
+    false
+}
