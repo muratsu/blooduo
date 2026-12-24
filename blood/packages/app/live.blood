@@ -65,6 +65,15 @@ priv struct App8LiveRuntime {
     render: App8RenderCore
     main_scene: classicuo.scenes.MainScene
     game_scene: classicuo.scenes.GameScene
+    controller: classicuo.client.GameController
+    keyboard: classicuo.input.KeyboardState
+    is_active: bool
+    reduce_fps_when_inactive: bool
+    screenshot_requests: u64
+    screenshots_written: u64
+    last_screenshot_path: str
+    screenshot_error: str
+    hide_screenshot_message: bool
     audio: AudioEngineAdapter
     encryption: classicuo.network.EncryptionType
     compression_enabled: bool
@@ -483,6 +492,14 @@ priv fn app11_live_start_core(
     let main_scene = classicuo.scenes.MainScene.new()
     main_scene.load()
     let game_scene = classicuo.scenes.GameScene.new(0)
+    let controller = classicuo.client.GameController.new(classicuo.client.GameControllerOptions {
+        plugin_host_attached: true,
+        initial_fps: settings.fps,
+        version: APP_VERSION.clone(),
+        dev_build: false,
+    })
+    controller.mark_initialized()
+    controller.mark_content_loaded()
     let audio = AudioEngineAdapter.new_with_mode(resolve_audio_backend(settings))
     if !(audio.backend_status() is .Ready) {
         audio.available = false
@@ -526,6 +543,15 @@ priv fn app11_live_start_core(
         render: core,
         main_scene,
         game_scene,
+        controller,
+        keyboard: classicuo.input.KeyboardState.new(),
+        is_active: true,
+        reduce_fps_when_inactive: profile.reduce_fps_when_inactive,
+        screenshot_requests: 0,
+        screenshots_written: 0,
+        last_screenshot_path: "",
+        screenshot_error: "",
+        hide_screenshot_message: profile.hide_screenshot_stored_in_message,
         audio,
         encryption,
         compression_enabled: false,
@@ -971,6 +997,7 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             rt.events_applied += 1
         }
         .Focus { focused } => {
+            rt.is_active = focused
             if focused {
                 rt.session.plugin_focus_gained()
             } else {
@@ -1014,55 +1041,87 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             rt.events_applied += 1
         }
         .KeyDown { key, mods } => {
+            let normalized = classicuo.input.KeyboardState.on_key_down(
+                mut rt.keyboard,
+                classicuo.input.KeyEvent.new(key, mods),
+            )
             let allowed = true
             if rt.session.snapshot().in_game {
                 allowed = rt.session.plugin_process_hotkeys(
-                    key.to_i32(),
-                    mods.to_i32(),
+                    normalized.key.to_i32(),
+                    normalized.key_mod.to_i32(),
                     true,
                 )
             }
-            if allowed {
-                let _ = rt.session.request_action(.Input(.KeyDown { key, mods }))
-                let ke = classicuo.input.KeyEvent.new(key, mods)
-                classicuo.scenes.Scene.on_key_down(rt.main_scene.scene, ke)
-                classicuo.scenes.Scene.on_key_down(rt.game_scene.scene, ke)
+            let route = rt.controller.on_key_down(
+                normalized.key,
+                normalized.key_mod,
+                allowed,
+            )
+            if route.ui_key_down {
+                let _ = rt.session.request_action(.Input(.KeyDown {
+                    key: normalized.key,
+                    mods: normalized.key_mod,
+                }))
                 if rt.session.snapshot().in_game {
-                    if app9_direction_for_key(key) is .Some(direction) {
+                    if app9_direction_for_key(normalized.key) is .Some(direction) {
                         let _ = rt.session.request_action(.Walk { direction, run: false })
-                        rt.last_key_walk_scalar = app9_walk_scalar_normalized(key)
+                        rt.last_key_walk_scalar = app9_walk_scalar_normalized(normalized.key)
                         rt.last_key_walk_tick = rt.tick_count
                     }
                 }
             }
+            if route.scene_key_down {
+                let ke = classicuo.input.KeyEvent.new(normalized.key, normalized.key_mod)
+                classicuo.scenes.Scene.on_key_down(rt.main_scene.scene, ke)
+                classicuo.scenes.Scene.on_key_down(rt.game_scene.scene, ke)
+            }
             rt.events_applied += 1
         }
         .KeyUp { key, mods } => {
-            let _ = rt.session.request_action(.Input(.KeyUp { key, mods }))
-            let ke = classicuo.input.KeyEvent.new(key, mods)
-            classicuo.scenes.Scene.on_key_up(rt.main_scene.scene, ke)
-            classicuo.scenes.Scene.on_key_up(rt.game_scene.scene, ke)
-            if rt.session.snapshot().in_game {
+            let normalized = classicuo.input.KeyboardState.on_key_up(
+                mut rt.keyboard,
+                classicuo.input.KeyEvent.new(key, mods),
+            )
+            let route = rt.controller.on_key_up(normalized.key, normalized.key_mod)
+            let _ = rt.session.request_action(.Input(.KeyUp {
+                key: normalized.key,
+                mods: normalized.key_mod,
+            }))
+            if route.scene_key_up {
+                let ke = classicuo.input.KeyEvent.new(normalized.key, normalized.key_mod)
+                classicuo.scenes.Scene.on_key_up(rt.main_scene.scene, ke)
+                classicuo.scenes.Scene.on_key_up(rt.game_scene.scene, ke)
+            }
+            if route.take_screenshot {
+                rt.screenshot_requests += 1
+            }
+            if route.release_hotkeys && rt.session.snapshot().in_game {
                 let _ = rt.session.plugin_process_hotkeys(0, 0, false)
             }
             rt.events_applied += 1
         }
         .Text { scalar } => {
-            let _ = rt.session.request_action(.Input(.TextInput { code_point: scalar }))
-            if rt.session.snapshot().in_game {
-                let norm = app9_walk_scalar_normalized(scalar)
-                let duplicate = norm == rt.last_key_walk_scalar
-                    && rt.tick_count >= rt.last_key_walk_tick
-                    && rt.tick_count - rt.last_key_walk_tick <= 1u64
-                if !duplicate {
-                    if app9_direction_for_scalar(scalar) is .Some(direction) {
-                        let _ = rt.session.request_action(.Walk { direction, run: false })
+            let text = std.text.from_scalar(scalar)
+            let route = rt.controller.on_text_input(text)
+            if route.ui_text_input {
+                let _ = rt.session.request_action(.Input(.TextInput { code_point: scalar }))
+                if rt.session.snapshot().in_game {
+                    let norm = app9_walk_scalar_normalized(scalar)
+                    let duplicate = norm == rt.last_key_walk_scalar
+                        && rt.tick_count >= rt.last_key_walk_tick
+                        && rt.tick_count - rt.last_key_walk_tick <= 1u64
+                    if !duplicate {
+                        if app9_direction_for_scalar(scalar) is .Some(direction) {
+                            let _ = rt.session.request_action(.Walk { direction, run: false })
+                        }
                     }
                 }
             }
-            let text = std.text.from_scalar(scalar)
-            classicuo.scenes.Scene.on_text_input(rt.main_scene.scene, text)
-            classicuo.scenes.Scene.on_text_input(rt.game_scene.scene, text)
+            if route.scene_text_input {
+                classicuo.scenes.Scene.on_text_input(rt.main_scene.scene, text)
+                classicuo.scenes.Scene.on_text_input(rt.game_scene.scene, text)
+            }
             rt.events_applied += 1
         }
     }
@@ -1301,6 +1360,7 @@ priv fn app8_live_frame_safe(mut rt: App8LiveRuntime) -> Option<classicuo.graphi
         std.sys.Dns,
         std.sys.Poll,
         std.sys.Fs,
+        std.sys.Clock,
         classicuo.audio_engine.NativeCoreAudio,
     } {
     let result: Option<classicuo.graphics.SoftwareFrame> = try {
@@ -1379,6 +1439,7 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
         std.sys.Dns,
         std.sys.Poll,
         std.sys.Fs,
+        std.sys.Clock,
         classicuo.audio_engine.NativeCoreAudio,
     } fails { classicuo.graphics.GraphicsError } {
     if rt.render_failed {
@@ -1390,6 +1451,7 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
         if app11_interactive_login_overlay(mut rt)? is .Some(login_frame) {
             rt.frames_rendered += 1
             rt.last_frame = .Some(login_frame.clone())
+            app8_live_flush_screenshots(mut rt)
             return .Some(login_frame)
         }
     }
@@ -1406,6 +1468,7 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
         }
         rt.frames_rendered += 1
         rt.last_frame = .Some(frame.clone())
+        app8_live_flush_screenshots(mut rt)
         return .Some(frame)
     }
     .None
@@ -1527,6 +1590,11 @@ priv fn app8_live_gpu_window_frame(
                 .Ok(stats_opt) => {
                     if stats_opt is .Some(_) {
                         rt.world_frames += 1
+                        if rt.screenshot_requests > rt.screenshots_written {
+                            if stage.renderer.debug_readback() is .Some(readback) {
+                                rt.last_frame = .Some(readback)
+                            }
+                        }
                         let surface = stage.gpu_surface()
                         rt.world = .Some(stage)
                         let bound_surface = last_surface
@@ -1893,6 +1961,78 @@ priv fn app8_live_pace(frame_start_ns: u64, interval_ns: u64) needs { std.sys.Cl
     }
 }
 
+/// GameController's slow fixed-update interval (217 ms) used while the window is
+/// unfocused and `ReduceFPSWhenInactive` is enabled.
+priv const APP8_LIVE_INACTIVE_INTERVAL_NS: u64 = 217_000_000u64
+
+priv fn app8_live_interval_for(rt: App8LiveRuntime) -> u64 {
+    if !rt.is_active && rt.reduce_fps_when_inactive {
+        APP8_LIVE_INACTIVE_INTERVAL_NS
+    } else {
+        app8_live_interval_ns(rt.fps)
+    }
+}
+
+priv fn app8_live_parse_i32_or(text: str, fallback: i32) -> i32 {
+    let value = std.num.parse_i64(text.trim()) catch {
+        std.Malformed { .. } => return fallback,
+        std.Overflow { .. } => return fallback,
+    }
+    value.to_i32()
+}
+
+priv fn app8_live_screenshot_file_name() -> str needs { std.sys.Clock } {
+    let utc = std.time.utc(std.sys.Clock.wall())
+    let year = app8_live_parse_i32_or(std.time.format_civil(utc, "%Y"), 1970)
+    let month = app8_live_parse_i32_or(std.time.format_civil(utc, "%m"), 1)
+    let day = app8_live_parse_i32_or(std.time.format_civil(utc, "%d"), 1)
+    let hour = app8_live_parse_i32_or(std.time.format_civil(utc, "%H"), 0)
+    let minute = app8_live_parse_i32_or(std.time.format_civil(utc, "%M"), 0)
+    let second = app8_live_parse_i32_or(std.time.format_civil(utc, "%S"), 0)
+    classicuo.client.screenshot_file_name(year, month, day, hour, minute, second)
+}
+
+/// Writes the pending PrintScreen request from the last rendered frame using the
+/// same PNG encoder/record helpers as `--record` (`app5_write_png`).
+priv fn app8_live_flush_screenshots(mut rt: App8LiveRuntime)
+    needs { std.sys.Fs, std.sys.Clock } {
+    if rt.screenshot_requests <= rt.screenshots_written {
+        return
+    }
+    let frame_opt = rt.last_frame.clone()
+    let .Some(frame) = frame_opt else {
+        return
+    }
+    let folder = classicuo.client.screenshot_folder_path(".")
+    let file_name = app8_live_screenshot_file_name()
+    let plan = classicuo.client.screenshot_plan(
+        folder,
+        file_name,
+        true,
+        rt.hide_screenshot_message,
+    )
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { kind, .. } => {
+            rt.screenshot_error = "failed to create '$folder' ($kind)"
+            return
+        }
+    }
+    let written: Option<u64> = try {
+        .Some(app5_write_png(plan.path, frame)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            rt.screenshot_error = "failed to write '${plan.path}' ($kind)"
+            .None
+        }
+    }
+    if written is .Some(_) {
+        rt.screenshots_written = rt.screenshot_requests
+        rt.last_screenshot_path = plan.path.clone()
+        rt.screenshot_error = ""
+        let _ = plan.show_in_chat
+    }
+}
+
 priv fn app8_live_run_headless(
     options: AppOptions,
     version: u32,
@@ -1950,7 +2090,6 @@ priv fn app8_live_run_headless(
         app8_print_live_report(report, finished)
         return 1
     }
-    let interval = app8_live_interval_ns(rt.fps)
     let start_ns = std.sys.Clock.now()
     let frame_idx: u64 = 0
     while !rt.should_close && !rt.render_failed {
@@ -1970,7 +2109,7 @@ priv fn app8_live_run_headless(
             break
         }
         frame_idx += 1
-        app8_live_pace(frame_start, interval)
+        app8_live_pace(frame_start, app8_live_interval_for(rt))
     }
     let finished = app8_live_finish(mut rt)
     let report = app8_live_report(rt, finished)
@@ -2073,7 +2212,6 @@ priv fn app8_live_run_window(
             let _ = write_line("gpu: native Metal world renderer active")
         }
     }
-    let interval = app8_live_interval_ns(rt.fps)
     let start_ns = std.sys.Clock.now()
     let frame_idx: u64 = 0
     let presented: u64 = 0
@@ -2142,7 +2280,8 @@ priv fn app8_live_run_window(
                 }
             }
             frame_idx += 1
-            app8_live_pace(frame_start, interval)
+            app8_live_flush_screenshots(mut rt)
+            app8_live_pace(frame_start, app8_live_interval_for(rt))
         }
     }
     if gpu_slot_opt is .Some(slot) {
