@@ -749,6 +749,229 @@ pub fn MobileState.set_idle_animation(
     }
 }
 
+/// Inputs for `Mobile.ProcessAnimation` after `ProcessSteps` and the
+/// `GetGroupForAnimation` / `GetAnimationFrames` adapter lookups.
+@derive(Copy, Eq)
+pub struct AnimationFrameInput {
+    pub graphic: u16
+    pub action: u8
+    /// Mapped 5-direction index from `Animations.GetAnimDirection`.
+    pub dir: u8
+    /// `graphic < MaxAnimationCount && dir < 5`.
+    pub valid: bool
+    /// Number of decoded frames for `(graphic, action, dir)`; 0 when absent.
+    pub frames_len: u64
+}
+
+@derive(Copy, Eq)
+pub struct AnimationFrameResult {
+    pub advanced: bool,
+    pub frame_changed: bool,
+    pub remove_corpse: bool,
+}
+
+/// Mirrors the frame-index/timer half of `Mobile.ProcessAnimation` (after
+/// `ProcessSteps`/`ProcessFootstepsSound` and the asset lookup). Advances
+/// `AnimIndex`, enforces server repeat modes and updates
+/// `LastAnimationChangeTime` with the C# delay (`80 + 80 * (interval + 1)`
+/// for server animations).
+pub fn MobileState.process_animation_frame(
+    mut s: MobileState,
+    now: i64,
+    input: AnimationFrameInput,
+    is_corpse_serial: bool,
+) -> AnimationFrameResult {
+    if s.base.last_animation_change_time >= now || s.no_iterate_anim_index(now) {
+        return AnimationFrameResult { advanced: false, frame_changed: false, remove_corpse: false }
+    }
+
+    let current_delay: i32 = CHARACTER_ANIMATION_DELAY
+    let result = AnimationFrameResult { advanced: true, frame_changed: false, remove_corpse: false }
+    let old_index = s.base.anim_index
+
+    if input.valid && input.frames_len > 0u64 {
+        let frames_len = input.frames_len
+        let fc = frames_len
+        let frame_index: i32 = s.base.anim_index.to_i32()
+        if s.animation_from_server && !s.animation_forward {
+            frame_index -= 1
+        } else {
+            frame_index += 1
+        }
+
+        if s.animation_from_server {
+            current_delay += current_delay * (s.animation_interval.to_i32() + 1)
+            if s.animation_frame_count == 0 {
+                s.animation_frame_count = frames_len.to_u8()
+            } else {
+                fc = s.animation_frame_count.to_u64()
+            }
+            let skip = false
+            if s.animation_forward && frame_index >= fc.to_i32() {
+                frame_index = 0
+            } else if !s.animation_forward && frame_index < 0 {
+                if fc == 0u64 {
+                    frame_index = 0
+                } else {
+                    frame_index = (frames_len - 1u64).to_i32()
+                }
+            } else {
+                skip = true
+            }
+            if !skip {
+                if s.animation_repeat_mode == 0 {
+                    skip = true
+                } else {
+                    if s.animation_repeat_mode > 0 {
+                        s.animation_repeat_mode -= 1
+                    }
+                    if s.animation_repeat_mode > 0 {
+                        skip = true
+                    } else {
+                        if s.animation_repeat {
+                            s.animation_repeat_mode_count = s.animation_repeat_mode
+                            s.animation_repeat = false
+                        } else {
+                            s.set_animation(
+                                0xFF,
+                                0,
+                                0,
+                                0,
+                                AnimationSetOptions {
+                                    repeat: false,
+                                    forward: false,
+                                    from_server: false,
+                                },
+                                now,
+                                0,
+                            )
+                        }
+                    }
+                }
+            }
+        } else if frame_index >= fc.to_i32() {
+            frame_index = 0
+            if is_corpse_serial {
+                result.remove_corpse = true
+            }
+        }
+
+        let wrapped = if frame_index < 0 {
+            frame_index + frames_len.to_i32()
+        } else {
+            frame_index
+        }
+        let next_index = (wrapped % frames_len.to_i32()).to_u8()
+        s.base.anim_index = next_index
+        if next_index != old_index {
+            result.frame_changed = true
+        }
+    } else if is_corpse_serial {
+        result.remove_corpse = true
+    }
+
+    s.base.last_animation_change_time = now + current_delay.to_i64()
+    result
+}
+
+priv fn idle_exists_bit(lo: u64, hi: u64, group: u8) -> bool {
+    if group < 64u8 {
+        (lo & (1u64 << group.to_u64())) != 0
+    } else if group < 128u8 {
+        (hi & (1u64 << (group - 64u8).to_u64())) != 0
+    } else {
+        false
+    }
+}
+
+/// `Mobile.SetIdleAnimation` variant with precomputed animation existence bits
+/// and low-extended group-17 replacement, for hosts that cannot capture state in
+/// adapter callbacks (deterministic session tick).
+pub fn MobileState.set_idle_animation_masked(
+    mut s: MobileState,
+    now: i64,
+    idle_random: i32,
+    ctx: IdleAnimationContext,
+    exists_lo: u64,
+    exists_hi: u64,
+    replaced_group: u8,
+) {
+    s.calculate_random_idle_time(now, idle_random)
+    if ctx.is_mounted || ctx.in_war_mode || !s.base.execute_animation {
+        return
+    }
+    s.base.anim_index = 0
+    s.animation_frame_count = 0
+    s.animation_interval = 1
+    s.animation_repeat_mode = 1
+    s.animation_repeat_mode_count = 1
+    s.animation_forward = true
+    s.animation_repeat = false
+    s.animation_from_server = true
+
+    let graphic = mobile_graphic_for_animation(s.base.base.graphic)
+    if graphic.to_u64() >= ctx.max_animation_count.to_u64() {
+        return
+    }
+    let anim_type = ctx.anim_type
+    let low_extended = (ctx.anim_flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED) != 0
+    if low_extended {
+        anim_type = .Monster
+    } else if (ctx.anim_flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP) != 0 {
+        anim_type = .Animal
+    }
+    let anim_group: classicuo.assets.AnimationGroups = match anim_type {
+        .SeaMonster | .Monster => .High,
+        .Animal => .Low,
+        .Human | .Equipment => .People,
+        .Unknown => .None,
+    }
+    if anim_group is .None {
+        return
+    }
+    if (ctx.anim_flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0 {
+        if anim_group != .People {
+            s.animation_group = if ctx.in_war_mode { 28 } else { 26 }
+            return
+        }
+        if ctx.is_gargoyle && ctx.is_flying {
+            s.animation_group = if ctx.random_gargoyle != 0 { 66 } else { 67 }
+            return
+        }
+    }
+    let first = ctx.random_first
+    let original = s.animation_group
+    s.animation_group = idle_group(anim_group, first)
+    if low_extended && s.animation_group == 18 {
+        if !idle_exists_bit(exists_lo, exists_hi, 18)
+            && idle_exists_bit(exists_lo, exists_hi, 17)
+        {
+            s.animation_group = replaced_group
+        } else {
+            s.animation_group = 1
+        }
+    }
+    if !idle_exists_bit(exists_lo, exists_hi, s.animation_group) {
+        let second = if first == 0 { 1 } else { 0 }
+        s.animation_group = idle_group(anim_group, second)
+        if !idle_exists_bit(exists_lo, exists_hi, s.animation_group) {
+            s.set_animation(
+                original,
+                0,
+                0,
+                0,
+                AnimationSetOptions {
+                    repeat: false,
+                    forward: false,
+                    from_server: false,
+                },
+                now,
+                idle_random,
+            )
+        }
+    }
+}
+
 pub fn MobileState.destroy(mut s: MobileState) {
     s.clear_steps()
     s.base.destroy()

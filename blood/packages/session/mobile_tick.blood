@@ -1,0 +1,948 @@
+// Per-tick wiring for `Mobile.Update` / `Mobile.ProcessAnimation`:
+// idle animation timers, war mode, queued step interpolation, animation action
+// group resolution and frame progression for every live world mobile.
+
+namespace classicuo.session
+
+// ── Animation asset lookups (session Animations index + dataset fallback) ────
+
+priv fn mt_asset_type(t: classicuo.renderer.AnimationGroupsType) -> classicuo.assets.AnimationGroupsType {
+    match t {
+        .Monster => .Monster,
+        .SeaMonster => .SeaMonster,
+        .Animal => .Animal,
+        .Human => .Human,
+        .Equipment => .Equipment,
+        .Unknown => .Unknown,
+    }
+}
+
+priv fn mt_anim_type(s: Session, graphic: u16) -> classicuo.assets.AnimationGroupsType {
+    if s.animations.has_index(graphic) {
+        return mt_asset_type(s.animations.get_anim_type(graphic))
+    }
+    if s.dataset is .Some(ds) {
+        if ds.mob_type_info(graphic.to_i32()) is .Some(info) {
+            if info.anim_type() != .Unknown {
+                return info.anim_type()
+            }
+        }
+    }
+    classicuo.assets.calculate_type_by_graphic(graphic, 0)
+}
+
+priv fn mt_anim_flags(s: Session, graphic: u16) -> u32 {
+    if s.animations.has_index(graphic) {
+        return s.animations.get_anim_flags(graphic)
+    }
+    if s.dataset is .Some(ds) {
+        if ds.mob_type_info(graphic.to_i32()) is .Some(info) {
+            return info.flags()
+        }
+    }
+    0u32
+}
+
+priv fn mt_anim_exists_immutable(s: Session, graphic: u16, group: u8) -> bool {
+    if s.animations.has_index(graphic) {
+        return s.animations.animation_exists(graphic, group)
+    }
+    if s.dataset is .Some(ds) {
+        return !classicuo.uo_renderer.uor_mobile_frames(ds, graphic, group, 0, false).is_empty()
+    }
+    false
+}
+
+priv fn mt_frame_cache_key(graphic: u16, action: u8, dir: u8) -> u64 {
+    graphic.to_u64() | (action.to_u64() << 16) | (dir.to_u64() << 24)
+}
+
+/// Decoded frame count for `(graphic, action, mapped 5-way direction)`.
+pub fn ses_mobile_frame_count(
+    mut s: Session,
+    graphic: u16,
+    action: u8,
+    dir: u8,
+) -> u64 {
+    if s.animations.has_index(graphic) {
+        let fc = s.animations.frame_count(graphic, action, dir)
+        if fc > 0u64 {
+            return fc
+        }
+        // An index entry without decoded frames still represents an available
+        // runtime animation table; do not synthesize frames from the dataset.
+        if s.dataset is .None {
+            return 0u64
+        }
+    }
+    if s.dataset is .Some(ds) {
+        let key = mt_frame_cache_key(graphic, action, dir)
+        if s.state_actions.anim_frame_cache.get_cloned(key) is .Some(cached) {
+            return cached
+        }
+        let frames = classicuo.uo_renderer.uor_mobile_frames(ds, graphic, action, dir, false)
+        let len = frames.len()
+        let _ = s.state_actions.anim_frame_cache.insert(key, len)
+        return len
+    }
+    0u64
+}
+
+priv fn mt_anim_exists(mut s: Session, graphic: u16, group: u8) -> bool {
+    if s.animations.has_index(graphic) {
+        return s.animations.animation_exists(graphic, group)
+    }
+    ses_mobile_frame_count(mut s, graphic, group, 0) > 0u64
+}
+
+priv fn mt_group_replaces(s: Session, file_index: u64) -> Vec<classicuo.assets.GroupReplace> {
+    if s.dataset is .Some(ds) {
+        return ds.group_replaces(file_index)
+    }
+    []
+}
+
+priv fn mt_is_replaced(s: Session, anim: u8, v13: u16) -> bool {
+    if anim >= 2u8 {
+        return false
+    }
+    let list = mt_group_replaces(s, anim.to_u64())
+    for item in list {
+        if item.group() == v13 {
+            return item.replace() != 0xFF
+        }
+    }
+    false
+}
+
+priv fn mt_replaced_group(list: [classicuo.assets.GroupReplace], index_in: u16, walk_idx: u16) -> u16 {
+    for item in list {
+        if item.group() == index_in {
+            if item.replace() == 0xFF {
+                return walk_idx
+            }
+            return item.replace().to_u16()
+        }
+    }
+    index_in
+}
+
+priv fn mt_replaced_animation(s: Session, graphic: u16, index_in: u16) -> u8 {
+    let t = mt_anim_type(s, graphic)
+    let group = classicuo.assets.get_group_index(graphic, t)
+    if group is .Low {
+        let value = mt_replaced_group(mt_group_replaces(s, 0), index_in, 0)
+        return (value % classicuo.assets.LOW_ANIMATION_COUNT.to_u16()).to_u8()
+    }
+    if group is .People {
+        let value = mt_replaced_group(mt_group_replaces(s, 1), index_in, 0)
+        return (value % classicuo.assets.PEOPLE_ANIMATION_COUNT.to_u16()).to_u8()
+    }
+    (index_in % classicuo.assets.HIGH_ANIMATION_COUNT.to_u16()).to_u8()
+}
+
+priv fn mt_label_222(flags: u32, v13_in: u16) -> u8 {
+    let v13 = v13_in
+    let low_ext = (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED) != 0
+    if low_ext {
+        match v13 {
+            0 => v13 = 0,
+            1 => v13 = 19,
+            5 | 6 => {
+                if (flags & classicuo.assets.ANIM_FLAG_IDLE_AT8_FRAME) != 0 {
+                    v13 = 4
+                } else {
+                    v13 = 6
+                }
+            },
+            8 => v13 = 2,
+            9 => v13 = 17,
+            10 => {
+                v13 = 18
+                if (flags & classicuo.assets.ANIM_FLAG_IDLE_AT8_FRAME) != 0 {
+                    v13 -= 1
+                }
+            },
+            12 => v13 = 3,
+            _ => v13 = 1,
+        }
+    } else if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP) != 0 {
+        match v13 {
+            0 => v13 = 0,
+            2 => v13 = 8,
+            3 => v13 = 12,
+            4 | 6 | 7 | 8 | 9 | 12 | 13 | 14 => v13 = 5,
+            5 => v13 = 6,
+            10 | 21 => v13 = 7,
+            11 => v13 = 3,
+            17 => v13 = 9,
+            18 => v13 = 10,
+            19 => v13 = 1,
+            _ => v13 = 2,
+        }
+    }
+    (v13 & 0x7F).to_u8()
+}
+
+priv fn mt_label_190(flags: u32, v13_in: u16) -> u8 {
+    let v13 = v13_in
+    if (flags & classicuo.assets.ANIM_FLAG_UNKNOWN80) != 0 && v13 == 4 {
+        v13 = 5
+    }
+    if (flags & classicuo.assets.ANIM_FLAG_UNKNOWN200) != 0 {
+        if v13 >= 7 && v13 <= 16 {
+            return mt_label_222(flags, v13)
+        }
+        if v13 == 19 {
+            v13 = 0
+        } else if v13 > 19 {
+            v13 = 1
+        }
+        return mt_label_222(flags, v13)
+    }
+    if (flags & classicuo.assets.ANIM_FLAG_UNKNOWN100) != 0 {
+        match v13 {
+            10 | 15 | 16 => return mt_label_222(flags, 1),
+            11 => return mt_label_222(flags, 17),
+            _ => return mt_label_222(flags, v13),
+        }
+    }
+    if (flags & classicuo.assets.ANIM_FLAG_UNKNOWN1) != 0 {
+        if v13 == 21 {
+            v13 = 10
+        }
+        return mt_label_222(flags, v13)
+    }
+    if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_PEOPLE_GROUP) == 0 {
+        return mt_label_222(flags, v13)
+    }
+    let mapped: u16 = match v13 {
+        0 => 0,
+        2 => 21,
+        3 => 22,
+        4 | 9 => 9,
+        5 => 11,
+        6 => 13,
+        7 => 18,
+        8 => 19,
+        10 | 21 => 20,
+        11 => 3,
+        12 | 14 => 16,
+        13 => 17,
+        15 | 16 => 30,
+        17 => 5,
+        18 => 6,
+        19 => 1,
+        _ => 4,
+    }
+    return mt_label_222(flags, mapped)
+}
+
+// ── MobileAnimation.GetGroupForAnimation ───────────────────────────────────
+
+const MT_HANDS_BASE_ANIMID: [u16; 20] = [
+    0x0263, 0x0264, 0x0265, 0x0266, 0x0267,
+    0x0268, 0x0269, 0x026D, 0x0270, 0x0272,
+    0x0274, 0x027A, 0x027C, 0x027F, 0x0281,
+    0x0286, 0x0288, 0x0289, 0x028B, 0,
+]
+
+const MT_HAND2_BASE_ANIMID: [u16; 10] = [
+    0x0240, 0x0241, 0x0242, 0x0243, 0x0244,
+    0x0245, 0x0246, 0x03E0, 0x03E1, 0,
+]
+
+@derive(Copy, Eq)
+pub struct MtHandInfo {
+    pub has_item: bool,
+    pub anim_id: u16,
+    pub is_light: bool,
+}
+
+priv fn mt_hand_info(s: Session, serial: u64, layer: classicuo.game.Layer) -> MtHandInfo {
+    let out = MtHandInfo { has_item: false, anim_id: 0, is_light: false }
+    let .Some(m) = s.state.world.mobiles.get_cloned(serial) else {
+        return out
+    }
+    for child in m.children {
+        if s.state.world.items.get_cloned(child) is .Some(it) {
+            if !it.is_destroyed && it.layer == layer {
+                out.has_item = true
+                out.anim_id = it.graphic
+                if s.dataset is .Some(ds) {
+                    if ds.static_tile(it.graphic.to_u64()) is .Some(tile) {
+                        if tile.anim_id() != 0 {
+                            out.anim_id = tile.anim_id()
+                        }
+                        out.is_light = tile.is_light()
+                    }
+                }
+                return out
+            }
+        }
+    }
+    out
+}
+
+priv fn mt_calculate_height(
+    mut s: Session,
+    graphic: u16,
+    flags: u32,
+    in_war: bool,
+    is_flying: bool,
+    is_run: bool,
+    is_walking: bool,
+    result_in: u8,
+) -> u8 {
+    let result = result_in
+    if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_PEOPLE_GROUP) != 0 {
+        if result == 0xFF {
+            result = 0
+        }
+    } else if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP) != 0 {
+        if !is_walking {
+            if result == 0xFF {
+                result = 2
+            }
+        } else if is_run {
+            result = 1
+        } else {
+            result = 0
+        }
+    } else {
+        if is_flying {
+            result = 19
+        } else if !is_walking {
+            if result == 0xFF {
+                if (flags & classicuo.assets.ANIM_FLAG_IDLE_AT8_FRAME) != 0
+                    && mt_anim_exists(mut s, graphic, 8)
+                {
+                    result = 8
+                } else if (flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0 && !in_war {
+                    result = 25
+                } else {
+                    result = 1
+                }
+            }
+        } else if is_run {
+            if (flags & classicuo.assets.ANIM_FLAG_CAN_FLYING) != 0
+                && mt_anim_exists(mut s, graphic, 19)
+            {
+                result = 19
+            } else if (flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0 {
+                result = 24
+            } else {
+                result = 0
+            }
+        } else {
+            if (flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0 && !in_war {
+                result = 22
+            } else {
+                result = 0
+            }
+        }
+    }
+    result
+}
+
+priv fn mt_group_server(
+    mut s: Session,
+    graphic: u16,
+    anim_type: classicuo.assets.AnimationGroupsType,
+    original_type_in: classicuo.assets.AnimationGroupsType,
+    flags: u32,
+    uop: bool,
+    st: classicuo.game.MobileState,
+    serial: u64,
+) -> u8 {
+    let original_type = original_type_in
+    let v13: u16 = st.animation_group().to_u16()
+    let in_war = st.in_war_mode()
+    let is_gargoyle = st.is_gargoyle(s.version >= classicuo.utility.CV_7000)
+    let is_flying = st.is_flying(s.version >= classicuo.utility.CV_7000)
+
+    if v13 == 12 {
+        if !(anim_type is .Human
+            || anim_type is .Equipment
+            || (flags & classicuo.assets.ANIM_FLAG_UNKNOWN1000) != 0)
+        {
+            if anim_type is .Monster {
+                v13 = 4
+            } else if anim_type is .Human || anim_type is .Equipment {
+                v13 = 16
+            } else {
+                v13 = 5
+            }
+        }
+    }
+
+    if !(anim_type is .Monster) {
+        if !(anim_type is .SeaMonster) {
+            if anim_type is .Animal {
+                if mt_is_replaced(s, 0, v13) {
+                    original_type = .Unknown
+                }
+                if v13 > 12 {
+                    match v13 {
+                        23 => v13 = 0,
+                        24 => v13 = 1,
+                        26 => {
+                            if !mt_anim_exists(mut s, graphic, 26)
+                                || (in_war && mt_anim_exists(mut s, graphic, 9))
+                            {
+                                v13 = 9
+                            }
+                        },
+                        28 => {
+                            v13 = if mt_anim_exists(mut s, graphic, 10) { 10 } else { 5 }
+                        },
+                        _ => v13 = 2,
+                    }
+                }
+            } else if mt_is_replaced(s, 1, v13) {
+                return mt_label_190(flags, v13)
+            }
+        } else {
+            if mt_is_replaced(s, 3, v13) {
+                original_type = .Unknown
+            }
+            if v13 > 8 {
+                v13 = 2
+            }
+        }
+    } else {
+        if mt_is_replaced(s, 2, v13) {
+            original_type = .Unknown
+        }
+        if !mt_anim_exists(mut s, graphic, v13.to_u8()) {
+            v13 = 1
+        }
+        if !uop && v13 > 21 {
+            v13 = 1
+        }
+    }
+
+    if original_type is .Unknown {
+        return mt_label_190(flags, v13)
+    }
+    if !(original_type is .Monster) {
+        if original_type is .Animal && anim_type is .Monster {
+            let mapped: u16 = match v13 {
+                0 => 0,
+                1 => 19,
+                3 => 11,
+                5 => 4,
+                6 => 5,
+                7 | 11 => 10,
+                8 => 2,
+                9 => 17,
+                10 => 18,
+                12 => 3,
+                _ => 1,
+            }
+            return mt_label_190(flags, mapped)
+        }
+        return mt_label_190(flags, v13)
+    }
+
+    let final_v13: u16 = match anim_type {
+        .Human => match v13 {
+            0 => 0,
+            2 => 21,
+            3 => 22,
+            4 | 9 => 9,
+            5 => 11,
+            6 => 13,
+            7 => 18,
+            8 => 19,
+            10 | 21 => 20,
+            12 | 14 => 16,
+            13 => 17,
+            15 | 16 => 30,
+            17 => 5,
+            18 => 6,
+            19 => 1,
+            _ => 4,
+        },
+        .Animal => match v13 {
+            0 => 0,
+            2 => 8,
+            3 => 12,
+            4 | 6 | 7 | 8 | 9 | 12 | 13 | 14 => 5,
+            5 => 6,
+            10 | 21 => 7,
+            11 => 3,
+            17 => 9,
+            18 => 10,
+            19 => 1,
+            _ => 2,
+        },
+        .SeaMonster => match v13 {
+            0 => 0,
+            2 | 3 => 8,
+            4 | 6 | 7 | 8 | 9 | 12 | 13 | 14 => 5,
+            5 => 6,
+            10 | 21 => 7,
+            17 => 3,
+            18 => 4,
+            19 => 19,
+            _ => 2,
+        },
+        _ => v13,
+    }
+    let _ = (serial, is_gargoyle, is_flying)
+    mt_label_190(flags, final_v13)
+}
+
+/// Mirrors `MobileAnimation.GetGroupForAnimation(mobile, checkGraphic, isParent)`.
+pub fn ses_mobile_action_group(
+    mut s: Session,
+    serial: u64,
+    st: classicuo.game.MobileState,
+    now: i64,
+    check_graphic: u16,
+    is_parent: bool,
+) -> u8 {
+    let graphic = if check_graphic == 0 {
+        classicuo.game.mobile_graphic_for_animation(st.base.base.graphic)
+    } else {
+        check_graphic
+    }
+    if graphic.to_u64() >= s.animations.max_animation_count() {
+        return 0
+    }
+    let original_type = mt_anim_type(s, graphic)
+    let type_after = original_type
+    let flags = mt_anim_flags(s, graphic)
+    let uop = (flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0
+    let _ = is_parent
+
+    if st.animation_from_server && st.animation_group() != 0xFF {
+        return mt_group_server(mut s, graphic, type_after, original_type, flags, uop, st, serial)
+    }
+
+    let result = st.animation_group()
+    let is_walking0 = st.is_walking(now)
+    let is_run0 = st.is_running
+    let is_walking = if !st.steps.is_empty() { true } else { is_walking0 }
+    let is_run = if !st.steps.is_empty() { st.steps[0].run } else { is_run0 }
+    let in_war = st.in_war_mode()
+    let is_dead = st.is_dead()
+    let is_mounted = ses_state_mobile_is_mounted(s, serial)
+    let is_gargoyle = st.is_gargoyle(s.version >= classicuo.utility.CV_7000)
+    let is_flying = st.is_flying(s.version >= classicuo.utility.CV_7000)
+
+    match type_after {
+        .Animal => {
+            if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED) != 0 {
+                return mt_calculate_height(
+                    mut s,
+                    graphic,
+                    flags,
+                    in_war,
+                    is_flying,
+                    is_run,
+                    is_walking,
+                    result,
+                )
+            }
+            if !is_walking {
+                if result == 0xFF {
+                    if uop {
+                        return if in_war && mt_anim_exists(mut s, graphic, 1) { 1 } else { 25 }
+                    }
+                    return 2
+                }
+                return result
+            }
+            if is_run {
+                if uop {
+                    return 24
+                }
+                return if mt_anim_exists(mut s, graphic, 1) { 1 } else { 2 }
+            }
+            if uop && (!in_war || !mt_anim_exists(mut s, graphic, 0)) {
+                return 22
+            }
+            return 0
+        },
+        .Monster => {
+            return mt_calculate_height(
+                mut s,
+                graphic,
+                flags,
+                in_war,
+                is_flying,
+                is_run,
+                is_walking,
+                result,
+            )
+        },
+        .SeaMonster => {
+            if !is_walking {
+                return if result == 0xFF { 2 } else { result }
+            }
+            return if is_run { 1 } else { 0 }
+        },
+        _ => {},
+    }
+
+    // Human / Equipment / Unknown (default branch).
+    let hand2 = mt_hand_info(s, serial, .TwoHanded)
+    let have_light_at_hand2 = hand2.has_item && hand2.is_light && hand2.anim_id == graphic
+    if !is_walking {
+        if result != 0xFF {
+            return result
+        }
+        if is_mounted {
+            return if have_light_at_hand2 { 28 } else { 25 }
+        }
+        if is_gargoyle && is_flying {
+            return if in_war { 65 } else { 64 }
+        }
+        if !in_war || is_dead {
+            if have_light_at_hand2 {
+                return 0
+            }
+            if uop
+                && type_after is .Equipment
+                && mt_anim_exists(mut s, graphic, 37)
+            {
+                return 37
+            }
+            return 4
+        }
+        if have_light_at_hand2 {
+            return 2
+        }
+        let hand1 = mt_hand_info(s, serial, .OneHanded)
+        if !hand1.has_item {
+            if hand2.has_item {
+                let mut_result: u8 = if uop
+                    && type_after is .Equipment
+                    && !mt_anim_exists(mut s, graphic, 7)
+                {
+                    8
+                } else {
+                    7
+                }
+                let anim_ids: [u16; 2] = [hand1.anim_id, hand2.anim_id]
+                for i in 0..2 {
+                    if anim_ids[i] >= 0x0263 && anim_ids[i] <= 0x028B {
+                        for k in 0..MT_HANDS_BASE_ANIMID.len() {
+                            if anim_ids[i] == MT_HANDS_BASE_ANIMID[k] {
+                                mut_result = 8
+                            }
+                        }
+                    }
+                }
+                return mut_result
+            }
+            if is_gargoyle && is_flying {
+                return 64
+            }
+            return 7
+        }
+        return 7
+    }
+
+    if is_mounted {
+        return if is_run { 24 } else { 23 }
+    }
+    let mut_result: u8 = 0
+    if is_run || !in_war || is_dead {
+        if uop {
+            if is_gargoyle && is_flying {
+                mut_result = if is_run { 63 } else { 62 }
+            } else if is_run && mt_anim_exists(mut s, graphic, 24) {
+                mut_result = 24
+            } else if is_run {
+                if uop
+                    && type_after is .Equipment
+                    && !mt_anim_exists(mut s, graphic, 2)
+                {
+                    mut_result = 3
+                } else {
+                    mut_result = 2
+                }
+            } else {
+                if uop
+                    && type_after is .Equipment
+                    && !mt_anim_exists(mut s, graphic, 0)
+                {
+                    mut_result = 1
+                } else {
+                    mut_result = 0
+                }
+            }
+        } else if is_run {
+            mut_result = if hand2.has_item { 3 } else { 2 }
+        } else {
+            mut_result = if hand2.has_item { 1 } else { 0 }
+        }
+        if hand2.has_item {
+            let hand2_graphic = hand2.anim_id
+            if hand2_graphic < 0x0240 || hand2_graphic > 0x03E1 {
+                if is_gargoyle && is_flying {
+                    mut_result = if is_run { 63 } else { 62 }
+                } else {
+                    mut_result = if is_run { 3 } else { 1 }
+                }
+            } else {
+                for i in 0..MT_HAND2_BASE_ANIMID.len() {
+                    if MT_HAND2_BASE_ANIMID[i] == hand2_graphic {
+                        if is_gargoyle && is_flying {
+                            mut_result = if is_run { 63 } else { 62 }
+                        } else {
+                            mut_result = if is_run { 3 } else { 1 }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        return mut_result
+    }
+    if is_gargoyle && is_flying {
+        return 62
+    }
+    15
+}
+
+// ── Idle animation context ──────────────────────────────────────────────────
+
+priv fn mt_mobile_idle_context(
+    s: Session,
+    serial: u64,
+    st: classicuo.game.MobileState,
+) -> classicuo.game.IdleAnimationContext {
+    let graphic = classicuo.game.mobile_graphic_for_animation(st.base.base.graphic)
+    let anim_type = mt_anim_type(s, graphic)
+    let anim_flags = mt_anim_flags(s, graphic)
+    classicuo.game.IdleAnimationContext {
+        is_mounted: ses_state_mobile_is_mounted(s, serial),
+        in_war_mode: st.in_war_mode(),
+        is_gargoyle: st.is_gargoyle(s.version >= classicuo.utility.CV_7000),
+        is_flying: st.is_flying(s.version >= classicuo.utility.CV_7000),
+        anim_type,
+        anim_flags,
+        max_animation_count: s.animations.max_animation_count().to_u16(),
+        random_first: 0,
+        random_gargoyle: 0,
+    }
+}
+
+priv fn mt_idle_exists_mask(s: Session, graphic: u16) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for group in 0..80u8 {
+        if mt_anim_exists_immutable(s, graphic, group) {
+            if group < 64u8 {
+                lo |= 1u64 << group.to_u64()
+            } else {
+                hi |= 1u64 << (group - 64u8).to_u64()
+            }
+        }
+    }
+    (lo, hi)
+}
+
+priv fn mt_idle_exists_from(lo: u64, hi: u64, a: u8) -> bool {
+    if a < 64u8 {
+        (lo & (1u64 << a.to_u64())) != 0
+    } else if a < 128u8 {
+        (hi & (1u64 << (a - 64u8).to_u64())) != 0
+    } else {
+        false
+    }
+}
+
+// ── Session tick driver ─────────────────────────────────────────────────────
+
+priv fn mt_set_render_offset(mut s: Session, serial: u64, x: i8, y: i8, z: i8) {
+    if x == 0 && y == 0 && z == 0 {
+        let _ = s.render_offsets.remove(serial)
+    } else {
+        let _ = s.render_offsets.insert(serial, SessionRenderOffset { x, y, z })
+    }
+}
+
+priv fn mt_write_world_mobile(
+    mut s: Session,
+    serial: u64,
+    st: classicuo.game.MobileState,
+) {
+    if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
+        m.x = st.base.base.x
+        m.y = st.base.base.y
+        m.z = st.base.base.z
+        m.direction = st.base.direction
+        if m.in_war_mode != st.in_war_mode() {
+            m.in_war_mode = st.in_war_mode()
+        }
+        let _ = s.state.world.mobiles.insert(serial, m)
+    }
+}
+
+priv fn mt_sync_p5_extra(mut s: Session, serial: u64, st: classicuo.game.MobileState) {
+    if s.state.world.player_serial == .Some(serial) {
+        return
+    }
+    let key = serial.to_u32()
+    let extra = if s.p5.mobile_extras.get_cloned(serial) is .Some(existing) {
+        existing
+    } else {
+        classicuo.packets.Packet5MobileExtra.new()
+    }
+    extra.steps = st.steps.clone()
+    extra.is_running = st.is_running
+    let _ = s.p5.mobile_extras.insert(serial, extra)
+    let _ = key
+}
+
+/// Runs one `Mobile.Update` pass for every live world mobile (idle timer,
+/// `ProcessAnimation(true)`, step interpolation, frame progression, footstep
+/// sounds, war mode and render offsets).
+pub fn ses_mobiles_tick(mut s: Session) {
+    if s.phase != .InGame || s.state.world.player_serial.is_none() {
+        return
+    }
+    let now = s.now_ms
+    let version_ge_7000 = s.version >= classicuo.utility.CV_7000
+    let keys = s.state.world.mobiles.keys_view().to_vec()
+    keys.sort_by { a, b => a.cmp(b) }
+    let player_serial = s.state.world.player_serial ?? 0u64
+
+    for serial in keys {
+        if s.state.world.mobiles.get_cloned(serial) is .None {
+            continue
+        }
+        // Server mobile movement steps live on Packet5State.mobile_extras; mirror
+        // them into the session MobileState before processing this tick.
+        if player_serial != serial {
+            if s.p5.mobile_extras.get_cloned(serial) is .Some(extra) {
+                if ses_state_get_mobile_state(mut s, serial) is .Some(st_base) {
+                    let st = st_base
+                    let had_steps = !st.steps.is_empty()
+                    let has_steps = !extra.steps.is_empty()
+                    st.steps = extra.steps.clone()
+                    st.is_running = extra.is_running
+                    if !had_steps && has_steps {
+                        st.base.last_step_time = now.to_u32()
+                    }
+                    if !has_steps {
+                        st.clear_steps()
+                    }
+                    ses_state_store_mobile_state(mut s, serial, st)
+                }
+            }
+        }
+
+        let .Some(st_base) = ses_state_get_mobile_state(mut s, serial) else {
+            continue
+        }
+        let st = st_base
+        if st.base.base.is_destroyed {
+            continue
+        }
+
+        // Mobile.Update: idle animation timer.
+        if st.last_animation_idle_delay() < now {
+            let graphic = classicuo.game.mobile_graphic_for_animation(st.base.base.graphic)
+            let mask = mt_idle_exists_mask(s, graphic)
+            let replaced = mt_replaced_animation(s, graphic, 17)
+            let ctx = mt_mobile_idle_context(s, serial, st)
+            st.set_idle_animation_masked(now, 0, ctx, mask.0, mask.1, replaced)
+        }
+
+        // Mobile.ProcessAnimation(true): ProcessSteps + footsteps.
+        let mounted = ses_state_mobile_is_mounted(s, serial)
+        let is_flying = st.is_flying(version_ge_7000)
+        let is_player = player_serial == serial
+        let step_res = st.process_steps(
+            now,
+            classicuo.game.ProcessStepsOptions {
+                evaluate: true,
+                mounted_or_flying: mounted || is_flying,
+                is_player,
+            },
+            0,
+            0,
+        )
+        let is_human = st.is_human()
+        let is_hidden = st.base.is_hidden()
+        let is_dead = st.is_dead()
+        let foot = st.process_footsteps_sound(
+            now,
+            classicuo.game.FootstepContext {
+                enable_footsteps_sound: s.profile.enable_footsteps_sound,
+                is_human,
+                is_hidden,
+                is_dead,
+                is_flying,
+                is_mounted: mounted,
+            },
+        )
+        if foot is .Some(snd) {
+            let sx = if snd.x < 0 { 0u16 } else if snd.x > 65535 { 65535u16 } else { snd.x.to_u16() }
+            let sy = if snd.y < 0 { 0u16 } else if snd.y > 65535 { 65535u16 } else { snd.y.to_u16() }
+            let sound = snd.sound_id.to_u16()
+            let _ = s.audio.play_sound_with_distance_request(
+                s.audio_settings(),
+                snd.sound_id,
+                classicuo.utility.distance(snd.x, snd.y, s.state.world.range_x, s.state.world.range_y),
+                s.audio_listener().2,
+            )
+            s.events.push(SessionEvent.Sound { sound })
+            s.events.push(SessionEvent.SoundPosition { sound, x: sx, y: sy, z: 0 })
+        }
+
+        // Mobile.ProcessAnimation frame progression.
+        let raw_dir = step_res.dir & 7u8
+        let graphic = classicuo.game.mobile_graphic_for_animation(st.base.base.graphic)
+        let action = ses_mobile_action_group(mut s, serial, st, now, graphic, true)
+        let (mapped_dir, _mirror) = classicuo.renderer.get_anim_direction(raw_dir, false)
+        let max_anim = s.animations.max_animation_count()
+        let valid = graphic.to_u64() < max_anim && mapped_dir < 5u8
+        let frames_len = if valid {
+            ses_mobile_frame_count(mut s, graphic, action, mapped_dir)
+        } else {
+            0u64
+        }
+        let is_corpse = (serial.to_u32() & 0x8000_0000u32) != 0
+        let frame_res = st.process_animation_frame(
+            now,
+            classicuo.game.AnimationFrameInput {
+                graphic,
+                action,
+                dir: mapped_dir,
+                valid,
+                frames_len,
+            },
+            is_corpse,
+        )
+
+        // Persist state, render offsets and step-completion world writes.
+        ses_state_store_mobile_state(mut s, serial, st)
+        mt_set_render_offset(
+            mut s,
+            serial,
+            st.base.base.offset_x.to_i8(),
+            st.base.base.offset_y.to_i8(),
+            st.base.base.offset_z.to_i8(),
+        )
+        if step_res.removed_step {
+            mt_write_world_mobile(mut s, serial, st)
+            if is_player {
+                s.state.world.range_x = st.base.base.x.to_i32()
+                s.state.world.range_y = st.base.base.y.to_i32()
+            }
+        }
+        mt_sync_p5_extra(mut s, serial, st)
+
+        if frame_res.remove_corpse {
+            let _ = ses_corpse_remove_object(mut s, serial.to_u32())
+            let _ = s.state.world.remove_mobile(serial, false)
+        }
+    }
+}
