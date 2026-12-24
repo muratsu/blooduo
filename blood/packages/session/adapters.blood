@@ -113,6 +113,7 @@ pub fn reset_login_scene(mut s: Session, reconnect: bool) {
     let settings = s.settings.clone()
     let key = s.encrypt_key.clone()
     let actions = s.login.load(settings, false, key)
+    ses_login_gumps_clear(mut s)
     ses_apply_login_actions(mut s, actions)
 }
 
@@ -140,6 +141,7 @@ priv fn ses_emit_login_step(mut s: Session) {
     if s.login.current_login_step == .CharacterSelection && s.phase != .InGame {
         ses_set_phase(mut s, .CharacterSelection)
     }
+    ses_login_gumps_sync(mut s)
 }
 
 priv fn ses_enter_game_scene(mut s: Session) {
@@ -154,6 +156,7 @@ priv fn ses_enter_game_scene(mut s: Session) {
             let actions = s.login.unload()
             ses_apply_login_actions(mut s, actions)
         }
+        ses_login_gumps_clear(mut s)
     }
     s.ctx2.in_login_scene = false
     s.ctx2.game_scene_present = true
@@ -274,6 +277,7 @@ priv fn ses_apply_login_actions(mut s: Session, move actions: Vec<classicuo.scen
             },
             .ShowGump(kind) => {
                 s.events.push(SessionEvent.LoginGump { gump: kind })
+                ses_login_gumps_sync(mut s)
             },
             .ShowPopupMessage(message) => {
                 // C# shows a transient modal LoadingGump and clears PopupMessage;
@@ -622,6 +626,7 @@ priv fn ses_open_container_gump(
     if gone is .Some(existing) {
         s.p5.ui.dispose(existing)
         let _ = s.container_states.remove(existing)
+        let _ = s.state.ui.container_gumps.remove(serial)
         s.events.push(SessionEvent.GumpDisposed { gump: existing })
     }
     let local = s.next_gump_serial
@@ -693,6 +698,10 @@ priv fn ses_open_container_gump(
         s.events.push(SessionEvent.Sound { sound })
     }
     let _ = s.container_states.insert(gid, state);
+    let _ = s.state.ui.container_gumps.insert(
+        serial,
+        classicuo.packets.PacketContainerGump { screen_x: x, screen_y: y },
+    );
     s.events.push(SessionEvent.GumpOpened {
         gump: gid,
         gump_type: .Container,
@@ -748,6 +757,11 @@ priv fn ses_dispose_gump_kind(
             s.p5.ui.dispose(id)
             let _ = s.paperdoll_states.remove(id)
             let _ = s.container_states.remove(id)
+            if ui_kind == .Container {
+                let _ = s.state.ui.container_gumps.remove(value)
+            } else if ui_kind == .PaperDoll {
+                let _ = s.state.ui.paperdoll_gumps.remove(value)
+            }
             if ui_kind == .MiniMap {
                 s.minimap_open = false
             }
@@ -760,9 +774,15 @@ priv fn ses_dispose_gump_kind(
             && !s.p5.ui.controls[i].is_disposed
             && s.p5.ui.controls[i].gump_type == ui_kind
         {
+            let server = s.p5.ui.controls[i].server_serial
             s.p5.ui.dispose(i)
             let _ = s.paperdoll_states.remove(i)
             let _ = s.container_states.remove(i)
+            if ui_kind == .Container {
+                let _ = s.state.ui.container_gumps.remove(server)
+            } else if ui_kind == .PaperDoll {
+                let _ = s.state.ui.paperdoll_gumps.remove(server)
+            }
             if ui_kind == .MiniMap {
                 s.minimap_open = false
             }
@@ -1760,7 +1780,14 @@ priv fn ses_apply_packet1_actions(
                 ses_queue_packet(mut s, 0xBF, bytes)
             },
             .OpenContainerGump { serial, graphic, playsound, x, y } => {
-                let _ = ses_open_container_gump(mut s, serial, graphic, playsound, x, y)
+                let mut_x = x
+                let mut_y = y
+                if s.calculated_container_serial == serial {
+                    mut_x = s.calculated_container_x
+                    mut_y = s.calculated_container_y
+                    s.calculated_container_serial = 0u32
+                }
+                let _ = ses_open_container_gump(mut s, serial, graphic, playsound, mut_x, mut_y)
             },
             .DisposeGump { kind, serial } => {
                 ses_dispose_gump_kind(mut s, kind, serial)
@@ -2181,12 +2208,64 @@ priv fn ses_apply_packet1_actions(
                 }
             },
             .CalculateContainerPosition { serial, graphic } => {
-                let _ = graphic
+                let cached: Option<(i32, i32)> = if s.state.ui.gump_positions.get_cloned(serial) is .Some(pos) {
+                    .Some((pos.x, pos.y))
+                } else if s.p5.gump_positions.get_cloned(serial) is .Some(pos) {
+                    .Some((pos.x, pos.y))
+                } else if s.ctx2.ui.saved_positions.get_cloned(serial.to_u64()) is .Some(pos) {
+                    .Some((pos.x, pos.y))
+                } else {
+                    .None
+                }
+                let mut_has_texture = false
+                let mut_gw: i32 = 0
+                let mut_gh: i32 = 0
+                if s.dataset is .Some(ds) {
+                    if ds.gump(graphic.to_u64()) is .Some(info) && !info.is_empty() {
+                        let gw = info.width().to_i32()
+                        let gh = info.height().to_i32()
+                        if gw > 0 && gh > 0 {
+                            mut_has_texture = true
+                            mut_gw = gw
+                            mut_gh = gh
+                        }
+                    }
+                }
+                let placement = classicuo.game.ContainerPlacement {
+                    has_gump_texture: mut_has_texture,
+                    override_location: s.profile.override_container_location,
+                }
+                let rect = classicuo.game.ContainerRect {
+                    x: s.state.container_x,
+                    y: s.state.container_y,
+                    w: 0,
+                    h: 0,
+                }
+                let placed = classicuo.game.calculate_container_position(
+                    mut rect,
+                    cached,
+                    mut_gw,
+                    mut_gh,
+                    1.0f32,
+                    s.p5.ui.client_width,
+                    s.p5.ui.client_height,
+                    placement,
+                    s.profile.override_container_location_setting.to_i32(),
+                    s.profile.override_container_location_position.x,
+                    s.profile.override_container_location_position.y,
+                    .None,
+                )
+                s.state.container_x = placed.x
+                s.state.container_y = placed.y
+                s.calculated_container_serial = serial
+                s.calculated_container_x = placed.x
+                s.calculated_container_y = placed.y
                 if s.p5.ui.controls.len() > s.p5.ui.root {
                     s.p5.ui.controls[s.p5.ui.root].tag = serial.to_i64()
                 }
             },
             .RemoveGumpPosition { serial } => {
+                let _ = s.state.ui.gump_positions.remove(serial)
                 let _ = s.ctx2.ui.saved_positions.remove(serial.to_u64())
                 let _ = s.p5.gump_positions.remove(serial)
             },

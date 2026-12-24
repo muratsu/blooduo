@@ -1,0 +1,521 @@
+// Tests for profile gump restore behavior, spellbook minimized persistence,
+// macro editor actions, combat book rebuild/unification and session login gumps.
+
+namespace classicuo.session
+
+priv fn gf_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn gf_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn gf_inject(mut s: Session, id: u8, body: Vec<u8>) -> u64 {
+    let bytes = gf_packet(s.version, id, body)
+    s.feed_bytes(bytes.view_of())
+}
+
+priv fn gf_find_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for i in 0..packets.len() {
+        if packets[i].id == id {
+            return .Some(packets[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn gf_stage_login(mut s: Session, player_serial: u32) -> bool {
+    if !s.connect("alice", "secret") {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let list: Vec<u8> = []
+    list.push_byte(0)
+    list.push_u16_be(1)
+    list.push_u16_be(3)
+    gf_pad_ascii(mut list, "Atlantic", 32)
+    list.push_byte(50)
+    list.push_byte(1)
+    list.push_u32_be(0x0102_0304)
+    if gf_inject(mut s, 0xA8, list) != 1 {
+        return false
+    }
+    if !s.request_action(.SelectServer(1)) {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let relay: Vec<u8> = []
+    relay.push_u32_le(0x0102_0304)
+    relay.push_u16_be(2593)
+    relay.push_u32_be(0xDEAD_BEEF)
+    if gf_inject(mut s, 0x8C, relay) != 1 {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let chars: Vec<u8> = []
+    chars.push_byte(1)
+    gf_pad_ascii(mut chars, "Hero", 30)
+    for _ in 0..30 {
+        chars.push_byte(0)
+    }
+    chars.push_byte(0)
+    chars.push_u32_be(0)
+    if gf_inject(mut s, 0xA9, chars) != 1 {
+        return false
+    }
+    if !s.request_action(.SelectCharacter(0)) {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let enter: Vec<u8> = []
+    enter.push_u32_be(player_serial)
+    enter.push_u32_be(0)
+    enter.push_u16_be(0x0190)
+    enter.push_u16_be(1000)
+    enter.push_u16_be(1000)
+    enter.push_u16_be(0)
+    enter.push_byte(0)
+    if gf_inject(mut s, 0x1B, enter) != 1 {
+        return false
+    }
+    let complete: Vec<u8> = []
+    if gf_inject(mut s, 0x55, complete) != 1 {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    s.snapshot().phase == .InGame && s.snapshot().scene == .Game
+}
+
+priv fn gf_add_item(mut s: Session, serial: u64, graphic: u16) {
+    let item = classicuo.world.WorldItem.new(serial)
+    item.graphic = graphic
+    if s.state.world.player() is .Some(p) {
+        item.x = p.x
+        item.y = p.y
+        item.container = p.serial.to_u32()
+        item.root_container = p.serial
+    }
+    let _ = s.state.world.add_item(item)
+    s.p5.world = s.state.world.clone()
+}
+
+priv fn gf_queue_has(s: Session, serial: u32) -> bool {
+    let actions = s.game.use_item_queue.actions_view()
+    for i in 0..actions.len() {
+        if actions[i] == serial {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gf_click_at(mut s: Session, id: u64) -> bool {
+    if id >= s.p5.ui.controls.len() || s.p5.ui.controls[id].is_disposed {
+        return false
+    }
+    let cx = s.p5.ui.screen_x(id) + s.p5.ui.controls[id].offset_x + s.p5.ui.controls[id].width / 2
+    let cy = s.p5.ui.screen_y(id) + s.p5.ui.controls[id].offset_y + s.p5.ui.controls[id].height / 2
+    s.ui_mouse_move(cx, cy)
+    s.ui_mouse_down(cx, cy, .Left)
+    s.ui_mouse_up(cx, cy, .Left)
+    true
+}
+
+test "gump_followup container restore disposes queues click and reopens at saved position" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert gf_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_events()
+    let serial: u64 = 0x4000_0400
+    gf_add_item(mut s, serial, 0x003C)
+    let old = ses_open_container_gump(mut s, 0x4000_0400, 0x003C, false, 200, 180)
+    assert old != 0u64
+    assert s.state.ui.container_gumps.get_cloned(0x4000_0400) is .Some(info) && info.screen_x == 200 && info.screen_y == 180
+    let saved = s.save_profile_gumps_xml()
+    assert saved.contains("type=\"2\"")
+    let _ = s.drain_events()
+    assert s.restore_profile_gumps_xml(saved) >= 1
+    assert s.p5.ui.controls[old].is_disposed
+    assert ses_find_gump(s.p5.ui, .Container, 0x4000_0400) is .None
+    assert s.state.ui.container_gumps.get_cloned(0x4000_0400) is .None
+    assert s.state.ui.gump_positions.get_cloned(0x4000_0400) is .Some(_)
+    assert gf_queue_has(s, 0x4000_0400u32)
+    let _ = s.drain_outgoing()
+    let _ = s.tick(16.0f32)
+    let _ = s.tick(1100.0f32)
+    let out = s.drain_outgoing()
+    let .Some(double_click) = gf_find_outgoing(out, 0x06) else {
+        assert false
+        return
+    }
+    let reader = classicuo.io.StackDataReader.new(double_click.bytes.view_of())
+    assert reader.read_u8() == 0x06
+    assert reader.read_u32_be() == 0x4000_0400u32
+
+    // The server's reply reopens the container from the profile position.
+    let open: Vec<u8> = []
+    open.push_u32_be(0x4000_0400)
+    open.push_u16_be(0x003C)
+    assert gf_inject(mut s, 0x24, open) == 1
+    let reopened = ses_find_gump(s.p5.ui, .Container, 0x4000_0400) ?? 0
+    assert reopened != 0u64 && reopened != old
+    assert s.p5.ui.controls[reopened].x == 200 && s.p5.ui.controls[reopened].y == 180
+    assert s.state.ui.container_gumps.get_cloned(0x4000_0400) is .Some(info2) && info2.screen_x == 200
+}
+
+test "gump_followup nonplayer paperdoll restore disposes and spellbook restores minimized" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert gf_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_events()
+
+    let other = classicuo.world.WorldMobile.new(0x2222)
+    other.name = "Other"
+    let _ = s.state.world.add_mobile(other)
+    let other_gid = ses_paperdoll_open_gump(mut s, 0x2222, false, 80, 60)
+    assert other_gid != 0u64
+    let saved_pd = s.save_profile_gumps_xml()
+    assert saved_pd.contains("type=\"9\"")
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    assert s.restore_profile_gumps_xml(saved_pd) == 0
+    assert s.p5.ui.controls[other_gid].is_disposed
+    assert ses_find_gump(s.p5.ui, .PaperDoll, 0x2222) is .None
+
+    // Player paperdoll restore still applies minimized state and queues the click.
+    let player = s.state.world.player_serial ?? 0x1122_3344
+    let pd = ses_paperdoll_open_gump(mut s, player, true, 120, 120)
+    assert pd != 0u64
+    let .Some(pd_state) = s.paperdoll_states.get_cloned(pd) else { assert false; return }
+    classicuo.gumps.paperdoll_set_minimized(mut s.p5.ui, mut pd_state, true)
+    let _ = s.paperdoll_states.insert(pd, pd_state);
+    let saved_player_pd = s.save_profile_gumps_xml()
+    s.p5.ui.dispose(pd)
+    let _ = s.tick(16.0f32)
+    let _ = s.drain_events()
+    assert s.restore_profile_gumps_xml(saved_player_pd) >= 1
+    let new_pd = ses_find_gump(s.p5.ui, .PaperDoll, player.to_u32()) ?? 0
+    assert new_pd != 0u64
+    if s.paperdoll_states.get_cloned(new_pd) is .Some(st) {
+        assert st.is_minimized
+        if st.restore_double_click_serial is .Some(restore_serial) {
+            assert restore_serial == player.to_u32()
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert gf_queue_has(s, player.to_u32())
+
+    // Spellbook save writes isminimized and restore reapplies it.
+    let book_serial: u64 = 0x4000_0410
+    gf_add_item(mut s, book_serial, 0x0EFA)
+    let book_gid = ses_spellbook_open_gump(mut s, 0x4000_0410, 100, 100)
+    assert book_gid != 0u64
+    if s.spellbook_states.get_cloned(book_gid) is .Some(sb_base) {
+        classicuo.gumps.SpellbookGump.set_minimized(mut sb_base, mut s.p5.ui, true)
+        let _ = s.spellbook_states.insert(book_gid, sb_base);
+    } else {
+        assert false
+    }
+    let saved_book = s.save_profile_gumps_xml()
+    assert saved_book.contains("type=\"11\"")
+    assert saved_book.contains("isminimized=\"True\"")
+    s.p5.ui.dispose(book_gid)
+    let _ = s.tick(16.0f32)
+    assert s.spellbook_gump_id(0x4000_0410) is .None
+    let _ = s.drain_events()
+    assert s.restore_profile_gumps_xml(saved_book) >= 1
+    let restored_book = s.spellbook_gump_id(0x4000_0410) ?? 0
+    assert restored_book != 0u64
+    if s.spellbook_states.get_cloned(restored_book) is .Some(sb2) {
+        assert sb2.is_minimized
+        assert s.p5.ui.controls[sb2.pic_base].gump_pic.graphic == sb2.info.minimized_graphic
+    } else {
+        assert false
+    }
+}
+
+priv fn gf_spb_add_contained(mut s: Session, serial: u32, graphic: u16, amount: u16, container: u32) {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_u16_be(graphic)
+    body.push_byte(0)
+    body.push_u16_be(amount)
+    body.push_u16_be(10)
+    body.push_u16_be(20)
+    body.push_byte(0)
+    body.push_u32_be(container)
+    body.push_u16_be(0)
+    let _ = gf_inject(mut s, 0x25, body);
+}
+
+test "gump_followup spellbook macro editor and macro gump actions are wired" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert gf_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    s.profile.fast_spells_assign = true
+    let _ = s.drain_events()
+    let serial: u64 = 0x4000_0420
+    gf_add_item(mut s, serial, 0x0EFA)
+    gf_spb_add_contained(mut s, 0x2000_0001, 0x1F2E, 1, 0x4000_0420)
+    let book_gid = ses_spellbook_open_gump(mut s, 0x4000_0420, 100, 100)
+    assert book_gid != 0u64
+    let _ = s.tick(16.0f32)
+    let .Some(s0) = s.spellbook_states.get_cloned(book_gid) else { assert false; return }
+    assert s0.icons.len() >= 1
+    classicuo.gumps.SpellbookGump.set_active_page(mut s0, mut s.p5.ui, s0.max_page)
+    let _ = s.spellbook_states.insert(book_gid, s0);
+    let _ = s.tick(16.0f32)
+    let .Some(sb) = s.spellbook_states.get_cloned(book_gid) else { assert false; return }
+    let icon = sb.icons[0].control_id
+    let ix = s.p5.ui.screen_x(icon) + 20
+    let iy = s.p5.ui.screen_y(icon) + 20
+    s.p5.ui.ctrl_down = true
+    s.p5.ui.alt_down = true
+    s.ui_mouse_move(ix, iy)
+    s.ui_mouse_down(ix, iy, .Left)
+    s.ui_mouse_up(ix, iy, .Left)
+    s.p5.ui.ctrl_down = false
+    s.p5.ui.alt_down = false
+    assert s.macro_gump_id() is .Some(_)
+    assert s.macros().find_by_name("Clumsy") is .Some(_)
+
+    // Macro editor CreateMacroButton is no longer log-only.
+    let _ = s.drain_events()
+    let mut_create: u64 = 0
+    for i in 0..s.p5.ui.controls.len() {
+        let c = s.p5.ui.controls[i]
+        if c.kind == .HitBox && c.button.graphic_normal == 0x4E42 && c.button.to_page == 2 && !c.is_disposed {
+            mut_create = i
+            break
+        }
+    }
+    assert mut_create != 0u64
+    s.ui_mouse_move(220, 180)
+    assert s.ui_click_control(mut_create)
+    let buttons = s.macro_button_ids()
+    assert buttons.len() >= 1
+
+    // OpenMacroOptions disposes the editor and opens Options on the Macros tab.
+    let _ = s.drain_events()
+    let mut_opts: u64 = 0
+    for i in 0..s.p5.ui.controls.len() {
+        let c = s.p5.ui.controls[i]
+        if c.kind == .HitBox && c.button.graphic_normal == 0x4E42 && c.button.to_page == 3 && !c.is_disposed {
+            mut_opts = i
+            break
+        }
+    }
+    assert mut_opts != 0u64
+    assert s.ui_click_control(mut_opts)
+    assert s.macro_gump_id() is .None
+    assert s.options_is_open()
+    assert s.options_active_tab() == .Some(.Macros)
+}
+
+test "gump_followup combat book update contents rebuild and unified state" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert gf_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let ps = s.state.world.player_serial ?? 0x1122_3344
+    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+        p.abilities_primary = 0x0001
+        p.abilities_secondary = 0x0082
+        let _ = s.state.world.mobiles.insert(ps, p)
+    }
+    let _ = s.drain_events()
+    let gid = ses_combat_book_open_gump(mut s)
+    assert gid != 0u64
+    assert s.combat_book_state is .Some(_)
+    assert s.combat_book_gump_id() == .Some(gid)
+    assert ses_combat_book_gump_id(s) == .Some(gid)
+    assert s.extras.combat_book is .Some(cb) && cb.gump == gid
+    assert s.misc_combat_book_state is .Some(cb2) && cb2.gump == gid
+    assert ses_action_ui_state(s).combat_book_open
+
+    let .Some(g0) = s.combat_book_state.clone() else { assert false; return }
+    let old_label = g0.ability_labels[0]
+    let corner_right = g0.page_corner_right
+    assert ses_combat_book_handle_double_click(mut s, corner_right, .Left)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    s.p5.ui.push_event(classicuo.ui.UiEvent {
+        kind: .UpdateContents,
+        target: gid,
+        source: gid,
+    })
+    let drained = s.process_ui_events()
+    assert drained.len() >= 1
+    let .Some(g1) = s.combat_book_state.clone() else { assert false; return }
+    assert g1.gump == gid
+    assert g1.active_page == g1.dictionary_pages_count
+    assert g1.ability_labels.len() == 32
+    assert g1.ability_labels[0] != old_label
+    assert s.p5.ui.controls[old_label].is_disposed
+    assert s.p5.ui.controls[g1.ability_labels[0]].kind == .HoveredLabel
+    let _ = s.drain_events()
+    assert ses_combat_book_close(mut s)
+    assert s.combat_book_state is .None
+    assert s.extras.combat_book is .None
+    assert s.misc_combat_book_state is .None
+    assert !ses_action_ui_state(s).combat_book_open
+}
+
+test "gump_followup login server and character selection gumps route session ui events" {
+    let settings = classicuo.configuration.Settings.new()
+    let s = Session.with_version(settings, classicuo.utility.CV_7000)
+    s.resize(640, 480)
+    s.sync_login_gumps()
+    let login_gid = s.login_gump_id() ?? 0
+    assert login_gid != 0u64
+    let .Some(login_model) = s.login_gump.clone() else { assert false; return }
+    assert login_model.gump == login_gid
+    assert s.snapshot().gumps == 1
+
+    // Type into the account field through session UI events.
+    assert s.ui_focus_control(login_model.account_field)
+    for ch in "alice".chars() {
+        let cp: u32 = ch
+        s.p5.ui.text_input(cp)
+        let _ = s.process_ui_events()
+    }
+    if s.login_gump.clone() is .Some(m) {
+        assert m.account_text == "alice"
+    } else {
+        assert false
+    }
+    classicuo.gumps.LoginGump.set_password_text(mut login_model, mut s.p5.ui, "secret")
+    s.login_gump = .Some(login_model)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let .Some(m2) = s.login_gump.clone() else { assert false; return }
+    assert s.ui_click_control(m2.next_arrow)
+    let out = s.drain_outgoing()
+    assert gf_find_outgoing(out, 0x80) is .Some(_)
+    assert s.snapshot().connected && s.snapshot().login_step == .VerifyingAccount
+    let _ = s.drain_events()
+
+    // Server list packet opens the interactive server selection gump.
+    let list: Vec<u8> = []
+    list.push_byte(0)
+    list.push_u16_be(1)
+    list.push_u16_be(3)
+    gf_pad_ascii(mut list, "Atlantic", 32)
+    list.push_byte(50)
+    list.push_byte(1)
+    list.push_u32_be(0x0102_0304)
+    assert gf_inject(mut s, 0xA8, list) == 1
+    let server_gid = s.server_selection_gump_id() ?? 0
+    assert server_gid != 0u64
+    let .Some(server_model) = s.server_selection_gump.clone() else { assert false; return }
+    assert server_model.entries.len() == 1
+    assert server_model.entries[0].entry.name == "Atlantic"
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    assert gf_click_at(mut s, server_model.entries[0].control)
+    let select_out = s.drain_outgoing()
+    assert gf_find_outgoing(select_out, 0xA0) is .Some(_)
+    assert s.snapshot().login_step == .LoginInToServer
+    let _ = s.drain_events()
+
+    // Character selection gump buttons and entries route through session actions.
+    let relay: Vec<u8> = []
+    relay.push_u32_le(0x0102_0304)
+    relay.push_u16_be(2593)
+    relay.push_u32_be(0xDEAD_BEEF)
+    assert gf_inject(mut s, 0x8C, relay) == 1
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let chars: Vec<u8> = []
+    chars.push_byte(2)
+    gf_pad_ascii(mut chars, "Hero", 30)
+    for _ in 0..30 {
+        chars.push_byte(0)
+    }
+    gf_pad_ascii(mut chars, "", 30)
+    for _ in 0..30 {
+        chars.push_byte(0)
+    }
+    chars.push_byte(0)
+    chars.push_u32_be(0)
+    assert gf_inject(mut s, 0xA9, chars) == 1
+    let char_gid = s.character_selection_gump_id() ?? 0
+    assert char_gid != 0u64
+    let .Some(char_model) = s.character_selection_gump.clone() else { assert false; return }
+    assert char_model.entries.len() == 1
+    assert gf_click_at(mut s, char_model.entries[0].control)
+    if s.character_selection_gump.clone() is .Some(cm) {
+        assert cm.selected_character == 0
+    } else {
+        assert false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    assert s.ui_click_control(char_model.delete_button)
+    if s.character_selection_gump.clone() is .Some(cm2) {
+        assert cm2.delete_dialog_gump is .Some(_)
+    } else {
+        assert false
+    }
+    let .Some(cm3) = s.character_selection_gump.clone() else { assert false; return }
+    let dlg = cm3.delete_dialog_gump ?? 0
+    assert dlg != 0u64
+    let _ = s.drain_outgoing()
+    assert s.ui_click_control(cm3.delete_button)
+    // Re-open delete dialog and confirm OK sends 0x83.
+    if s.character_selection_gump.clone() is .Some(cm4) {
+        let dlg2 = cm4.delete_dialog_gump ?? 0
+        assert dlg2 != 0u64
+        let ok_btn: u64 = 0
+        for child in s.p5.ui.controls[dlg2].children {
+            if s.p5.ui.controls[child].kind == .Button && s.p5.ui.controls[child].button.button_id == classicuo.gumps.LOGIN_BUTTON_ID_OK {
+                ok_btn = child
+            }
+        }
+        assert ok_btn != 0u64
+        assert s.ui_click_control(ok_btn)
+    } else {
+        assert false
+    }
+    assert gf_find_outgoing(s.drain_outgoing(), 0x83) is .Some(_)
+    let _ = s.drain_events()
+    let .Some(cm5) = s.character_selection_gump.clone() else { assert false; return }
+    let _ = s.drain_outgoing()
+    assert s.ui_click_control(cm5.next_button)
+    assert gf_find_outgoing(s.drain_outgoing(), 0x5D) is .Some(_)
+}
