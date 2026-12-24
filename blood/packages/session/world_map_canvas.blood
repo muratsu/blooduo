@@ -70,6 +70,8 @@ pub struct WorldMapCanvas {
     pub render_revision: u64
     pub points: Vec<WorldMapCanvasPoint>
     pub texts: Vec<WorldMapCanvasText>
+    /// True when dataset fonts rendered at least one span into `pixels`.
+    pub text_baked: bool
 }
 
 pub fn WorldMapCanvas.pixel(c: WorldMapCanvas, x: i32, y: i32) -> Option<u32> {
@@ -640,6 +642,17 @@ priv fn wmc_text_size(s: Session, font: u8, text: str) -> (i32, i32) {
         if m.0 > 0i64 && m.1 > 0i64 {
             return (m.0.to_i32(), m.1.to_i32())
         }
+        let candidates: [u8; 3] = [3u8, 1u8, 0u8]
+        for candidate in candidates {
+            let m2 = if non_ascii {
+                ds.unicode_text_metrics(candidate, text)
+            } else {
+                ds.ascii_text_metrics(candidate, text)
+            }
+            if m2.0 > 0i64 && m2.1 > 0i64 {
+                return (m2.0.to_i32(), m2.1.to_i32())
+            }
+        }
     }
     let chars = classicuo.textedit.char_count(text).to_i32()
     let w = if chars > 0 { chars * 6 } else { 1 }
@@ -665,6 +678,100 @@ priv fn wmc_push_text(
         layer,
         background,
     })
+}
+
+priv fn wmc_text_has_non_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 128u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wmc_render_text(
+    s: Session,
+    font: u8,
+    text: str,
+    hue: u16,
+) -> Option<classicuo.assets.FontInfo> {
+    let .Some(ds) = s.dataset else { return .None }
+    if !ds.fonts_loaded() || text.is_empty() {
+        return .None
+    }
+    let unicode = wmc_text_has_non_ascii(text)
+    let candidates: [u8; 4] = [font, 3u8, 1u8, 0u8]
+    for candidate in candidates {
+        let info = if unicode {
+            ds.render_unicode_text(candidate, text, hue, 0i64, .Left, 0u16)
+        } else {
+            ds.render_ascii_text(candidate, text, hue, 0i64, .Left, 0u16)
+        }
+        if !info.is_empty() && info.width() > 0i64 && info.height() > 0i64 {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
+/// Bakes one text span into the canvas bitmap via the dataset's real UO glyph
+/// renderer. Returns false when no dataset fonts/glyphs are available.
+priv fn wmc_bake_text(
+    mut canvas: WorldMapCanvas,
+    clip: classicuo.renderer.Rect,
+    s: Session,
+    text: str,
+    x: i32,
+    y: i32,
+    hue: u16,
+    font: u8,
+) -> bool {
+    let info_opt = wmc_render_text(s, font, text, hue)
+    let .Some(info) = info_opt else { return false }
+    let w = info.width()
+    let h = info.height()
+    let data = info.data()
+    let py: i64 = 0
+    while py < h {
+        let px: i64 = 0
+        while px < w {
+            let at = (py * w + px).to_u64()
+            if at < data.len() {
+                let p = data[at]
+                if ((p >> 24) & 0xFFu32) != 0u32 {
+                    wmc_blend_pixel(
+                        mut canvas.pixels,
+                        canvas.width,
+                        canvas.height,
+                        clip,
+                        x + px.to_i32(),
+                        y + py.to_i32(),
+                        p,
+                    )
+                }
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+    canvas.text_baked = true
+    true
+}
+
+priv fn wmc_emit_text(
+    mut canvas: WorldMapCanvas,
+    s: Session,
+    clip: classicuo.renderer.Rect,
+    text: str,
+    x: i32,
+    y: i32,
+    hue: u16,
+    font: u8,
+    layer: i32,
+    background: bool,
+) {
+    let _ = wmc_bake_text(mut canvas, clip, s, text, x, y, hue, font)
+    wmc_push_text(mut canvas, text, x, y, hue, font, layer, background)
 }
 
 priv fn wmc_notoriety_hue(s: Session, flag: classicuo.game.NotorietyFlag) -> u16 {
@@ -984,6 +1091,7 @@ priv fn wmc_draw_mobile_name(
     gy: i32,
     half_w: i32,
     half_h: i32,
+    clip: classicuo.renderer.Rect,
     wx: i32,
     wy: i32,
     pos: classicuo.renderer.Point,
@@ -1018,7 +1126,7 @@ priv fn wmc_draw_mobile_name(
     let xx = mut_rx - tw / 2
     let yy = mut_ry - th
     let out_hue = if is_party { 0x0034u16 } else { hue }
-    wmc_push_text(mut canvas, name, xx, yy, out_hue, 0u8, 20, false)
+    wmc_emit_text(mut canvas, s, clip, name, xx, yy, out_hue, 0u8, 20, false)
 }
 
 priv fn wmc_draw_mobile(
@@ -1065,6 +1173,7 @@ priv fn wmc_draw_mobile(
             gy,
             half_w,
             half_h,
+            clip,
             wx,
             wy,
             pos,
@@ -1142,7 +1251,7 @@ priv fn wmc_entity_draw(
         } else {
             0x0034u16
         }
-        wmc_push_text(mut canvas, display_name, xx, yy, hue, 0u8, 20, false)
+        wmc_emit_text(mut canvas, s, clip, display_name, xx, yy, hue, 0u8, 20, false)
     }
     if st.settings.show_group_bar {
         wmc_draw_hp_bar(mut canvas, clip, pos.x, pos.y + WORLD_MAP_DOT_SIZE + 1, entity.hp)
@@ -1202,6 +1311,7 @@ pub fn ses_world_map_canvas_build(
         render_revision: s.world_map_revision,
         points: Vec.new(),
         texts: Vec.new(),
+        text_baked: false,
     }
     let gx = WORLD_MAP_BORDER
     let gy = WORLD_MAP_BORDER
@@ -1420,7 +1530,7 @@ pub fn ses_world_map_canvas_build(
                         th + 4,
                         wmc_color_black(),
                     )
-                    wmc_push_text(mut canvas, marker.name.clone(), xx, yy, 0xFFFFu16, font_u8, 30, true)
+                    wmc_emit_text(mut canvas, s, clip, marker.name, xx, yy, 0xFFFFu16, font_u8, 30, true)
                 }
             }
         }
@@ -1685,7 +1795,7 @@ pub fn ses_world_map_canvas_build(
                     text.push(sext)
                 }
             }
-            wmc_push_text(mut canvas, text, gx + 5, gy + 5, 0xFFFFu16, 3u8, 40, false)
+            wmc_emit_text(mut canvas, s, clip, text, gx + 5, gy + 5, 0xFFFFu16, 3u8, 40, false)
         }
         if st.settings.show_mouse_coordinates {
             if st.last_mouse_position is .Some(mouse) {
@@ -1709,7 +1819,7 @@ pub fn ses_world_map_canvas_build(
                 }
                 let (_, th) = wmc_text_size(s, 3u8, mut_mouse)
                 let my = gy + canvas.height - th - 15
-                wmc_push_text(mut canvas, mut_mouse, gx + 5, my, 0xFFFFu16, 3u8, 40, false)
+                wmc_emit_text(mut canvas, s, clip, mut_mouse, gx + 5, my, 0xFFFFu16, 3u8, 40, false)
             }
         }
     }

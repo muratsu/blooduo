@@ -671,3 +671,158 @@ test "session world map canvas multi bounds zoom flip rotation and clip" {
         assert c4.pixel(31, 29) != .Some(darkgray)
     }
 }
+
+priv fn wmc_test_ascii_font() -> Vec<u8> {
+    let data = Vec.zeroed_u8(1u64 + 224u64 * 5u64)
+    let i: u64 = 0
+    while i < 224u64 {
+        let base = 1u64 + i * 5u64
+        data[base] = 1
+        data[base + 1u64] = 1
+        data[base + 2u64] = 0
+        data.put_u16_le(base + 3u64, 0x7FFFu16)
+        i += 1u64
+    }
+    data
+}
+
+priv fn wmc_test_unicode_font() -> Vec<u8> {
+    let data = Vec.zeroed_u8(0x40000)
+    let off = 0x40000u32
+    // 'Ä' U+00C4 -> 2x2 opaque glyph.
+    data.put_u32_le(0x00C4u64 * 4u64, off)
+    data.push_byte(0)
+    data.push_byte(0)
+    data.push_byte(2)
+    data.push_byte(2)
+    data.push_byte(0xC0)
+    data.push_byte(0xC0)
+    data
+}
+
+priv fn wmc_test_dataset_fonts(tile: u16) -> classicuo.asset_set.UODataSet needs { std.sys.Fs } {
+    let opts = classicuo.asset_set.AssetSetOptions.new()
+    opts.version = classicuo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    opts.add_preload("map0.mul", wmc_test_map_bytes(32u64, tile))
+    opts.add_preload("staidx0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE))
+    opts.add_preload("statics0.mul", Vec.new<u8>())
+    opts.add_preload("tiledata.mul", Vec.zeroed_u8(
+        512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE + classicuo.assets.OLD_STATIC_GROUP_SIZE,
+    ))
+    opts.add_preload("hues.mul", Vec.zeroed_u8(classicuo.assets.HUES_GROUP_SIZE))
+    opts.add_preload("radarcol.mul", wmc_test_radar())
+    opts.add_preload("fonts.mul", wmc_test_ascii_font())
+    opts.add_preload("unifont.mul", wmc_test_unicode_font())
+    classicuo.asset_set.UODataSet.load(opts)
+}
+
+priv fn wmc_test_region_has_color(c: WorldMapCanvas, x: i32, y: i32, w: i32, h: i32, color: u32) -> bool {
+    let py = y
+    while py < y + h {
+        let px = x
+        while px < x + w {
+            if c.pixel(px, py) == .Some(color) {
+                return true
+            }
+            px += 1
+        }
+        py += 1
+    }
+    false
+}
+
+priv fn wmc_test_region_differs_from(c: WorldMapCanvas, x: i32, y: i32, w: i32, h: i32, color: u32) -> bool {
+    let py = y
+    while py < y + h {
+        let px = x
+        while px < x + w {
+            if c.pixel(px, py) is .Some(v) && v != color {
+                return true
+            }
+            px += 1
+        }
+        py += 1
+    }
+    false
+}
+
+test "session world map canvas bakes dataset ascii and unicode text into pixels" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        let p = wmc_test_profile()
+        p.world_map_zoom_index = 7
+        p.world_map_show_markers = true
+        p.world_map_show_markers_names = true
+        p.world_map_show_coordinates = true
+        p.world_map_show_mobiles = true
+        p.world_map_show_party = true
+        p.world_map_show_player_name = true
+        p.world_map_show_group_name = true
+        p.world_map_show_mouse_coordinates = false
+        s.set_profile(p)
+        assert ses_stage_login(mut s, 0x1122_3344)
+        wmc_test_set_player(mut s, 16u16, 16u16)
+        if s.state.world.mobiles.get_cloned(0x1122_3344u64) is .Some(pl) {
+            pl.name = "Hero"
+            let _ = s.state.world.mobiles.insert(0x1122_3344u64, pl)
+        }
+        let party_serial = 0x0000_0077u32
+        wmc_test_set_party(mut s, 0x1122_3344u32, party_serial)
+        wmc_test_add_mobile(mut s, party_serial.to_u64(), 12u16, 16u16, "Pal", .Ally)
+        let wopts = classicuo.game.WorldMapUpdateOptions {
+            is_guild: true,
+            from_packet: true,
+            enabled: true,
+        }
+        let _ = s.ctx2.wmap.add_or_update(
+            0x0000_0099u64,
+            16,
+            12,
+            75,
+            0,
+            .Some("GuildMate"),
+            1000u64,
+            wopts,
+        )
+        s.set_dataset(wmc_test_dataset_fonts(5u16))
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert s.request_action(.OpenWorldMap)
+        let _ = s.tick(16.0f32)
+        wmc_test_add_marker(mut s, 16, 16, "red")
+        if s.world_map_state() is .Some(st0) {
+            let st = st0
+            st.marker_files[0].markers[0].name = "Ä"
+            s.world_map_state = .Some(st)
+        }
+        ses_world_map_request_update(mut s)
+        let _ = s.tick(16.0f32)
+        let c = s.world_map_canvas() ?? return
+        assert c.text_baked
+        assert c.texts.len() >= 4u64
+        let white = 0xFFFF_FFFFu32
+        let blue = 0xFFFF_0000u32
+        let saw_marker = false
+        let saw_coords = false
+        let saw_mobile_names: u64 = 0
+        for t in c.texts {
+            if t.text == "Ä" {
+                assert wmc_test_region_has_color(c, t.x, t.y, 12, 8, white)
+                saw_marker = true
+            }
+            if t.text.contains("16, 16 (0) [7]") {
+                assert wmc_test_region_has_color(c, t.x, t.y, 40, 8, white)
+                saw_coords = true
+            }
+            if t.layer == 20 {
+                if wmc_test_region_differs_from(c, t.x, t.y - 1, 20, 8, blue) {
+                    saw_mobile_names += 1u64
+                }
+            }
+        }
+        assert saw_marker
+        assert saw_coords
+        assert saw_mobile_names >= 2u64
+    }
+}
