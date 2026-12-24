@@ -65,6 +65,13 @@ priv struct App5RenderReport {
     plugin_focus_gained: u64
     plugin_focus_lost: u64
     plugin_syncs: u64
+    plugin_draw_lists: u64
+    plugin_draw_commands: u64
+    plugin_draw_calls: u64
+    plugin_draw_primitives: u64
+    plugin_gfx_resources: u64
+    plugin_sdl_events: u64
+    plugin_sdl_events_handled: u64
 }
 
 priv struct App5Pipeline {
@@ -347,7 +354,29 @@ priv fn app5_pipeline_new(
     }
 }
 
+/// Deterministic opaque SDL-style event id for the WndProc/SdlEvent hook boundary.
+priv fn app5_input_sdl_code(ev: App5InputEvent) -> i64 {
+    match ev {
+        .None => 0i64,
+        .Quit => 0x100i64,
+        .Close => 0x101i64,
+        .Resize { width, height } => 0x200i64 + (width.to_i64() << 16) + height.to_i64(),
+        .MouseMove { x, y } => 0x300i64 + (x.to_i64() << 16) + (y.to_i64() & 0xFFFFi64),
+        .MouseDown { x, y, button } => 0x400i64 + button.code().to_i64() * 65536i64 + x.to_i64(),
+        .MouseUp { x, y, button } => 0x500i64 + button.code().to_i64() * 65536i64 + x.to_i64(),
+        .MouseWheel { dy, up, .. } => 0x600i64 + (if up { 1i64 } else { 0i64 }) + dy.to_i64(),
+        .KeyDown { key, mods } => 0x700i64 + key.to_i64() * 65536i64 + mods.to_i64(),
+        .KeyUp { key, mods } => 0x800i64 + key.to_i64() * 65536i64 + mods.to_i64(),
+        .Text { scalar } => 0x900i64 + scalar.to_i64(),
+        .Focus { focused } => 0xA00i64 + (if focused { 1i64 } else { 0i64 }),
+    }
+}
+
 priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
+    if p.plugins.process_sdl_event(app5_input_sdl_code(ev)) != 0 {
+        p.events += 1
+        return
+    }
     match ev {
         .None => {
             return
@@ -486,20 +515,23 @@ priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
     }
 }
 
-priv fn app5_synthetic_packet_tick(version: u32, frame: u64) -> u64 {
+priv fn app5_synthetic_packet(version: u32, frame: u64) -> Vec<u8> {
     let table = classicuo.network.PacketsTable.new(version)
     let ping_index = (frame & 0x7Fu64).to_u8()
-    let packet = classicuo.network.build_ping(table.get_packet_length(0x73).to_i64(), ping_index)
-    let reader = classicuo.io.StackDataReader.new(packet)
-    if reader.remaining() < 2i64 {
-        return 0u64
+    classicuo.network.build_ping(table.get_packet_length(0x73).to_i64(), ping_index)
+}
+
+priv fn app5_synthetic_packet_count(data: [u8]) -> u64 {
+    if data.len() >= 2u64 && data[0] == 0x73u8 {
+        1u64
+    } else {
+        0u64
     }
-    let id = reader.read_u8()
-    if id == 0x73u8 {
-        let _ = reader.read_u8()
-        return 1u64
-    }
-    0u64
+}
+
+priv fn app5_synthetic_packet_tick(version: u32, frame: u64) -> u64 {
+    let packet = app5_synthetic_packet(version, frame)
+    app5_synthetic_packet_count(packet.view_of())
 }
 
 priv fn app5_sprite_vertex_from_parts(
@@ -965,8 +997,13 @@ priv struct App5StepOutput {
 
 priv fn app5_pipeline_step(mut p: App5Pipeline) -> App5StepOutput fails { classicuo.graphics.GraphicsError } {
     p.frame += 1u64
-    p.packets += app5_synthetic_packet_tick(p.version, p.frame)
+    let synthetic = app5_synthetic_packet(p.version, p.frame)
+    let filtered = p.plugins.process_packet_in(synthetic.view_of())
+    if filtered.keep {
+        p.packets += app5_synthetic_packet_count(filtered.data.view_of())
+    }
     p.plugins.tick()
+    let _ = p.plugins.process_draw_cmd_list()
 
     let tick = 1000i64 + p.frame.to_i64() * 50i64
     let _ = p.world.update(tick)
@@ -1076,6 +1113,13 @@ priv fn app5_render_demo_frames_impl(
         plugin_focus_gained: plugins.focus_gained,
         plugin_focus_lost: plugins.focus_lost,
         plugin_syncs: plugins.plugin_syncs,
+        plugin_draw_lists: plugins.draw_lists,
+        plugin_draw_commands: plugins.draw_commands,
+        plugin_draw_calls: plugins.draw_calls,
+        plugin_draw_primitives: plugins.draw_primitives,
+        plugin_gfx_resources: plugins.gfx_resources,
+        plugin_sdl_events: plugins.sdl_events,
+        plugin_sdl_events_handled: plugins.sdl_events_handled,
     }
     app5_pipeline_shutdown(mut pipeline)
     report.plugin_closed = true
@@ -1135,7 +1179,9 @@ priv fn app5_report_line(report: App5RenderReport) -> str {
     line.push("entities=${report.world_entities}, ui_controls=${report.ui_controls}, ")
     line.push("plugins=${report.plugin_loaded}/${report.plugin_configured}, ")
     line.push("plugin_ticks=${report.plugin_ticks}, plugin_missing=${report.plugin_missing}, ")
-    line.push("plugin_closed=${report.plugin_closed}")
+    line.push("plugin_closed=${report.plugin_closed}, ")
+    line.push("plugin_draws=${report.plugin_draw_calls}, plugin_draw_commands=${report.plugin_draw_commands}, ")
+    line.push("plugin_gfx_resources=${report.plugin_gfx_resources}")
     line
 }
 
@@ -1293,6 +1339,13 @@ priv fn app5_run_window(
         plugin_focus_gained: plugins.focus_gained,
         plugin_focus_lost: plugins.focus_lost,
         plugin_syncs: plugins.plugin_syncs,
+        plugin_draw_lists: plugins.draw_lists,
+        plugin_draw_commands: plugins.draw_commands,
+        plugin_draw_calls: plugins.draw_calls,
+        plugin_draw_primitives: plugins.draw_primitives,
+        plugin_gfx_resources: plugins.gfx_resources,
+        plugin_sdl_events: plugins.sdl_events,
+        plugin_sdl_events_handled: plugins.sdl_events_handled,
     }
     win.close()
     app5_pipeline_shutdown(mut pipeline)

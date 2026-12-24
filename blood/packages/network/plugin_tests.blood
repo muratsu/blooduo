@@ -204,3 +204,109 @@ test "plugin manager packet hooks run host then plugins in order" {
     assert m2.process_hotkeys(null_host, 0, 0, true)
     assert m2.process_recv_packet(null_host, b"AB").keep
 }
+
+fn n10_cmd_record(cmd: i32, id: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(216)
+    for _ in 0..216u64 { out.push(0u8) }
+    out[0] = (cmd & 0xFF).to_u8()
+    out[1] = ((cmd >> 8) & 0xFF).to_u8()
+    let i: u64 = 0
+    while i < 8u64 {
+        out[8u64 + i] = ((id >> (i * 8u64)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    out
+}
+
+fn n10_cmd_put_i32(mut data: Vec<u8>, off: u64, value: i32) {
+    let raw = if value < 0 {
+        (value.to_i64() + 4_294_967_296i64).to_u64()
+    } else {
+        value.to_u64()
+    }
+    let i: u64 = 0
+    while i < 4u64 {
+        data[off + i] = ((raw >> (i * 8u64)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+fn n10_append_cmd(mut data: Vec<u8>, rec: Vec<u8>) {
+    for b in rec { data.push(b) }
+}
+
+fn n10_draw_list() -> CommandList {
+    let data: Vec<u8> = []
+    let vp = n10_cmd_record(CMD_VIEWPORT, 0u64)
+    n10_cmd_put_i32(mut vp, 4u64, 1)
+    n10_cmd_put_i32(mut vp, 8u64, 2)
+    n10_cmd_put_i32(mut vp, 12u64, 300)
+    n10_cmd_put_i32(mut vp, 16u64, 200)
+    n10_append_cmd(mut data, vp)
+    n10_append_cmd(mut data, n10_cmd_record(CMD_CREATE_VERTEX_BUFFER, 10u64))
+    n10_append_cmd(mut data, n10_cmd_record(CMD_SET_VERTEX_BUFFER, 10u64))
+    n10_append_cmd(mut data, n10_cmd_record(CMD_NEW_BLEND_STATE, 20u64))
+    n10_append_cmd(mut data, n10_cmd_record(CMD_BLEND_STATE, 20u64))
+    let draw = n10_cmd_record(CMD_INDEXED_PRIMITIVE_DATA, 0u64)
+    n10_cmd_put_i32(mut draw, 36u64, 3)
+    n10_append_cmd(mut data, draw)
+    n10_append_cmd(mut data, n10_cmd_record(CMD_DESTROY_RESOURCE, 10u64))
+    CommandList { data, status: 3 }
+}
+
+fn n10_wnd_four(ev: i64) -> i32 { let _ = ev; 4 }
+fn n10_wnd_one(ev: i64) -> i32 { let _ = ev; 1 }
+
+test "draw command list replay preserves HandleCmdList resources stats and state restore" {
+    let resources = GfxResources.new()
+    let state = PluginRenderState {
+        viewport_x: 9, viewport_y: 8, viewport_w: 7, viewport_h: 6,
+        blend_state: .None,
+        ..PluginRenderState.zero()
+    }
+    let list = n10_draw_list()
+    let stats = replay_draw_cmd_list(list.data.view_of(), mut resources, mut state)
+    assert stats.commands == 7u64
+    assert stats.viewport_sets == 1u64
+    assert stats.buffer_binds == 1u64
+    assert stats.state_sets == 1u64
+    assert stats.draws == 1u64 && stats.primitives == 3u64
+    assert stats.resources_created == 2u64
+    assert stats.resources_destroyed == 1u64
+    assert resources.len() == 1u64
+    assert resources.contains(20u64) && !resources.contains(10u64)
+    assert resources.kind(20u64) is .Some(.BlendState)
+    // HandleCmdList restores device state after replay.
+    assert state.viewport_x == 9 && state.viewport_y == 8
+    assert state.viewport_w == 7 && state.viewport_h == 6
+    assert state.blend_state is .None && state.vertex_buffer is .None
+
+    // Short/invalid buffers are ignored safely.
+    let empty = replay_draw_cmd_list(b"abc", mut GfxResources.new(), mut PluginRenderState.zero())
+    assert empty.commands == 0u64
+    // Unknown command tag is counted.
+    let unknown = n10_cmd_record(99, 0u64)
+    let unk = replay_draw_cmd_list(unknown.view_of(), mut GfxResources.new(), mut PluginRenderState.zero())
+    assert unk.unknown_commands == 1u64
+}
+
+test "plugin manager replays draw command lists and ORs wnd proc results" {
+    let m = PluginManager.new()
+    m.register(Plugin.new("one.dll")
+        .with_draw_cmd_list(n10_draw_list)
+        .with_wnd_proc(n10_wnd_four))
+    m.register(Plugin.new("two.dll")
+        .with_wnd_proc(n10_wnd_one))
+    let stats = m.process_draw_cmd_list()
+    assert stats.draws == 1u64 && stats.primitives == 3u64
+    assert m.gfx_resource_total() == 1u64
+    assert m.items_view()[0].gfx_resource_count() == 1u64
+    assert m.items_view()[0].gfx_resource_kind(10u64) is .None
+    assert m.items_view()[0].render_state().viewport_x == 0
+    assert m.process_wnd_proc(0x12i64) == 5i32
+    // Replaying again keeps one live blend resource (vertex recreated+destroyed).
+    let stats2 = m.process_draw_cmd_list()
+    assert stats2.draws == 1u64
+    assert m.gfx_resource_total() == 1u64
+    assert m.items_view()[0].has_gfx_resource(20u64)
+}
