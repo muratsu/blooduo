@@ -4,6 +4,18 @@
 
 This review covers the Blood client on Apple Silicon. The findings come from source inspection. No native benchmarks were run. The figures below are calculations and proposed targets, and the ranking of rendering work is provisional.
 
+## Implementation status
+
+The findings in this document have been addressed in code and deterministic tests:
+
+- **Live timing (`app/live.blood`, `session/flows.blood`, `session/session.blood`)**: live ticks use monotonic elapsed time with fractional-millisecond carry, bounded 250 ms catch-up, explicit focus/sleep resync and no stale-walk burst on resume; offline fixtures keep whole-millisecond deterministic stepping. Presentation interpolation state/API is available on `Session`.
+- **Audio (`audio_engine/`, `app/audio.blood`)**: live output is produced from elapsed time at 44.1 kHz (independent of 30/60/120 FPS), uses a bounded rolling-memory fallback and prefers CoreAudio for interactive macOS sessions; fallback reasons, queue depth, underruns, rejected/dropped bytes and callback underrun metrics are reported.
+- **Metal (`graphics/metal_backend.blood`, `graphics/native/uo_metal.m`)**: vertex buffers are pooled/reused with command-buffer completion tracking; draw/encode/buffer-allocation counters and runtime-gated `os_signpost` intervals (`com.blooduo.metal` / `render`) are exposed; presentation still defers CPU readback.
+- **UI/world rendering (`ui_renderer/overlay.blood`, `app/interactive.blood`, `graphics/ui_window.blood`, `uo_renderer/`)**: unchanged interactive overlays are reused and duplicate image uploads are skipped via content digest; static map chunks have a bounded revision-aware cache; per-frame sprite/gump clones and redundant sorts were removed while preserving output order.
+- **Baseline metrics and regression suite (`app/perf.blood`, `app/live.blood`, `app/bootstrap.blood`, `tools/blooduo/performance.py`, `tests/automation/performance/`)**: frame quantiles (p50/p95/p99/worst), >33 ms counts, active work vs pacing sleep, draw/upload/cache/audio/readback/input-latency counters, `--perf-overlay`, `--perf-json`, automation `DebugObservation.perf`, and seven native/windowed scenario definitions with threshold evaluation and CI-safe headless commands are implemented.
+
+Hardware-dependent measurements (long windowed Metal/Retina/ProMotion/8-hour sessions) still require running the defined automation scenarios on a baseline Mac; they are not executed by the deterministic CI suite.
+
 ## Implementation order
 
 | Priority | Work | Expected benefit | Estimated effort |
