@@ -3,7 +3,8 @@
 // Character creation (race/gender/name/hair/facial hair/skin/colors), the
 // CharacterCreationValues combo/palette data, CustomColorPicker and ColorPickerBox
 // selection logic, and the classic name validator are ported without drawing. The
-// paper doll is a placeholder control whose RequestUpdate calls are counted.
+// preview paper doll is a real PaperDollInteractable built from CreationCharacter
+// state and refreshed on every appearance change.
 
 namespace classicuo.gumps
 
@@ -79,6 +80,19 @@ pub struct CreateCharAppearanceInit {
     pub locked: classicuo.game.LockedFeatures = classicuo.game.LockedFeatures { flags: 0 }
 }
 
+/// `tiledata.mul` entry fields needed by the creation paper doll. When a dataset
+/// snapshot is supplied these override the built-in equipment fallbacks.
+@derive(Copy, Eq)
+pub struct CreationTileVisual {
+    pub anim_id: u16 = 0
+    pub is_partial_hue: bool = false
+    pub layer: u8 = 0
+}
+
+/// Serial of the simulated `PlayerMobile` shown in the creation paper doll
+/// (C# constructs `new PlayerMobile(World, 1)`).
+pub const G1_CREATION_PAPER_DOLL_SERIAL: u32 = 1
+
 pub enum AppearanceEvent {
     StepBack
     ShowMessage { cliloc: i32 }
@@ -116,8 +130,34 @@ pub struct CreateCharAppearanceGump {
     pub color_pickers: Vec<AppearanceColorPicker>
     pub color_options: Map<u8, AppearanceColorSelection>
     pub paper_doll: Option<u64>
+    pub paper_doll_state: Option<classicuo.ui.PaperDollInteractable>
+    pub paper_doll_context: classicuo.ui.PaperDollInteractableContext
+    pub paper_doll_tiles: Map<u16, CreationTileVisual>
     pub paper_doll_updates: u32
     pub events: Vec<AppearanceEvent>
+}
+
+/// Fallback equipment `AnimID`s used when no `tiledata.mul` entry is available.
+/// Values match the classic UO equipment animation slots (gump id = AnimID +
+/// `MALE_GUMP_OFFSET` / `FEMALE_GUMP_OFFSET`); dataset tile data overrides them.
+pub fn creation_item_anim_id(graphic: u16, layer: classicuo.game.Layer) -> u16 {
+    match graphic {
+        0x1710 => 0x01E0, // shoes
+        0x152F => 0x01AE, // short pants
+        0x1531 => 0x01C7, // skirt
+        0x1518 => 0x01B2, // shirt
+        0x1515 => 0x01D4, // cloak
+        0x1F03 => 0x0229, // robe
+        0x1F04 => 0x0229, // robe (alternate shade)
+        0x4000 => 0x0504, // gargish robe
+        0x4001 => 0x0504, // gargish robe (creation)
+        0x4002 => 0x0504, // gargish fancy robe
+        0x1FA1 => 0x01D5, // tunic
+        other => {
+            let _ = layer
+            other
+        },
+    }
 }
 
 priv fn g1_find_substring(haystack: str, needle: str) -> i64 {
@@ -277,6 +317,99 @@ pub fn CreateCharAppearanceGump.color_selection(
     layer: classicuo.game.Layer,
 ) -> Option<AppearanceColorSelection> {
     m.color_options.lookup(layer.code())
+}
+
+priv fn g1_appearance_item_anim_id(
+    m: CreateCharAppearanceGump,
+    graphic: u16,
+    layer: classicuo.game.Layer,
+) -> u16 {
+    if m.paper_doll_tiles.lookup(graphic) is .Some(tile) && tile.anim_id != 0 {
+        return tile.anim_id
+    }
+    creation_item_anim_id(graphic, layer)
+}
+
+priv fn g1_appearance_item_partial_hue(m: CreateCharAppearanceGump, graphic: u16) -> bool {
+    if m.paper_doll_tiles.lookup(graphic) is .Some(tile) {
+        return tile.is_partial_hue
+    }
+    false
+}
+
+/// Builds the `PaperDollInteractableMobile` snapshot for the current
+/// `CreationCharacter` (C# reads the simulated `PlayerMobile`/`Item` objects).
+pub fn CreateCharAppearanceGump.paper_doll_mobile(m: CreateCharAppearanceGump) -> classicuo.ui.PaperDollInteractableMobile {
+    let mobile = classicuo.ui.PaperDollInteractableMobile.new(
+        G1_CREATION_PAPER_DOLL_SERIAL,
+        m.character.graphic,
+        m.character.hue,
+        m.character.is_female,
+    )
+    for i in 0..m.character.items.len() {
+        let item = m.character.items[i]
+        let anim_id = g1_appearance_item_anim_id(m, item.graphic, item.layer)
+        let partial_hue = g1_appearance_item_partial_hue(m, item.graphic)
+        mobile.items.push(classicuo.ui.PaperDollInteractableItem.new(
+            item.serial,
+            item.graphic,
+            anim_id,
+            item.hue,
+            item.layer,
+            partial_hue,
+        ))
+    }
+    mobile
+}
+
+priv fn g1_appearance_refresh_paper_doll(mut m: CreateCharAppearanceGump, mut ui: classicuo.ui.Ui) {
+    if m.paper_doll_state.clone() is .Some(doll) {
+        let s = doll
+        classicuo.ui.PaperDollInteractable.request_update(mut s)
+        let mobile = m.paper_doll_mobile()
+        let _ = classicuo.ui.PaperDollInteractable.update(
+            mut ui,
+            mut s,
+            .Some(mobile),
+            m.paper_doll_context,
+        )
+        m.paper_doll_state = .Some(s)
+    }
+}
+
+/// Applies a `tiledata.mul` snapshot (indexed by graphic) to the creation paper
+/// doll so equipment AnimIDs/partial-hue flags match the client data.
+pub fn CreateCharAppearanceGump.set_static_tiles(
+    mut m: CreateCharAppearanceGump,
+    mut ui: classicuo.ui.Ui,
+    tiles: [classicuo.assets.StaticTiles],
+) {
+    let limit = if tiles.len() > 0x10000 { 0x10000 } else { tiles.len() }
+    for i in 0..limit {
+        let tile = tiles[i].clone()
+        if tile.anim_id() != 0 || tile.is_partial_hue() || tile.layer() != 0 {
+            m.paper_doll_tiles.insert(
+                i.to_u16(),
+                CreationTileVisual {
+                    anim_id: tile.anim_id(),
+                    is_partial_hue: tile.is_partial_hue(),
+                    layer: tile.layer(),
+                },
+            )
+        }
+    }
+    g1_appearance_refresh_paper_doll(mut m, mut ui)
+}
+
+/// Replaces the paper doll context (used by the session to inject dataset
+/// equip/body conversions and available gump art).
+pub fn CreateCharAppearanceGump.set_paper_doll_context(
+    mut m: CreateCharAppearanceGump,
+    mut ui: classicuo.ui.Ui,
+    ctx: classicuo.ui.PaperDollInteractableContext,
+) {
+    m.paper_doll_context = ctx.clone()
+    g1_appearance_refresh_paper_doll(mut m, mut ui)
 }
 
 priv fn g1_picker_hues(
@@ -445,7 +578,11 @@ priv fn g1_appearance_handle_genre_change(
 
     if m.paper_doll is .Some(id) {
         ui.remove(m.gump, id)
+        if id < ui.controls.len() && !ui.controls[id].is_disposed {
+            ui.dispose(id)
+        }
         m.paper_doll = .None
+        m.paper_doll_state = .None
     }
     if m.hair_combo is .Some(id) {
         ui.remove(m.gump, id)
@@ -622,11 +759,22 @@ priv fn g1_appearance_handle_genre_change(
     g1_appearance_create_character(mut m)
     g1_appearance_update_equipments(mut m)
 
-    let doll = ui.new_control()
-    ui.add(m.gump, doll, 1)
+    let doll_state = classicuo.ui.PaperDollInteractable.new(
+        mut ui,
+        m.gump,
+        262,
+        135,
+        G1_CREATION_PAPER_DOLL_SERIAL,
+        m.gump,
+    )
+    let doll = doll_state.control
     ui.set_bounds(doll, 262, 135, 100, 200)
+    ui.controls[doll].want_update_size = false
     ui.controls[doll].accept_mouse_input = false
+    ui.controls[doll].page = 1
     m.paper_doll = .Some(doll)
+    m.paper_doll_state = .Some(doll_state)
+    g1_appearance_refresh_paper_doll(mut m, mut ui)
     m.paper_doll_updates += 1
 }
 
@@ -713,6 +861,9 @@ pub fn CreateCharAppearanceGump.new(
     ui.controls[male_radio].button.is_clicked = true
     ui.controls[human_radio].button.is_clicked = true
 
+    let paper_doll_context = classicuo.ui.PaperDollInteractableContext.new()
+    paper_doll_context.version = init.version
+    paper_doll_context.in_game = false
     let m = CreateCharAppearanceGump {
         gump,
         version: init.version,
@@ -744,6 +895,9 @@ pub fn CreateCharAppearanceGump.new(
         color_pickers: Vec.new(),
         color_options: Map.new(),
         paper_doll: .None,
+        paper_doll_state: .None,
+        paper_doll_context,
+        paper_doll_tiles: Map.new(),
         paper_doll_updates: 0,
         events: Vec.new(),
     }
@@ -790,6 +944,7 @@ pub fn CreateCharAppearanceGump.set_hair_option(
             // matches Combobox.OnOptionSelected / Hair_OnOptionSelected
             m.hair_option = index
             g1_appearance_update_equipments(mut m)
+            g1_appearance_refresh_paper_doll(mut m, mut ui)
             m.paper_doll_updates += 1
             return true
         }
@@ -806,6 +961,7 @@ pub fn CreateCharAppearanceGump.set_facial_option(
         if ui.combobox_select(combo, index) {
             m.facial_option = index
             g1_appearance_update_equipments(mut m)
+            g1_appearance_refresh_paper_doll(mut m, mut ui)
             m.paper_doll_updates += 1
             return true
         }
@@ -873,6 +1029,7 @@ pub fn CreateCharAppearanceGump.on_color_box_mouse_click(
 
 priv fn g1_appearance_color_selected(
     mut m: CreateCharAppearanceGump,
+    mut ui: classicuo.ui.Ui,
     picker_index: u64,
     selected_index: i32,
     hue: u16,
@@ -899,6 +1056,7 @@ priv fn g1_appearance_color_selected(
     } else {
         m.character.hue = hue
     }
+    g1_appearance_refresh_paper_doll(mut m, mut ui)
     m.paper_doll_updates += 1
 }
 
@@ -923,7 +1081,7 @@ pub fn CreateCharAppearanceGump.on_picker_box_mouse_up(
     if selected_index >= 0 && selected_index.to_u64() < picker.picker_box_hues.len() {
         let hue = picker.picker_box_hues[selected_index.to_u64()]
         m.color_pickers[picker_index].picker_box_selected_index = selected_index
-        g1_appearance_color_selected(mut m, picker_index, selected_index, hue)
+        g1_appearance_color_selected(mut m, mut ui, picker_index, selected_index, hue)
         m.color_pickers[picker_index].hue = hue
         m.color_pickers[picker_index].last_selected_index = selected_index
         ui.set_color_box_hue(picker.color_box, hue)
@@ -952,7 +1110,7 @@ pub fn CreateCharAppearanceGump.on_picker_box_selected_index(
     }
     m.color_pickers[picker_index].picker_box_selected_index = selected_index
     let hue = picker.picker_box_hues[selected_index.to_u64()]
-    g1_appearance_color_selected(mut m, picker_index, selected_index, hue)
+    g1_appearance_color_selected(mut m, mut ui, picker_index, selected_index, hue)
 }
 
 pub fn CreateCharAppearanceGump.on_button_click(
