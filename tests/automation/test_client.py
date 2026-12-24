@@ -663,6 +663,30 @@ class Playtest(unittest.TestCase):
             [True, False],
         )
 
+    def test_gallery_hit_routing_and_replay(self):
+        c = self.c
+        with self.assertRaisesRegex(Error, "NEED_FRESH_WORLD"):
+            c.request("gallery")
+        dispatch(c, "record", {"fixture": "gallery"})
+        for key in ("gallery.clickablecolorbox", "gallery.combobox"):
+            node = select(c.request(), key)
+            self.assertTrue(node["via_child"] and node["actionable"])
+            self.assertIn(node["hit"], node["children"])
+        flag = select(c.request(), "gallery.scrollflag")
+        self.assertLess(flag["py"], flag["y"] + 16)
+        dispatch(c, "scroll", {"target": flag["key"]})
+        after = select(c.request(), flag["key"])
+        self.assertGreater(after["py"], flag["py"])
+        dispatch(c, "click", {"target": "gallery.combobox"})
+        option = select(c.request(), "gallery.combobox.option.1")
+        self.assertEqual(option["name"], "Equipment")
+        dispatch(c, "checkpoint", {"name": "menu"})
+        dispatch(c, "click", {"target": option["ref"]})
+        self.assertEqual(select(c.request(), "gallery.combobox")["selected"], 1)
+        dispatch(c, "restore", {"name": "menu"})
+        self.assertTrue(select(c.request(), "gallery.combobox.option.0")["current"])
+        dispatch(c, "reset", {})
+
     def test_fixture_audit_is_isolated(self):
         from fixture_audit import run
         from commands import audit
@@ -672,6 +696,8 @@ class Playtest(unittest.TestCase):
         report = run()
         self.assertEqual(set(report["fixtures"]), set(FIXTURES))
         self.assertEqual(set(report["kinds"]), set(ROLES))
+        self.assertEqual(report["unseen"], [])
+        self.assertTrue(all(row["nodes"] > 0 for row in report["kinds"].values()))
         self.assertEqual(report["fixtures"]["tabs"]["roles"]["tab"], 2)
         self.assertNotIn("unmapped kind", report["issues"])
         self.assertEqual(before, execute(c, "fingerprint", {}))

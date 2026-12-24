@@ -265,9 +265,17 @@ def enrich(obs, session):
                     and nodes.get(n["parent"], {}).get("kind") == "ScrollArea"
                 ):
                     key = "servers.entries"
+        if not n.get("via_child"):
+            n.pop("via_child", None)
+        if n.get("option_source") is None:
+            n.pop("option_source", None)
+            n.pop("option_index", None)
         if n.get("target_page") is None:
             n.pop("target_page", None)
-        if "target_page" in n:
+        if "option_source" in n:
+            role = "option"
+            n["current"] = n["option_index"] == n["selected"]
+        elif "target_page" in n:
             role = "tab"
         elif key == "login.password":
             role = "password"
@@ -285,7 +293,19 @@ def enrich(obs, session):
         while ancestor["kind"] != "Gump" and ancestor["parent"] in nodes:
             ancestor = nodes[ancestor["parent"]]
         clip = [n.pop("clip_" + edge) for edge in ("left", "top", "right", "bottom")]
-        if ancestor["gump_type"] == "PaperDoll":
+        gallery = (
+            obs["offline"]
+            and ancestor["gump_type"] == "Debug"
+            and ancestor["tooltip"] == "Control gallery"
+        )
+        if gallery:
+            if role == "window":
+                key = "gallery"
+            elif n["parent"] == ancestor["id"]:
+                key = "gallery." + n["kind"].lower()
+                if n["kind"] == "ScissorControl":
+                    key += f".{n['order']}"
+        elif ancestor["gump_type"] == "PaperDoll":
             if role == "window":
                 key = "paperdoll"
             elif n["kind"] == "GumpPic" and n["graphic"] in (0x07D0, 0x07D1):
@@ -345,9 +365,13 @@ def enrich(obs, session):
         n["children"] = sorted(
             children.get(n["id"], []), key=lambda i: nodes[i]["order"]
         )
-        reached = n["hit"] == n["id"] or (
-            obs["screen"] == "character-selection"
-            and nodes.get(n["hit"], {}).get("parent") == n["id"]
+        reached = (
+            n["hit"] == n["id"]
+            or n.get("via_child", False)
+            or (
+                obs["screen"] == "character-selection"
+                and nodes.get(n["hit"], {}).get("parent") == n["id"]
+            )
         )
         actionable = (
             n["visible"]
@@ -403,7 +427,9 @@ def enrich(obs, session):
                 "character-selection": "gumps/character_selection_gump.blood",
                 "popup": "gumps/loading_gump.blood",
             }.get(obs["screen"], "login_ui/build.blood")
-        if ancestor["gump_type"] == "PaperDoll":
+        if gallery:
+            source = "session/control_gallery.blood"
+        elif ancestor["gump_type"] == "PaperDoll":
             source = "gumps/paperdoll_gump.blood"
         if ancestor["gump_type"] == "Container":
             source = "session/adapters.blood"
@@ -437,6 +463,11 @@ def enrich(obs, session):
                 if obs["read_only"]
                 else f"blocked or missed, hit {n['hit']}"
             )
+    for n in nodes.values():
+        if n["role"] == "option" and (owner := nodes.get(n["option_source"])):
+            n["name"] = n["name"].strip()
+            if owner["key"]:
+                n["key"] = f"{owner['key']}.option.{n['option_index']}"
     for field in ("keyboard_owner", "hover_owner"):
         owner = nodes.get(obs[field])
         if field == "hover_owner":

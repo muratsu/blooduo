@@ -158,7 +158,7 @@ def snapshot(obs, full=False, actionable=False):
     if full:
         return obs
     keys = ["ref", "key", "role", "name", "value", "checked", "focused", "actionable"]
-    keys.extend(["target_page", "current"])
+    keys.extend(["target_page", "current", "option_index"])
     if actionable:
         keys.extend(["owner", "actions", "px", "py"])
     rows = [
@@ -168,7 +168,7 @@ def snapshot(obs, full=False, actionable=False):
             if k in n
             and (
                 n[k]
-                or k in ("actionable", "owner", "px", "py", "current")
+                or k in ("actionable", "owner", "px", "py", "current", "option_index")
                 or k == "checked"
                 and n["role"] in ("checkbox", "radio")
             )
@@ -881,6 +881,7 @@ ROLE_ACTIONS = {
     "link": {"click"},
     "row": {"click"},
     "tab": {"click"},
+    "option": {"click"},
     "checkbox": {"check", "uncheck"},
     "radio": {"check"},
     "combobox": {"click"},

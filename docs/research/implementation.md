@@ -37,8 +37,8 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 26. Offer a full tree including decorative, hidden and inactive-page nodes on request.
 - [x] 27. Return additions, changes and removals since a snapshot revision.
 - [ ] 28. Link controls to package, file and constructor or server layout origin.
-- [ ] 29. Audit every control kind and fixture for missing names, unsupported actions and unreachable nodes.
-  - `blooduo audit --fixtures` checks all nine fixture trees. The report lists 11 of 25 control kinds under `unseen` that still need runtime coverage.
+- [x] 29. Audit every control kind and fixture for missing names, unsupported actions and unreachable nodes.
+  - `blooduo audit --fixtures` checks ten offline fixture trees covering all 25 control kinds. The gallery scenario exercises scroll flag movement, dropdown selection and a cropped capture.
 - [x] 30. Reject stale references after disposal, replacement, slot reuse or scene changes.
 
 ## Phase 3 — Input

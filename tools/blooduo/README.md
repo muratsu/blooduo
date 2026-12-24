@@ -25,7 +25,7 @@ $uo stop
 
 Use `sessions` to discover clients and put `--session ID` before a command
 to choose one. Use `reset` between login, servers, characters, creation,
-world, paperdoll, container, tabs and gump fixtures. Re-query references after changing
+world, paperdoll, container, tabs, gallery and gump fixtures. Re-query references after changing
 screens. Use `why`, `pick X Y` and `audit` to investigate blocked input.
 
 ## Sliders, scrolling and direct activation
@@ -242,6 +242,28 @@ by Blood control kind, and kinds absent from the fixtures under `unseen`.
 Node counts include hidden controls. The audit checks visible controls
 for missing names, blocked input and missing actions. It inspects advertised
 actions without invoking them. Use `audit` alone to inspect the attached UI.
+
+The ten fixtures cover all 25 native control kinds. The offline `gallery`
+fixture builds a debug window with the same constructors and event routing
+as the client. Try the following in a fresh offline session.
+
+```sh
+uo=tools/blooduo/blooduo
+$uo fixture gallery
+$uo scroll gallery.scrollflag
+$uo click gallery.combobox
+$uo find --role option
+$uo click gallery.combobox.option.1
+$uo expect --target gallery.combobox --is '{"selected":1,"name":"Equipment"}'
+$uo screenshot gallery --output /tmp/gallery.png
+```
+
+Dropdown options expose a zero-based `option_index`, their source control ID
+in `option_source`, and a `current` flag. If the source has a semantic key,
+each option uses that key followed by `.option.INDEX`. The option controls
+disappear when the dropdown closes. A `via_child` hit means the combo box
+or color picker receives clicks through its own background or arrow.
+Scroll flag hit points follow the thumb while screenshots retain the track.
 
 Server buttons that switch to a numbered page expose the role `tab`.
 Their keys include the destination page, even when multiple buttons share

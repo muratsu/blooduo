@@ -39,6 +39,19 @@ def main(data_dir):
             assert dropped["drop_target"]["serial"] == 0x40000002
             assert dropped["drop_target"]["x"] == 60
             assert not client.request(tree=False)["held_item"]
+            execute(client, "reset", {})
+            execute(client, "fixture", {"name": "gallery"})
+            execute(client, "click", {"target": "gallery.combobox"})
+            execute(client, "click", {"target": "gallery.combobox.option.1"})
+            execute(
+                client, "expect", {"target": "gallery.combobox", "is": {"selected": 1}}
+            )
+            gallery = execute(
+                client,
+                "screenshot",
+                {"target": "gallery", "output": str(client.path / "gallery.png")},
+            )
+            assert gallery["backend"] == "metal" and gallery["size"] == (380, 240)
         finally:
             client.request("stop", tree=False)
 

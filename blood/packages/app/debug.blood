@@ -121,6 +121,9 @@ priv struct DebugNode {
     active_graphic: u16 = 0
     pressed_graphic: u16 = 0
     hit: i64 = -1
+    via_child: bool = false
+    option_source: Option<u64> = .None
+    option_index: i32 = -1
     px: i32 = 0
     py: i32 = 0
 }
@@ -242,6 +245,11 @@ priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), lo
         if tip.kind == .Text { n.tooltip = tip.text.clone() }
         else { n.tooltip_entity = .Some(tip.entity) }
     }
+    if c.combobox_source is .Some(source) {
+        n.option_source = .Some(source)
+        n.option_index = c.tag.to_i32()
+        n.selected = tree.controls[source].combobox.selected_index
+    }
     n.kind = match c.kind {
         .Base => "Base",
         .Gump => "Gump",
@@ -297,6 +305,14 @@ priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), lo
     }
     match c.kind {
         .Label | .HoveredLabel => { n.name = c.label.text.clone(); n.hue = c.label.hue },
+        .CroppedText => { n.name = c.cropped_text.text.clone(); n.hue = c.cropped_text.hue },
+        .ColorBox | .ClickableColorBox => { n.hue = c.color_box.hue },
+        .Combobox => {
+            let selected = c.combobox.selected_index
+            if selected >= 0 && selected.to_u64() < c.combobox.items.len() {
+                n.name = c.combobox.items[selected.to_u64()].clone()
+            }
+        },
         .Button => {
             n.name = c.button.caption.clone()
             n.graphic = c.button.graphic_normal
@@ -348,7 +364,19 @@ priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), lo
             idx = p
         } else { break }
     }
+    // The flag is the only hittable portion of its track. Keep the full
+    // clipped bounds for screenshots and restrict pointer sampling separately.
+    let sample_top = top
+    let sample_bottom = bottom
+    if c.kind == .ScrollFlag && c.scroll.flag_height > 0 {
+        let flag_top = y + c.scroll.slider_position
+        let flag_bottom = flag_top + c.scroll.flag_height
+        if sample_top < flag_top { sample_top = flag_top }
+        if sample_bottom > flag_bottom { sample_bottom = flag_bottom }
+    }
     if login {
+        sample_top = fit.1 + debug_edge(sample_top, fit.3, 480)
+        sample_bottom = fit.1 + debug_edge(sample_bottom, fit.3, 480)
         n.x = fit.0 + debug_edge(x, fit.2, 640)
         n.y = fit.1 + debug_edge(y, fit.3, 480)
         n.w = fit.0 + debug_edge(x + c.width, fit.2, 640) - n.x
@@ -368,16 +396,22 @@ priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), lo
     let height = n.clip_bottom - n.clip_top
     n.px = n.clip_left + width / 2
     n.py = n.clip_top + height / 2
-    if n.visible && n.enabled && n.mouse && width > 0 && height > 0 {
+    let sample_height = sample_bottom - sample_top
+    if n.visible && n.enabled && n.mouse && width > 0 && sample_height > 0 {
         for attempt in 0..9 {
             let k = if attempt == 0 { 4u64 } else if attempt == 4 { 0u64 } else { attempt }
             let px = left + (1 + k.to_i32() % 3 * 2) * width / 6
-            let py = top + (1 + k.to_i32() / 3 * 2) * height / 6
+            let py = sample_top + (1 + k.to_i32() / 3 * 2) * sample_height / 6
             let tx = if login { (px - fit.0) * 640 / fit.2.to_i32() } else { px }
             let ty = if login { (py - fit.1) * 480 / fit.3.to_i32() } else { py }
             let hit = debug_hit(tree, tx, ty)
             if attempt == 0 { n.hit = hit }
-            if hit == id.to_i64() {
+            // Mouse-up bubbles from these controls' own background and arrow.
+            let child = hit >= 0 && tree.controls[hit.to_u64()].parent == .Some(id)
+                && (c.kind == .Combobox || c.kind == .ClickableColorBox)
+                && (tree.controls[hit.to_u64()].kind == .ResizePic || tree.controls[hit.to_u64()].kind == .GumpPic)
+            if hit == id.to_i64() || child {
+                n.via_child = child
                 n.px = px
                 n.py = py
                 n.hit = hit
@@ -425,6 +459,14 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str needs { std
     if op == "observe" || op == "pick" { return "" }
     if rt.automation.read_only { return "READ_ONLY" }
     if op == "stop" { return "" }
+    if op == "gallery" {
+        if !rt.automation.offline { return "OFFLINE_ONLY" }
+        if debug_screen(rt) != "in-game" || !rt.session.ui_gumps().is_empty() {
+            return "NEED_FRESH_WORLD"
+        }
+        rt.session.open_control_gallery()
+        return ""
+    }
     if op == "release" {
         let keys = std.mem.take(mut rt.automation.held_keys)
         for key in keys { app8_live_apply_event(mut rt, .KeyUp { key, mods: 0 }) }
@@ -483,7 +525,7 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str needs { std
             if rt.session.ui_activate_control(id) { return "" }
             return "UNSUPPORTED_ACTION"
         }
-        if n.hit != q.target {
+        if n.hit != q.target && !n.via_child {
             // LoginUi resolves character clicks by walking up from the row art.
             if screen != "character-selection" || n.hit < 0 || tree.controls[n.hit.to_u64()].parent != .Some(id) {
                 return "BLOCKED"

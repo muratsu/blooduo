@@ -15,6 +15,7 @@ FIXTURES = (
     "paperdoll",
     "container",
     "tabs",
+    "gallery",
 )
 WORLD_WINDOWS = ("paperdoll", "gump", "container", "tabs")
 
@@ -124,4 +125,6 @@ def fixture(client, name):
     if obs["last_packet"] != 0x5D:
         raise Error("CHARACTER_SELECTION_FAILED", packet=obs["last_packet"])
     obs = receive("world")
+    if name == "gallery":
+        return client.request("gallery")
     return receive(name) if name in WORLD_WINDOWS else obs
