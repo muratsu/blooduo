@@ -343,6 +343,303 @@ priv fn uir_fallback_raster(
     (w, h, pixels, lines.len())
 }
 
+priv struct UirHtmlCell {
+    ch: u8
+    color: [u8; 4]
+    flags: u16
+    font: u8
+    align: classicuo.assets.TextAlignType
+}
+
+priv struct UirHtmlLine {
+    cells: Vec<UirHtmlCell>
+    width: i32
+}
+
+priv fn uir_html_char_rgba(color: u32) -> [u8; 4] {
+    let argb = classicuo.utility.rgba_to_argb(color)
+    [
+        (argb & 255u32).to_u8(),
+        ((argb >> 8) & 255u32).to_u8(),
+        ((argb >> 16) & 255u32).to_u8(),
+        ((argb >> 24) & 255u32).to_u8(),
+    ]
+}
+
+/// Rasterizes HTML markup with the fallback 5x7 font, honouring per-run
+/// colours/flags, `<u>` underline, `<body bgcolor>` and `<body ...margin>`.
+priv fn uir_html_fallback_raster(
+    raw_text: str,
+    default_color: [u8; 4],
+    black_border: bool,
+    wrap_width: i32,
+    scale_in: i32,
+) -> (i32, i32, Vec<u8>, u64) {
+    let scale = if scale_in < 1 { 1 } else { scale_in }
+    let base_flags: u16 = if black_border {
+        classicuo.assets.UOFONT_BLACK_BORDER
+    } else {
+        0u16
+    }
+    let config = classicuo.assets.HtmlParseConfig {
+        start_color: 0xFFFFFFFFu32,
+        background_can_be_colored: true,
+        unicode_mask: 0,
+        collect_urls: true,
+    }
+    let visited = classicuo.assets.VisitedUrlCache.new(8)
+    let parsed = classicuo.assets.parse_html_text(
+        raw_text,
+        0u8,
+        classicuo.assets.TextAlignType.Left,
+        base_flags,
+        config,
+        mut visited,
+    )
+    let status = parsed.status()
+    let margins = status.margins()
+    let left_m = margins.x().to_i32()
+    let top_m = margins.y().to_i32()
+    let right_m = margins.width().to_i32()
+    let bottom_m = margins.height().to_i32()
+    let avail = if wrap_width > 0 {
+        let a = wrap_width - left_m - right_m
+        if a < 6 * scale { 6 * scale } else { a }
+    } else {
+        0i32
+    }
+    let char_w = 6 * scale
+    let lines: Vec<UirHtmlLine> = Vec.new()
+    let cur_cells: Vec<UirHtmlCell> = Vec.new()
+    let cur_width: i32 = 0
+    for hc in parsed.chars() {
+        let cp = hc.character()
+        if cp == 10u32 || cp == 13u32 {
+            let moved_cells = std.mem.take(mut cur_cells)
+            lines.push(UirHtmlLine { cells: move moved_cells, width: cur_width })
+            cur_cells = Vec.new<UirHtmlCell>()
+            cur_width = 0
+            continue
+        }
+        if cp < 32u32 {
+            continue
+        }
+        if avail > 0 && cur_width > 0 && cur_width + char_w > avail {
+            let moved_cells = std.mem.take(mut cur_cells)
+            lines.push(UirHtmlLine { cells: move moved_cells, width: cur_width })
+            cur_cells = Vec.new<UirHtmlCell>()
+            cur_width = 0
+        }
+        let raw_color = hc.color()
+        let color = if raw_color == 0xFFFFFFFFu32 {
+            default_color
+        } else {
+            uir_html_char_rgba(raw_color)
+        }
+        let ch: u8 = if cp >= 32u32 && cp <= 126u32 {
+            cp.to_u8()
+        } else {
+            63u8
+        }
+        cur_cells.push(UirHtmlCell {
+            ch,
+            color,
+            flags: hc.flags(),
+            font: hc.font(),
+            align: hc.align(),
+        })
+        cur_width += char_w
+    }
+    if !cur_cells.is_empty() || lines.is_empty() {
+        let moved_cells = std.mem.take(mut cur_cells)
+        lines.push(UirHtmlLine { cells: move moved_cells, width: cur_width })
+    }
+    let content_w: i32 = 0
+    for line in lines {
+        if line.width > content_w {
+            content_w = line.width
+        }
+    }
+    let cw = if content_w > 0 { content_w } else { char_w }
+    let pad: i32 = if black_border { 1 } else { 0 }
+    let line_h = 10 * scale
+    let w = cw + left_m + right_m + pad * 2
+    let h = lines.len().to_i32() * line_h + top_m + bottom_m + pad * 2
+    if w <= 0 || h <= 0 {
+        return (0, 0, Vec.new<u8>(), 0)
+    }
+    let pixels: Vec<u8> = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    let bg_raw = status.background_color()
+    if bg_raw != 0u32 {
+        let bg = uir_html_char_rgba(bg_raw)
+        let count = w.to_u64() * h.to_u64()
+        let i: u64 = 0
+        while i < count {
+            let at = i * 4u64
+            pixels[at] = bg[0]
+            pixels[at + 1u64] = bg[1]
+            pixels[at + 2u64] = bg[2]
+            pixels[at + 3u64] = 255u8
+            i += 1u64
+        }
+    }
+    let border = [0u8, 0u8, 0u8, 255u8]
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        let line_y = pad + top_m + li.to_i32() * line_h
+        let mut_x = pad + left_m
+        if line.cells.len() > 0u64 {
+            let a = line.cells[0].align
+            if a is .Center {
+                mut_x += (cw - line.width) >> 1
+            } else if a is .Right {
+                mut_x += cw - line.width
+            }
+        }
+        let ci: u64 = 0
+        while ci < line.cells.len() {
+            let cell = line.cells[ci]
+            let idx_ch: u8 = if cell.ch >= 32u8 && cell.ch <= 126u8 {
+                cell.ch
+            } else {
+                63u8
+            }
+            let idx = idx_ch - 32u8
+            let base_col = idx.to_u64() * 5u64
+            let col_i: u64 = 0
+            while col_i < 5u64 {
+                let bits = UIR_FONT5X7[base_col + col_i]
+                let row_i: u64 = 0
+                while row_i < 8u64 {
+                    let shift = row_i.to_u8()
+                    if ((bits >> shift) & 1u8) != 0 {
+                        let sy: i32 = 0
+                        while sy < scale {
+                            let sx: i32 = 0
+                            while sx < scale {
+                                let px = mut_x + col_i.to_i32() * scale + sx
+                                let py = line_y + row_i.to_i32() * scale + sy
+                                if (cell.flags & classicuo.assets.UOFONT_BLACK_BORDER) != 0 {
+                                    let oy: i32 = -1
+                                    while oy <= 1 {
+                                        let ox: i32 = -1
+                                        while ox <= 1 {
+                                            if ox != 0 || oy != 0 {
+                                                uir_put_pixel(mut pixels, w, h, px + ox, py + oy, border)
+                                            }
+                                            ox += 1
+                                        }
+                                        oy += 1
+                                    }
+                                }
+                                uir_put_pixel(mut pixels, w, h, px, py, cell.color)
+                                sx += 1
+                            }
+                            sy += 1
+                        }
+                    }
+                    row_i += 1u64
+                }
+                col_i += 1u64
+            }
+            if (cell.flags & classicuo.assets.UOFONT_UNDERLINE) != 0 {
+                let uy = line_y + 8 * scale
+                let ux: i32 = 0
+                while ux < char_w {
+                    let sy: i32 = 0
+                    while sy < scale {
+                        uir_put_pixel(mut pixels, w, h, mut_x + ux, uy + sy, cell.color)
+                        sy += 1
+                    }
+                    ux += 1
+                }
+            }
+            mut_x += char_w
+            ci += 1u64
+        }
+        li += 1u64
+    }
+    (w, h, pixels, lines.len())
+}
+
+/// Draws an HTML-rich fallback bitmap text block through the texture cache.
+priv fn uir_draw_fallback_html_text(
+    mut r: classicuo.renderer.Renderer,
+    mut cache: UiTextureCache,
+    mut ctx: UiDrawCtx,
+    bounds: classicuo.renderer.Rect,
+    raw_text: str,
+    default_color: [u8; 4],
+    align: classicuo.ui.TextAlign,
+    max_width: i32,
+    wrap: bool,
+    black_border: bool,
+) {
+    let scale = if ctx.text_scale < 1 { 1 } else { ctx.text_scale }
+    let wrap_w = if wrap && max_width > 0 { max_width } else { 0 }
+    let key = "html|${default_color[0]},${default_color[1]},${default_color[2]},${default_color[3]}|${scale}|${black_border}|${wrap_w}|${raw_text}"
+    let cached = uir_cache_text_lookup(mut cache, key)
+    let mut_entry = UiCachedTexture.empty()
+    if cached is .Some(entry) {
+        mut_entry = entry
+    } else {
+        let (w, h, pixels, _) = uir_html_fallback_raster(
+            raw_text,
+            default_color,
+            black_border,
+            wrap_w,
+            scale,
+        )
+        if w <= 0 || h <= 0 {
+            return
+        }
+        let stored_res: Result<Option<UiCachedTexture>, classicuo.graphics.GraphicsError> = try {
+            let stored = uir_cache_text_store(mut cache, mut r, key, w.to_u32(), h.to_u32(), move pixels)?
+            Result.Ok(stored)
+        } catch {
+            e => .Err(e),
+        }
+        match stored_res {
+            .Ok(stored) => {
+                if stored is .Some(entry) {
+                    mut_entry = entry
+                }
+            }
+            .Err(e) => {
+                uir_record_error(mut ctx, e)
+                return
+            }
+        }
+    }
+    if !mut_entry.is_valid() {
+        return
+    }
+    ctx.stats.fallback_textures += 1
+    let tex_w = mut_entry.width
+    let tex_h = mut_entry.height
+    let avail = if max_width > 0 {
+        max_width
+    } else if bounds.width > 0 {
+        bounds.width
+    } else {
+        tex_w
+    }
+    let dest_x = match align {
+        .Left => bounds.x,
+        .Center => bounds.x + ((avail - tex_w) >> 1),
+        .Right => bounds.x + (avail - tex_w),
+    }
+    let dest = classicuo.renderer.Rect.new(dest_x, bounds.y, tex_w, tex_h)
+    let hp = classicuo.graphics.HueParams {
+        hue: 0.0f32,
+        shader: classicuo.graphics.SHADER_NONE,
+        alpha: 1.0f32,
+    }
+    let src = classicuo.renderer.Rect.new(0, 0, tex_w, tex_h)
+    uir_draw_texture(mut r, mut ctx, mut_entry, dest, src, hp)
+}
+
 /// Draws a text block into `bounds` with the fallback bitmap font (cached in
 /// the texture cache per text/hue/border/wrap/scale).
 priv fn uir_draw_fallback_text(
@@ -768,5 +1065,161 @@ priv fn uir_draw_text_block<P: UiTextureProvider>(
         wrap,
         black_border,
         fallback_color,
+    )
+}
+
+/// Draws an HTML string through the provider's real font loader when available.
+priv fn uir_draw_provider_html_text<P: UiTextureProvider>(
+    mut r: classicuo.renderer.Renderer,
+    mut cache: UiTextureCache,
+    provider: P,
+    mut ctx: UiDrawCtx,
+    bounds: classicuo.renderer.Rect,
+    raw_text: str,
+    hue: u16,
+    align: classicuo.ui.TextAlign,
+    max_width: i32,
+    wrap: bool,
+    black_border: bool,
+    uofont: u8,
+    unicode: bool,
+) -> bool {
+    if ctx.text_scale != 1 || uofont == 0xFF || raw_text.is_empty() {
+        return false
+    }
+    let use_width = if wrap && max_width > 0 { max_width } else { 0 }
+    let gen_align = if use_width > 0 { align } else { classicuo.ui.TextAlign.Left }
+    let flags: u16 = if black_border { classicuo.assets.UOFONT_BLACK_BORDER } else { 0 }
+    let uni_tag: u64 = if unicode { 1u64 } else { 0u64 }
+    let key = "uofh|${uofont}|${hue}|${use_width}|${uir_align_code(gen_align)}|${flags}|${uni_tag}|${raw_text}"
+    let cached = uir_cache_text_lookup(mut cache, key)
+    let mut_entry = UiCachedTexture.empty()
+    if cached is .Some(entry) {
+        mut_entry = entry
+    } else {
+        let image_opt = provider.html_text_image(
+            uofont,
+            raw_text,
+            hue,
+            use_width,
+            gen_align,
+            flags,
+            unicode,
+        )
+        let .Some(image) = image_opt else {
+            return false
+        }
+        let w = image.width
+        let h = image.height
+        let pixels = image.pixels
+        if w == 0 || h == 0 {
+            return false
+        }
+        let stored_res: Result<Option<UiCachedTexture>, classicuo.graphics.GraphicsError> = try {
+            let stored = uir_cache_text_store(mut cache, mut r, key, w, h, pixels)?
+            Result.Ok(stored)
+        } catch {
+            e => .Err(e),
+        }
+        match stored_res {
+            .Ok(stored) => {
+                if stored is .Some(entry) {
+                    mut_entry = entry
+                }
+            }
+            .Err(e) => {
+                uir_record_error(mut ctx, e)
+                return true
+            }
+        }
+    }
+    if !mut_entry.is_valid() {
+        return true
+    }
+    let tex_w = mut_entry.width
+    let tex_h = mut_entry.height
+    let dest_x = if use_width > 0 {
+        bounds.x
+    } else {
+        let avail = if max_width > 0 {
+            max_width
+        } else if bounds.width > 0 {
+            bounds.width
+        } else {
+            tex_w
+        }
+        match align {
+            .Left => bounds.x,
+            .Center => bounds.x + ((avail - tex_w) >> 1),
+            .Right => bounds.x + (avail - tex_w),
+        }
+    }
+    let dest = classicuo.renderer.Rect.new(dest_x, bounds.y, tex_w, tex_h)
+    let hp = classicuo.graphics.HueParams {
+        hue: 0.0f32,
+        shader: classicuo.graphics.SHADER_NONE,
+        alpha: 1.0f32,
+    }
+    let src = classicuo.renderer.Rect.new(0, 0, tex_w, tex_h)
+    uir_draw_texture(mut r, mut ctx, mut_entry, dest, src, hp)
+    ctx.stats.real_textures += 1
+    ctx.stats.text_glyphs_drawn += raw_text.len()
+    true
+}
+
+/// Shared HTML label entry: real HTML font rendering when a provider supports
+/// it, otherwise the fallback rich HTML rasterizer.
+priv fn uir_draw_html_text_block<P: UiTextureProvider>(
+    mut r: classicuo.renderer.Renderer,
+    mut cache: UiTextureCache,
+    provider: P,
+    mut ctx: UiDrawCtx,
+    bounds: classicuo.renderer.Rect,
+    raw_text: str,
+    hue: u16,
+    align: classicuo.ui.TextAlign,
+    max_width: i32,
+    wrap: bool,
+    black_border: bool,
+    uofont: u8,
+    unicode: bool,
+) {
+    if raw_text.is_empty() {
+        return
+    }
+    ctx.stats.texts_drawn += 1
+    if uir_draw_provider_html_text(
+        mut r,
+        mut cache,
+        provider,
+        mut ctx,
+        bounds,
+        raw_text,
+        hue,
+        align,
+        max_width,
+        wrap,
+        black_border,
+        uofont,
+        unicode,
+    ) {
+        return
+    }
+    let default_color = if provider.hue_text_rgba(hue) is .Some(c) {
+        c
+    } else {
+        uir_hue_rgba(hue)
+    }
+    uir_draw_fallback_html_text(
+        mut r,
+        mut cache,
+        mut ctx,
+        bounds,
+        raw_text,
+        default_color,
+        align,
+        max_width,
+        wrap,
+        black_border,
     )
 }
