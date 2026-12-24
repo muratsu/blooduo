@@ -52,7 +52,7 @@ Public entry points:
 `UorScene` switches: `season`/`season_foliage`/`use_seasonal_graphics`, `prefer_texmaps`,
 `draw_land`, `draw_map_statics`, `draw_entities`, `draw_gumps`, `draw_texts`, `draw_lights`,
 `brightlight`, `clear`. Runtime overlays: `scene.set_tooltip(UorTooltip { ... })` draws the
-session tooltip snapshot/layout (black background, gray outline, text/HTML-strip fallback)
+session tooltip snapshot/layout (black background, gray outline, HTML tooltip parsed into per-tag/<basefont>/notoriety/item color runs with plain OPL fallback)
 after world/UI text; `scene.set_death_screen(UorDeathScreen { ... })` draws the centered
 `GameScene.CheckDeathScreen` "You are dead." overlay (white text, black border, font 3)
 last and counts it in `UorFrameStats.death_screens_drawn`;
@@ -121,8 +121,9 @@ to `map_block*`/`map_cell_at`/`map_statics*` and the world renderer.
 - **HUD/UI integration**: gumps/texts are direct atlas-less quads here (no `UIManager` control tree,
   scroll areas, click/drag hit testing, scissor clipping or render-target compositing). The world
   tooltip overlay is rendered from a prebuilt `UorTooltip`; full UI trees still draw through
-  `classicuo.ui_renderer`. Text is baked with `generate_ascii`/Unicode fonts; tooltip HTML tags are
-  stripped before glyph layout (per-tag HTML colors are not composed).
+  `classicuo.ui_renderer`. Text is baked with `generate_ascii`/Unicode fonts; tooltip HTML is
+  parsed per tag (`<basefont>`/notoriety/item colors) and composed into glyph runs with the profile
+  fallback hue for default-color text.
 - **GPU/backend**: no native Metal/Vulkan/D3D shader backend; renderer emits the existing
   `classicuo.graphics` command stream and relies on `SoftwareBackend`/`AuditBackend`.
 - **Atlas packing**: each art/gump/texmap/light/text gets its own texture instead of packing into
