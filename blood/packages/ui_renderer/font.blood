@@ -555,10 +555,150 @@ priv fn uir_draw_gpu_text(
     }
 }
 
-/// Shared text entry: picks `classicuo.renderer.GpuSpriteFont` when supplied, else the fallback.
-priv fn uir_draw_text_block(
+priv fn uir_tint_text_image(move image: UiTextureImage, rgba: [u8; 4]) -> UiTextureImage {
+    let count = image.width.to_u64() * image.height.to_u64()
+    let i: u64 = 0
+    while i < count {
+        let at = i * 4u64
+        if at + 3u64 < image.pixels.len() {
+            let a = image.pixels[at + 3u64]
+            if a != 0u8 {
+                image.pixels[at] = rgba[0]
+                image.pixels[at + 1u64] = rgba[1]
+                image.pixels[at + 2u64] = rgba[2]
+                if rgba[3] != 255u8 {
+                    image.pixels[at + 3u64] = ((a.to_u32() * rgba[3].to_u32()) / 255u32).to_u8()
+                }
+            }
+        }
+        i += 1u64
+    }
+    image
+}
+
+priv fn uir_align_code(align: classicuo.ui.TextAlign) -> str {
+    match align {
+        .Left => "L"
+        .Center => "C"
+        .Right => "R"
+    }
+}
+
+/// Draws real `fonts.mul` bitmap text through the texture provider when it has
+/// the requested font. Returns false when the provider has no font/text so the
+/// caller can fall back to the built-in bitmap font.
+priv fn uir_draw_provider_text<P: UiTextureProvider>(
     mut r: classicuo.renderer.Renderer,
     mut cache: UiTextureCache,
+    provider: P,
+    mut ctx: UiDrawCtx,
+    bounds: classicuo.renderer.Rect,
+    text: str,
+    hue: u16,
+    align: classicuo.ui.TextAlign,
+    max_width: i32,
+    wrap: bool,
+    black_border: bool,
+    uofont: u8,
+    color_override: Option<[u8; 4]>,
+) -> bool {
+    if ctx.text_scale != 1 || uofont == 0xFF || text.is_empty() {
+        return false
+    }
+    let use_width = if wrap && max_width > 0 { max_width } else { 0 }
+    let gen_align = if use_width > 0 { align } else { classicuo.ui.TextAlign.Left }
+    let flags: u16 = if black_border { classicuo.assets.UOFONT_BLACK_BORDER } else { 0 }
+    let col_tag = if color_override is .Some(c) {
+        "o${c[0]},${c[1]},${c[2]},${c[3]}"
+    } else {
+        "h${hue}"
+    }
+    let key = "uof|${uofont}|${col_tag}|${use_width}|${uir_align_code(gen_align)}|${flags}|${text}"
+    let cached = uir_cache_text_lookup(mut cache, key)
+    let mut_entry = UiCachedTexture.empty()
+    if cached is .Some(entry) {
+        mut_entry = entry
+    } else {
+        let image_opt = provider.ascii_text_image(
+            uofont,
+            text,
+            hue,
+            use_width,
+            gen_align,
+            flags,
+        )
+        let .Some(raw_image) = image_opt else {
+            return false
+        }
+        let image = if color_override is .Some(c) {
+            uir_tint_text_image(move raw_image, c)
+        } else {
+            move raw_image
+        }
+        let w = image.width
+        let h = image.height
+        let pixels = image.pixels
+        if w == 0 || h == 0 {
+            return false
+        }
+        let stored_res: Result<Option<UiCachedTexture>, classicuo.graphics.GraphicsError> = try {
+            let stored = uir_cache_text_store(mut cache, mut r, key, w, h, pixels)?
+            Result.Ok(stored)
+        } catch {
+            e => .Err(e),
+        }
+        match stored_res {
+            .Ok(stored) => {
+                if stored is .Some(entry) {
+                    mut_entry = entry
+                }
+            }
+            .Err(e) => {
+                uir_record_error(mut ctx, e)
+                return true
+            }
+        }
+    }
+    if !mut_entry.is_valid() {
+        return true
+    }
+    let tex_w = mut_entry.width
+    let tex_h = mut_entry.height
+    let dest_x = if use_width > 0 {
+        bounds.x
+    } else {
+        let avail = if max_width > 0 {
+            max_width
+        } else if bounds.width > 0 {
+            bounds.width
+        } else {
+            tex_w
+        }
+        match align {
+            .Left => bounds.x,
+            .Center => bounds.x + ((avail - tex_w) >> 1),
+            .Right => bounds.x + (avail - tex_w),
+        }
+    }
+    let dest = classicuo.renderer.Rect.new(dest_x, bounds.y, tex_w, tex_h)
+    let hp = classicuo.graphics.HueParams {
+        hue: 0.0f32,
+        shader: classicuo.graphics.SHADER_NONE,
+        alpha: 1.0f32,
+    }
+    let src = classicuo.renderer.Rect.new(0, 0, tex_w, tex_h)
+    uir_draw_texture(mut r, mut ctx, mut_entry, dest, src, hp)
+    ctx.stats.real_textures += 1
+    ctx.stats.text_glyphs_drawn += text.len()
+    true
+}
+
+/// Shared text entry: picks `classicuo.renderer.GpuSpriteFont` when supplied,
+/// then real `fonts.mul` glyphs from the provider, else the built-in fallback.
+priv fn uir_draw_text_block<P: UiTextureProvider>(
+    mut r: classicuo.renderer.Renderer,
+    mut cache: UiTextureCache,
+    provider: P,
     font: Option<classicuo.renderer.GpuSpriteFont>,
     mut ctx: UiDrawCtx,
     bounds: classicuo.renderer.Rect,
@@ -568,6 +708,7 @@ priv fn uir_draw_text_block(
     max_width: i32,
     wrap: bool,
     black_border: bool,
+    uofont: u8,
     color_override: Option<[u8; 4]>,
 ) {
     if text.is_empty() {
@@ -586,19 +727,41 @@ priv fn uir_draw_text_block(
             max_width,
             wrap,
         )
-    } else {
-        uir_draw_fallback_text(
-            mut r,
-            mut cache,
-            mut ctx,
-            bounds,
-            text,
-            hue,
-            align,
-            max_width,
-            wrap,
-            black_border,
-            color_override,
-        )
+        return
     }
+    if uir_draw_provider_text(
+        mut r,
+        mut cache,
+        provider,
+        mut ctx,
+        bounds,
+        text,
+        hue,
+        align,
+        max_width,
+        wrap,
+        black_border,
+        uofont,
+        color_override,
+    ) {
+        return
+    }
+    let fallback_color = if color_override is .Some(_) {
+        color_override
+    } else {
+        provider.hue_text_rgba(hue)
+    }
+    uir_draw_fallback_text(
+        mut r,
+        mut cache,
+        mut ctx,
+        bounds,
+        text,
+        hue,
+        align,
+        max_width,
+        wrap,
+        black_border,
+        fallback_color,
+    )
 }
