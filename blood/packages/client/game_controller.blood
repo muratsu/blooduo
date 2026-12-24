@@ -135,6 +135,361 @@ pub fn SceneLifecycle.dispose(mut s: SceneLifecycle) {
 }
 
 @derive(Copy, Eq)
+pub struct WindowBorderSizes {
+    pub top: i32 = 0
+    pub left: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn WindowBorderSizes.none() -> WindowBorderSizes {
+    WindowBorderSizes { top: 0, left: 0, right: 0, bottom: 0 }
+}
+
+/// `UnloadContent`: `Math.Max(0, ClientBounds.X - borderLeft)` and same for Y.
+pub fn window_position_for_settings(
+    client_x: i32,
+    client_y: i32,
+    borders: WindowBorderSizes,
+) -> classicuo.configuration.Point {
+    let x = client_x - borders.left
+    let y = client_y - borders.top
+    classicuo.configuration.Point.new(
+        if x < 0 { 0 } else { x },
+        if y < 0 { 0 } else { y },
+    )
+}
+
+@derive(Copy, Eq)
+pub struct WindowPositionPlan {
+    pub x: i32
+    pub y: i32
+    pub apply: bool
+}
+
+/// `SetWindowPositionBySettings`: applies the saved logical window position with
+/// border offsets, guards against an unknown display and clamps out-of-view
+/// coordinates into the display's usable bounds.
+pub fn plan_window_position_by_settings(
+    saved: Option<classicuo.configuration.Point>,
+    borders: WindowBorderSizes,
+    borders_retrieved: bool,
+    display_id: i32,
+    usable_bounds: Option<classicuo.renderer.Rect>,
+) -> WindowPositionPlan {
+    let top: i32 = 0
+    let left: i32 = 0
+    if borders_retrieved {
+        top = borders.top
+        left = borders.left
+    }
+    let .Some(position) = saved else {
+        return WindowPositionPlan { x: 0, y: 0, apply: false }
+    }
+    let raw_x = left + position.x
+    let raw_y = top + position.y
+    let mut_x = if raw_x < 0 { 0 } else { raw_x }
+    let mut_y = if raw_y < 0 { 0 } else { raw_y }
+    if display_id <= 0 {
+        // C# calls SetWindowPosition(left, top) and then fails the usable-bounds
+        // lookup for display 0, leaving the window at the border offset.
+        return WindowPositionPlan { x: left, y: top, apply: true }
+    }
+    let .Some(bounds) = usable_bounds else {
+        return WindowPositionPlan { x: 0, y: 0, apply: false }
+    }
+    if mut_x < bounds.x || mut_x >= bounds.x + bounds.width {
+        mut_x = left + bounds.x
+    }
+    if mut_y < bounds.y || mut_y >= bounds.y + bounds.height {
+        mut_y = top + bounds.y
+    }
+    WindowPositionPlan { x: mut_x, y: mut_y, apply: true }
+}
+
+@derive(Copy, Eq)
+pub struct BorderlessChange {
+    pub changed: bool
+    pub borderless: bool
+    pub size: classicuo.configuration.Point
+    pub position: classicuo.configuration.Point
+    pub position_to_usable: bool
+    pub viewport_resize: bool
+    pub viewport_size: classicuo.configuration.Point
+    pub viewport_x: i32
+    pub viewport_y: i32
+}
+
+/// `SetWindowBorderless`: toggles bordered mode, picks display-sized dimensions,
+/// moves to the usable origin when borderless, and resizes a full-size viewport.
+pub fn GameController.set_window_borderless(
+    mut g: GameController,
+    borderless: bool,
+    borders: WindowBorderSizes,
+    borders_retrieved: bool,
+    display_size: classicuo.configuration.Point,
+    usable: classicuo.renderer.Rect,
+    game_window_full_size: bool,
+) -> BorderlessChange {
+    let unchanged = BorderlessChange {
+        changed: false,
+        borderless: g.window_borderless,
+        size: classicuo.configuration.Point.new(g.window_width, g.window_height),
+        position: classicuo.configuration.Point.new(g.window_x, g.window_y),
+        position_to_usable: false,
+        viewport_resize: false,
+        viewport_size: classicuo.configuration.Point.zero(),
+        viewport_x: 0,
+        viewport_y: 0,
+    }
+    if g.window_borderless == borderless {
+        return unchanged
+    }
+    let top: i32 = 0
+    let bottom: i32 = 0
+    if borders_retrieved {
+        top = borders.top
+        bottom = borders.bottom
+    }
+    let width = display_size.x
+    let height = display_size.y
+    let result = BorderlessChange {
+        changed: true,
+        borderless,
+        size: display_size.clone(),
+        position: classicuo.configuration.Point.zero(),
+        position_to_usable: false,
+        viewport_resize: game_window_full_size,
+        viewport_size: classicuo.configuration.Point.new(width, height),
+        viewport_x: -5,
+        viewport_y: -5,
+    }
+    g.window_borderless = borderless
+    if borderless {
+        result.size = classicuo.configuration.Point.new(width, height)
+        result.position = classicuo.configuration.Point.new(usable.x, usable.y)
+        result.position_to_usable = true
+        g.window_x = usable.x
+        g.window_y = usable.y
+    } else {
+        result.size = classicuo.configuration.Point.new(width, height - (top - bottom))
+        result.position_to_usable = false
+    }
+    g.window_width = result.size.x
+    g.window_height = result.size.y
+    result
+}
+
+@derive(Copy, Eq)
+pub struct ClientSizeChange {
+    pub width: i32
+    pub height: i32
+    pub saved_profile_bounds: bool
+    pub viewport_resize: bool
+    pub viewport_size: classicuo.configuration.Point
+    pub viewport_x: i32
+    pub viewport_y: i32
+}
+
+/// `WindowOnClientSizeChanged`: persists non-maximized user resizes into the active
+/// profile, applies the new window size, and resizes a full-size game viewport.
+/// `has_profile` mirrors the C# `ProfileManager.CurrentProfile != null` guard.
+pub fn GameController.window_on_client_size_changed(
+    mut g: GameController,
+    mut profile: classicuo.configuration.Profile,
+    has_profile: bool,
+    width: i32,
+    height: i32,
+) -> ClientSizeChange {
+    let saved = false
+    if has_profile && !g.window_maximized && g.allow_user_resizing {
+        profile.window_client_bounds = classicuo.configuration.Point.new(width, height)
+        saved = true
+    }
+    g.window_width = width
+    g.window_height = height
+    let full_size = has_profile && profile.game_window_full_size
+    ClientSizeChange {
+        width,
+        height,
+        saved_profile_bounds: saved,
+        viewport_resize: full_size,
+        viewport_size: classicuo.configuration.Point.new(width, height),
+        viewport_x: -5,
+        viewport_y: -5,
+    }
+}
+
+pub fn GameController.set_window_size(mut g: GameController, width: i32, height: i32) {
+    g.window_width = width
+    g.window_height = height
+}
+
+pub fn GameController.maximize_window(
+    mut g: GameController,
+    width: i32,
+    height: i32,
+) {
+    g.window_maximized = true
+    g.window_width = width
+    g.window_height = height
+}
+
+pub fn GameController.restore_window(mut g: GameController) {
+    g.window_maximized = false
+}
+
+pub fn GameController.is_window_maximized(g: GameController) -> bool {
+    g.window_maximized
+}
+
+@derive(Eq)
+pub struct ScreenshotPlan {
+    pub path: str
+    pub message: str
+    pub show_in_chat: bool
+}
+
+pub const SCREENSHOT_FOLDER_PARTS: str = "Data/Client/Screenshots"
+
+priv fn c10_pad2(value: i32) -> str {
+    let out = ""
+    if value < 10 {
+        out.push("0")
+    }
+    out.push_i64(value.to_i64())
+    out
+}
+
+/// `TakeScreenshot` file name with `DateTime.Now:yyyy-MM-dd_hh-mm-ss` using the
+/// 12-hour clock (midnight/noon are `12`).
+pub fn screenshot_file_name(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour24: i32,
+    minute: i32,
+    second: i32,
+) -> str {
+    let hour12 = hour24 % 12
+    if hour12 == 0 {
+        hour12 = 12
+    }
+    let out = "screenshot_"
+    out.push_i64(year.to_i64())
+    out.push("-")
+    out.push(c10_pad2(month))
+    out.push("-")
+    out.push(c10_pad2(day))
+    out.push("_")
+    out.push(c10_pad2(hour12))
+    out.push("-")
+    out.push(c10_pad2(minute))
+    out.push("-")
+    out.push(c10_pad2(second))
+    out.push(".png")
+    out
+}
+
+pub fn screenshot_folder_path(executable_path: str) -> str {
+    let data = std.path.join(executable_path, "Data")
+    let client = std.path.join(data, "Client")
+    std.path.join(client, "Screenshots")
+}
+
+/// Resolves the screenshot path/message and whether the result is printed to the
+/// journal (`profile != null && !HideScreenshotStoredInMessage`) or only logged.
+pub fn screenshot_plan(
+    folder_path: str,
+    file_name: str,
+    profile_present: bool,
+    hide_message: bool,
+) -> ScreenshotPlan {
+    let path = std.path.join(folder_path, file_name)
+    let message = "Screenshot stored in: "
+    message.push(path)
+    ScreenshotPlan {
+        path: path.clone(),
+        message,
+        show_in_chat: profile_present && !hide_message,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct KeyDownRoute {
+    pub ui_key_down: bool
+    pub scene_key_down: bool
+    pub ignore_next_text_input: bool
+}
+
+@derive(Copy, Eq)
+pub struct KeyUpRoute {
+    pub ui_key_up: bool
+    pub scene_key_up: bool
+    pub release_hotkeys: bool
+    pub take_screenshot: bool
+}
+
+@derive(Copy, Eq)
+pub struct TextInputRoute {
+    pub ignored: bool
+    pub ui_text_input: bool
+    pub scene_text_input: bool
+}
+
+/// Routes `SDL_EVENT_KEY_DOWN`: plugin hotkeys gate UI/scene key dispatch and set
+/// `_ignoreNextTextInput` inversely.
+pub fn GameController.on_key_down(
+    mut g: GameController,
+    key: u32,
+    mods: u32,
+    plugin_hotkeys_handled: bool,
+) -> KeyDownRoute {
+    let _ = key
+    let _ = mods
+    g.ignore_next_text_input = !plugin_hotkeys_handled
+    g.key_events_dispatched = g.key_events_dispatched.wrapping_add(1)
+    KeyDownRoute {
+        ui_key_down: plugin_hotkeys_handled,
+        scene_key_down: plugin_hotkeys_handled,
+        ignore_next_text_input: g.ignore_next_text_input,
+    }
+}
+
+/// Routes `SDL_EVENT_KEY_UP`: UI/Scene key-up and plugin hotkey release always run;
+/// PrintScreen takes a screenshot.
+pub fn GameController.on_key_up(
+    mut g: GameController,
+    key: u32,
+    mods: u32,
+) -> KeyUpRoute {
+    let _ = mods
+    g.key_events_dispatched = g.key_events_dispatched.wrapping_add(1)
+    KeyUpRoute {
+        ui_key_up: true,
+        scene_key_up: true,
+        release_hotkeys: true,
+        take_screenshot: key == classicuo.input.KEY_PRINTSCREEN,
+    }
+}
+
+/// Routes `SDL_EVENT_TEXT_INPUT`, dropping synthesized text after an unhandled
+/// hotkey key-down (`_ignoreNextTextInput`).
+pub fn GameController.on_text_input(
+    mut g: GameController,
+    text: str,
+) -> TextInputRoute {
+    if g.ignore_next_text_input || text.is_empty() {
+        return TextInputRoute {
+            ignored: g.ignore_next_text_input,
+            ui_text_input: false,
+            scene_text_input: false,
+        }
+    }
+    TextInputRoute { ignored: false, ui_text_input: true, scene_text_input: true }
+}
+
+@derive(Copy, Eq)
 pub struct QueuedAction {
     pub id: u32
     pub due: u32
@@ -179,6 +534,15 @@ pub struct GameController {
     pub suppressed_draw: bool
     pub screen_scale: f32
     pub display_scale: f32
+    pub window_x: i32
+    pub window_y: i32
+    pub window_width: i32
+    pub window_height: i32
+    pub window_borderless: bool
+    pub window_maximized: bool
+    pub allow_user_resizing: bool
+    priv ignore_next_text_input: bool
+    pub key_events_dispatched: u64
     priv queued_actions: Vec<QueuedAction>
     priv next_action_id: u32
 }
@@ -204,6 +568,15 @@ pub fn GameController.new(options: GameControllerOptions) -> GameController {
         suppressed_draw: false,
         screen_scale: 1.0f32,
         display_scale: 1.0f32,
+        window_x: 0,
+        window_y: 0,
+        window_width: 640,
+        window_height: 480,
+        window_borderless: false,
+        window_maximized: false,
+        allow_user_resizing: true,
+        ignore_next_text_input: false,
+        key_events_dispatched: 0,
         queued_actions: Vec.new(),
         next_action_id: 1,
     }
