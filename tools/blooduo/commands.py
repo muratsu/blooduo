@@ -1,0 +1,525 @@
+"""CLI, scenario and agent commands share these handlers."""
+
+import hashlib
+import math
+import os
+import time
+from pathlib import Path
+
+from client import Error, atomic, load, select
+from fixtures import fixture, gump
+
+POINTER = ["click", "rightclick", "dblclick", "hover", "focus", "fill", "clear", "check", "uncheck", "scroll", "mousedown", "mouseup", "activate"]
+KEYS = {
+    "enter": 13,
+    "return": 13,
+    "tab": 9,
+    "escape": 27,
+    "space": 32,
+    "backspace": 8,
+    "delete": 127,
+    "home": 0x4000004A,
+    "end": 0x4000004D,
+    "arrowright": 0x4000004F,
+    "arrowleft": 0x40000050,
+    "arrowdown": 0x40000051,
+    "arrowup": 0x40000052,
+}
+MODS = {"ctrl": 64, "alt": 256, "shift": 1, "cmd": 1024}
+ACTIONS = (
+    POINTER
+    + ["type", "keydown", "keyup", "press", "drag", "reset", "release", "resize", "set", "pause", "resume", "step", "advance", "stop"]
+)
+READS = ["status", "snapshot", "inspect", "why", "find", "pick", "state", "inventory", "world", "perf", "screenshot", "observe", "audit", "diff", "wait", "expect", "events", "logs", "pixel"]
+COMMANDS = (
+    READS
+    + ACTIONS
+    + [
+        "fixture",
+        "preview",
+        "batch",
+        "capabilities",
+        "credentials",
+        "settle",
+        "benchmark",
+    ]
+)
+
+
+def small(obs):
+    return {
+        key: obs[key]
+        for key in (
+            "screen",
+            "frame",
+            "tick",
+            "offline",
+            "paused",
+            "read_only",
+            "connected",
+            "width",
+            "height",
+            "packets_in",
+            "packets_out",
+            "last_packet",
+        )
+    }
+
+
+def snapshot(obs, full=False):
+    if full:
+        return obs
+    keys = ["ref", "key", "role", "name", "value", "checked", "focused", "actionable"]
+    rows = [
+        {
+            k: n[k]
+            for k in keys
+            if k in n
+            and (
+                n[k]
+                or k == "actionable"
+                or k == "checked"
+                and n["role"] in ("checkbox", "radio")
+            )
+        }
+        for n in obs["nodes"]
+        if n["visible"] and (n["key"] or n["role"] not in ("image", "group"))
+    ]
+    return {**small(obs), "revision": obs["revision"], "nodes": rows}
+
+
+def property_at(obj, path):
+    for key in path.split("."):
+        if not isinstance(obj, dict) or key not in obj:
+            raise Error("UNAVAILABLE_PROPERTY", path=path)
+        obj = obj[key]
+    return obj
+
+
+def match(obs, params):
+    if "event" in params and not any(
+        e["kind"] == params["event"] for e in obs["events"]
+    ):
+        return False
+    if "screen" in params and obs["screen"] != params["screen"]:
+        return False
+    if "path" in params:
+        try:
+            if property_at(obs, params["path"]) != params["equals"]:
+                return False
+        except Error:
+            return False
+    if "target" in params:
+        nodes = select(obs, params["target"], True)
+        if params.get("gone"):
+            return not nodes
+        return any(
+            all(n.get(k) == v for k, v in params.get("is", {}).items()) for n in nodes
+        )
+    if "screen" not in params and "path" not in params and "event" not in params:
+        raise Error("EMPTY_CONDITION")
+    return True
+
+
+def wait(c, params, once=False, settle=False):
+    until = time.monotonic() + min(120, float(params.get("timeout", 5)))
+    obs = None
+    previous = None
+    for index in range(6000):
+        obs = c.request(
+            "observe"
+            if obs is None or not obs["paused"] or obs["read_only"]
+            else "step",
+            tree=settle or "target" in params,
+            events="event" in params,
+            since=params.get("since", 0),
+        )
+        ready = obs["revision"] == previous if settle else match(obs, params)
+        if ready:
+            return small(obs)
+        previous = obs["revision"]
+        if once or time.monotonic() >= until:
+            last = small(obs)
+            if "target" in params:
+                last["candidates"] = select(obs, params["target"], True)[:4]
+            if "path" in params:
+                try:
+                    last["value"] = property_at(obs, params["path"])
+                except Error:
+                    last["unavailable"] = True
+            raise Error(
+                "ASSERTION" if once else "TIMEOUT", last=last, attempts=index + 1
+            )
+    raise Error("STEP_LIMIT")
+
+
+def pointer(c, op, p):
+    target = p["target"]
+    req = {"button": p.get("button", "left"), "count": p.get("count", 1)}
+    if isinstance(target, dict) and "entity" in target:
+        if op not in (
+            "click",
+            "dblclick",
+            "rightclick",
+            "hover",
+            "mousedown",
+            "mouseup",
+        ):
+            raise Error("INVALID_ENTITY_ACTION")
+        entity = next(
+            (e for e in execute(c, "world", {}) if e["serial"] == target["entity"]),
+            None,
+        )
+        if not entity or not entity["serial"] or not entity.get("screen"):
+            raise Error("NOT_VISIBLE")
+        x, y = entity["screen"]
+        req.update(
+            entity=entity["serial"],
+            x=x,
+            y=y - (38 if entity["mobile"] else 16),
+            screen="in-game",
+        )
+    elif isinstance(target, list):
+        if op in ("fill", "clear", "activate", "check", "uncheck"):
+            raise Error("NEED_ELEMENT")
+        req["x"], req["y"] = target
+    else:
+        obs = c.request()
+        n = select(obs, target)
+        req.update(target=n["id"], screen=obs["screen"])
+        if op != "activate" and not n["actionable"]:
+            raise Error("NOT_ACTIONABLE", target=n["ref"], reason=n["reason"])
+        if op in ("check", "uncheck"):
+            if n["role"] not in ("checkbox", "radio"):
+                raise Error("NOT_CHECKABLE")
+            if n["checked"] == (op == "check"):
+                return small(obs)
+        if op in ("fill", "clear"):
+            if n["role"] not in ("password", "textbox"):
+                raise Error("NOT_EDITABLE")
+            req["text"] = "" if op == "clear" else p["text"]
+    action = {
+        "check": "click",
+        "uncheck": "click",
+        "clear": "fill",
+        "focus": "click",
+    }.get(op, op)
+    out = c.request(action, **req)
+    if op in ("check", "uncheck") and select(out, target)["checked"] != (op == "check"):
+        raise Error("VALUE_UNCHANGED")
+    return small(out)
+
+
+def capture(c, p):
+    from PIL import ImageDraw
+
+    layer = p.get("layer", "full")
+    if layer not in ("full", "ui", "world"):
+        raise Error("INVALID_LAYER")
+    o = c.request(layer=layer)
+    image = o.pop("_image")
+    if p.get("cursor"):
+        draw = ImageDraw.Draw(image)
+        x, y = o["pointer_x"], o["pointer_y"]
+        color = "#ff6961" if o["target_cursor"] is not None else "#00f8cd"
+        draw.line((x - 7, y, x + 7, y), fill=color, width=2)
+        draw.line((x, y - 7, x, y + 7), fill=color, width=2)
+        if o["pointer_down"]:
+            draw.ellipse((x - 10, y - 10, x + 10, y + 10), outline=color, width=2)
+    if p.get("annotate"):
+        draw = ImageDraw.Draw(image)
+        for n in o["nodes"]:
+            if not n["actionable"] or n["role"] == "image":
+                continue
+            x, y = n["x"], n["y"]
+            draw.rectangle((x, y, x + n["w"], y + n["h"]), outline="#15e3cb")
+            draw.text(
+                (x, max(0, y - 12)),
+                f"e{n['id']}",
+                fill="white",
+                stroke_width=2,
+                stroke_fill="black",
+            )
+    box = p.get("region")
+    if "target" in p:
+        n = select(o, p["target"])
+        box = [n[k] for k in ("x", "y", "w", "h")]
+    if box:
+        x, y, w, h = box
+        if (
+            w <= 0
+            or h <= 0
+            or x >= image.width
+            or y >= image.height
+            or x + w <= 0
+            or y + h <= 0
+        ):
+            raise Error("INVALID_CROP")
+        image = image.crop(
+            (max(0, x), max(0, y), min(image.width, x + w), min(image.height, y + h))
+        )
+    scale = p.get("scale", 1)
+    if not 0 < scale <= 4:
+        raise Error("INVALID_SCALE")
+    if scale != 1:
+        image = image.resize(tuple(max(1, round(v * scale)) for v in image.size))
+    path = Path(
+        p.get("output") or c.path / ("capture.rgba" if p.get("raw") else "capture.png")
+    )
+    pixels = image.tobytes()
+    if p.get("raw"):
+        path.write_bytes(pixels)
+    else:
+        image.save(path, format="PNG", compress_level=1)
+    info = {
+        "image": str(path.absolute()),
+        "size": image.size,
+        "backend": o["backend"],
+        "layer": layer,
+        "sha256": hashlib.sha256(pixels).hexdigest(),
+    }
+    return (
+        {**snapshot(o, p.get("full", False)), **info}
+        if p.get("observe")
+        else {**small(o), **info}
+    )
+
+
+def compare(first, second, destination):
+    from PIL import Image, ImageChops
+
+    with Image.open(first) as a, Image.open(second) as b:
+        if a.size != b.size:
+            raise Error("DIMENSION_MISMATCH", sizes=[a.size, b.size])
+        bands = ImageChops.difference(a.convert("RGBA"), b.convert("RGBA")).split()
+        diff = ImageChops.lighter(
+            ImageChops.lighter(*bands[:2]), ImageChops.lighter(*bands[2:])
+        )
+        diff.save(destination)
+        return {
+            "changed": diff.width * diff.height - diff.histogram()[0],
+            "bounds": diff.getbbox(),
+            "maximum": diff.getextrema()[1],
+            "difference": str(destination),
+        }
+
+
+def execute(c, op, p):
+    if op not in COMMANDS:
+        raise Error("UNKNOWN_METHOD", methods=COMMANDS)
+    if op == "capabilities":
+        return {
+            "version": 1,
+            "methods": COMMANDS,
+            "session": c.info,
+            "step_limit": 6000,
+            "batch_limit": 100,
+            "layers": ["full", "ui", "world"],
+            "offline_only": [
+                "fixture",
+                "preview",
+                "step",
+                "pause",
+                "resume",
+                "advance",
+            ],
+        }
+    if op == "batch":
+        steps = p["steps"]
+        if not 1 <= len(steps) <= 100 or any(
+            s["method"] not in COMMANDS or s["method"] == "batch" for s in steps
+        ):
+            raise Error("INVALID_BATCH")
+        results = []
+        for step in steps:
+            try:
+                results.append(execute(c, step["method"], step.get("params", {})))
+            except Error as e:
+                raise Error(
+                    "STEP_FAILED", index=len(results), completed=results, cause=e.data
+                ) from e
+        return results
+    if op == "fixture":
+        return snapshot(fixture(c, p["name"]))
+    if op == "preview":
+        if not c.info["offline"]:
+            raise Error("OFFLINE_ONLY")
+        return snapshot(
+            c.request("feed", packet=list(gump(p["layout"], p.get("lines", []))))
+        )
+    if op == "credentials":
+        # The caller's environment supplies the values. Never echo them.
+        user, password = os.environ["BLOODUO_USERNAME"], os.environ["BLOODUO_PASSWORD"]
+        pointer(c, "fill", {"target": "login.username", "text": user})
+        return pointer(c, "fill", {"target": "login.password", "text": password})
+    if op in POINTER:
+        return pointer(c, op, p)
+    if op == "resize":
+        return small(c.request("resize", x=p["width"], y=p["height"]))
+    if op == "set":
+        obs = c.request()
+        n = select(obs, p["target"])
+        if n["role"] != "slider" or not n["actionable"] or not 0 <= p["value"] <= 100:
+            raise Error("INVALID_SLIDER")
+        x = n["x"] + min(n["w"] - 1, round(n["w"] * p["value"] / 100))
+        pointer(c, "click", {"target": [x, n["py"]]})
+        return select(c.request(), p["target"])
+    if op == "drag":
+        destination = p["to"]
+        if not isinstance(destination, list):
+            n = select(c.request(), destination)
+            destination = [n["px"], n["py"]]
+        pointer(c, "mousedown", p)
+        try:
+            pointer(c, "hover", {"target": destination})
+        finally:
+            pointer(c, "mouseup", {"target": destination})
+        return small(c.request(tree=False))
+    if op in ("keydown", "keyup", "press"):
+        mods = 0
+        *prefix, key = p["key"].lower().split("+")
+        for modifier in prefix:
+            mods |= MODS[modifier]
+        return small(
+            c.request(
+                op, key=ord(key.upper()) if len(key) == 1 else KEYS[key], mods=mods
+            )
+        )
+    if op == "type":
+        return small(c.request(op, text=p["text"]))
+    if op == "advance":
+        fps = c.request(tree=False)["fps"]
+        return small(c.request("step", count=math.ceil(p["ms"] * fps / 1000)))
+    if op in ("pause", "resume", "stop", "step", "reset", "release"):
+        return small(c.request(op, count=p.get("count", 1), tree=False))
+    if op in ("expect", "wait", "settle"):
+        return wait(c, p, once=op == "expect", settle=op == "settle")
+    if op in ("screenshot", "observe"):
+        return capture(c, {**p, "observe": op == "observe"})
+    if op == "pixel":
+        obs = c.request("pick", layer="full", x=p["x"], y=p["y"])
+        image = obs.pop("_image")
+        if not (0 <= p["x"] < image.width and 0 <= p["y"] < image.height):
+            raise Error("OUT_OF_BOUNDS")
+        return {
+            "rgba": image.getpixel((p["x"], p["y"])),
+            "hit": obs["hit"],
+            "world": obs["pick"],
+            "frame": obs["frame"],
+        }
+    if op == "events":
+        since = p.get("since", 0)
+        obs = c.request(events=True, tree=False, since=since)
+        events = obs["events"]
+        return {
+            "cursor": obs["event_count"],
+            "dropped": max(0, obs["event_count"] - 512 - since),
+            "events": events[-min(512, max(1, p.get("last", 512))) :],
+        }
+    if op == "logs":
+        return load(c.path / "events.json")[-min(512, max(1, p.get("last", 20))) :]
+    if op == "benchmark":
+        times = []
+        for _ in range(min(500, max(1, p.get("count", 30)))):
+            start = time.monotonic()
+            c.request(tree=p.get("tree", True), fresh=True)
+            times.append(round((time.monotonic() - start) * 1000, 3))
+        times.sort()
+        return {
+            "samples": len(times),
+            "median_ms": times[len(times) // 2],
+            "p95_ms": times[math.ceil(len(times) * 0.95) - 1],
+            "max_ms": times[-1],
+        }
+    if op == "pick":
+        o = c.request("pick", x=p["x"], y=p["y"])
+        return {
+            "ui": next((n for n in o["nodes"] if n["id"] == o["hit"]), None),
+            "world": o["pick"],
+        }
+    o = c.request(
+        tree=op not in ("state", "status", "perf", "inventory", "world"),
+        entities=op in ("inventory", "world", "diff"),
+    )
+    if op == "snapshot":
+        return snapshot(o, p.get("full", False))
+    if op == "status":
+        return small(o)
+    if op == "state":
+        return property_at(o, p["path"]) if p.get("path") else o
+    if op == "perf":
+        return {
+            k: o[k]
+            for k in (
+                "draws",
+                "sprites",
+                "fallbacks",
+                "clipped",
+                "glyphs",
+                "texture_hits",
+                "texture_misses",
+                "cache_entries",
+                "cache_hits",
+                "cache_misses",
+                "art_decoded",
+                "textures_created",
+                "atlas_pages",
+                "assets",
+                "fps",
+                "land",
+                "statics",
+                "mobiles",
+                "culled",
+                "elapsed_ns",
+                "sounds",
+                "music",
+                "voices",
+            )
+        }
+    if op == "world":
+        rows = [e for e in o["entities"] if e["distance"] <= p.get("range", 65535)]
+        player = o["player"]
+        if player:
+            for e in rows:
+                dx, dy = e["x"] - player["x"], e["y"] - player["y"]
+                e["screen"] = [
+                    o["width"] // 2 + 22 * (dx - dy),
+                    o["height"] // 2 + 22 * (dx + dy) - 4 * (e["z"] - player["z"]),
+                ]
+        return rows
+    if op == "inventory":
+
+        def children(serial, seen):
+            return [
+                dict(e, children=children(e["serial"], seen | {e["serial"]}))
+                for e in o["entities"]
+                if e["container"] == serial and e["serial"] not in seen
+            ]
+
+        return children(o["player"]["serial"], set()) if o["player"] else []
+    if op == "audit":
+        return [
+            {
+                "ref": n["ref"],
+                "name": n["name"],
+                "source": n["source"],
+                "issue": n.get("reason", "missing name"),
+            }
+            for n in o["nodes"]
+            if n["visible"]
+            and n["mouse"]
+            and (not n["name"] or n.get("name_fallback") or not n["actionable"])
+        ]
+    if op == "diff":
+        path = c.path / "previous.json"
+        old = load(path) if path.exists() else {}
+        current = {n["ref"]: n for n in o["nodes"] if n["visible"]}
+        current.update(screen=o["screen"], player=o["player"], entities=o["entities"])
+        atomic(path, current)
+        return {
+            "changed": {
+                k: v for k, v in current.items() if k not in old or old[k] != v
+            },
+            "removed": sorted(old.keys() - current.keys()),
+        }
+    return select(o, p["target"], op == "find")

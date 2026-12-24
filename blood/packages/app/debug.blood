@@ -1,0 +1,819 @@
+// Local automation. The CLI serializes writers and atomically publishes numbered
+// requests. The app owns the UI and only processes commands at input boundaries.
+namespace classicuo.app
+
+@derive(Default, std.Json)
+priv struct DebugRequest {
+    op: str = "observe"
+    layer: str = ""
+    screen: str = ""
+    generation: u64 = 0
+    entity: u64 = 0
+    target: i64 = -1
+    x: i32 = 0
+    y: i32 = 0
+    key: u32 = 0
+    mods: u32 = 0
+    text: str = ""
+    button: str = ""
+    count: u64 = 1
+    packet: Vec<u8> = Vec.new()
+    entities: bool = false
+    tree: bool = true
+    events: bool = false
+    since: u64 = 0
+}
+
+priv struct DebugState {
+    dir: str = ""
+    generation: u64 = 0
+    held_keys: Vec<u32> = Vec.new()
+    held_left: bool = false
+    held_right: bool = false
+    headless: bool = false
+    offline: bool = false
+    read_only: bool = false
+    seq: u64 = 1
+    pending: bool = false
+    events: Vec<DebugEvent> = Vec.new()
+    event_count: u64 = 0
+    elapsed_ns: u64 = 0
+    cached: str = ""
+    request: DebugRequest = DebugRequest {}
+    error: str = ""
+    layer: str = ""
+    metal: bool = false
+    world: Option<classicuo.graphics.SoftwareFrame> = .None
+    overlay: Option<classicuo.graphics.SoftwareFrame> = .None
+    paused: bool = false
+    remaining: u64 = 0
+    last_packet: u8 = 0
+}
+
+@derive(Default, std.Json)
+priv struct DebugNode {
+    id: u64 = 0
+    parent: i64 = -1
+    kind: str = ""
+    gump_type: str = ""
+    order: u64 = 0
+    name: str = ""
+    key: str = ""
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    local_x: i32 = 0
+    local_y: i32 = 0
+    page: i32 = 0
+    active: i32 = 0
+    mouse: bool = false
+    editable: bool = false
+    visible: bool = true
+    enabled: bool = true
+    focused: bool = false
+    hovered: bool = false
+    checked: bool = false
+    movable: bool = false
+    modal: bool = false
+    server: bool = false
+    serial: u32 = 0
+    local: u32 = 0
+    graphic: u16 = 0
+    hue: u16 = 0
+    button: i32 = 0
+    scroll: i32 = 0
+    tooltip: str = ""
+    alpha: f32 = 1.0
+    selected: i32 = -1
+    min_value: i32 = 0
+    max_value: i32 = 0
+    active_graphic: u16 = 0
+    pressed_graphic: u16 = 0
+    hit: i64 = -1
+    px: i32 = 0
+    py: i32 = 0
+}
+
+priv fn debug_login_key(m: classicuo.login_ui.LoginUi, id: u64) -> str {
+    if id == 0 { return "" }
+    if id == m.login_model.account_field { return "login.username" }
+    if id == m.login_model.password_field { return "login.password" }
+    if id == m.login_model.next_arrow { return "login.submit" }
+    if id == m.login_model.save_account_checkbox { return "login.save" }
+    if id == m.login_model.autologin_checkbox { return "login.auto" }
+    if id == m.login_model.music_checkbox { return "login.music" }
+    if id == m.login_model.music_slider { return "login.volume" }
+    if id == m.server_model.next_button { return "servers.next" }
+    if id == m.server_model.prev_button { return "servers.back" }
+    if id == m.server_model.sort_timezone_button { return "servers.timezone" }
+    if id == m.server_model.sort_full_button { return "servers.full" }
+    if id == m.server_model.sort_connection_button { return "servers.connection" }
+    if id == m.server_model.earth_button { return "servers.earth" }
+    if m.character_model.new_button == .Some(id) { return "characters.new" }
+    if id == m.character_model.delete_button { return "characters.delete" }
+    if id == m.character_model.next_button { return "characters.next" }
+    if id == m.character_model.prev_button { return "characters.back" }
+    if id == m.creation.name_field { return "creation.name" }
+    if id == m.creation.name_next { return "creation.next" }
+    if id == m.creation.name_back { return "creation.back" }
+    if id == m.creation.profession_back { return "profession.back" }
+    if id == m.creation.city_back { return "city.back" }
+    if id == m.creation.city_create { return "creation.create" }
+    for i in 0..m.popup_model.button_controls.len() {
+        if id == m.popup_model.button_controls[i] { return "popup.$i" }
+    }
+    for i in 0..m.creation.profession_entries.len() {
+        if id == m.creation.profession_entries[i] { return "profession.$i" }
+    }
+    for i in 0..m.creation.city_entries.len() {
+        if id == m.creation.city_entries[i] { return "city.$i" }
+    }
+    for e in m.server_model.entries {
+        if id == e.control { return "server.${e.entry.index}" }
+    }
+    for e in m.character_model.entries {
+        if id == e.control { return "character.${e.index}" }
+    }
+    ""
+}
+
+priv fn debug_screen(rt: App8LiveRuntime) -> str {
+    let s = rt.session.snapshot()
+    if s.in_game || s.phase == .InGame { return "in-game" }
+    if rt.interactive is .Some(a) {
+        if a.login.popup_visible { return "popup" }
+        return match a.login.screen {
+            .Login => "login",
+            .ServerSelection => "server-selection",
+            .CharacterSelection => "character-selection",
+            .CharacterCreation => match a.login.creation_step {
+                .Name => "creation-name",
+                .Profession => "creation-profession",
+                .City => "creation-city",
+            },
+        }
+    }
+    "unknown"
+}
+
+priv fn debug_hit(tree: classicuo.ui.Ui, x: i32, y: i32) -> i64 {
+    if tree.hit_test(x, y) is .Some(id) { return id.to_i64() }
+    -1
+}
+
+priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), login: bool) -> DebugNode {
+    let c = tree.controls[id]
+    let x = tree.screen_x(id) + c.offset_x
+    let y = tree.screen_y(id) + c.offset_y
+    let n = DebugNode {
+        id, local_x: c.x, local_y: c.y, page: c.page, active: c.active_page,
+        mouse: c.accept_mouse_input, editable: c.is_editable || c.accept_keyboard_input,
+        focused: c.is_focused || tree.keyboard_focus == .Some(id),
+        hovered: tree.mouse_over == .Some(id), checked: c.checkbox.is_checked,
+        movable: c.can_move, modal: c.is_modal, server: c.is_from_server,
+        serial: c.server_serial, local: c.local_serial, button: c.button.button_id,
+        scroll: c.scroll.value, x, y, w: c.width, h: c.height, alpha: c.alpha,
+        selected: c.combobox.selected_index, min_value: c.scroll.min_value, max_value: c.scroll.max_value,
+        active_graphic: c.checkbox.active_graphic, pressed_graphic: c.button.graphic_pressed,
+    }
+    if c.tooltip is .Some(tip) && tip.kind == .Text { n.tooltip = tip.text.clone() }
+    n.kind = match c.kind {
+        .Base => "Base",
+        .Gump => "Gump",
+        .HitBox => "HitBox",
+        .Button => "Button",
+        .Label => "Label",
+        .HoveredLabel => "HoveredLabel",
+        .Checkbox => "Checkbox",
+        .RadioButton => "RadioButton",
+        .DataBox => "DataBox",
+        .Line => "Line",
+        .ColorBox => "ColorBox",
+        .ClickableColorBox => "ClickableColorBox",
+        .StaticPic => "StaticPic",
+        .ScissorControl => "ScissorControl",
+        .AlphaBlendControl => "AlphaBlendControl",
+        .CroppedText => "CroppedText",
+        .GumpPic => "GumpPic",
+        .GumpPicTiled => "GumpPicTiled",
+        .GumpPicWithWidth => "GumpPicWithWidth",
+        .ResizePic => "ResizePic",
+        .ScrollFlag => "ScrollFlag",
+        .ScrollBar => "ScrollBar",
+        .ScrollArea => "ScrollArea",
+        .CheckerTrans => "CheckerTrans",
+        .Combobox => "Combobox",
+    }
+    if c.kind == .Gump {
+        n.gump_type = match c.gump_type {
+            .None => "None",
+            .Buff => "Buff",
+            .Container => "Container",
+            .CounterBar => "CounterBar",
+            .HealthBar => "HealthBar",
+            .InfoBar => "InfoBar",
+            .Journal => "Journal",
+            .MacroButton => "MacroButton",
+            .MiniMap => "MiniMap",
+            .PaperDoll => "PaperDoll",
+            .SkillMenu => "SkillMenu",
+            .SpellBook => "SpellBook",
+            .StatusGump => "StatusGump",
+            .TipNotice => "TipNotice",
+            .AbilityButton => "AbilityButton",
+            .SpellButton => "SpellButton",
+            .SkillButton => "SkillButton",
+            .RacialButton => "RacialButton",
+            .WorldMap => "WorldMap",
+            .Debug => "Debug",
+            .NetStats => "NetStats",
+            .NameOverHeadHandler => "NameOverHeadHandler",
+        }
+    }
+    match c.kind {
+        .Label | .HoveredLabel => { n.name = c.label.text.clone(); n.hue = c.label.hue },
+        .Button => { n.name = c.button.caption.clone(); n.graphic = c.button.graphic_normal },
+        .Checkbox | .RadioButton => { n.name = c.checkbox.text.clone(); n.graphic = c.checkbox.active_graphic },
+        .GumpPic | .GumpPicWithWidth => { n.graphic = c.gump_pic.graphic; n.hue = c.gump_pic.hue },
+        .GumpPicTiled => { n.graphic = c.gump_pic_tiled.graphic },
+        .StaticPic => { n.graphic = c.static_pic.graphic; n.hue = c.static_pic.hue },
+        .ResizePic => { n.graphic = c.resize_pic.graphic },
+        _ => {},
+    }
+    if c.parent is .Some(p) {
+        n.parent = p.to_i64()
+        for i in 0..tree.controls[p].children.len() {
+            if tree.controls[p].children[i] == id {
+                n.order = i
+                break
+            }
+        }
+    }
+    let idx = id
+    for _ in 0..tree.controls.len() {
+        let a = tree.controls[idx]
+        n.visible = n.visible && a.is_visible && !a.is_disposed && a.alpha > 0.0f32
+        n.enabled = n.enabled && a.is_enabled
+        if a.parent is .Some(p) {
+            if a.page != 0 && a.page != tree.controls[p].active_page { n.visible = false }
+            idx = p
+        } else { break }
+    }
+    if login {
+        n.x = fit.0 + x * fit.2.to_i32() / 640
+        n.y = fit.1 + y * fit.3.to_i32() / 480
+        n.w = c.width * fit.2.to_i32() / 640
+        n.h = c.height * fit.3.to_i32() / 480
+    }
+    n.px = n.x + n.w / 2
+    n.py = n.y + n.h / 2
+    if n.visible && n.enabled && n.mouse {
+        for attempt in 0..9 {
+            let k = if attempt == 0 { 4u64 } else if attempt == 4 { 0u64 } else { attempt }
+            let px = if k == 4 { n.px } else { n.x + (1 + k.to_i32() % 3 * 2) * n.w / 6 }
+            let py = if k == 4 { n.py } else { n.y + (1 + k.to_i32() / 3 * 2) * n.h / 6 }
+            let tx = if login { (px - fit.0) * 640 / fit.2.to_i32() } else { px }
+            let ty = if login { (py - fit.1) * 480 / fit.3.to_i32() } else { py }
+            let hit = debug_hit(tree, tx, ty)
+            if attempt == 0 { n.hit = hit }
+            if hit == id.to_i64() {
+                n.px = px
+                n.py = py
+                n.hit = hit
+                break
+            }
+        }
+    }
+    n
+}
+
+priv fn debug_tree(rt: App8LiveRuntime, screen: str) -> classicuo.ui.Ui {
+    if screen != "in-game" && rt.interactive is .Some(state) {
+        return state.login.ui.clone()
+    }
+    rt.session.ui_tree()
+}
+
+priv fn debug_reset(mut rt: App8LiveRuntime, settings: classicuo.configuration.Settings, profile: classicuo.configuration.Profile) {
+    let old = std.mem.take(mut rt.interactive)
+    let data: Option<classicuo.asset_set.UODataSet> = match move old { .Some(a) => std.mem.take(mut a.ui_dataset), .None => .None }
+    rt.interactive = .Some(app11_interactive_new(settings, rt.version, rt.width, rt.height, move data))
+    rt.audio = AudioEngineAdapter.new()
+    rt.audio.apply_profile(profile)
+    rt.automation.held_keys = Vec.new()
+    rt.automation.held_left = false
+    rt.automation.held_right = false
+    rt.automation.generation += 1
+    rt.automation.events = Vec.new()
+    rt.automation.event_count = 0
+    rt.automation.paused = true
+    rt.automation.last_packet = 0
+    rt.tick_count = 0
+    rt.packets_in = 0
+    rt.packets_out = 0
+    rt.bytes_in = 0
+    rt.bytes_out = 0
+    rt.last_frame = .None
+}
+
+priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str {
+    let op = q.op
+    if op == "observe" || op == "pick" { return "" }
+    if rt.automation.read_only { return "READ_ONLY" }
+    if op == "stop" { return "" }
+    if op == "release" {
+        let keys = std.mem.take(mut rt.automation.held_keys)
+        for key in keys { app8_live_apply_event(mut rt, .KeyUp { key, mods: 0 }) }
+        if rt.automation.held_left {
+            app8_live_apply_event(mut rt, .MouseUp { x: -1, y: -1, button: .Left })
+        }
+        if rt.automation.held_right {
+            app8_live_apply_event(mut rt, .MouseUp { x: -1, y: -1, button: .Right })
+        }
+        rt.automation.held_left = false
+        rt.automation.held_right = false
+        return ""
+    }
+    if op == "feed" || op == "step" || op == "pause" || op == "resume" {
+        if !rt.automation.offline { return "OFFLINE_ONLY" }
+        if op == "feed" {
+            if q.packet.is_empty() || q.packet.len() > 65535 { return "INVALID_PACKET" }
+            rt.packets_in += rt.session.feed_bytes(q.packet.view_of())
+            rt.bytes_in += q.packet.len()
+        } else {
+            if op == "step" {
+                if q.count < 1 || q.count > 6000 { return "STEP_LIMIT" }
+                rt.automation.remaining = q.count
+            }
+            rt.automation.paused = op != "resume"
+        }
+        return ""
+    }
+    if op == "reset" {
+        if !rt.automation.offline { return "OFFLINE_ONLY" }
+        return ""
+    }
+    let screen = debug_screen(rt)
+    if q.target >= 0 && q.generation != rt.automation.generation { return "STALE_REF" }
+    if !q.screen.is_empty() && screen != q.screen { return "STALE_REF" }
+    let x = q.x
+    let y = q.y
+    if q.entity != 0 {
+        if screen != "in-game" || q.target >= 0 || rt.session.ui_hit_test(x, y) is .Some(_) {
+            return "BLOCKED"
+        }
+        let .Some(world_hit) = rt.session.world_hit_test(x, y) else { return "NOT_VISIBLE" }
+        if world_hit.serial != q.entity { return "STALE_ENTITY" }
+    }
+    if q.target >= 0 {
+        let tree = debug_tree(rt, screen)
+        let id = q.target.to_u64()
+        if id >= tree.controls.len() || tree.controls[id].is_disposed { return "STALE_REF" }
+        let n = debug_node(tree, id, app11_fit_rect(rt.width, rt.height), screen != "in-game")
+        if !n.visible || !n.enabled { return "NOT_ACTIONABLE" }
+        if op == "activate" && screen == "in-game" {
+            if rt.session.ui_activate_control(id) { return "" }
+            return "UNSUPPORTED_ACTION"
+        }
+        if n.hit != q.target {
+            // LoginUi resolves character clicks by walking up from the row art.
+            if screen != "character-selection" || n.hit < 0 || tree.controls[n.hit.to_u64()].parent != .Some(id) {
+                return "BLOCKED"
+            }
+        }
+        x = n.px
+        y = n.py
+    }
+    if op == "keydown" || op == "keyup" || op == "press" {
+        let held = Vec.new<u32>()
+        for key in rt.automation.held_keys {
+            if key != q.key { held.push(key) }
+        }
+        if op == "keydown" {
+            if held.len() >= 32 { return "HELD_KEY_LIMIT" }
+            held.push(q.key)
+        }
+        rt.automation.held_keys = held
+        if op != "keyup" { app8_live_apply_event(mut rt, .KeyDown { key: q.key, mods: q.mods }) }
+        if op != "keydown" { app8_live_apply_event(mut rt, .KeyUp { key: q.key, mods: q.mods }) }
+        return ""
+    }
+    if op == "resize" {
+        if !rt.automation.offline { return "OFFLINE_ONLY" }
+        if x < 64 || y < 64 || x > 4096 || y > 4096 { return "INVALID_SIZE" }
+        app8_live_apply_event(mut rt, .Resize { width: x.to_u32(), height: y.to_u32() })
+        return ""
+    }
+    if q.text.len() > 4096 { return "TEXT_LIMIT" }
+    if op != "type" {
+        if x < 0 || y < 0 || x >= rt.width.to_i32() || y >= rt.height.to_i32() { return "OUT_OF_BOUNDS" }
+        if screen != "in-game" {
+            let (tx, ty) = app11_login_map_point(rt, x, y)
+            if tx < 0 || ty < 0 || tx >= 640 || ty >= 480 { return "LETTERBOX" }
+        }
+        let button = if op == "rightclick" || q.button == "right" {
+            classicuo.input.MouseButtonType.Right
+        } else { classicuo.input.MouseButtonType.Left }
+        if op == "dblclick" {
+            let (dx, dy) = if screen == "in-game" { (x, y) } else { app11_login_map_point(rt, x, y) }
+            app11_interactive_mouse_double_click(mut rt, dx, dy, button)
+            return ""
+        }
+        if op != "hover" && op != "click" && op != "rightclick" && op != "mousedown"
+            && op != "mouseup" && op != "scroll" && op != "fill" { return "UNKNOWN_METHOD" }
+        app8_live_apply_event(mut rt, .MouseMove { x, y })
+        if op == "hover" { return "" }
+        if op == "scroll" {
+            if q.count > 100 { return "SCROLL_LIMIT" }
+            for _ in 0..q.count {
+                app8_live_apply_event(mut rt, .MouseWheel { dx: 0, dy: 0, up: q.button == "up" })
+            }
+            return ""
+        }
+        if button == .Right { rt.automation.held_right = op == "mousedown" }
+        else { rt.automation.held_left = op == "mousedown" }
+        if op != "mouseup" { app8_live_apply_event(mut rt, .MouseDown { x, y, button }) }
+        if op != "mousedown" { app8_live_apply_event(mut rt, .MouseUp { x, y, button }) }
+        if op != "fill" { return "" }
+        let tree = debug_tree(rt, screen)
+        if q.target < 0 || tree.keyboard_focus != .Some(q.target.to_u64()) { return "FOCUS_FAILED" }
+        for key in [classicuo.input.KEY_A, classicuo.input.KEY_BACKSPACE] {
+            let mods = if key == classicuo.input.KEY_A { classicuo.input.MOD_CTRL } else { 0u32 }
+            app8_live_apply_event(mut rt, .KeyDown { key, mods })
+            app8_live_apply_event(mut rt, .KeyUp { key, mods })
+        }
+    }
+    for scalar in q.text.chars() { app8_live_apply_event(mut rt, .Text { scalar }) }
+    ""
+}
+
+priv fn debug_begin(mut rt: App8LiveRuntime) -> bool needs { std.sys.Fs } {
+    if rt.automation.dir.is_empty() || rt.automation.pending { return true }
+    let path = "${rt.automation.dir}/${rt.automation.seq}.req"
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return !rt.automation.paused }
+    let q = try {
+        let raw = std.sys.Fs.read_text(path)?
+        std.json.decode<DebugRequest>(raw)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => DebugRequest { op: "invalid" },
+    }
+    if q.op != "observe" || !q.layer.is_empty() { rt.automation.cached = "" }
+    if !q.text.is_empty() {
+        // Once decoded, the mailbox needs only the sequence marker.
+        let _ = try {
+            std.sys.write_text(path, "{}")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    rt.automation.pending = true
+    rt.automation.error = debug_apply(mut rt, q)
+    rt.automation.layer = q.layer.clone()
+    rt.automation.request = q
+    if rt.automation.paused && !rt.automation.error.is_empty() {
+        debug_end(mut rt)
+        return false
+    }
+    if rt.automation.paused && rt.tick_count > 0 && rt.automation.layer.is_empty()
+        && (rt.automation.request.op == "observe" || rt.automation.request.op == "pick" || rt.automation.request.op == "stop") {
+        debug_end(mut rt)
+        return false
+    }
+    true
+}
+
+@derive(Default, std.Json)
+priv struct DebugEntity {
+    serial: u64 = 0
+    name: str = ""
+    x: i32 = 0
+    y: i32 = 0
+    z: i8 = 0
+    mobile: bool = false
+    direction: u8 = 0
+    strength: u16 = 0
+    dexterity: u16 = 0
+    intelligence: u16 = 0
+    weight: u16 = 0
+    dead: bool = false
+    hits: u16 = 0
+    max_hits: u16 = 0
+    graphic: u16 = 0
+    hue: u16 = 0
+    amount: u16 = 0
+    container: u32 = 0
+    distance: i32 = 0
+}
+
+@derive(Default, std.Json)
+priv struct DebugObservation {
+    error: str = ""
+    screen: str = ""
+    generation: u64 = 0
+    now_ms: i64 = 0
+    login_step: u8 = 0
+    map: Option<i32> = .None
+    elapsed_ns: u64 = 0
+    events: Vec<DebugEvent> = Vec.new()
+    event_count: u64 = 0
+    pending: u64 = 0
+    received: u8 = 0
+    target_cursor: Option<u32> = .None
+    dragging: Option<u64> = .None
+    pointer_x: i32 = 0
+    pointer_y: i32 = 0
+    keys_down: u64 = 0
+    pointer_down: bool = false
+    journal: Vec<str> = Vec.new()
+    sounds: u64 = 0
+    music: u64 = 0
+    voices: u64 = 0
+    cache_entries: u64 = 0
+    cache_hits: u64 = 0
+    cache_misses: u64 = 0
+    art_decoded: u64 = 0
+    textures_created: u64 = 0
+    atlas_pages: u64 = 0
+    land: u64 = 0
+    statics: u64 = 0
+    mobiles: u64 = 0
+    culled: u64 = 0
+    frame: u64 = 0
+    tick: u64 = 0
+    width: u32 = 0
+    height: u32 = 0
+    fps: i64 = 0
+    offline: bool = false
+    paused: bool = false
+    read_only: bool = false
+    connected: bool = false
+    packets_in: u64 = 0
+    packets_out: u64 = 0
+    last_packet: u8 = 0
+    nodes: Vec<DebugNode> = Vec.new()
+    entities: Vec<DebugEntity> = Vec.new()
+    player: Option<DebugEntity> = .None
+    pick: Option<DebugEntity> = .None
+    hit: i64 = -1
+    backend: str = "software"
+    overlay: bool = false
+    assets: bool = false
+    draws: u64 = 0
+    sprites: u64 = 0
+    fallbacks: u64 = 0
+    clipped: u64 = 0
+    glyphs: u64 = 0
+    texture_hits: u64 = 0
+    texture_misses: u64 = 0
+}
+
+priv fn debug_observe(rt: App8LiveRuntime) -> DebugObservation {
+    let screen = debug_screen(rt)
+    let login = screen != "in-game"
+    let q = rt.automation.request
+    let snap = rt.session.snapshot()
+    let o = DebugObservation {
+        event_count: rt.automation.event_count, elapsed_ns: rt.automation.elapsed_ns,
+        generation: rt.automation.generation, now_ms: snap.now_ms, login_step: snap.login_step.code(), map: snap.map_index, pending: snap.pending_outgoing,
+        received: snap.last_packet_id, target_cursor: rt.session.active_target_cursor(),
+        dragging: rt.session.dragging_control(), sounds: rt.audio.sound_calls, music: rt.audio.music_calls,
+        voices: rt.audio.active_voices(),
+        error: rt.automation.error.clone(), screen: screen.clone(), frame: rt.frames_rendered,
+        tick: rt.tick_count, width: rt.width, height: rt.height, fps: rt.fps,
+        offline: rt.automation.offline, paused: rt.automation.paused, read_only: rt.automation.read_only,
+        connected: rt.connected, packets_in: rt.packets_in, packets_out: rt.packets_out,
+        last_packet: rt.automation.last_packet, assets: rt.world is .Some(_),
+    }
+    if q.events {
+        let first = if o.event_count > 512 { o.event_count - 512 } else { 0u64 }
+        for i in first..o.event_count {
+            if i >= q.since { o.events.push(rt.automation.events[i % 512].clone()) }
+        }
+    }
+    if rt.world is .Some(stage) {
+        let cache = stage.renderer.cache_stats()
+        o.cache_entries = cache.entries
+        o.cache_hits = cache.hits
+        o.cache_misses = cache.misses
+        o.art_decoded = cache.art_decoded
+        o.textures_created = cache.textures_created
+        o.atlas_pages = cache.atlas_pages
+        o.land = stage.last_stats.land_drawn
+        o.statics = stage.last_stats.statics_drawn
+        o.mobiles = stage.last_stats.mobiles_drawn
+        o.culled = stage.last_stats.sprites_culled
+    }
+    if !login {
+        for entry in rt.session.render_journal_tail(32) { o.journal.push(entry.text.clone()) }
+    }
+    if rt.interactive is .Some(a) {
+        o.pointer_x = a.mouse_x
+        o.pointer_y = a.mouse_y
+        if login {
+            let fit = app11_fit_rect(rt.width, rt.height)
+            o.pointer_x = fit.0 + a.mouse_x * fit.2.to_i32() / 640
+            o.pointer_y = fit.1 + a.mouse_y * fit.3.to_i32() / 480
+        }
+        o.keys_down = rt.automation.held_keys.len()
+        o.pointer_down = rt.automation.held_left || rt.automation.held_right
+        o.draws = a.last_stats.draw_calls
+        o.sprites = a.last_stats.sprites_drawn
+        o.fallbacks = a.last_stats.fallback_textures
+        o.clipped = a.last_stats.clipped_primitives
+        o.glyphs = a.last_stats.text_glyphs_drawn
+        o.texture_hits = a.last_stats.text_texture_hits
+        o.texture_misses = a.last_stats.text_texture_misses
+    }
+    if rt.session.player_info() is .Some(p) {
+        o.player = .Some(DebugEntity {
+            serial: p.serial, name: p.name.clone(), x: p.x.to_i32(), y: p.y.to_i32(), z: p.z,
+            direction: p.direction.code(), strength: p.strength, dexterity: p.dexterity,
+            intelligence: p.intelligence, weight: p.weight, dead: p.is_dead,
+            hits: p.hits, max_hits: p.hits_max, mobile: true, graphic: p.graphic, hue: p.hue,
+        })
+    }
+    if q.entities {
+        for e in rt.session.entities() {
+            o.entities.push(DebugEntity {
+                serial: e.serial, name: e.name.clone(), x: e.x.to_i32(), y: e.y.to_i32(), z: e.z,
+                mobile: e.is_mobile, graphic: e.graphic, hue: e.hue, amount: e.amount,
+                container: e.container, distance: e.distance,
+            })
+        }
+    }
+    if q.tree || q.op == "pick" || !q.layer.is_empty() {
+        let tree = debug_tree(rt, screen)
+        let fit = app11_fit_rect(rt.width, rt.height)
+        if q.op == "pick" {
+            let (tx, ty) = if login { app11_login_map_point(rt, q.x, q.y) } else { (q.x, q.y) }
+            o.hit = debug_hit(tree, tx, ty)
+            if !login && rt.session.world_hit_test(q.x, q.y) is .Some(h) {
+                o.pick = .Some(DebugEntity { serial: h.serial, x: h.x, y: h.y, z: h.z, mobile: h.is_mobile })
+            }
+        }
+        for id in 0..tree.controls.len() {
+            if tree.controls[id].is_disposed { continue }
+            let n = debug_node(tree, id, fit, login)
+            if login && rt.interactive is .Some(a) {
+                n.key = debug_login_key(a.login, id)
+                if n.key == "login.volume" {
+                    n.scroll = a.login.music_volume
+                    n.max_value = 100
+                }
+                if n.key == "login.password" || n.key == "login.username" { n.name = "" }
+            }
+            o.nodes.push(n)
+        }
+    }
+    o
+}
+
+// Only publish pixels after redaction. Do not modify the frame being presented.
+priv fn debug_pixels(path: str, f: classicuo.graphics.SoftwareFrame, o: DebugObservation)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = f.pixels.clone()
+    for n in o.nodes {
+        if n.key != "login.password" && n.key != "login.username" { continue }
+        if !n.visible { continue }
+        for y in 0..f.height.to_i32() {
+            if y < n.y - 2 || y > n.y + n.h + 2 { continue }
+            for x in 0..f.width.to_i32() {
+                if x < n.x - 2 || x > n.x + n.w + 2 { continue }
+                let i = (y.to_u64() * f.width.to_u64() + x.to_u64()) * 4
+                bytes[i] = 0
+                bytes[i+1] = 0
+                bytes[i+2] = 0
+                bytes[i+3] = 255
+            }
+        }
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn debug_publish(mut rt: App8LiveRuntime) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = "${rt.automation.dir}/${rt.automation.seq}"
+    let cacheable = rt.automation.paused && rt.automation.request.op == "observe"
+        && rt.automation.layer.is_empty() && rt.automation.request.tree
+        && !rt.automation.request.entities && !rt.automation.request.events
+        && rt.automation.headless && rt.automation.error.is_empty()
+    if cacheable && !rt.automation.cached.is_empty() {
+        std.sys.write_text("$prefix.json", rt.automation.cached)?
+        std.sys.write_text("$prefix.done", "1")?
+        return
+    }
+    let o = debug_observe(rt)
+    let layer = rt.automation.layer.clone()
+    if rt.automation.metal { o.backend = "metal" }
+    if rt.render_failed { o.error = "RENDER_FAILED" }
+    if layer == "world" && o.screen != "in-game" { o.error = "LAYER_UNAVAILABLE" }
+    if !layer.is_empty() && o.error.is_empty() {
+        if !rt.automation.metal && layer == "ui" && o.screen == "in-game" {
+            let result = app11_interactive_overlay_only(mut rt) catch {
+                err => {
+                    let _ = err
+                    o.error = "OVERLAY_FAILED"
+                    .None
+                },
+            }
+            if result is .Some(pair) { rt.automation.overlay = .Some(pair.0) }
+        }
+        let base = if layer == "ui" && o.screen == "in-game" {
+            rt.automation.overlay.clone()
+        } else if layer == "world" || rt.automation.metal {
+            rt.automation.world.clone()
+        } else { rt.last_frame.clone() }
+        if base is .Some(frame) {
+            debug_pixels("$prefix.rgba", frame, o)?
+            if layer == "full" && rt.automation.overlay is .Some(ui_frame) {
+                debug_pixels("$prefix.overlay", ui_frame, o)?
+                o.overlay = true
+            }
+        } else if o.error.is_empty() { o.error = "CAPTURE_UNAVAILABLE" }
+    }
+    let encoded = std.json.encode(o)
+    if cacheable { rt.automation.cached = encoded.clone() }
+    std.sys.write_text("$prefix.json", encoded)?
+    std.sys.write_text("$prefix.done", "1")?
+}
+
+priv fn debug_end(mut rt: App8LiveRuntime) needs { std.sys.Fs } {
+    if !rt.automation.pending { return }
+    if rt.automation.remaining > 1 {
+        rt.automation.remaining -= 1
+        return
+    }
+    let ok = try {
+        debug_publish(mut rt)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        // Losing the debugger must not disconnect a live shard session.
+        rt.automation.paused = false
+        rt.automation.dir = ""
+    }
+    if rt.automation.request.op == "stop" && rt.automation.error.is_empty() {
+        rt.should_close = true
+    }
+    rt.automation.seq += 1
+    rt.automation.request = DebugRequest {}
+    rt.automation.pending = false
+    rt.automation.layer = ""
+    rt.automation.remaining = 0
+    rt.automation.world = .None
+    rt.automation.overlay = .None
+    rt.automation.metal = false
+}
+
+// Retain only structured metadata. No account, arbitrary log text, packet
+// bodies, text input or key codes are copied into the event ring.
+@derive(Default, std.Json)
+priv struct DebugEvent {
+    seq: u64 = 0
+    tick: u64 = 0
+    kind: str = ""
+    value: i64 = 0
+    size: u64 = 0
+}
+
+priv fn debug_event(mut d: DebugState, tick: u64, event: classicuo.session.SessionEvent) {
+    if d.dir.is_empty() { return }
+    let row = DebugEvent { seq: d.event_count + 1, tick }
+    match event {
+        .PacketReceived { packet_id, .. } => { row.kind = "receive"; row.value = packet_id.to_i64() },
+        .PacketWarning { packet_id, .. } => { row.kind = "packet-warning"; row.value = packet_id.to_i64() },
+        .Outgoing { id, bytes } => { row.kind = "outgoing"; row.value = id.to_i64(); row.size = bytes },
+        .GumpOpened { server_serial, .. } => { row.kind = "gump-open"; row.value = server_serial.to_i64() },
+        .GumpResponse { button, .. } => { row.kind = "gump-reply"; row.value = button.to_i64() },
+        .GumpDisposed { gump } => { row.kind = "gump-close"; row.value = gump.to_i64() },
+        .Ui { target, .. } => { row.kind = "ui"; row.value = target.to_i64() },
+        .ItemAdded { serial, .. } | .ItemUpdated { serial, .. } => { row.kind = "item"; row.value = serial.to_i64() },
+        .WalkDenied { sequence, .. } => { row.kind = "walk-denied"; row.value = sequence.to_i64() },
+        .WalkConfirmed { sequence, .. } => { row.kind = "walk-confirmed"; row.value = sequence.to_i64() },
+        .Sound { sound } => { row.kind = "sound"; row.value = sound.to_i64() },
+        .SoundPosition { sound, .. } => { row.kind = "sound"; row.value = sound.to_i64() },
+        .Music { index, .. } => { row.kind = "music"; row.value = index.to_i64() },
+        .Connected { .. } => { row.kind = "connected" },
+        .Disconnected => { row.kind = "disconnected" },
+        .SceneChanged { .. } => { row.kind = "scene" },
+        .PlayerEnteredWorld { .. } => { row.kind = "world" },
+        .Unhandled { packet_id, .. } => { row.kind = "unhandled"; row.value = packet_id.to_i64() },
+        .TargetCursor { cursor_id, .. } => { row.kind = "target"; row.value = cursor_id.to_i64() },
+        .JournalEntry { .. } => { row.kind = "journal" },
+        _ => return,
+    }
+    if d.events.len() < 512 {
+        d.events.push(row)
+    } else {
+        d.events[d.event_count % 512] = row
+    }
+    d.event_count += 1
+}
+
+priv fn debug_close(rt: App8LiveRuntime) needs { std.sys.Fs } {
+    if rt.automation.dir.is_empty() { return }
+    let _ = try {
+        std.sys.write_text("${rt.automation.dir}/closed", "1")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

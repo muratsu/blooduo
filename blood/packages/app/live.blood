@@ -51,6 +51,7 @@ priv struct App8LiveRuntime {
     protocol: u32
     fps: i64
     timeout_ns: u64
+    automation: DebugState = DebugState {}
     record_path: Option<str>
     host: str
     port: u16
@@ -332,17 +333,19 @@ priv fn app11_live_start_core(
     let net = classicuo.netio.TcpNetClient.new()
     let requested = app9_requested_encryption(version, settings, false)
     let encryption = net.load(version, requested)
-    let _ = net.connect(host, port)?
+    if port != 0u16 {
+        let _ = net.connect(host, port)?
+    }
     let connected = net.is_connected()
     if connected {
         net.initialize_encryption(true, APP9_SESSION_LOCAL_IP)
     }
     let session = classicuo.session.Session.with_version(settings, version)
     session.set_profile(profile)
+    session.resize(w.to_i32(), h.to_i32())
     if connected && auto_connect {
         let _ = session.connect(settings.username, settings.password)
     }
-    session.resize(w.to_i32(), h.to_i32())
     let core = app8_render_core_new(w, h)?
     let main_scene = classicuo.scenes.MainScene.new()
     main_scene.load()
@@ -369,7 +372,7 @@ priv fn app11_live_start_core(
         port,
         connected,
         peer_closed: false,
-        should_close: !connected,
+        should_close: !connected && port != 0u16,
         timed_out: false,
         render_failed: false,
         session,
@@ -548,6 +551,7 @@ priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys
     rt.session_events += events.len()
     let relay_info: Option<(u32, u16, u32, bool)> = .None
     for ev in events {
+        debug_event(mut rt.automation, rt.tick_count, ev)
         match ev {
             .Sound { sound } => {
                 let _ = rt.audio.play_sound(sound)
@@ -590,6 +594,7 @@ priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys
         if rt.net.send(packet.bytes.view_of(), skip_encryption) {
             rt.packets_out += 1
             rt.bytes_out += packet.bytes.len()
+            rt.automation.last_packet = packet.id
         }
         if packet.id == 0xEFu8 {
             rt.seed_packets_sent += 1
@@ -953,7 +958,22 @@ priv fn app8_live_frame_safe(mut rt: App8LiveRuntime) -> Option<classicuo.graphi
 
 priv fn app8_live_prepare(mut rt: App8LiveRuntime)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
-    app8_live_pump_net(mut rt)
+    if rt.automation.offline && rt.automation.paused && rt.tick_count > 0
+        && (rt.automation.request.op == "observe" || rt.automation.request.op == "pick" || rt.automation.request.op == "pause") {
+        return
+    }
+    if rt.automation.offline {
+        let outgoing = rt.session.drain_outgoing()
+        for packet in outgoing {
+            rt.packets_out += 1
+            rt.bytes_out += packet.bytes.len()
+            rt.automation.last_packet = packet.id
+        }
+        let events = rt.session.drain_events()
+        for ev in events { debug_event(mut rt.automation, rt.tick_count, ev) }
+    } else {
+        app8_live_pump_net(mut rt)
+    }
     if rt.peer_closed {
         let snap = rt.session.snapshot()
         if rt.interactive is .None || snap.connected || snap.in_game || snap.phase != .Disconnected {
@@ -979,8 +999,19 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
         return .None
     }
     app8_live_prepare(mut rt)
+    if !rt.automation.dir.is_empty() && rt.automation.layer != "world" {
+        // The fixed-canvas login screen replaces the world entirely.
+        if app11_interactive_login_overlay(mut rt)? is .Some(login_frame) {
+            rt.frames_rendered += 1
+            rt.last_frame = .Some(login_frame.clone())
+            return .Some(login_frame)
+        }
+    }
     let maybe = app8_live_render_frame(mut rt)?
     if maybe is .Some(base) {
+        if rt.automation.layer == "world" {
+            rt.automation.world = .Some(base.clone())
+        }
         let frame = if rt.interactive is .Some(_) {
             let overlaid = app11_interactive_overlay(mut rt, base)?
             overlaid
@@ -1132,6 +1163,13 @@ priv fn app8_live_gpu_window_frame(
                                 .None
                             }
                             rt.frames_rendered += 1
+                            if !rt.automation.layer.is_empty() {
+                                rt.automation.metal = true
+                                if rt.world is .Some(active) {
+                                    rt.automation.world = active.renderer.debug_readback()
+                                }
+                                rt.automation.overlay = overlay.clone()
+                            }
                             let ok = win.present_world_overlay(slot, overlay, rt.width, rt.height)
                             if !ok {
                                 let _ = write_line("gpu: present_world_overlay failed")
@@ -1600,7 +1638,7 @@ priv fn app8_run_live(
     ui.MacUnsafeHost,
     classicuo.graphics.NativeMetal,
 } {
-    let (host, port) = app8_connect_target(options, config.settings)
+    let (host, port) = if options.offline { ("offline", 0u16) } else { app8_connect_target(options, config.settings) }
     let dataset = app8_load_dataset(config.settings)
     let mode = if options.interactive {
         if app5_should_open_window(options) { "interactive-window" } else { "interactive-headless" }
@@ -1612,7 +1650,7 @@ priv fn app8_run_live(
     let _ = write_line("$APP_NAME $APP_VERSION (live-$mode)")
     let _ = write_line("client version: $sanitized (packed=$version, protocol=$protocol)")
     let settings_line = "settings: loaded=${config.settings_loaded}, server=$host:$port, "
-    settings_line.push("fps=${config.settings.fps}, language=${config.settings.language}, user=${config.settings.username}, ")
+    settings_line.push("fps=${config.settings.fps}, language=${config.settings.language}, ")
     settings_line.push("encryption_setting=${config.settings.encryption}")
     let _ = write_line(settings_line)
     let profile_line = "profile: source=${config.profile_source}, loaded=${config.profile_loaded}, "

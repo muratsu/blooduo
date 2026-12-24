@@ -1,0 +1,220 @@
+"""Black-box tests against an actual offline Blood client."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[2] / "tools/blooduo"
+sys.path.insert(0, str(TOOLS))
+from PIL import Image
+
+from client import Client, Error, launch, select
+from commands import compare, execute
+from fixtures import fixture
+from protocol import allowed
+from tape import dispatch
+
+
+class Playtest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.session = launch({})["session"]
+
+    @classmethod
+    def tearDownClass(cls):
+        with Client(cls.session) as c:
+            c.request("stop")
+
+    def setUp(self):
+        self.c = Client(self.session)
+        self.c.__enter__()
+        self.addCleanup(self.release)
+        self.c.request("reset")
+
+    def release(self):
+        if not self.c.lock.closed:
+            self.c.__exit__(None, None, None)
+
+    def test_mask_and_crop(self):
+        c = self.c
+        sentinel = "secret-for-mask-test"
+        execute(c, "fill", {"target": "login.password", "text": sentinel})
+        o = c.request(layer="full")
+        image = o.pop("_image")
+        self.assertNotIn(sentinel, json.dumps(o))
+        self.assertNotIn(sentinel, (c.path / "events.json").read_text())
+        password = select(o, "login.password")
+        self.assertEqual(
+            image.getpixel((password["px"], password["py"])), (0, 0, 0, 255)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "crop.png"
+            execute(c, "screenshot", {"target": "login.password", "output": str(path)})
+            with Image.open(path) as crop:
+                self.assertEqual(crop.size, (password["w"], password["h"]))
+                self.assertEqual(
+                    crop.getcolors(), [(crop.width * crop.height, (0, 0, 0, 255))]
+                )
+            self.assertEqual(compare(path, path, Path(tmp) / "diff.png")["changed"], 0)
+
+    def test_screen_refs_and_held_clock(self):
+        c = self.c
+        o = c.request()
+        n = select(o, "login.submit")
+        self.assertEqual(c.request(fresh=True)["tick"], o["tick"])
+        self.assertEqual(c.request("step", count=4)["tick"], o["tick"] + 4)
+        c.request("reset")
+        with self.assertRaisesRegex(Error, "STALE_REF"):
+            select(c.request(), n["ref"])
+        with self.assertRaisesRegex(Error, "STALE_REF"):
+            c.request(
+                "click", screen="login", generation=o["generation"], target=n["id"]
+            )
+        with self.assertRaisesRegex(Error, "STEP_LIMIT"):
+            c.request("step", count=6001)
+        with self.assertRaisesRegex(Error, "OUT_OF_BOUNDS"):
+            c.request("click", x=-1, y=0)
+
+    def test_gump_and_event_cursor(self):
+        c = self.c
+        obs = fixture(c, "gump")
+        ref = select(obs, "gump.7.34.button.7")["ref"]
+        self.assertEqual(obs["player"]["x"], 1000)
+        execute(c, "click", {"target": ref})
+        c.request("step")
+        events = execute(c, "events", {"since": obs["event_count"]})
+        self.assertTrue(
+            any(e["kind"] == "gump-reply" and e["value"] == 7 for e in events["events"])
+        )
+        with self.assertRaisesRegex(Error, "STALE_REF"):
+            execute(c, "click", {"target": ref})
+        self.assertEqual(
+            execute(c, "events", {"since": events["cursor"]})["events"], []
+        )
+
+    def test_checkpoint_and_fresh_generation(self):
+        c = self.c
+        dispatch(c, "record", {"fixture": "gump"})
+        dispatch(c, "click", {"target": "gump.7.34.checkbox.21"})
+        dispatch(c, "checkpoint", {"name": "test"})
+        dispatch(c, "click", {"target": "gump.7.34.button.7"})
+        dispatch(c, "restore", {"name": "test"})
+        self.assertFalse(select(c.request(), "gump.7.34.checkbox.21")["checked"])
+        dispatch(c, "reset", {})
+
+    def test_jsonl_and_mcp(self):
+        self.release()
+
+        def request(mode, payload):
+            output = subprocess.run(
+                [TOOLS / "blooduo", "--session", self.session, mode],
+                input=json.dumps(payload) + "\n",
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return json.loads(output.stdout)
+
+        r = request("jsonl", {"v": 1, "id": 1, "method": "snapshot"})
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["result"]["screen"], "login")
+        m = request(
+            "mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "game_observe", "arguments": {"image": True}},
+            },
+        )
+        self.assertEqual(m["result"]["content"][1]["mimeType"], "image/png")
+        with self.assertRaises(Error):
+            allowed(
+                "batch",
+                {
+                    "steps": [
+                        {"method": "screenshot", "params": {"output": "outside.png"}}
+                    ]
+                },
+            )
+
+    def test_batch_and_controls(self):
+        c = self.c
+        result = execute(
+            c,
+            "batch",
+            {
+                "steps": [
+                    {"method": "keydown", "params": {"key": "Ctrl+K"}},
+                    {"method": "state", "params": {"path": "keys_down"}},
+                    {"method": "release"},
+                    {"method": "state", "params": {"path": "keys_down"}},
+                ]
+            },
+        )
+        self.assertEqual([result[1], result[3]], [1, 0])
+        self.assertEqual(
+            execute(c, "inspect", {"target": "login.submit"})["role"], "button"
+        )
+        with self.assertRaisesRegex(Error, "AMBIGUOUS"):
+            select(c.request(), {"role": "checkbox"})
+        self.assertIn("issue", execute(c, "audit", {})[0])
+        self.assertEqual(
+            execute(c, "set", {"target": "login.volume", "value": 35})["scroll"], 35
+        )
+
+    def test_render_layers_and_diff(self):
+        c = self.c
+        fixture(c, "gump")
+        execute(c, "diff", {})
+        execute(c, "click", {"target": "gump.7.34.checkbox.21"})
+        self.assertTrue(execute(c, "diff", {})["changed"])
+        hashes = set()
+        for layer in ("full", "ui", "world"):
+            res = execute(
+                c,
+                "screenshot",
+                {
+                    "layer": layer,
+                    "cursor": True,
+                    "region": [120, 140, 300, 200],
+                    "scale": 0.5,
+                },
+            )
+            self.assertEqual(res["size"], (150, 100))
+            hashes.add(res["sha256"])
+        self.assertEqual(len(hashes), 3)
+        self.assertEqual(len(execute(c, "pixel", {"x": 5, "y": 5})["rgba"]), 4)
+
+    def test_world_and_diagnostics(self):
+        c = self.c
+        fixture(c, "world")
+        self.assertEqual(
+            execute(c, "pick", {"x": 320, "y": 202})["world"]["serial"], 0x11223344
+        )
+        execute(c, "dblclick", {"target": {"entity": 0x11223344}})
+        execute(c, "step", {})
+        self.assertEqual(c.request()["last_packet"], 6)
+        self.assertIn("cache_entries", execute(c, "perf", {}))
+        self.assertTrue(execute(c, "logs", {}))
+        from inspector import report
+
+        page = Path(report(c)["path"]).read_text()
+        self.assertIn("data:image/png;base64,", page)
+        self.assertNotIn("REPORT_DATA", page)
+
+    def test_resize_and_letterbox(self):
+        c = self.c
+        c.request("resize", x=1280, y=720)
+        with self.assertRaisesRegex(Error, "LETTERBOX"):
+            c.request("click", x=10, y=300)
+        o = c.request()
+        self.assertGreaterEqual(select(o, "login.username")["x"], 160)
+        c.request("resize", x=640, y=480)
+
+
+if __name__ == "__main__":
+    unittest.main()

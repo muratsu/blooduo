@@ -1,0 +1,515 @@
+"""Private, single-writer transport for the Blood game-loop command pump."""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+CHILDREN = {}
+ROOT = Path(__file__).resolve().parents[2]
+HOME = Path(
+    os.environ.get(
+        "BLOODUO_HOME", Path(tempfile.gettempdir()) / f"blooduo-{os.getuid()}"
+    )
+).absolute()
+
+
+class Error(Exception):
+    def __init__(self, code, **details):
+        super().__init__(code)
+        self.data = {"code": code, **details}
+
+
+def private(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if (
+        path.is_symlink()
+        or path.stat().st_uid != os.getuid()
+        or path.stat().st_mode & 0o077
+    ):
+        raise Error("INSECURE_DIRECTORY", path=str(path))
+    return path
+
+
+def atomic(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False))
+    tmp.replace(path)
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def sessions():
+    for path in sorted(private(HOME).glob("*/session.json")):
+        try:
+            info = load(path)
+            try:
+                os.kill(info["pid"], 0)
+            except PermissionError:
+                pass
+            if not (path.parent / "closed").exists():
+                yield info
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+def build(blood, log):
+    """One executable per workspace, rebuilt if Blood or a source input changed."""
+    workspace = ROOT / "blood"
+    folder = private(HOME / ("build-" + digest(str(workspace))))
+    binary = folder / "blooduo"
+    with (folder / "build.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        inputs = [
+            Path(blood).resolve(),
+            workspace / "workspace.blood",
+            workspace / "package.lock",
+        ]
+        inputs.extend(
+            sorted(x for x in (workspace / "packages").rglob("*") if x.is_file())
+        )
+        key = digest([(str(x), x.stat().st_size, x.stat().st_mtime_ns) for x in inputs])
+        stamp = folder / "stamp"
+        if binary.exists() and stamp.exists() and load(stamp) == key:
+            return str(binary)
+        staging = folder / "next"
+        result = subprocess.run(
+            [blood, "build", "classicuo.app.main", "--dev", "-o", str(staging)],
+            cwd=workspace,
+            stdout=log,
+            stderr=log,
+            stdin=subprocess.DEVNULL,
+        )
+        if result.returncode:
+            raise Error("BUILD_FAILED", log=log.name)
+        staging.replace(binary)
+        atomic(stamp, key)
+        return str(binary)
+
+
+def launch(options):
+    # The user explicitly chooses live mode by supplying an endpoint.
+    directory = private(private(HOME) / secrets.token_hex(5))
+    blood = shutil.which("blood") or str(Path.home() / ".blood/bin/blood")
+    args = [
+        "--interactive",
+        "--debug-server",
+        str(directory),
+        "--window" if options.get("window") else "--headless",
+        "--client-version",
+        options.get("version", "7.0.60.0"),
+        "--width",
+        str(options.get("width", 640)),
+        "--height",
+        str(options.get("height", 480)),
+        "--timeout",
+        str(options.get("timeout", 7200)),
+    ]
+    if not all(64 <= options.get(k, 640) <= 4096 for k in ("width", "height")):
+        raise Error("INVALID_SIZE")
+    if options.get("connect"):
+        args += ["--connect", options["connect"]]
+    else:
+        args += ["--offline", "--no-encryption"]
+    if options.get("read_only"):
+        args.append("--debug-read-only")
+    if options.get("data_dir"):
+        args += ["--data-dir", str(Path(options["data_dir"]).expanduser().resolve())]
+    env = os.environ.copy()
+    for name in ("BLOODUO_USERNAME", "BLOODUO_PASSWORD"):
+        env.pop(name, None)
+    with (directory / "runtime.log").open("wb") as log:
+        binary = build(blood, log)
+        process = subprocess.Popen(
+            [binary, *args],
+            cwd=ROOT / "blood",
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            env=env,
+            start_new_session=True,
+        )
+    CHILDREN[directory.name] = process
+    info = {
+        "session": directory.name,
+        "pid": process.pid,
+        "offline": "--offline" in args,
+        "window": "--window" in args,
+        "read_only": "--debug-read-only" in args,
+    }
+    atomic(directory / "session.json", info)
+    try:
+        with Client(directory.name) as client:
+            status = client.request(tree=False, deadline=120, process=process)
+        return {**info, "screen": status["screen"], "directory": str(directory)}
+    except Exception:
+        if process.poll() is None:
+            process.terminate()
+        raise Error("LAUNCH_FAILED", log=str(directory / "runtime.log")) from None
+
+
+ROLES = {
+    "Gump": "window",
+    "Button": "button",
+    "HitBox": "button",
+    "Checkbox": "checkbox",
+    "RadioButton": "radio",
+    "Label": "label",
+    "CroppedText": "label",
+    "HoveredLabel": "link",
+    "ScrollArea": "list",
+    "ScrollBar": "scrollbar",
+    "Combobox": "combobox",
+    "ClickableColorBox": "button",
+    "DataBox": "group",
+    "Base": "group",
+}
+NAMES = {
+    "login.username": "Username",
+    "login.password": "Password",
+    "login.submit": "Login",
+    "login.auto": "Auto login",
+    "login.save": "Save account",
+    "login.volume": "Volume",
+    "creation.name": "Character name",
+}
+
+
+def enrich(obs, session):
+    nodes = {n["id"]: n for n in obs["nodes"]}
+    children = {}
+    for n in nodes.values():
+        children.setdefault(n["parent"], []).append(n["id"])
+    for n in reversed(list(nodes.values())):
+        parent = nodes.get(n["parent"])
+        if (
+            parent
+            and not parent["name"]
+            and n["kind"] in ("Label", "HoveredLabel")
+            and not n["editable"]
+        ):
+            if parent["kind"] in ("Button", "Base", "HitBox") and parent["id"]:
+                parent["name"] = n["name"]
+    for n in nodes.values():
+        # The game owns instance IDs. Scope them to a process and active UI tree.
+        key = n["key"]
+        if (
+            obs["screen"] == "login"
+            and n["kind"] == "Button"
+            and not key
+            and n["hit"] == n["id"]
+        ):
+            key = {1: "login.quit", 2: "login.credits"}.get(n["button"], "")
+        if key == "login.password":
+            role = "password"
+        elif n["editable"] or key in ("login.username", "creation.name"):
+            role = "textbox"
+        elif key == "login.volume":
+            role = "slider"
+        elif key.startswith(
+            ("server.", "character.", "profession.", "city.")
+        ) and not key.endswith(".back"):
+            role = "row"
+        else:
+            role = ROLES.get(n["kind"], "image")
+        ancestor = n
+        clip = [0, 0, obs["width"], obs["height"]]
+        while True:
+            x, y = ancestor["x"], ancestor["y"]
+            clip = [
+                max(clip[0], x),
+                max(clip[1], y),
+                min(clip[2], x + ancestor["w"]),
+                min(clip[3], y + ancestor["h"]),
+            ]
+            if ancestor["kind"] == "Gump" or ancestor["parent"] not in nodes:
+                break
+            ancestor = nodes[ancestor["parent"]]
+        if ancestor["gump_type"] == "PaperDoll":
+            if role == "window":
+                key = "paperdoll"
+            elif n["kind"] == "Button" and 0 <= n["button"] <= 7:
+                key = (
+                    "paperdoll."
+                    + [
+                        "help",
+                        "options",
+                        "logout",
+                        "journal" if n["graphic"] == 0x7DC else "quests",
+                        "skills",
+                        "guild",
+                        "war",
+                        "status",
+                    ][n["button"]]
+                )
+        elif n["server"] or ancestor["serial"]:
+            stem = f"gump.{ancestor['serial']}.{ancestor['local']}"
+            suffix = n["button"] if role == "button" else n["local"]
+            key = stem if role == "window" else f"{stem}.{role}.{suffix}"
+        if n["editable"] and not key.startswith("login."):
+            n["value"], n["name"] = n["name"], ""
+        name = (
+            NAMES.get(key)
+            or n["name"]
+            or n["tooltip"]
+            or key.replace(".", " ").capitalize()
+        )
+        if not name and n["mouse"] and n["graphic"]:
+            name = f"{role.title()} 0x{n['graphic']:04X}"
+            n["name_fallback"] = True
+        n["children"] = sorted(
+            children.get(n["id"], []), key=lambda i: nodes[i]["order"]
+        )
+        reached = n["hit"] == n["id"] or (
+            key.startswith("character.")
+            and nodes.get(n["hit"], {}).get("parent") == n["id"]
+        )
+        actionable = n["visible"] and n["enabled"] and n["mouse"] and reached
+        actions = (
+            [
+                "click",
+                "rightclick",
+                "dblclick",
+                "hover",
+                "scroll",
+                "mousedown",
+                "mouseup",
+            ]
+            if actionable
+            else []
+        )
+        if actionable and role in ("textbox", "password"):
+            actions.extend(["fill", "clear", "focus"])
+        if actionable and role == "slider":
+            actions.append("set")
+        if actionable and role in ("checkbox", "radio"):
+            actions.append("check")
+        if obs["screen"] == "in-game":
+            source = (
+                "packets/server_gump.blood"
+                if ancestor["serial"]
+                else "session/ui.blood"
+            )
+        else:
+            source = {
+                "login": "gumps/login_gump.blood",
+                "server-selection": "gumps/server_selection_gump.blood",
+                "character-selection": "gumps/character_selection_gump.blood",
+                "popup": "gumps/loading_gump.blood",
+            }.get(obs["screen"], "login_ui/build.blood")
+        if ancestor["gump_type"] == "PaperDoll":
+            source = "gumps/paperdoll_gump.blood"
+        if role == "window" and not name and n["gump_type"] != "None":
+            name = n["gump_type"]
+        n.update(
+            key=key,
+            role=role,
+            name=name,
+            ref=f"@{session}-{obs['generation']}-{obs['screen']}-e{n['id']}",
+            owner=ancestor["id"],
+            clip=clip,
+            actionable=actionable,
+            actions=actions,
+            source="blood/packages/" + source,
+        )
+        if not actionable:
+            n["reason"] = (
+                "hidden"
+                if not n["visible"]
+                else "disabled"
+                if not n["enabled"]
+                else "no mouse input"
+                if not n["mouse"]
+                else f"blocked or missed, hit {n['hit']}"
+            )
+    obs["revision"] = digest(obs["nodes"])
+    return obs
+
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:16]
+
+
+class Client:
+    def __init__(self, session=None):
+        matches = [s for s in sessions() if session is None or s["session"] == session]
+        if len(matches) != 1:
+            raise Error("SELECT_SESSION", sessions=matches)
+        self.info = matches[0]
+        self.id = self.info["session"]
+        if not re.fullmatch("[a-f0-9]{10}", self.id):
+            raise Error("INVALID_SESSION")
+        self.path = private(HOME / self.id)
+
+    def __enter__(self):
+        self.lock = (self.path / "lock").open("a+")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        self.cache = {}
+        return self
+
+    def __exit__(self, *args):
+        self.lock.close()
+
+    def request(self, op="observe", deadline=15, process=None, fresh=False, **params):
+        # Only one writer holds this lock. A paused headless fixture cannot
+        # change between reads. Invalidate on every attempted mutation.
+        key = digest(params)
+        if op != "observe":
+            self.cache.clear()
+        elif not fresh and key in self.cache:
+            import copy
+
+            return copy.deepcopy(self.cache[key])
+        seqfile = self.path / "seq"
+        seq = load(seqfile) if seqfile.exists() else 1
+
+        def part(ext):
+            return self.path / f"{seq}.{ext}"
+
+        if part("req").exists():
+            if not part("done").exists():
+                raise Error("PENDING_REQUEST", id=seq, applied="unknown")
+            # A previous caller went away. Never repeat its action.
+            atomic(seqfile, seq + 1)
+            for file in self.path.glob(f"{seq}.*"):
+                file.unlink()
+            seq += 1
+        # Same UID, paused, headless and no intervening command. Reuse only
+        # complete observations. An interrupted request always advances seq.
+        memo = self.path / "observation.json"
+        pixels = self.path / "observation.rgba"
+        if (
+            self.info["offline"]
+            and not self.info["window"]
+            and op == "observe"
+            and not fresh
+            and memo.exists()
+        ):
+            saved = load(memo)
+            if (
+                saved["next"] == seq
+                and saved["key"] == key
+                and not (self.path / "closed").exists()
+            ):
+                obs = saved["data"]
+                self.generation = obs["generation"]
+                if params.get("layer"):
+                    from PIL import Image
+
+                    obs["_image"] = Image.frombytes(
+                        "RGBA", (obs["width"], obs["height"]), pixels.read_bytes()
+                    )
+                return obs
+        if "target" in params and "generation" not in params:
+            params["generation"] = self.generation
+        payload = {"op": op, **params}
+        if len(json.dumps(payload)) > 300000:
+            raise Error("REQUEST_TOO_LARGE")
+        start = time.monotonic()
+        atomic(part("req"), payload)
+        while not part("done").exists():
+            if process and process.poll() is not None:
+                raise Error("EXITED")
+            if (self.path / "closed").exists() and not part("done").exists():
+                raise Error("SESSION_CLOSED", id=seq)
+            if time.monotonic() - start > deadline:
+                raise Error("TIMEOUT", id=seq, applied="unknown")
+            time.sleep(0.002)
+        try:
+            obs = enrich(load(part("json")), self.id)
+            self.generation = obs["generation"]
+            event = {
+                "id": seq,
+                "tick": obs["tick"],
+                "frame": obs["frame"],
+                "screen": obs["screen"],
+                "op": op,
+                "error": obs["error"],
+                "ms": round((time.monotonic() - start) * 1000, 2),
+                "packets_in": obs["packets_in"],
+                "packets_out": obs["packets_out"],
+            }
+            history = self.path / "events.json"
+            atomic(
+                history, ((load(history) if history.exists() else []) + [event])[-512:]
+            )
+            if obs["error"]:
+                raise Error(obs["error"], **event)
+            if op == "stop":
+                (self.path / "closed").touch()
+                child = CHILDREN.pop(self.id, None)
+                if child:
+                    child.wait(timeout=15)
+            if params.get("layer"):
+                from PIL import Image
+
+                size = obs["width"], obs["height"]
+                image = Image.frombytes("RGBA", size, part("rgba").read_bytes())
+                if obs["overlay"]:
+                    image.alpha_composite(
+                        Image.frombytes("RGBA", size, part("overlay").read_bytes())
+                    )
+                obs["_image"] = image
+            if op == "observe" and obs["paused"] and not self.info["window"]:
+                import copy
+
+                if len(self.cache) >= 4:
+                    self.cache.clear()
+                self.cache[key] = copy.deepcopy(obs)
+                if not fresh:
+                    if "_image" in obs:
+                        pixels.write_bytes(obs["_image"].tobytes())
+                    atomic(
+                        memo,
+                        {
+                            "key": key,
+                            "next": seq + 1,
+                            "data": {k: v for k, v in obs.items() if k != "_image"},
+                        },
+                    )
+            return obs
+        finally:
+            atomic(seqfile, seq + 1)
+            for file in self.path.glob(f"{seq}.*"):
+                file.unlink()
+
+
+def select(obs, selector, multiple=False):
+    if isinstance(selector, str):
+        matches = [
+            n
+            for n in obs["nodes"]
+            if selector in (n["ref"], n["key"], n["name"]) and n["visible"]
+        ]
+    else:
+        matches = [
+            n
+            for n in obs["nodes"]
+            if n["visible"] and all(n.get(k) == v for k, v in selector.items())
+        ]
+    if multiple:
+        return matches
+    if len(matches) != 1:
+        import difflib
+
+        options = [n["key"] or n["name"] for n in obs["nodes"] if n["visible"]]
+        raise Error(
+            "AMBIGUOUS"
+            if matches
+            else "STALE_REF"
+            if str(selector).startswith("@")
+            else "NOT_FOUND",
+            candidates=[n["ref"] for n in matches[:10]]
+            or difflib.get_close_matches(str(selector), options),
+            hint="Refresh snapshot and scope to an owner",
+        )
+    return matches[0]
