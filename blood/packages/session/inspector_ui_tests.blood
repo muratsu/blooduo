@@ -1,0 +1,368 @@
+// Session wiring tests for the ported InspectorGump: target/request creation,
+// real world property snapshots, label/dump interaction, OPL/world refresh and
+// close cleanup.
+
+namespace classicuo.session
+
+priv fn insp_find_entry(entries: Vec<classicuo.gumps.InspectorEntry>, key: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn insp_make_mobile(serial: u64, name: str, graphic: u16) -> classicuo.world.WorldMobile {
+    let m = classicuo.world.WorldMobile.new(serial)
+    m.name = name.clone()
+    m.graphic = graphic
+    m.hue = 0x0123
+    m.x = 1005
+    m.y = 1000
+    m.z = -2
+    m.flags = classicuo.game.FLAG_MOVABLE | classicuo.game.FLAG_WAR_MODE
+    m.notoriety = .Innocent
+    m.hits = 75
+    m.hits_max = 100
+    m.direction = .West
+    m.is_renamable = true
+    m.is_dead = false
+    return m
+}
+
+priv fn insp_make_item(serial: u64, graphic: u16) -> classicuo.world.WorldItem {
+    let it = classicuo.world.WorldItem.new(serial)
+    it.graphic = graphic
+    it.hue = 0x0044
+    it.x = 1001
+    it.y = 1002
+    it.z = -1
+    it.amount = 500
+    it.container = classicuo.world.WORLD_CONTAINER_NONE
+    it.layer = .Backpack
+    it.flags = classicuo.game.FLAG_MOVABLE
+    it.is_stackable = true
+    return it
+}
+
+test "inspector_ui_entity_open_properties_labels_dump_and_refresh" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    let mob = insp_make_mobile(0x4000_0001, "Bob the Brave", 0x0190)
+    let _ = s.state.world.mobiles.insert(mob.serial, mob)
+    let mount = insp_make_item(0x4000_0009, 0x3E90)
+    mount.layer = .Mount
+    mount.container = 0x4000_0001
+    let _ = s.state.world.items.insert(mount.serial, mount)
+    if s.state.world.mobiles.get_cloned(0x4000_0001) is .Some(m) {
+        m.children.push(0x4000_0009)
+        let _ = s.state.world.mobiles.insert(0x4000_0001, m)
+    }
+    s.ctx2.mobile_mana.insert(0x4000_0001, classicuo.packets.PacketVitals { max: 60, value: 40 })
+    s.ctx2.mobile_stamina.insert(0x4000_0001, classicuo.packets.PacketVitals { max: 90, value: 80 })
+    s.ctx2.mobile_titles.insert(0x4000_0001, "Lord of Britain")
+    let _ = s.drain_events()
+
+    assert s.request_action(.OpenInspector { serial: 0x4000_0001 })
+    assert s.inspector_count() == 1
+    let gump = s.inspector_gump(0x4000_0001) ?? 0
+    assert gump != 0
+    let info = s.inspector_info(gump) ?? SessionInspectorInfo {
+        gump: 0,
+        target: .Entity { serial: 0 },
+        object: classicuo.gumps.InspectorObject {},
+        object_type: "",
+        name: "",
+        entries: Vec.new(),
+        key_labels: Vec.new(),
+        value_labels: Vec.new(),
+        dump_button: 0,
+        selected_value: .None,
+        dump_text: .None,
+        refresh_count: 0,
+    }
+    assert info.object_type == "Mobile"
+    assert info.name == "Bob the Brave"
+    assert info.entries.len() == 22
+    assert insp_find_entry(info.entries, "Name") == .Some("Bob the Brave")
+    assert insp_find_entry(info.entries, "Title") == .Some("Lord of Britain")
+    assert insp_find_entry(info.entries, "HP") == .Some("75/100")
+    assert insp_find_entry(info.entries, "Mana") == .Some("40/60")
+    assert insp_find_entry(info.entries, "Stamina") == .Some("80/90")
+    assert insp_find_entry(info.entries, "Race") == .Some("Human")
+    assert insp_find_entry(info.entries, "Direction") == .Some("West")
+    assert insp_find_entry(info.entries, "Flags") == .Some("Movable, WarMode")
+    assert insp_find_entry(info.entries, "Notoriety") == .Some("Innocent")
+    assert insp_find_entry(info.entries, "IsMounted") == .Some("True")
+    assert insp_find_entry(info.entries, "IsDrivingABoat") == .Some("False")
+    assert insp_find_entry(info.entries, "Graphics") == .Some("0x0190")
+
+    // Layout comes from the real InspectorGump builder with editable value labels.
+    if s.ui_control(gump) is .Some(gs) {
+        assert gs.x == 200 && gs.y == 100 && gs.width == 500 && gs.height == 400
+        assert gs.can_move && gs.can_close_with_right_click
+    } else {
+        assert false
+    }
+    assert s.p5.ui.controls[info.dump_button].button.caption == "Dump"
+    assert s.p5.ui.controls[info.value_labels[0]].accept_mouse_input
+
+    // Clicking a value label selects its text for clipboard use.
+    let value_control = info.value_labels[3]
+    assert s.ui_click_control(value_control)
+    assert s.inspector_selected_value(gump) == .Some(s.p5.ui.controls[value_control].label.text.clone())
+    let clicked = s.inspector_on_label_click(gump, value_control)
+    assert clicked == s.inspector_selected_value(gump)
+    assert !s.ui_click_control(info.key_labels[0])
+
+    // Physical mouse click on a value label routes through the session event pump.
+    let value_control2 = info.value_labels[4]
+    let lx = s.p5.ui.screen_x(value_control2) + 2
+    let ly = s.p5.ui.screen_y(value_control2) + 2
+    assert s.request_action(.Input(.MouseMove { x: lx, y: ly }))
+    assert s.request_action(.Input(.MouseDown { x: lx, y: ly, button: .Left }))
+    assert s.request_action(.Input(.MouseUp { x: lx, y: ly, button: .Left }))
+    let _ = s.tick(16.0f32)
+    assert s.inspector_selected_value(gump) == .Some(s.p5.ui.controls[value_control2].label.text.clone())
+
+    // Dump button builds the same dump text as InspectorGump.OnButtonClick.
+    assert s.ui_click_control(info.dump_button)
+    let dump = s.inspector_dump_text(gump) ?? ""
+    assert dump.contains("OBJECT TYPE: Mobile")
+    assert dump.contains("Name = Bob the Brave")
+    assert dump.contains("HP = 75/100")
+
+    // World/OPL refresh updates labels in place without replacing the gump.
+    if s.state.world.mobiles.get_cloned(0x4000_0001) is .Some(m) {
+        m.hits = 10
+        m.name = "Renamed Bob"
+        let _ = s.state.world.mobiles.insert(0x4000_0001, m)
+    }
+    s.ctx2.opl.add(0x4000_0001, 1, "Lord Robert", "", 0, [])
+    let _ = s.tick(16.0f32)
+    let refreshed = s.inspector_info(gump) ?? info
+    assert refreshed.gump == gump
+    assert refreshed.refresh_count > 0u64
+    assert refreshed.name == "Lord Robert"
+    assert insp_find_entry(refreshed.entries, "Name") == .Some("Lord Robert")
+    assert insp_find_entry(refreshed.entries, "HP") == .Some("10/100")
+    assert s.p5.ui.controls[refreshed.value_labels[0]].label.text == refreshed.entries[0].value
+}
+
+test "inspector_ui_item_ground_and_opl_context" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    let gold = insp_make_item(0x4000_0010, 0x0EED)
+    gold.amount = 123
+    let _ = s.state.world.items.insert(gold.serial, gold)
+    let extra = classicuo.packets.PacketItemExtra.new()
+    extra.price = 42
+    extra.hits = 7
+    extra.hits_max = 9
+    extra.name = "Gold Pile"
+    s.state.set_item_extra(0x4000_0010, extra)
+    s.ctx2.item_prices.insert(0x4000_0010, 42)
+    let _ = s.state.item_extra(0x4000_0010)
+    s.ctx2.mobile_mana.clear()
+
+    assert s.request_action(.OpenInspector { serial: 0x4000_0010 })
+    let item_gump = s.inspector_gump(0x4000_0010) ?? 0
+    assert item_gump != 0
+    let item_info = s.inspector_info(item_gump) ?? SessionInspectorInfo {
+        gump: 0,
+        target: .Entity { serial: 0 },
+        object: classicuo.gumps.InspectorObject {},
+        object_type: "",
+        name: "",
+        entries: Vec.new(),
+        key_labels: Vec.new(),
+        value_labels: Vec.new(),
+        dump_button: 0,
+        selected_value: .None,
+        dump_text: .None,
+        refresh_count: 0,
+    }
+    assert item_info.object_type == "Item"
+    assert item_info.name == "Gold Pile"
+    assert item_info.entries.len() == 18
+    assert insp_find_entry(item_info.entries, "IsCoins") == .Some("True")
+    assert insp_find_entry(item_info.entries, "Amount") == .Some("123")
+    assert insp_find_entry(item_info.entries, "Price") == .Some("42")
+    assert insp_find_entry(item_info.entries, "HP") == .Some("7/9")
+    assert insp_find_entry(item_info.entries, "Layer") == .Some("Backpack")
+    assert insp_find_entry(item_info.entries, "IsMulti") == .Some("False")
+    assert insp_find_entry(item_info.entries, "Flags") == .Some("Movable")
+
+    // OPL name/data updates the item inspector's stored name and refreshes in place.
+    s.ctx2.opl.add(0x4000_0010, 2, "Gold Coins", "", 0, [])
+    let _ = s.tick(16.0f32)
+    let item_after = s.inspector_info(item_gump) ?? item_info
+    assert item_after.name == "Gold Coins"
+    assert item_after.gump == item_gump
+
+    // Ground inspector falls back to a Land snapshot without a loaded map, and uses
+    // the requested tile coordinates.
+    assert s.request_action(.OpenInspectorGround { x: 1000, y: 1000, z: 0 })
+    let ground_gump = s.inspector_ground_gump(1000, 1000, 0) ?? 0
+    assert ground_gump != 0
+    let ground = s.inspector_info(ground_gump) ?? item_info
+    assert ground.object_type == "Land"
+    assert insp_find_entry(ground.entries, "Position") == .Some("X=1000, Y=1000, Z=0")
+    assert insp_find_entry(ground.entries, "IsFlat") == .Some("True")
+    assert s.inspector_count() == 2
+}
+
+test "inspector_ui_client_side_target_world_click_and_close_cleanup" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // SetTargetClientSide cursor from packet 0x6C: code 3, cursor id, neutral type.
+    let cursor: Vec<u8> = []
+    cursor.push_byte(3)
+    cursor.push_u32_be(0x1234_5678)
+    cursor.push_byte(0)
+    assert ses_inject(mut s, 0x6C, cursor) == 1
+    assert s.state.world.target.is_targeting
+    assert s.state.world.target.targeting_state is .SetTargetClientSide
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // Click the player mobile in the world: client-side targeting clears the cursor
+    // without sending 0x6C and opens the inspector for the clicked entity.
+    assert s.request_action(.Input(.MouseMove { x: 320, y: 240 }))
+    assert s.request_action(.Input(.MouseDown { x: 320, y: 240, button: .Left }))
+    assert s.request_action(.Input(.MouseUp { x: 320, y: 240, button: .Left }))
+    let _ = s.tick(16.0f32)
+    assert !s.state.world.target.is_targeting
+    let out = s.drain_outgoing()
+    assert ses_find_outgoing(out, 0x6C) is .None
+    let gump = s.inspector_gump(0x1122_3344) ?? 0
+    assert gump != 0
+    assert s.inspector_count() == 1
+    let info = s.inspector_info(gump) ?? SessionInspectorInfo {
+        gump: 0,
+        target: .Entity { serial: 0 },
+        object: classicuo.gumps.InspectorObject {},
+        object_type: "",
+        name: "",
+        entries: Vec.new(),
+        key_labels: Vec.new(),
+        value_labels: Vec.new(),
+        dump_button: 0,
+        selected_value: .None,
+        dump_text: .None,
+        refresh_count: 0,
+    }
+    assert info.object_type == "Mobile"
+
+    // Direct client-side target request also opens an inspector and sends no packet.
+    let _ = s.drain_events()
+    let cursor2: Vec<u8> = []
+    cursor2.push_byte(3)
+    cursor2.push_u32_be(0x2222_3333)
+    cursor2.push_byte(0)
+    assert ses_inject(mut s, 0x6C, cursor2) == 1
+    let _ = s.drain_outgoing()
+    assert s.request_action(.TargetObject {
+        serial: 0x1122_3344,
+        cursor_id: 0x2222_3333,
+        target_type: .Neutral,
+    })
+    let out2 = s.drain_outgoing()
+    assert ses_find_outgoing(out2, 0x6C) is .None
+    assert s.inspector_count() == 2
+
+    // Right-click closes the topmost inspector and state/control cleanup emits GumpDisposed.
+    let top_gump = s.inspector_gump(0x1122_3344) ?? 0
+    assert top_gump != 0 && top_gump != gump
+    let _ = s.drain_events()
+    let gx = s.p5.ui.controls[top_gump].x
+    let gy = s.p5.ui.controls[top_gump].y
+    assert s.request_action(.Input(.MouseMove { x: gx + 10, y: gy + 10 }))
+    assert s.request_action(.Input(.MouseDown { x: gx + 10, y: gy + 10, button: .Right }))
+    assert s.request_action(.Input(.MouseUp { x: gx + 10, y: gy + 10, button: .Right }))
+    let _ = s.tick(16.0f32)
+    assert s.p5.ui.controls[top_gump].is_disposed
+    assert s.inspector_count() == 1
+    let events = s.drain_events()
+    let saw_disposed = false
+    for ev in events {
+        if ev is .GumpDisposed { gump: g } {
+            if g == top_gump {
+                saw_disposed = true
+            }
+        }
+    }
+    assert saw_disposed
+
+    // Closing the target entity from the world auto-closes its inspector.
+    let remaining = s.inspector_gump(0x1122_3344) ?? 0
+    assert remaining != 0 && remaining == gump
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(m) {
+        m.is_destroyed = true
+        let _ = s.state.world.mobiles.insert(0x1122_3344, m)
+    }
+    let _ = s.tick(16.0f32)
+    assert s.inspector_count() == 0
+    assert s.p5.ui.controls[remaining].is_disposed
+}
+
+test "inspector_ui_paperdoll_client_target_opens_inspected_item" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(1024, 768)
+    let _ = s.drain_events()
+    let mob = classicuo.world.WorldMobile.new(0x4000_0002)
+    mob.name = "Guard"
+    mob.graphic = 0x0190
+    mob.x = 1002
+    mob.y = 1000
+    let _ = s.state.world.mobiles.insert(mob.serial, mob)
+    let helm = insp_make_item(0x4000_0011, 0x1400)
+    helm.layer = .Helmet
+    helm.container = 0x4000_0002
+    let _ = s.state.world.items.insert(helm.serial, helm)
+    if s.state.world.mobiles.get_cloned(0x4000_0002) is .Some(m) {
+        m.children.push(0x4000_0011)
+        let _ = s.state.world.mobiles.insert(0x4000_0002, m)
+    }
+    let pd = ses_paperdoll_open_gump(mut s, 0x4000_0002, true, 100, 100)
+    assert pd != 0
+    let _ = s.tick(16.0f32)
+    let slot_ctrl = if s.paperdoll_states.get_cloned(pd) is .Some(state) {
+        let ctrl: u64 = 0
+        for slot in state.slots {
+            if slot.layer == .Helmet && slot.control != 0 {
+                ctrl = slot.control
+            }
+        }
+        ctrl
+    } else {
+        0
+    }
+    assert slot_ctrl != 0
+    let cursor: Vec<u8> = []
+    cursor.push_byte(3)
+    cursor.push_u32_be(0x1234_5678)
+    cursor.push_byte(0)
+    assert ses_inject(mut s, 0x6C, cursor) == 1
+    let _ = s.drain_outgoing()
+    let cx = s.p5.ui.screen_x(slot_ctrl) + 4
+    let cy = s.p5.ui.screen_y(slot_ctrl) + 4
+    assert s.request_action(.Input(.MouseMove { x: cx, y: cy }))
+    assert s.request_action(.Input(.MouseDown { x: cx, y: cy, button: .Left }))
+    assert s.request_action(.Input(.MouseUp { x: cx, y: cy, button: .Left }))
+    let _ = s.tick(16.0f32)
+    assert !s.state.world.target.is_targeting
+    let out = s.drain_outgoing()
+    assert ses_find_outgoing(out, 0x6C) is .None
+    assert s.inspector_gump(0x4000_0011) is .Some(_)
+}

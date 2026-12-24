@@ -1,0 +1,1047 @@
+// Session integration for the ported ClassicUO InspectorGump.
+//
+// Each open inspector owns one `classicuo.gumps.InspectorGumpState` keyed by its
+// gump control id, together with the inspected target (entity serial or ground
+// tile), the last built `InspectorObject` snapshot and clipboard/dump results.
+// Objects are rebuilt from the live `WorldState`, packet side tables and the OPL
+// manager whenever the session refreshes.
+
+namespace classicuo.session
+
+@derive(Copy, Eq)
+pub enum SessionInspectorTarget {
+    Entity { serial: u64 }
+    Ground { x: u16, y: u16, z: i8 }
+}
+
+pub struct SessionInspectorState {
+    pub gump: classicuo.gumps.InspectorGumpState
+    pub target: SessionInspectorTarget
+    pub object: classicuo.gumps.InspectorObject
+    pub object_type: str
+    pub name: str
+    pub selected_value: Option<str>
+    pub dump_text: Option<str>
+    pub refresh_count: u64
+}
+
+pub struct SessionInspectorInfo {
+    pub gump: u64
+    pub target: SessionInspectorTarget
+    pub object: classicuo.gumps.InspectorObject
+    pub object_type: str
+    pub name: str
+    pub entries: Vec<classicuo.gumps.InspectorEntry>
+    pub key_labels: Vec<u64>
+    pub value_labels: Vec<u64>
+    pub dump_button: u64
+    pub selected_value: Option<str>
+    pub dump_text: Option<str>
+    pub refresh_count: u64
+}
+
+priv struct SesInspectorSnapshot {
+    object: classicuo.gumps.InspectorObject
+    object_type: str
+    name: str
+}
+
+// ── Value formatting helpers (C# enum/property ToString equivalents) ────────
+
+priv fn ses_inspector_append_flag(mut out: str, flag: bool, name: str) {
+    if !flag {
+        return
+    }
+    if !out.is_empty() {
+        out.push(", ")
+    }
+    out.push(name)
+}
+
+priv fn ses_inspector_flags_text(flags: u8) -> str {
+    if flags == 0u8 {
+        return "None"
+    }
+    let out = ""
+    ses_inspector_append_flag(mut out, (flags & 0x01u8) != 0u8, "Frozen")
+    ses_inspector_append_flag(mut out, (flags & 0x02u8) != 0u8, "Female")
+    ses_inspector_append_flag(mut out, (flags & 0x04u8) != 0u8, "Poisoned")
+    ses_inspector_append_flag(mut out, (flags & 0x08u8) != 0u8, "YellowBar")
+    ses_inspector_append_flag(mut out, (flags & 0x10u8) != 0u8, "IgnoreMobiles")
+    ses_inspector_append_flag(mut out, (flags & 0x20u8) != 0u8, "Movable")
+    ses_inspector_append_flag(mut out, (flags & 0x40u8) != 0u8, "WarMode")
+    ses_inspector_append_flag(mut out, (flags & 0x80u8) != 0u8, "Hidden")
+    if out.is_empty() { "None" } else { out }
+}
+
+priv fn ses_inspector_notoriety_name(flag: classicuo.game.NotorietyFlag) -> str {
+    match flag {
+        .Unknown => "Unknown",
+        .Innocent => "Innocent",
+        .Ally => "Ally",
+        .Gray => "Gray",
+        .Criminal => "Criminal",
+        .Enemy => "Enemy",
+        .Murderer => "Murderer",
+        .Invulnerable => "Invulnerable",
+    }
+}
+
+priv fn ses_inspector_race_name(race: classicuo.game.RaceType) -> str {
+    match race {
+        .Human => "Human",
+        .Elf => "Elf",
+        .Gargoyle => "Gargoyle",
+    }
+}
+
+priv fn ses_inspector_speed_name(speed: classicuo.game.CharacterSpeedType) -> str {
+    match speed {
+        .Normal => "Normal",
+        .FastUnmount => "FastUnmount",
+        .CantRun => "CantRun",
+        .FastUnmountAndCantRun => "FastUnmountAndCantRun",
+    }
+}
+
+priv fn ses_inspector_direction_name(d: classicuo.game.Direction) -> str {
+    match d {
+        .North => "North",
+        .Right => "Right",
+        .East => "East",
+        .Down => "Down",
+        .South => "South",
+        .Left => "Left",
+        .West => "West",
+        .Up => "Up",
+        .Mask => "Mask",
+        .Running => "Running",
+        .None => "None",
+    }
+}
+
+priv fn ses_inspector_layer_name(layer: classicuo.game.Layer) -> str {
+    match layer {
+        .Invalid => "Invalid",
+        .OneHanded => "OneHanded",
+        .TwoHanded => "TwoHanded",
+        .Shoes => "Shoes",
+        .Pants => "Pants",
+        .Shirt => "Shirt",
+        .Helmet => "Helmet",
+        .Gloves => "Gloves",
+        .Ring => "Ring",
+        .Talisman => "Talisman",
+        .Necklace => "Necklace",
+        .Hair => "Hair",
+        .Waist => "Waist",
+        .Torso => "Torso",
+        .Bracelet => "Bracelet",
+        .Face => "Face",
+        .Beard => "Beard",
+        .Tunic => "Tunic",
+        .Earrings => "Earrings",
+        .Arms => "Arms",
+        .Cloak => "Cloak",
+        .Backpack => "Backpack",
+        .Robe => "Robe",
+        .Skirt => "Skirt",
+        .Legs => "Legs",
+        .Mount => "Mount",
+        .ShopBuyRestock => "ShopBuyRestock",
+        .ShopBuy => "ShopBuy",
+        .ShopSell => "ShopSell",
+        .Bank => "Bank",
+    }
+}
+
+// ── Live world snapshot builders ────────────────────────────────────────────
+
+priv fn ses_inspector_distance(
+    s: Session,
+    x: u16,
+    y: u16,
+    stored: i32,
+) -> i32 {
+    if s.state.world.player() is .Some(p) {
+        return classicuo.utility.distance(p.x.to_i32(), p.y.to_i32(), x.to_i32(), y.to_i32())
+    }
+    stored
+}
+
+priv fn ses_inspector_opl_name(s: Session, serial: u32) -> str {
+    if s.ctx2.opl.property_view(serial) is .Some(prop) {
+        return prop.name.clone()
+    }
+    ""
+}
+
+priv fn ses_inspector_mobile_name(s: Session, serial: u32, m: classicuo.world.WorldMobile) -> str {
+    let opl_name = ses_inspector_opl_name(s, serial)
+    if !opl_name.is_empty() {
+        return opl_name
+    }
+    m.name.clone()
+}
+
+priv fn ses_inspector_item_name(s: Session, serial: u32, fallback: str) -> str {
+    if s.ctx2.item_names.get_cloned(serial.to_u64()) is .Some(n) {
+        if !n.is_empty() {
+            return n
+        }
+    }
+    let opl_name = ses_inspector_opl_name(s, serial)
+    if !opl_name.is_empty() {
+        return opl_name
+    }
+    let extra = s.state.item_extra(serial)
+    if !extra.name.is_empty() {
+        return extra.name
+    }
+    fallback.clone()
+}
+
+priv fn ses_inspector_mount_slot(
+    s: Session,
+    m: classicuo.world.WorldMobile,
+) -> Option<classicuo.game.MobileMountSlot> {
+    let found: Option<classicuo.game.MobileMountSlot> = .None
+    for child in m.children {
+        let .Some(it) = s.state.world.get_item(child) else { continue }
+        if it.is_destroyed || it.layer != .Mount {
+            continue
+        }
+        let data = classicuo.game.TileDataInfo.new()
+        if s.dataset is .Some(ds) {
+            if ds.static_tile(it.graphic.to_u64()) is .Some(tile) {
+                data.anim_id = tile.anim_id()
+            }
+        }
+        let mount_state = classicuo.game.ItemState.new()
+        mount_state.base.base.graphic = it.graphic
+        mount_state.layer = .Mount
+        mount_state.base.serial = it.serial.to_u32()
+        let anim = mount_state.graphic_for_animation(data)
+        found = .Some(classicuo.game.MobileMountSlot {
+            graphic: it.graphic,
+            graphic_for_animation: anim,
+        })
+        break
+    }
+    found
+}
+
+priv fn ses_inspector_mobile_snapshot(
+    s: Session,
+    serial: u64,
+) -> Option<SesInspectorSnapshot> {
+    let .Some(m) = s.state.world.get_mobile(serial) else { return .None }
+    if m.is_destroyed {
+        return .None
+    }
+    let serial32 = serial.to_u32()
+    let mut_mana: u16 = 0
+    let mut_mana_max: u16 = 0
+    let mut_stamina: u16 = 0
+    let mut_stamina_max: u16 = 0
+    if s.ctx2.mobile_mana.get_cloned(serial) is .Some(v) {
+        mut_mana = v.value
+        mut_mana_max = v.max
+    } else if s.state.world.player_serial == .Some(serial) {
+        mut_mana = s.state.player_stats.mana
+        mut_mana_max = s.state.player_stats.mana_max
+    }
+    if s.ctx2.mobile_stamina.get_cloned(serial) is .Some(v) {
+        mut_stamina = v.value
+        mut_stamina_max = v.max
+    } else if s.state.world.player_serial == .Some(serial) {
+        mut_stamina = s.state.player_stats.stamina
+        mut_stamina_max = s.state.player_stats.stamina_max
+    }
+    let title = s.ctx2.mobile_titles.get_cloned(serial) ?? ""
+    let race = if s.state.world.player_serial == .Some(serial) {
+        s.state.player_stats.race
+    } else if m.graphic == 0x029A
+        || m.graphic == 0x029B
+        || m.graphic == 0x02B6
+        || m.graphic == 0x02B7
+    {
+        classicuo.game.RaceType.Gargoyle
+    } else {
+        classicuo.game.RaceType.Human
+    }
+    let mount = ses_inspector_mount_slot(s, m)
+    let driving_boat = classicuo.game.mobile_is_driving_boat(mount)
+    let mounted = classicuo.game.mobile_is_mounted(mount)
+    let name = ses_inspector_mobile_name(s, serial32, m)
+    let obj = classicuo.gumps.InspectorObject {
+        graphic: m.graphic,
+        hue: m.hue,
+        x: m.x,
+        y: m.y,
+        z: m.z,
+        priority_z: 0,
+        distance: ses_inspector_distance(s, m.x, m.y, m.distance),
+        allowed_to_draw: (m.flags & classicuo.game.FLAG_HIDDEN) == 0u8,
+        alpha_hue: 0,
+        kind: .Mobile(classicuo.gumps.InspectorMobile {
+            serial: serial32,
+            flags: ses_inspector_flags_text(m.flags),
+            notoriety: ses_inspector_notoriety_name(m.notoriety),
+            title: title.clone(),
+            name: name.clone(),
+            hits: m.hits,
+            hits_max: m.hits_max,
+            mana: mut_mana,
+            mana_max: mut_mana_max,
+            stamina: mut_stamina,
+            stamina_max: mut_stamina_max,
+            speed_mode: ses_inspector_speed_name(classicuo.game.CharacterSpeedType.Normal),
+            race: ses_inspector_race_name(race),
+            is_renamable: m.is_renamable,
+            direction: ses_inspector_direction_name(m.direction),
+            is_dead: m.is_dead,
+            is_driving_boat: driving_boat,
+            is_mounted: mounted,
+        }),
+    }
+    .Some(SesInspectorSnapshot {
+        object: obj,
+        object_type: "Mobile",
+        name,
+    })
+}
+
+priv fn ses_inspector_item_snapshot(
+    s: Session,
+    serial: u64,
+) -> Option<SesInspectorSnapshot> {
+    let .Some(it) = s.state.world.get_item(serial) else { return .None }
+    if it.is_destroyed {
+        return .None
+    }
+    let serial32 = serial.to_u32()
+    let extra = s.state.item_extra(serial32)
+    let mut_hits = extra.hits
+    let mut_hits_max = extra.hits_max
+    if s.ctx2.item_hits.get_cloned(serial) is .Some(v) {
+        mut_hits = v.value
+        mut_hits_max = v.max
+    }
+    let mut_price = extra.price
+    if s.ctx2.item_prices.get_cloned(serial) is .Some(price) {
+        mut_price = price
+    }
+    let extra5 = s.p5.item_extra(serial)
+    let dir = classicuo.game.Direction.from_code(extra5.direction & 0x7Fu8) ?? classicuo.game.Direction.North
+    let name = ses_inspector_item_name(s, serial32, extra.name)
+    let dist = if it.on_ground() {
+        ses_inspector_distance(s, it.x, it.y, it.distance)
+    } else {
+        it.distance
+    }
+    let obj = classicuo.gumps.InspectorObject {
+        graphic: it.graphic,
+        hue: it.hue,
+        x: it.x,
+        y: it.y,
+        z: it.z,
+        priority_z: 0,
+        distance: dist,
+        allowed_to_draw: extra.allowed_to_draw,
+        alpha_hue: 0,
+        kind: .Item(classicuo.gumps.InspectorItem {
+            serial: serial32,
+            flags: ses_inspector_flags_text(it.flags),
+            hits: mut_hits,
+            hits_max: mut_hits_max,
+            is_coin: it.is_coin(),
+            amount: it.amount,
+            container: it.container,
+            layer: ses_inspector_layer_name(it.layer),
+            price: mut_price,
+            direction: ses_inspector_direction_name(dir),
+            is_multi: it.is_multi,
+            multi_graphic: if it.is_multi { it.graphic } else { 0u16 },
+        }),
+    }
+    .Some(SesInspectorSnapshot {
+        object: obj,
+        object_type: "Item",
+        name,
+    })
+}
+
+priv fn ses_inspector_ground_snapshot(
+    s: Session,
+    x: u16,
+    y: u16,
+    z: i8,
+) -> SesInspectorSnapshot {
+    if s.dataset is .Some(ds) {
+        let map: u64 = if s.state.world.map_index is .Some(index) && index >= 0 {
+            index.to_u64()
+        } else {
+            0u64
+        }
+        let bx = x.to_i64() >> 3
+        let by = y.to_i64() >> 3
+        let local_x = (x & 7u16).to_u8()
+        let local_y = (y & 7u16).to_u8()
+        let statics = ds.map_statics_at(map, bx, by)
+        let exact: Option<classicuo.assets.StaticsBlock> = .None
+        let fallback: Option<classicuo.assets.StaticsBlock> = .None
+        for sb in statics {
+            let color = sb.color()
+            if color == 0u16 || color == 0xFFFFu16 {
+                continue
+            }
+            if sb.x() != local_x || sb.y() != local_y {
+                continue
+            }
+            if sb.z() == z {
+                exact = .Some(sb)
+                break
+            }
+            if fallback is .None {
+                fallback = .Some(sb)
+            }
+        }
+        if exact is .Some(_) || fallback is .Some(_) {
+            let sb = match exact {
+                .Some(v) => v,
+                .None => fallback ?? classicuo.assets.StaticsBlock.new(0, 0, 0, 0, 0),
+            }
+            let graphic = sb.color()
+            let mut_veg = false
+            let mut_name = "Static"
+            if ds.static_tile(graphic.to_u64()) is .Some(tile) {
+                mut_veg = tile.is_foliage()
+                let n = tile.name()
+                if !n.is_empty() {
+                    mut_name = n
+                }
+            }
+            if !mut_veg {
+                for g in classicuo.game.DEFAULT_VEGETATION_TILES {
+                    if g == graphic {
+                        mut_veg = true
+                        break
+                    }
+                }
+            }
+            let obj = classicuo.gumps.InspectorObject {
+                graphic,
+                hue: sb.hue(),
+                x,
+                y,
+                z: sb.z(),
+                priority_z: 0,
+                distance: ses_inspector_distance(s, x, y, 0),
+                allowed_to_draw: graphic > 2u16,
+                alpha_hue: 0,
+                kind: .Static(classicuo.gumps.InspectorStatic {
+                    is_vegetation: mut_veg,
+                }),
+            }
+            return SesInspectorSnapshot {
+                object: obj,
+                object_type: "Static",
+                name: mut_name,
+            }
+        }
+        if ds.map_cell_at(map, x.to_i64(), y.to_i64()) is .Some(cell) {
+            let graphic = cell.tile_id() & 0x3FFFu16
+            let cell_z = cell.z()
+            let mut_wet = false
+            let mut_tex: u16 = 0
+            let mut_name = "Land"
+            if ds.land_tile(graphic.to_u64()) is .Some(land_tile) {
+                mut_wet = land_tile.is_wet()
+                mut_tex = land_tile.tex_id()
+                let n = land_tile.name()
+                if !n.is_empty() {
+                    mut_name = n
+                }
+            }
+            let land = classicuo.game.LandState.create(graphic, mut_tex, mut_wet)
+            let obj = classicuo.gumps.InspectorObject {
+                graphic: land.base.graphic,
+                hue: land.base.hue,
+                x,
+                y,
+                z: cell_z,
+                priority_z: 0,
+                distance: ses_inspector_distance(s, x, y, 0),
+                allowed_to_draw: land.base.allowed_to_draw,
+                alpha_hue: land.base.alpha_hue,
+                kind: .Land(classicuo.gumps.InspectorLand {
+                    is_stretched: land.is_stretched,
+                    normal_left: 0,
+                    normal_right: 0,
+                    normal_top: 0,
+                    normal_bottom: 0,
+                    min_z: land.min_z.to_i32(),
+                    average_z: land.average_z.to_i32(),
+                    y_offsets: "${land.y_offsets.top},${land.y_offsets.right},${land.y_offsets.left},${land.y_offsets.bottom}",
+                }),
+            }
+            return SesInspectorSnapshot {
+                object: obj,
+                object_type: "Land",
+                name: mut_name,
+            }
+        }
+    }
+    let obj = classicuo.gumps.InspectorObject {
+        graphic: 0,
+        hue: 0,
+        x,
+        y,
+        z,
+        priority_z: 0,
+        distance: ses_inspector_distance(s, x, y, 0),
+        allowed_to_draw: true,
+        alpha_hue: 0,
+        kind: .Land(classicuo.gumps.InspectorLand {
+            is_stretched: false,
+            normal_left: 0,
+            normal_right: 0,
+            normal_top: 0,
+            normal_bottom: 0,
+            min_z: z.to_i32(),
+            average_z: z.to_i32(),
+            y_offsets: "0,0,0,0",
+        }),
+    }
+    SesInspectorSnapshot {
+        object: obj,
+        object_type: "Land",
+        name: "Ground",
+    }
+}
+
+priv fn ses_inspector_snapshot(
+    s: Session,
+    target: SessionInspectorTarget,
+) -> Option<SesInspectorSnapshot> {
+    match target {
+        .Entity { serial } => match s.state.world.get_entity_kind(serial) {
+            .Some(.Mobile) => ses_inspector_mobile_snapshot(s, serial),
+            .Some(.Item) => ses_inspector_item_snapshot(s, serial),
+            .None => .None,
+        },
+        .Ground { x, y, z } => .Some(ses_inspector_ground_snapshot(s, x, y, z)),
+    }
+}
+
+// ── Clipboard / dump actions ────────────────────────────────────────────────
+
+pub fn Session.inspector_cuo_version(s: Session) -> str {
+    if s.settings.client_version.trim().is_empty() {
+        classicuo.client.DEFAULT_VERSION
+    } else {
+        s.settings.client_version.clone()
+    }
+}
+
+priv fn ses_inspector_handle_button_click(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    let .Some(state_base) = s.inspector_states.get_cloned(gump) else { return false }
+    let state = state_base
+    let dump = classicuo.gumps.inspector_on_button_click(
+        state.gump,
+        button,
+        state.object,
+        s.inspector_cuo_version(),
+        state.object_type,
+    )
+    if dump is .Some(text) {
+        state.dump_text = .Some(text)
+        let _ = s.inspector_states.insert(gump, state)
+        return true
+    }
+    false
+}
+
+priv fn ses_inspector_handle_label_click(
+    mut s: Session,
+    gump: u64,
+    control_id: u64,
+) -> Option<str> {
+    let .Some(state_base) = s.inspector_states.get_cloned(gump) else { return .None }
+    let state = state_base
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        return .None
+    }
+    let clicked = classicuo.gumps.inspector_on_label_click(
+        mut state.gump,
+        s.p5.ui,
+        control_id,
+    )
+    if clicked is .Some(text) {
+        state.selected_value = clicked.clone()
+        let _ = s.inspector_states.insert(gump, state)
+    }
+    clicked
+}
+
+priv fn ses_inspector_parent_gump(s: Session, id: u64) -> Option<u64> {
+    let cur = id
+    let guard: i32 = 0
+    while cur < s.p5.ui.controls.len() && guard < 32 {
+        if s.p5.ui.controls[cur].kind == .Gump {
+            return .Some(cur)
+        }
+        if s.p5.ui.controls[cur].parent is .Some(p) {
+            if p == s.p5.ui.root {
+                return .None
+            }
+            cur = p
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn ses_inspector_click_control(mut s: Session, control_id: u64) -> bool {
+    if control_id >= s.p5.ui.controls.len() || s.p5.ui.controls[control_id].is_disposed {
+        return false
+    }
+    let .Some(gump) = ses_inspector_parent_gump(s, control_id) else { return false }
+    let .Some(state) = s.inspector_states.get_cloned(gump) else { return false }
+    for i in 0..state.gump.value_labels.len() {
+        if state.gump.value_labels[i] == control_id {
+            let _ = ses_inspector_handle_label_click(mut s, gump, control_id)
+            return true
+        }
+    }
+    false
+}
+
+// ── Open / close / refresh ──────────────────────────────────────────────────
+
+priv fn ses_inspector_register(
+    mut s: Session,
+    target: SessionInspectorTarget,
+    snapshot: SesInspectorSnapshot,
+) -> u64 {
+    let built = classicuo.gumps.inspector_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        snapshot.object,
+    )
+    let id = built.id
+    s.p5.ui.controls[id].local_serial = 0
+    s.p5.ui.controls[id].server_serial = 0
+    let state = SessionInspectorState {
+        gump: built,
+        target,
+        object: snapshot.object.clone(),
+        object_type: snapshot.object_type.clone(),
+        name: snapshot.name.clone(),
+        selected_value: .None,
+        dump_text: .None,
+        refresh_count: 0,
+    }
+    s.inspector_states.insert(id, state);
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: .None,
+        local_serial: 0,
+        server_serial: 0,
+    })
+    id
+}
+
+priv fn ses_inspector_open_entity(mut s: Session, serial: u64) -> u64 {
+    Session.open_inspector(mut s, serial)
+}
+
+priv fn ses_inspector_open_ground(
+    mut s: Session,
+    x: u16,
+    y: u16,
+    z: i8,
+) -> u64 {
+    Session.open_inspector_ground(mut s, x, y, z)
+}
+
+pub fn Session.open_inspector(mut s: Session, serial: u64) -> u64 {
+    if s.phase != .InGame {
+        return 0u64
+    }
+    let .Some(snapshot) = ses_inspector_snapshot(s, .Entity { serial }) else {
+        return 0u64
+    }
+    ses_inspector_register(mut s, .Entity { serial }, snapshot)
+}
+
+pub fn Session.open_inspector_ground(
+    mut s: Session,
+    x: u16,
+    y: u16,
+    z: i8,
+) -> u64 {
+    if s.phase != .InGame {
+        return 0u64
+    }
+    let target = SessionInspectorTarget.Ground { x, y, z }
+    let snapshot = ses_inspector_ground_snapshot(s, x, y, z)
+    ses_inspector_register(mut s, target, snapshot)
+}
+
+pub fn Session.close_inspector(mut s: Session, gump: u64) -> bool {
+    if !s.inspector_states.contains(gump) {
+        return false
+    }
+    let _ = s.inspector_states.remove(gump)
+    if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+        s.p5.ui.dispose(gump)
+    }
+    s.events.push(SessionEvent.GumpDisposed { gump })
+    true
+}
+
+pub fn ses_inspector_prune(mut s: Session) {
+    if s.inspector_states.len() == 0u64 {
+        return
+    }
+    let keys = s.inspector_states.keys_view().to_vec()
+    for gump in keys {
+        let disposed = gump >= s.p5.ui.controls.len()
+            || s.p5.ui.controls[gump].is_disposed
+        if disposed {
+            let _ = s.inspector_states.remove(gump)
+            s.events.push(SessionEvent.GumpDisposed { gump })
+        }
+    }
+}
+
+priv fn ses_inspector_update_labels(
+    mut s: Session,
+    state: SessionInspectorState,
+    entries: Vec<classicuo.gumps.InspectorEntry>,
+) -> bool {
+    let gump = state.gump.id
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        return false
+    }
+    if entries.len() != state.gump.key_labels.len()
+        || entries.len() != state.gump.value_labels.len()
+    {
+        return false
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let key_id = state.gump.key_labels[i]
+        let val_id = state.gump.value_labels[i]
+        if key_id >= s.p5.ui.controls.len() || s.p5.ui.controls[key_id].is_disposed {
+            return false
+        }
+        if val_id >= s.p5.ui.controls.len() || s.p5.ui.controls[val_id].is_disposed {
+            return false
+        }
+        let key_text = "${e.key}:"
+        let key_w = key_text.len().to_i32() * 7
+        s.p5.ui.set_label_text(
+            key_id,
+            key_text,
+            key_w,
+            classicuo.gumps.INSPECTOR_LABEL_HEIGHT,
+        )
+        s.p5.ui.set_label_text(
+            val_id,
+            e.value,
+            classicuo.gumps.INSPECTOR_WIDTH - 65 - 200,
+            classicuo.gumps.INSPECTOR_LABEL_HEIGHT,
+        )
+    }
+    true
+}
+
+priv fn ses_inspector_rebuild(
+    mut s: Session,
+    old_gump: u64,
+    state: SessionInspectorState,
+    snapshot: SesInspectorSnapshot,
+) -> u64 {
+    let old_x = if old_gump < s.p5.ui.controls.len() { s.p5.ui.controls[old_gump].x } else { 200 }
+    let old_y = if old_gump < s.p5.ui.controls.len() { s.p5.ui.controls[old_gump].y } else { 100 }
+    let built = classicuo.gumps.inspector_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        snapshot.object,
+    )
+    let new_id = built.id
+    s.p5.ui.controls[new_id].x = old_x
+    s.p5.ui.controls[new_id].y = old_y
+    s.p5.ui.controls[new_id].local_serial = 0
+    s.p5.ui.controls[new_id].server_serial = 0
+    let _ = s.inspector_states.remove(old_gump)
+    if old_gump < s.p5.ui.controls.len() && !s.p5.ui.controls[old_gump].is_disposed {
+        s.p5.ui.dispose(old_gump)
+    }
+    let updated = SessionInspectorState {
+        gump: built,
+        target: state.target,
+        object: snapshot.object.clone(),
+        object_type: snapshot.object_type.clone(),
+        name: snapshot.name.clone(),
+        selected_value: state.selected_value.clone(),
+        dump_text: state.dump_text.clone(),
+        refresh_count: state.refresh_count + 1u64,
+    }
+    s.inspector_states.insert(new_id, updated);
+    s.events.push(SessionEvent.GumpDisposed { gump: old_gump })
+    s.events.push(SessionEvent.GumpOpened {
+        gump: new_id,
+        gump_type: .None,
+        local_serial: 0,
+        server_serial: 0,
+    })
+    new_id
+}
+
+pub fn Session.inspector_refresh(mut s: Session, gump: u64) -> bool {
+    let .Some(state_base) = s.inspector_states.get_cloned(gump) else { return false }
+    let state = state_base
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        let _ = s.inspector_states.remove(gump)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        return false
+    }
+    let .Some(snapshot) = ses_inspector_snapshot(s, state.target) else {
+        let _ = s.inspector_states.remove(gump)
+        s.p5.ui.dispose(gump)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        return false
+    }
+    let entries = classicuo.gumps.inspector_properties(snapshot.object)
+    if !ses_inspector_update_labels(mut s, state, entries.clone()) {
+        let _ = ses_inspector_rebuild(mut s, gump, state, snapshot);
+        return true
+    }
+    let mut_updated = state
+    mut_updated.object = snapshot.object
+    mut_updated.object_type = snapshot.object_type
+    mut_updated.name = snapshot.name
+    mut_updated.gump.entries = entries
+    mut_updated.refresh_count += 1u64
+    let _ = s.inspector_states.insert(gump, mut_updated)
+    true
+}
+
+pub fn ses_inspector_refresh_all(mut s: Session) {
+    if s.inspector_states.len() == 0u64 {
+        return
+    }
+    let keys = s.inspector_states.keys_view().to_vec()
+    for gump in keys {
+        let _ = s.inspector_refresh(gump)
+    }
+    ses_inspector_prune(mut s)
+}
+
+pub fn ses_inspector_update_gumps(mut s: Session) {
+    ses_inspector_refresh_all(mut s)
+}
+
+
+// ── Gump target-action adapters ─────────────────────────────────────────────
+
+pub fn ses_inspector_handle_paperdoll_target(
+    mut s: Session,
+    state: classicuo.gumps.PaperDollGump,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if button != .Left || !s.state.world.target.is_targeting {
+        return false
+    }
+    let selected: Option<u32> = .None
+    let layer: classicuo.game.Layer = .Invalid
+    for slot in state.slots {
+        if slot.control == target {
+            if slot.local_serial != 0 {
+                selected = .Some(slot.local_serial)
+                layer = slot.layer
+            }
+            break
+        }
+    }
+    let .Some(serial) = selected else { return false }
+    let ctx = classicuo.gumps.PaperDollClickContext.new()
+    ctx.ingame = s.phase == .InGame
+    ctx.targeting = true
+    ctx.targeting_client_side = s.state.world.target.targeting_state is .SetTargetClientSide
+    ctx.selected_item_serial = .Some(serial)
+    ctx.selected_item_layer = layer
+    let action = classicuo.gumps.paperdoll_on_mouse_up(state, button, ctx)
+    if action is .TargetEntity { serial: s0, .. } {
+        let t = s.state.world.target
+        let _ = s.request_action(.TargetObject {
+            serial: s0.to_u64(),
+            cursor_id: t.target_cursor_id,
+            target_type: t.targeting_type,
+        })
+        return true
+    }
+    false
+}
+
+pub fn ses_inspector_handle_container_target(
+    mut s: Session,
+    state: classicuo.gumps.ContainerGump,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if button != .Left || !s.state.world.target.is_targeting {
+        return false
+    }
+    let mut_serial: u32 = 0
+    if target < s.p5.ui.controls.len() && !s.p5.ui.controls[target].is_disposed {
+        mut_serial = s.p5.ui.controls[target].local_serial
+    }
+    if mut_serial == 0 {
+        return false
+    }
+    let ctx = classicuo.gumps.ContainerDropContext.new()
+    ctx.targeting = true
+    ctx.targeting_client_side = s.state.world.target.targeting_state is .SetTargetClientSide
+    ctx.item_hold_enabled = s.state.cursor.item_hold.is_enabled()
+    ctx.item_hold_fixed = s.state.cursor.item_hold.is_fixed_position
+    ctx.selected_entity_serial = .Some(mut_serial)
+    let action = classicuo.gumps.container_gump_on_mouse_up(state, button, 0, 0, ctx)
+    if action is .TargetEntity { serial, .. } {
+        let t = s.state.world.target
+        let _ = s.request_action(.TargetObject {
+            serial: serial.to_u64(),
+            cursor_id: t.target_cursor_id,
+            target_type: t.targeting_type,
+        })
+        return true
+    }
+    false
+}
+
+// ── Public inspection helpers ───────────────────────────────────────────────
+
+pub fn Session.inspector_count(s: Session) -> u64 {
+    s.inspector_states.len()
+}
+
+pub fn Session.inspector_info(s: Session, gump: u64) -> Option<SessionInspectorInfo> {
+    let .Some(state) = s.inspector_states.get_cloned(gump) else { return .None }
+    .Some(SessionInspectorInfo {
+        gump,
+        target: state.target,
+        object: state.object,
+        object_type: state.object_type,
+        name: state.name,
+        entries: state.gump.entries,
+        key_labels: state.gump.key_labels,
+        value_labels: state.gump.value_labels,
+        dump_button: state.gump.dump_button,
+        selected_value: state.selected_value.clone(),
+        dump_text: state.dump_text.clone(),
+        refresh_count: state.refresh_count,
+    })
+}
+
+pub fn Session.inspectors(s: Session) -> Vec<SessionInspectorInfo> {
+    let out = Vec.new<SessionInspectorInfo>()
+    let keys = s.inspector_states.keys_view()
+    for gump in keys {
+        if s.inspector_info(gump) is .Some(info) {
+            out.push(info)
+        }
+    }
+    out
+}
+
+pub fn Session.inspector_gump(s: Session, serial: u64) -> Option<u64> {
+    let keys = s.inspector_states.keys_view().to_vec()
+    let found: Option<u64> = .None
+    for gump in keys {
+        if s.inspector_states.get_view(gump) is .Some(state) {
+            if state.target is .Entity { serial: s0 } {
+                if s0 == serial {
+                    found = .Some(gump)
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn Session.inspector_ground_gump(
+    s: Session,
+    x: u16,
+    y: u16,
+    z: i8,
+) -> Option<u64> {
+    let keys = s.inspector_states.keys_view().to_vec()
+    let found: Option<u64> = .None
+    for gump in keys {
+        if s.inspector_states.get_view(gump) is .Some(state) {
+            if state.target is .Ground { x: gx, y: gy, z: gz } {
+                if gx == x && gy == y && gz == z {
+                    found = .Some(gump)
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn Session.inspector_properties(
+    s: Session,
+    gump: u64,
+) -> Vec<classicuo.gumps.InspectorEntry> {
+    if s.inspector_states.get_cloned(gump) is .Some(state) {
+        return state.gump.entries
+    }
+    Vec.new()
+}
+
+pub fn Session.inspector_selected_value(s: Session, gump: u64) -> Option<str> {
+    if s.inspector_states.get_cloned(gump) is .Some(state) {
+        return state.selected_value
+    }
+    .None
+}
+
+pub fn Session.inspector_dump_text(s: Session, gump: u64) -> Option<str> {
+    if s.inspector_states.get_cloned(gump) is .Some(state) {
+        return state.dump_text
+    }
+    .None
+}
+
+pub fn Session.inspector_name(s: Session, gump: u64) -> Option<str> {
+    if s.inspector_states.get_cloned(gump) is .Some(state) {
+        return .Some(state.name.clone())
+    }
+    .None
+}
+
+pub fn Session.inspector_on_label_click(
+    mut s: Session,
+    gump: u64,
+    control_id: u64,
+) -> Option<str> {
+    ses_inspector_handle_label_click(mut s, gump, control_id)
+}
+
+pub fn Session.inspector_on_button_click(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    ses_inspector_handle_button_click(mut s, gump, button)
+}
