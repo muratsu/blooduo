@@ -1,0 +1,647 @@
+// Tests for session SpellbookGump wiring: open, real catalog/content refresh,
+// page navigation, label/icon interaction, cast-from-book, minimize/restore,
+// right-click cleanup, server disposal and dataset art/tooltip hooks.
+
+namespace classicuo.session
+
+priv fn spb_add_item(
+    mut s: Session,
+    serial: u32,
+    graphic: u16,
+    x: u16,
+    y: u16,
+) {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_u16_be(graphic)
+    body.push_u16_be(x)
+    body.push_u16_be(y)
+    body.push_byte(0)
+    let _ = ses_inject(mut s, 0x1A, body)
+}
+
+priv fn spb_add_contained(
+    mut s: Session,
+    serial: u32,
+    graphic: u16,
+    amount: u16,
+    container: u32,
+) {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_u16_be(graphic)
+    body.push_byte(0)
+    body.push_u16_be(amount)
+    body.push_u16_be(10)
+    body.push_u16_be(20)
+    body.push_byte(0)
+    body.push_u32_be(container)
+    body.push_u16_be(0)
+    let _ = ses_inject(mut s, 0x25, body)
+}
+
+priv fn spb_open_book(mut s: Session, serial: u32) -> u64 {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_u16_be(0xFFFF)
+    let _ = ses_inject(mut s, 0x24, body)
+    s.spellbook_gump_id(serial) ?? 0
+}
+
+priv fn spb_content_packet(
+    mut s: Session,
+    serial: u32,
+    graphic: u16,
+    book_type: u16,
+    spell_ids: [u16],
+) {
+    let body: Vec<u8> = []
+    body.push_u16_be(0x1B)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_u32_be(serial)
+    body.push_u16_be(graphic)
+    body.push_u16_be(book_type)
+    let low: u32 = 0
+    let high: u32 = 0
+    for id in spell_ids {
+        if id >= 1 && id <= 32 {
+            low |= 1u32 << (id - 1).to_u32()
+        } else if id >= 33 && id <= 64 {
+            high |= 1u32 << (id - 33).to_u32()
+        }
+    }
+    for i in 0..4u64 {
+        body.push_byte(((low >> (i.to_u32() * 8)) & 0xFF).to_u8())
+    }
+    for i in 0..4u64 {
+        body.push_byte(((high >> (i.to_u32() * 8)) & 0xFF).to_u8())
+    }
+    let _ = ses_inject(mut s, 0xBF, body)
+}
+
+priv fn spb_send_opl(mut s: Session, serial: u32, clilocs: [i32]) {
+    let body: Vec<u8> = []
+    body.push_u16_be(0)
+    body.push_u32_be(serial)
+    body.push_u16_be(0)
+    body.push_u32_be(1)
+    for cliloc in clilocs {
+        body.push_u32_be(cliloc.to_u32())
+        body.push_u16_be(0)
+    }
+    body.push_u32_be(0)
+    let _ = ses_inject(mut s, 0xD6, body)
+}
+
+priv fn spb_label_text(ui: classicuo.ui.Ui, id: u64, needle: str) -> bool {
+    if ui.controls[id].is_disposed {
+        return false
+    }
+    if ui.controls[id].label.text.contains(needle) {
+        return true
+    }
+    if ui.controls[id].cropped_text.text.contains(needle) {
+        return true
+    }
+    let children = ui.controls[id].children.clone()
+    for cid in children {
+        if spb_label_text(ui, cid, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn spb_find_line_reply(
+    packets: Vec<OutgoingPacket>,
+    id: u8,
+) -> Option<OutgoingPacket> {
+    for i in 0..packets.len() {
+        if packets[i].id == id {
+            return .Some(packets[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn spb_player_set_tithing(mut s: Session, value: u32) {
+    if s.state.world.player() is .Some(player) {
+        player.tithing_points = value
+        let _ = s.state.world.mobiles.insert(player.serial, player)
+    }
+}
+
+test "spellbook session opens real gump with art and child spell amounts" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    spb_add_item(mut s, 0x4000_0100, 0x0EFA, 1000, 1000)
+    spb_add_contained(mut s, 0x4000_0200, 0x1F2E, 1, 0x4000_0100)
+    spb_add_contained(mut s, 0x4000_0201, 0x1F2E, 4, 0x4000_0100)
+    let _ = s.drain_events()
+
+    let gid = spb_open_book(mut s, 0x4000_0100)
+    assert gid != 0u64
+    assert s.p5.ui.controls[gid].gump_type == .SpellBook
+    assert s.p5.ui.controls[gid].local_serial == 0x4000_0100
+    assert s.p5.ui.controls[gid].server_serial == 0
+    assert s.p5.ui.controls[gid].x == 64 && s.p5.ui.controls[gid].y == 64
+    assert s.p5.ui.controls[gid].can_move && s.p5.ui.controls[gid].can_close_with_right_click
+    assert !s.p5.ui.controls[gid].accept_mouse_input
+    assert s.spellbook_state(0x4000_0100) is .Some(_)
+
+    let .Some(state) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert state.spell_book_type == .Magery
+    assert state.local_serial == 0x4000_0100
+    assert state.catalog.spells.len() == 64
+    assert state.spells[0] && state.spells[3]
+    assert !state.spells[1]
+    assert state.max_page == 5
+    assert state.active_page == 1
+    assert state.labels.len() == 2
+    assert state.icons.len() == 2
+    assert s.p5.ui.controls[state.pic_base].gump_pic.graphic == 0x08AC
+    assert s.p5.ui.controls[state.icons[0].control_id].gump_pic.graphic == 0x08C0
+    assert s.p5.ui.controls[state.icons[1].control_id].gump_pic.graphic == 0x08C3
+    assert spb_label_text(s.p5.ui, state.data_box, "Clumsy")
+    assert spb_label_text(s.p5.ui, state.data_box, "Heal")
+    assert spb_label_text(s.p5.ui, state.data_box, "Reagents:")
+    assert state.icons[0].spell_name == "Clumsy"
+    assert state.icons[1].spell_name == "Heal"
+
+    // Real catalog includes all Magery entries with power words and reagents.
+    let def = classicuo.gumps.SpellCatalog.get(state.catalog, 4) ?? classicuo.gumps.SpellDefinition.empty()
+    assert def.name == "Heal"
+    assert def.power_words == "In Mani"
+    assert def.reagents.len() == 3
+    assert def.reagents[0] == "Garlic"
+    assert state.catalog.spells[0].gump_icon_id == 0x1B58
+
+    let events = s.drain_events()
+    let saw_opened = false
+    let saw_sound = false
+    for ev in events {
+        if ev is .GumpOpened { gump, gump_type, local_serial, server_serial } {
+            if gump == gid && gump_type == .SpellBook
+                && local_serial == 0x4000_0100 && server_serial == 0
+            {
+                saw_opened = true
+            }
+        }
+        if ev is .Sound { sound } {
+            if sound == 0x0055 {
+                saw_sound = true
+            }
+        }
+    }
+    assert saw_opened && saw_sound
+}
+
+test "spellbook session content refresh updates graphic school spells and item children" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    spb_add_item(mut s, 0x4000_0110, 0x0EFA, 1000, 1000)
+    let gid = spb_open_book(mut s, 0x4000_0110)
+    assert gid != 0u64
+    let _ = s.drain_events()
+
+    spb_content_packet(mut s, 0x4000_0110, 0x2253, 1, [1, 2])
+    let .Some(state0) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert state0.id == gid
+    assert s.spellbook_gump_id(0x4000_0110) == .Some(gid)
+    let .Some(state) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert state.spell_book_type == .Necromancy
+    assert state.spells[0] && state.spells[1]
+    assert state.info.max_spells_count == 17
+    assert state.max_page == 3
+    assert state.labels.len() == 2
+    assert state.icons.len() == 2
+    assert state.catalog.spells.len() == 17
+    assert state.icons[0].spell_name == "Animate Dead"
+    assert state.icons[1].spell_name == "Blood Oath"
+    assert s.p5.ui.controls[state.pic_base].gump_pic.graphic == 0x2B00
+    assert s.p5.ui.controls[state.icons[0].control_id].gump_pic.graphic == 0x5000
+    assert s.p5.ui.controls[state.icons[1].control_id].gump_pic.graphic == 0x5001
+    assert spb_label_text(s.p5.ui, state.data_box, "Animate Dead")
+    assert spb_label_text(s.p5.ui, state.data_box, "Mana cost: 23")
+    assert spb_label_text(s.p5.ui, state.data_box, "Min. Skill: 40")
+
+    if s.state.world.get_item(0x4000_0110) is .Some(item) {
+        assert item.graphic == 0x2253
+        assert item.children.len() == 2
+        if s.state.world.get_item(item.children[0]) is .Some(child) {
+            assert child.graphic == 0x1F2E && child.amount == 1
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Opened before content packet: a new serial is created and populated.
+    spb_add_item(mut s, 0x4000_0111, 0x0EFA, 1000, 1000)
+    spb_content_packet(mut s, 0x4000_0111, 0x2252, 2, [1, 3])
+    if s.state.world.get_item(0x4000_0111) is .Some(item) {
+        assert item.graphic == 0x2252 && item.children.len() == 2
+    } else {
+        assert false
+    }
+    assert s.spellbook_state(0x4000_0111) is .None
+
+    // Unopened content packet creates the item when absent.
+    spb_content_packet(mut s, 0x4000_0112, 0x2D50, 6, [2])
+    if s.state.world.get_item(0x4000_0112) is .Some(item) {
+        assert item.graphic == 0x2D50 && item.children.len() == 1
+    } else {
+        assert false
+    }
+}
+
+test "spellbook session page corners labels icons cast and navigation" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    spb_add_item(mut s, 0x4000_0120, 0x0EFA, 1000, 1000)
+    spb_content_packet(mut s, 0x4000_0120, 0x0EFA, 0, [1, 2, 4])
+    let gid = spb_open_book(mut s, 0x4000_0120)
+    assert gid != 0u64
+    let _ = s.tick(16.0f32)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let .Some(state) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    let right = state.page_corner_right
+    let left = state.page_corner_left
+    let rx = s.p5.ui.screen_x(right) + 4
+    let ry = s.p5.ui.screen_y(right) + 4
+    assert s.request_action(.Input(.MouseMove { x: rx, y: ry }))
+    assert s.request_action(.Input(.MouseDown { x: rx, y: ry, button: .Left }))
+    assert s.request_action(.Input(.MouseUp { x: rx, y: ry, button: .Left }))
+    let _ = s.tick(16.0f32)
+    assert !s.p5.ui.controls[gid].is_disposed
+    assert s.spellbook_states.len() == 1
+    let .Some(s1) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert s1.active_page == 2
+    assert s.p5.ui.controls[s1.data_box].active_page == 2
+
+    // Double-click the right corner jumps to the last page.
+    let _ = s.request_action(.Input(.MouseDoubleClick { x: rx, y: ry, button: .Left }))
+    let _ = s.tick(16.0f32)
+    let .Some(s2) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert s2.active_page == s2.max_page
+    assert s.p5.ui.controls[left].page == 0
+
+    // Double-click left corner returns to page 1.
+    let lx = s.p5.ui.screen_x(left) + 4
+    let ly = s.p5.ui.screen_y(left) + 4
+    let _ = s.request_action(.Input(.MouseDoubleClick { x: lx, y: ly, button: .Left }))
+    let _ = s.tick(16.0f32)
+    let .Some(s3) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert s3.active_page == 1
+
+    // Clicking a spell label queues the target page after the double-click delay.
+    let label0 = s3.labels[0].control_id
+    let target_page = s3.labels[0].target_page
+    let tx = s.p5.ui.screen_x(label0) + 10
+    let ty = s.p5.ui.screen_y(label0) + 4
+    let _ = s.request_action(.Input(.MouseMove { x: tx, y: ty }))
+    let _ = s.request_action(.Input(.MouseDown { x: tx, y: ty, button: .Left }))
+    let _ = s.request_action(.Input(.MouseUp { x: tx, y: ty, button: .Left }))
+    let _ = s.tick(16.0f32)
+    let .Some(s4) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert s4.enqueue_page == target_page
+    assert s4.active_page == 1
+    let _ = s.tick(400.0f32)
+    let .Some(s5) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert s5.active_page == target_page && s5.enqueue_page == -1
+
+    // Double-click label casts the full spell id through CastSpellFromBook (0x12).
+    let _ = s.drain_outgoing()
+    // Move back to page 1 to click the label again.
+    let _ = s.request_action(.Input(.MouseDoubleClick { x: lx, y: ly, button: .Left }))
+    let _ = s.tick(16.0f32)
+    // Use direct control click coordinates on page 1.
+    let label0_p1 = state.labels[0].control_id
+    let tx2 = s.p5.ui.screen_x(label0_p1) + 10
+    let ty2 = s.p5.ui.screen_y(label0_p1) + 4
+    let _ = s.request_action(.Input(.MouseDoubleClick { x: tx2, y: ty2, button: .Left }))
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if spb_find_line_reply(out, 0x12) is .Some(pkt) {
+        let reader = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert reader.read_u8() == 0x12
+        let _length = reader.read_u16_be()
+        assert reader.read_u8() == 0x27
+        let text = reader.read_ascii()
+        assert text.contains("1 1073742112")
+    } else {
+        assert false
+    }
+
+    // Icon double-click on the detail page casts the selected spell.
+    // For spell 4 on page 6, full id is 4.
+    let .Some(s6) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    let icon_for_heal: u64 = 9999
+    for i in 0..s6.icons.len() {
+        if s6.icons[i].spell_id == 4 {
+            icon_for_heal = s6.icons[i].control_id
+        }
+    }
+    assert icon_for_heal != 9999
+    // The icon lives on the last page; navigate there directly then activate it.
+    classicuo.gumps.SpellbookGump.set_active_page(mut s6, mut s.p5.ui, s6.max_page)
+    let _ = s.spellbook_states.insert(gid, s6);
+    let _ = s.drain_outgoing()
+    let ix = s.p5.ui.screen_x(icon_for_heal) + 10
+    let iy = s.p5.ui.screen_y(icon_for_heal) + 10
+    let _ = s.request_action(.Input(.MouseDoubleClick { x: ix, y: iy, button: .Left }))
+    let _ = s.tick(16.0f32)
+    let out2 = s.drain_outgoing()
+    if spb_find_line_reply(out2, 0x12) is .Some(pkt) {
+        let reader = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert reader.read_u8() == 0x12
+        let _length = reader.read_u16_be()
+        assert reader.read_u8() == 0x27
+        let text = reader.read_ascii()
+        assert text.contains("4 1073742112")
+    } else {
+        assert false
+    }
+
+    // Circle buttons switch pages and do not dispose the gump.
+    let .Some(s7) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    let circle_btn: u64 = 9999
+    for i in 0..s.p5.ui.controls.len() {
+        if !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].kind == .Button
+            && s.p5.ui.controls[i].parent == .Some(s7.data_box)
+            && s.p5.ui.controls[i].button.button_id == 1
+        {
+            circle_btn = i
+            break
+        }
+    }
+    assert circle_btn != 9999
+    assert s.ui_click_control(circle_btn)
+    let _ = s.tick(16.0f32)
+    assert !s.p5.ui.controls[gid].is_disposed
+    let .Some(s8) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert s8.active_page == 2
+}
+
+test "spellbook session minimize restore right click cleanup and reopen position" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    spb_add_item(mut s, 0x4000_0130, 0x0EFA, 1000, 1000)
+    let gid = spb_open_book(mut s, 0x4000_0130)
+    assert gid != 0u64
+    let _ = s.tick(16.0f32)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let .Some(state) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    let hx = s.p5.ui.screen_x(state.hit_box) + 10
+    let hy = s.p5.ui.screen_y(state.hit_box) + 8
+    let _ = s.request_action(.Input(.MouseMove { x: hx, y: hy }))
+    let _ = s.request_action(.Input(.MouseDown { x: hx, y: hy, button: .Left }))
+    let _ = s.request_action(.Input(.MouseUp { x: hx, y: hy, button: .Left }))
+    let _ = s.tick(16.0f32)
+    let .Some(s1) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert s1.is_minimized
+    assert s.p5.ui.controls[s1.pic_base].gump_pic.graphic == 0x08BA
+    assert !s.p5.ui.controls[s1.data_box].is_visible
+
+    // Double-click the minimized book picture restores it.
+    let px = s.p5.ui.screen_x(s1.pic_base) + 100
+    let py = s.p5.ui.screen_y(s1.pic_base) + 100
+    let _ = s.request_action(.Input(.MouseDoubleClick { x: px, y: py, button: .Left }))
+    let _ = s.tick(16.0f32)
+    let .Some(s2) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert !s2.is_minimized
+    assert s.p5.ui.controls[s2.pic_base].gump_pic.graphic == 0x08AC
+
+    // Move the gump and right-click close it: no 0xB1 reply, state cleaned, position saved.
+    s.p5.ui.controls[gid].x = 123
+    s.p5.ui.controls[gid].y = 234
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let cx = s.p5.ui.screen_x(s2.pic_base) + 100
+    let cy = s.p5.ui.screen_y(s2.pic_base) + 120
+    let _ = s.request_action(.Input(.MouseMove { x: cx, y: cy }))
+    let _ = s.request_action(.Input(.MouseDown { x: cx, y: cy, button: .Right }))
+    let _ = s.request_action(.Input(.MouseUp { x: cx, y: cy, button: .Right }))
+    let _ = s.tick(16.0f32)
+    assert s.p5.ui.controls[gid].is_disposed
+    assert s.spellbook_gump_id(0x4000_0130) is .None
+    assert s.spellbook_state(0x4000_0130) is .None
+    let close_out = s.drain_outgoing()
+    assert spb_find_line_reply(close_out, 0xB1) is .None
+    assert s.state.ui.gump_positions.get_cloned(0x4000_0130) is .Some(_)
+    if s.state.ui.gump_positions.get_cloned(0x4000_0130) is .Some(pos) {
+        assert pos.x == 123 && pos.y == 234
+    }
+    let close_events = s.drain_events()
+    let saw_disposed = false
+    for ev in close_events {
+        if ev is .GumpDisposed { gump } {
+            if gump == gid {
+                saw_disposed = true
+            }
+        }
+    }
+    assert saw_disposed
+
+    // Reopening reuses the saved position.
+    let gid2 = spb_open_book(mut s, 0x4000_0130)
+    assert gid2 != 0u64 && gid2 != gid
+    assert s.p5.ui.controls[gid2].x == 123 && s.p5.ui.controls[gid2].y == 234
+}
+
+test "spellbook session duplicate open dispose gump kind server close and item removal" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    spb_add_item(mut s, 0x4000_0140, 0x0EFA, 1000, 1000)
+    let gid1 = spb_open_book(mut s, 0x4000_0140)
+    assert gid1 != 0u64
+    let _ = s.drain_events()
+    // Opening the same book again disposes the old gump and creates a fresh one.
+    let gid2 = spb_open_book(mut s, 0x4000_0140)
+    assert gid2 != 0u64 && gid2 != gid1
+    assert s.p5.ui.controls[gid1].is_disposed
+    assert !s.p5.ui.controls[gid2].is_disposed
+    assert s.spellbook_gump_id(0x4000_0140) == .Some(gid2)
+
+    // CloseGenericGump (0xBF cmd 4) routes dispose by server/serial.
+    let close_body: Vec<u8> = []
+    close_body.push_u16_be(4)
+    close_body.push_u32_be(0x4000_0140)
+    close_body.push_u32_be(0)
+    let _ = ses_inject(mut s, 0xBF, close_body)
+    assert s.p5.ui.controls[gid2].is_disposed
+    assert s.spellbook_gump_id(0x4000_0140) is .None
+
+    // Item removal also cleans up the open spellbook.
+    let gid3 = spb_open_book(mut s, 0x4000_0140)
+    assert gid3 != 0u64
+    let remove_body: Vec<u8> = []
+    remove_body.push_u32_be(0x4000_0140)
+    let _ = ses_inject(mut s, 0x1D, remove_body)
+    assert s.p5.ui.controls[gid3].is_disposed
+    assert s.spellbook_gump_id(0x4000_0140) is .None
+}
+
+test "spellbook session chivalry tithing mastery opl refresh and dataset hooks" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    spb_player_set_tithing(mut s, 42)
+
+    spb_add_item(mut s, 0x4000_0150, 0x0EFA, 1000, 1000)
+    let gid = spb_open_book(mut s, 0x4000_0150)
+    assert gid != 0u64
+    // Chivalry real table includes tithing points and costs.
+    spb_content_packet(mut s, 0x4000_0150, 0x2252, 2, [1])
+    let .Some(chiv) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert chiv.spell_book_type == .Chivalry
+    assert chiv.tithing_points == 42
+    assert spb_label_text(s.p5.ui, chiv.data_box, "Tithing points\nAvailable: 42")
+    assert spb_label_text(s.p5.ui, chiv.data_box, "Cleanse by Fire")
+    assert spb_label_text(s.p5.ui, chiv.data_box, "Mana cost: 10")
+    assert spb_label_text(s.p5.ui, chiv.data_box, "Min. Skill: 5")
+
+    // Mastery book refreshes its active abilities from OPL clilocs.
+    spb_content_packet(mut s, 0x4000_0150, 0x225A, 8, [1, 2])
+    let .Some(m0) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert m0.spell_book_type == .Mastery
+    assert m0.mastery_abilities.len() == 0
+    spb_send_opl(mut s, 0x4000_0150, [0x1193CA])
+    let _ = s.tick(16.0f32)
+    let .Some(mastery) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    assert mastery.mastery_abilities.len() == 2
+    assert mastery.mastery_abilities[0] == 1 && mastery.mastery_abilities[1] == 2
+    assert mastery.icons.len() >= 2
+    assert spb_label_text(s.p5.ui, mastery.data_box, "Abilities")
+    assert spb_label_text(s.p5.ui, mastery.data_box, "Inspire")
+    assert spb_label_text(s.p5.ui, mastery.data_box, "Upkeep Cost: 4")
+    assert spb_label_text(s.p5.ui, mastery.data_box, "Mana cost: 16")
+    assert spb_label_text(s.p5.ui, mastery.data_box, "Min. Skill: 90")
+}
+
+test "spellbook session dataset gump sizes and cliloc tooltips" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let _ = s.drain_events()
+
+        // Build a tiny cliloc payload with the Magery Clumsy tooltip.
+        let cliloc_bytes: Vec<u8> = []
+        cliloc_bytes.push_u32_le(0)
+        cliloc_bytes.push_u16_le(0)
+        cliloc_bytes.push_u32_le(1061290)
+        cliloc_bytes.push_byte(0)
+        cliloc_bytes.push_u16_le(15)
+        cliloc_bytes.push_str("Clumsy Tooltip!")
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        opts.add_preload("cliloc.enu", cliloc_bytes.view_of())
+        s.load_dataset(opts)
+        assert s.has_dataset()
+
+        spb_add_item(mut s, 0x4000_0160, 0x0EFA, 1000, 1000)
+        spb_content_packet(mut s, 0x4000_0160, 0x0EFA, 0, [1])
+        let gid = spb_open_book(mut s, 0x4000_0160)
+        assert gid != 0u64
+        let .Some(state) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+        assert state.icons.len() == 1
+        let icon_id = state.icons[0].control_id
+        if s.ui_control(icon_id) is .Some(icon) {
+            assert icon.tooltip == .Some("Clumsy Tooltip!")
+        } else {
+            assert false
+        }
+
+        // Dataset hooks take precedence too.
+        let hook = SessionDatasetHooks {
+            cliloc: .Some(spb_cliloc_hook),
+            tile_name: .None,
+            map_size: .None,
+            art_size: .None,
+        }
+        s.set_dataset_hooks(hook)
+        let _ = ses_spellbook_refresh(mut s, 0x4000_0160)
+        let .Some(state2) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+        let icon_id2 = state2.icons[0].control_id
+        if s.ui_control(icon_id2) is .Some(icon2) {
+            assert icon2.tooltip == .Some("Hooked Clumsy")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "spellbook session icon drag spawns use spell button and active hue" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_events()
+    spb_add_item(mut s, 0x4000_0170, 0x0EFA, 1000, 1000)
+    spb_content_packet(mut s, 0x4000_0170, 0x0EFA, 0, [1])
+    let gid = spb_open_book(mut s, 0x4000_0170)
+    assert gid != 0u64
+    let _ = s.tick(16.0f32)
+    let .Some(s0) = s.spellbook_states.get_cloned(gid) else { assert false; return }
+    let icon_id = s0.icons[0].control_id
+    classicuo.gumps.SpellbookGump.set_active_page(mut s0, mut s.p5.ui, s0.max_page)
+    let _ = s.spellbook_states.insert(gid, s0);
+    let _ = s.tick(16.0f32)
+    let ix = s.p5.ui.screen_x(icon_id) + 20
+    let iy = s.p5.ui.screen_y(icon_id) + 20
+    let _ = s.request_action(.Input(.MouseMove { x: ix, y: iy }))
+    let _ = s.request_action(.Input(.MouseDown { x: ix, y: iy, button: .Left }))
+    let _ = s.request_action(.Input(.MouseMove { x: ix + 8, y: iy + 8 }))
+    let _ = s.tick(16.0f32)
+    let mut_button: u64 = 9999
+    for i in 0..s.p5.ui.controls.len() {
+        if !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].kind == .Gump
+            && s.p5.ui.controls[i].gump_type == .SpellButton
+        {
+            mut_button = i
+        }
+    }
+    assert mut_button != 9999
+    assert s.p5.ui.controls[mut_button].tag == 1
+
+    // Packet 0xBF subcommand 0x25 marks the same spell icon active; the
+    // spellbook icon control hue changes to 38.
+    let active_body: Vec<u8> = []
+    active_body.push_u16_be(0x25)
+    active_body.push_u16_be(1)
+    active_body.push_byte(1)
+    assert ses_inject(mut s, 0xBF, active_body) == 1
+    let _ = s.tick(16.0f32)
+    assert s.p5.ui.controls[icon_id].gump_pic.hue == 38
+}
+
+priv fn spb_cliloc_hook(number: i32) -> Option<str> {
+    if number == 1061290 {
+        .Some("Hooked Clumsy")
+    } else {
+        .None
+    }
+}

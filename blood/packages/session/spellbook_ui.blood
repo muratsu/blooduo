@@ -1,0 +1,973 @@
+// Session wiring for the ported SpellbookGump: real spell catalog tables,
+// per-book gump state, content refreshes, page/icon/label interaction,
+// cast-from-book requests, minimize/restore and cleanup.
+
+namespace classicuo.session
+
+priv fn ses_spellbook_game_type(book_type: classicuo.gumps.SpellBookType) -> classicuo.game.SpellBookType {
+    match book_type {
+        .Magery => .Magery,
+        .Necromancy => .Necromancy,
+        .Chivalry => .Chivalry,
+        .Bushido => .Bushido,
+        .Ninjitsu => .Ninjitsu,
+        .Spellweaving => .Spellweaving,
+        .Mysticism => .Mysticism,
+        .Mastery => .Mastery,
+    }
+}
+
+priv fn ses_spellbook_gump_type(game_type: classicuo.game.SpellBookType) -> Option<classicuo.gumps.SpellBookType> {
+    match game_type {
+        .Magery => .Some(.Magery),
+        .Necromancy => .Some(.Necromancy),
+        .Chivalry => .Some(.Chivalry),
+        .Bushido => .Some(.Bushido),
+        .Ninjitsu => .Some(.Ninjitsu),
+        .Spellweaving => .Some(.Spellweaving),
+        .Mysticism => .Some(.Mysticism),
+        .Mastery => .Some(.Mastery),
+        .Unknown => .None,
+    }
+}
+
+/// Canonical item graphic passed to `SpellbookGump.new` so the gump resolves the
+/// requested book type (including the samurai/ninja feature flag).
+priv fn ses_spellbook_graphic_for_type(book_type: classicuo.gumps.SpellBookType) -> u16 {
+    match book_type {
+        .Magery => 0x0EFA,
+        .Necromancy => 0x2253,
+        .Chivalry => 0x2252,
+        .Bushido => 0x238C,
+        .Ninjitsu => 0x23A0,
+        .Spellweaving => 0x2D50,
+        .Mysticism => 0x2D9D,
+        .Mastery => 0x225A,
+    }
+}
+
+priv fn ses_spellbook_type_from_packet(book_type: u16) -> Option<classicuo.gumps.SpellBookType> {
+    if book_type > 0xFF {
+        return .None
+    }
+    match classicuo.game.SpellBookType.from_code(book_type.to_u8()) {
+        .Some(game_type) => ses_spellbook_gump_type(game_type),
+        .None => .None,
+    }
+}
+
+pub fn ses_spellbook_catalog(book_type: classicuo.gumps.SpellBookType) -> classicuo.gumps.SpellCatalog {
+    let catalog = classicuo.gumps.SpellCatalog.new()
+    let info = classicuo.gumps.spellbook_info(book_type)
+    let game_type = ses_spellbook_game_type(book_type)
+    let tables = classicuo.game.SpellBookTables.new()
+    for raw_slot in 1..=info.max_spells_count {
+        let slot = raw_slot
+        let def = classicuo.game.SpellBookTables.get_spell(tables, game_type, slot)
+        if def.id == 0 {
+            continue
+        }
+        let reagent_text = classicuo.game.SpellDefinition.create_reagent_list_string(def, "\n")
+        let reagents: Vec<str> = Vec.new()
+        for part in reagent_text.split("\n") {
+            if !part.trim().is_empty() {
+                reagents.push(part.clone())
+            }
+        }
+        // Catalogue keys are spellbook slots (1..=max), matching the setters and
+        // lookup conventions in SpellbookGump. The full spell index is resolved
+        // when the session turns a spellbook event into a cast request.
+        catalog.add(classicuo.gumps.SpellDefinition.new(
+            slot,
+            def.name.clone(),
+            def.gump_icon_id,
+            def.power_words.clone(),
+            def.mana_cost,
+            def.min_skill,
+            def.tithing_cost,
+            move reagents,
+        ))
+    }
+    catalog
+}
+
+pub fn ses_spellbook_full_spell_id(
+    book_type: classicuo.gumps.SpellBookType,
+    slot: i32,
+) -> i32 {
+    if slot <= 0 {
+        return 0
+    }
+    let game_type = ses_spellbook_game_type(book_type)
+    let tables = classicuo.game.SpellBookTables.new()
+    let def = classicuo.game.SpellBookTables.get_spell(tables, game_type, slot)
+    if def.id != 0 {
+        return def.id
+    }
+    // If the event already carried a full index (>= 100), keep it.
+    if slot >= 100 {
+        let direct = classicuo.game.SpellDefinition.full_index_get_spell(slot)
+        if direct.id != 0 {
+            return direct.id
+        }
+    }
+    0
+}
+
+pub fn Session.spellbook_gump_id(s: Session, serial: u32) -> Option<u64> {
+    let keys = s.spellbook_states.keys_view().to_vec()
+    for gid in keys {
+        if s.spellbook_states.get_cloned(gid) is .Some(g) {
+            if g.local_serial == serial {
+                return .Some(gid)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Session.spellbook_state(s: Session, serial: u32) -> Option<classicuo.gumps.SpellbookGump> {
+    if s.spellbook_gump_id(serial) is .Some(gid) {
+        if s.spellbook_states.get_cloned(gid) is .Some(g) {
+            return .Some(g)
+        }
+    }
+    .None
+}
+
+priv fn ses_spellbook_cliloc(s: Session, number: i32) -> Option<str> {
+    if s.dataset_hooks.cliloc is .Some(hook) {
+        if hook(number) is .Some(text) {
+            if !text.is_empty() {
+                return .Some(text)
+            }
+        }
+    }
+    if s.dataset is .Some(ds) {
+        if ds.cliloc(number) is .Some(text) {
+            if !text.is_empty() {
+                return .Some(text)
+            }
+        }
+    }
+    if s.clilocs.lookup(number) is .Some(text) {
+        if !text.is_empty() {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+priv fn ses_spellbook_tooltip_cliloc(book_type: classicuo.gumps.SpellBookType, slot: i32) -> i32 {
+    let idx = slot - 1
+    if idx < 0 {
+        return 0
+    }
+    match book_type {
+        .Magery => 1061290 + idx,
+        .Necromancy => 1061390 + idx,
+        .Chivalry => 1061490 + idx,
+        .Bushido => 1063263 + idx,
+        .Ninjitsu => 1063279 + idx,
+        .Spellweaving => 1072042 + idx,
+        .Mysticism => 1095193 + idx,
+        .Mastery => {
+            if idx < 6 {
+                1115689 + idx
+            } else {
+                1155938 - 6 + idx
+            }
+        },
+    }
+}
+
+priv fn ses_spellbook_mastery_abilities(s: Session, serial: u32) -> Vec<i32> {
+    let clilocs = s.ctx2.opl.get_clilocs(serial)
+    match classicuo.game.spells_mastery_get_active_mastery_abilities(clilocs.view_of()) {
+        .Some(ids) => ids,
+        .None => Vec.new(),
+    }
+}
+
+priv fn ses_spellbook_tithing_points(s: Session) -> u32 {
+    if s.state.world.player() is .Some(player) {
+        if player.tithing_points > 0 {
+            return player.tithing_points
+        }
+    }
+    s.state.player_stats.tithing_points
+}
+
+priv fn ses_spellbook_spell_amounts(s: Session, serial: u32, existing: classicuo.world.WorldItem) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for child_serial in existing.children {
+        if s.state.world.get_item(child_serial) is .Some(child) {
+            if child.amount > 0 {
+                out.push(child.amount)
+            }
+        }
+    }
+    if out.len() == 0 {
+        if s.spellbook_contents.get_cloned(serial) is .Some(ids) {
+            for id in ids {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+priv fn ses_spellbook_resolve_type(s: Session, serial: u32, graphic: u16) -> classicuo.gumps.SpellBookType {
+    let samurai_ninja = (s.p5.features.flags & classicuo.game.CLF_SAMURAI_NINJA) != 0
+    let graphic_type = classicuo.gumps.spellbook_type_from_item_graphic(graphic, samurai_ninja)
+    if s.spellbook_book_types.get_cloned(serial) is .Some(raw) {
+        if ses_spellbook_type_from_packet(raw) is .Some(packet_type) {
+            // ClassicUO assigns the book type from the item graphic and ignores the
+            // packet's type word. Honor it when it is meaningful, but keep explicit
+            // non-magery graphics authoritative when the packet carries 0/unknown.
+            if graphic_type == .Magery && packet_type != .Magery {
+                return packet_type
+            }
+        }
+    }
+    graphic_type
+}
+
+priv fn ses_spellbook_reset_spells(
+    mut state: classicuo.gumps.SpellbookGump,
+    amounts: Vec<u16>,
+) {
+    for i in 0..64u64 {
+        state.spells[i] = false
+    }
+    let max_spells = state.info.max_spells_count
+    for amount in amounts {
+        let slot = amount.to_i32()
+        if slot > 0 && slot <= max_spells {
+            state.spells[(slot - 1).to_u64()] = true
+        }
+    }
+}
+
+priv fn ses_spellbook_gump_size(s: Session, graphic: u16) -> Option<(i32, i32)> {
+    if s.dataset is .Some(ds) {
+        if ds.gump(graphic.to_u64()) is .Some(info) && !info.is_empty() {
+            let w = info.width().to_i32()
+            let h = info.height().to_i32()
+            if w > 0 && h > 0 {
+                return .Some((w, h))
+            }
+        }
+    }
+    .None
+}
+
+priv fn ses_spellbook_apply_art(mut s: Session, gump: u64) {
+    if s.dataset is .None {
+        return
+    }
+    let keys = s.spellbook_states.keys_view().to_vec()
+    for gid in keys {
+        if gid != gump {
+            continue
+        }
+        if s.spellbook_states.get_cloned(gid) is .Some(g_base) {
+            let g = g_base
+            if g.id >= s.p5.ui.controls.len() || s.p5.ui.controls[g.id].is_disposed {
+                return
+            }
+            if g.pic_base < s.p5.ui.controls.len() && !s.p5.ui.controls[g.pic_base].is_disposed {
+                let pic_graphic = s.p5.ui.controls[g.pic_base].gump_pic.graphic
+                if ses_spellbook_gump_size(s, pic_graphic) is .Some(size) {
+                    let w = size.0
+                    let h = size.1
+                    s.p5.ui.set_gump_pic_graphic(g.pic_base, pic_graphic, w, h)
+                    s.p5.ui.controls[g.id].width = w
+                    s.p5.ui.controls[g.id].height = h
+                    g.width = w
+                    g.height = h
+                }
+            }
+            for i in 0..g.icons.len() {
+                let icon = g.icons[i]
+                if icon.control_id < s.p5.ui.controls.len()
+                    && !s.p5.ui.controls[icon.control_id].is_disposed
+                {
+                    let graphic = s.p5.ui.controls[icon.control_id].gump_pic.graphic
+                    if ses_spellbook_gump_size(s, graphic) is .Some(size) {
+                        s.p5.ui.controls[icon.control_id].width = size.0
+                        s.p5.ui.controls[icon.control_id].height = size.1
+                    }
+                }
+            }
+            let _ = s.spellbook_states.insert(gid, g);
+        }
+    }
+}
+
+priv fn ses_spellbook_apply_tooltips(mut s: Session, g: classicuo.gumps.SpellbookGump) {
+    for i in 0..g.icons.len() {
+        let icon = g.icons[i]
+        if icon.control_id >= s.p5.ui.controls.len()
+            || s.p5.ui.controls[icon.control_id].is_disposed
+        {
+            continue
+        }
+        let cliloc = ses_spellbook_tooltip_cliloc(g.spell_book_type, icon.spell_id)
+        let text = if cliloc > 0 {
+            match ses_spellbook_cliloc(s, cliloc) {
+                .Some(value) => value,
+                .None => icon.spell_name.clone(),
+            }
+        } else {
+            icon.spell_name.clone()
+        }
+        if !text.is_empty() {
+            s.p5.ui.set_tooltip_text(icon.control_id, text, 250)
+        }
+    }
+}
+
+priv fn ses_spellbook_save_position(mut s: Session, g: classicuo.gumps.SpellbookGump) {
+    let mut_x = g.x
+    let mut_y = g.y
+    if g.id < s.p5.ui.controls.len() {
+        mut_x = s.p5.ui.controls[g.id].x
+        mut_y = s.p5.ui.controls[g.id].y
+    }
+    let _ = s.state.ui.gump_positions.insert(
+        g.local_serial,
+        classicuo.packets.PacketPoint { x: mut_x, y: mut_y },
+    )
+    let _ = s.p5.gump_positions.insert(
+        g.local_serial,
+        classicuo.renderer.Point.new(mut_x, mut_y),
+    )
+    let _ = s.ctx2.ui.saved_positions.insert(
+        g.local_serial.to_u64(),
+        classicuo.packets.PacketPosition { x: mut_x, y: mut_y },
+    )
+}
+
+pub fn ses_spellbook_spawn_use_button(
+    mut s: Session,
+    book_type: classicuo.gumps.SpellBookType,
+    slot: i32,
+    spell_name: str,
+    x: i32,
+    y: i32,
+) {
+    let full_id = ses_spellbook_full_spell_id(book_type, slot)
+    if full_id == 0 {
+        return
+    }
+    let def = classicuo.game.SpellDefinition.full_index_get_spell(full_id)
+    let name = if !spell_name.is_empty() {
+        spell_name.clone()
+    } else if !def.name.is_empty() {
+        def.name.clone()
+    } else {
+        "Spell $slot"
+    }
+    let cliloc = classicuo.gumps.UseSpellButtonGump.tooltip_cliloc(full_id)
+    let tooltip = if cliloc > 0 {
+        match ses_spellbook_cliloc(s, cliloc) {
+            .Some(text) => text,
+            .None => name.clone(),
+        }
+    } else {
+        name.clone()
+    }
+    // Replace any existing floating spell button for the same spell.
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && s.p5.ui.controls[i].gump_type == .SpellButton
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].tag == full_id.to_i64()
+        {
+            s.p5.ui.dispose(i)
+            s.events.push(SessionEvent.GumpDisposed { gump: i })
+        }
+    }
+    let info = classicuo.gumps.SpellInfo.new(
+        full_id,
+        name,
+        def.gump_small_icon_id.to_u16(),
+    )
+    let g = classicuo.gumps.UseSpellButtonGump.new(mut s.p5.ui, info, tooltip)
+    let gid = g.id
+    s.p5.ui.controls[gid].x = x
+    s.p5.ui.controls[gid].y = y
+    s.p5.ui.controls[gid].tag = full_id.to_i64()
+    if full_id >= 0 && full_id <= 0xFFFF {
+        let spell_code = full_id.to_u16()
+        let known = false
+        for sp in s.ctx3.spell_buttons {
+            if sp == spell_code {
+                known = true
+                break
+            }
+        }
+        if !known {
+            s.ctx3.spell_buttons.push(spell_code)
+        }
+    }
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .SpellButton,
+        local_serial: 0,
+        server_serial: 0,
+    })
+}
+
+pub fn ses_spellbook_set_button_active(
+    mut s: Session,
+    spell: u16,
+    active: bool,
+    hue: u16,
+) {
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && s.p5.ui.controls[i].gump_type == .SpellButton
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].tag == spell.to_i64()
+        {
+            let children = s.p5.ui.controls[i].children.clone()
+            for cid in children {
+                if cid < s.p5.ui.controls.len() && !s.p5.ui.controls[cid].is_disposed {
+                    if s.p5.ui.controls[cid].kind == .GumpPic {
+                        s.p5.ui.controls[cid].gump_pic.hue = if active { 38 } else { 0 }
+                    }
+                }
+            }
+            let _ = hue
+        }
+    }
+}
+
+pub fn ses_spellbook_flush_events(mut s: Session, gump: u64) {
+    let .Some(g_base) = s.spellbook_states.get_cloned(gump) else { return }
+    let g = g_base
+    let events = std.mem.take(mut g.events)
+    let mut_dispose = false
+    let mut_cast_ids: Vec<i32> = Vec.new()
+    let mut_spawn: Vec<(i32, i32, i32, i32, str)> = Vec.new()
+    let mut_page_changed = false
+    let mut_macro: Vec<str> = Vec.new()
+    let book_type = g.spell_book_type
+    for ev in events {
+        match ev.kind {
+            .PageChanged => {
+                mut_page_changed = true
+            },
+            .CastSpell => {
+                mut_cast_ids.push(ev.spell_id)
+            },
+            .SpawnUseSpellButton => {
+                mut_spawn.push((ev.spell_id, ev.x, ev.y, 0, ev.spell_name.clone()))
+            },
+            .OpenMacroEditor => {
+                mut_macro.push(ev.spell_name.clone())
+            },
+            .MinimizeChanged => {},
+            .Dispose => {
+                mut_dispose = true
+            },
+        }
+    }
+    let serial = g.local_serial
+    if mut_dispose {
+        let _ = s.spellbook_states.remove(gump);
+        let _ = s.state.ui.spellbook_gumps.remove(serial);
+        ses_spellbook_save_position(mut s, g)
+        if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+            s.p5.ui.dispose(gump)
+        }
+        if gump < s.p5.ui.controls.len() {
+            s.events.push(SessionEvent.GumpDisposed { gump })
+        }
+        ses2_audio_sound(mut s, 0x0055, 0, 0, 0)
+    } else {
+        let _ = s.spellbook_states.insert(gump, g.clone());
+    }
+    if mut_page_changed {
+        ses2_audio_sound(mut s, 0x0055, 0, 0, 0)
+    }
+    for slot in mut_cast_ids {
+        let full_id = ses_spellbook_full_spell_id(book_type, slot)
+        if full_id != 0 {
+            let _ = s.request_action(.CastSpell {
+                index: full_id,
+                book_serial: .Some(serial.to_u64()),
+            })
+        }
+    }
+    for i in 0..mut_spawn.len() {
+        let entry = mut_spawn[i]
+        let slot = entry.0
+        let x = entry.1
+        let y = entry.2
+        let name = entry.4.clone()
+        ses_spellbook_spawn_use_button(mut s, book_type, slot, name, x, y)
+    }
+    for name in mut_macro {
+        s.events.push(SessionEvent.Log { message: "open_macro_editor:$name" })
+    }
+}
+
+pub fn ses_spellbook_open_gump(
+    mut s: Session,
+    serial: u32,
+    x: i32,
+    y: i32,
+) -> u64 {
+    // Replace any existing gump for this book (ClassicUO's OpenContainer handler
+    // disposes an existing SpellbookGump before creating the new one).
+    let existing = s.spellbook_gump_id(serial)
+    if existing is .Some(old) {
+        let _ = ses_spellbook_dispose_gump(mut s, old);
+    }
+    let .Some(item) = s.state.world.get_item(serial.to_u64()) else {
+        return 0
+    }
+    if item.is_destroyed {
+        return 0
+    }
+    let show_x = if s.state.ui.gump_positions.get_cloned(serial) is .Some(pos) {
+        pos.x
+    } else if s.p5.gump_positions.get_cloned(serial) is .Some(pos) {
+        pos.x
+    } else {
+        x
+    }
+    let show_y = if s.state.ui.gump_positions.get_cloned(serial) is .Some(pos) {
+        pos.y
+    } else if s.p5.gump_positions.get_cloned(serial) is .Some(pos) {
+        pos.y
+    } else {
+        y
+    }
+    let amounts = ses_spellbook_spell_amounts(s, serial, item)
+    let book_type = ses_spellbook_resolve_type(s, serial, item.graphic)
+    let catalog = ses_spellbook_catalog(book_type)
+    let abilities = if book_type == .Mastery {
+        ses_spellbook_mastery_abilities(s, serial)
+    } else {
+        Vec.new()
+    }
+    let tithing = ses_spellbook_tithing_points(s)
+    let canonical = ses_spellbook_graphic_for_type(book_type)
+    let samurai_ninja = book_type == .Bushido || book_type == .Ninjitsu
+    let g = classicuo.gumps.SpellbookGump.new(
+        mut s.p5.ui,
+        show_x,
+        show_y,
+        serial,
+        canonical,
+        amounts.view_of(),
+        catalog,
+        abilities.view_of(),
+        tithing,
+        samurai_ninja,
+    )
+    let gid = g.id
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        return 0
+    }
+    s.p5.ui.controls[gid].local_serial = serial
+    s.p5.ui.controls[gid].server_serial = 0
+    let _ = s.spellbook_states.insert(gid, g);
+    let _ = s.state.ui.spellbook_gumps.insert(serial);
+    ses_spellbook_apply_art(mut s, gid)
+    if s.spellbook_states.get_cloned(gid) is .Some(g_now) {
+        ses_spellbook_apply_tooltips(mut s, g_now)
+    }
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .SpellBook,
+        local_serial: serial,
+        server_serial: 0,
+    })
+    ses_spellbook_flush_events(mut s, gid)
+    gid
+}
+
+pub fn ses_spellbook_refresh(mut s: Session, serial: u32) -> bool {
+    let gid_opt = s.spellbook_gump_id(serial)
+    let .Some(gid) = gid_opt else {
+        return false
+    }
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        ses_spellbook_reconcile_disposed(mut s)
+        return false
+    }
+    let .Some(item) = s.state.world.get_item(serial.to_u64()) else {
+        let _ = ses_spellbook_dispose_gump(mut s, gid);
+        return false
+    }
+    if item.is_destroyed {
+        let _ = ses_spellbook_dispose_gump(mut s, gid);
+        return false
+    }
+    let .Some(g_base) = s.spellbook_states.get_cloned(gid) else {
+        return false
+    }
+    let g = g_base
+    let amounts = ses_spellbook_spell_amounts(s, serial, item)
+    let book_type = ses_spellbook_resolve_type(s, serial, item.graphic)
+    g.spell_book_type = book_type
+    g.info = classicuo.gumps.spellbook_info(book_type)
+    g.catalog = ses_spellbook_catalog(book_type)
+    g.tithing_points = ses_spellbook_tithing_points(s)
+    g.mastery_abilities = if book_type == .Mastery {
+        ses_spellbook_mastery_abilities(s, serial)
+    } else {
+        Vec.new()
+    }
+    ses_spellbook_reset_spells(mut g, amounts)
+    let book_graphic = if g.is_minimized {
+        g.info.minimized_graphic
+    } else {
+        g.info.book_graphic
+    }
+    s.p5.ui.set_gump_pic_graphic(g.pic_base, book_graphic, g.width, g.height)
+    classicuo.gumps.SpellbookGump.refresh_contents(mut g, mut s.p5.ui)
+    g.active_page = s.p5.ui.controls[g.data_box].active_page
+    if g.is_minimized {
+        let children = s.p5.ui.controls[g.id].children.clone()
+        for cid in children {
+            if cid < s.p5.ui.controls.len() && !s.p5.ui.controls[cid].is_disposed {
+                s.p5.ui.controls[cid].is_visible = false
+            }
+        }
+        s.p5.ui.controls[g.pic_base].is_visible = true
+    }
+    let _ = s.spellbook_states.insert(gid, g);
+    ses_spellbook_apply_art(mut s, gid)
+    if s.spellbook_states.get_cloned(gid) is .Some(g_now) {
+        ses_spellbook_apply_tooltips(mut s, g_now)
+    }
+    ses_spellbook_flush_events(mut s, gid)
+    true
+}
+
+priv fn ses_spellbook_dispose_gump(mut s: Session, gump: u64) -> bool {
+    let .Some(g_base) = s.spellbook_states.get_cloned(gump) else {
+        return false
+    }
+    let g = g_base
+    let _ = s.spellbook_states.remove(gump);
+    let _ = s.state.ui.spellbook_gumps.remove(g.local_serial);
+    if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+        ses_spellbook_save_position(mut s, g)
+        s.p5.ui.dispose(gump)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        ses2_audio_sound(mut s, 0x0055, 0, 0, 0)
+        return true
+    }
+    false
+}
+
+pub fn ses_spellbook_dispose(mut s: Session, serial: u32) -> bool {
+    let mut_found = false
+    let keys = s.spellbook_states.keys_view().to_vec()
+    for gid in keys {
+        if s.spellbook_states.get_cloned(gid) is .Some(g) {
+            if g.local_serial == serial {
+                if ses_spellbook_dispose_gump(mut s, gid) {
+                    mut_found = true
+                }
+            }
+        }
+    }
+    if mut_found {
+        return true
+    }
+    // Also clean up any orphaned SpellBook control keyed by its local serial.
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type == .SpellBook
+            && s.p5.ui.controls[i].local_serial == serial
+        {
+            s.p5.ui.dispose(i)
+            s.events.push(SessionEvent.GumpDisposed { gump: i })
+            ses2_audio_sound(mut s, 0x0055, 0, 0, 0)
+            return true
+        }
+    }
+    false
+}
+
+pub fn ses_spellbook_dispose_all(mut s: Session) {
+    let keys = s.spellbook_states.keys_view().to_vec()
+    for gid in keys {
+        let _ = ses_spellbook_dispose_gump(mut s, gid);
+    }
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type == .SpellBook
+        {
+            s.p5.ui.dispose(i)
+            s.events.push(SessionEvent.GumpDisposed { gump: i })
+        }
+    }
+}
+
+pub fn ses_spellbook_reconcile_disposed(mut s: Session) {
+    let keys = s.spellbook_states.keys_view().to_vec()
+    for gid in keys {
+        if s.spellbook_states.get_cloned(gid) is .Some(g) {
+            if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+                let _ = s.spellbook_states.remove(gid);
+                let _ = s.state.ui.spellbook_gumps.remove(g.local_serial);
+                if gid < s.p5.ui.controls.len() {
+                    ses_spellbook_save_position(mut s, g)
+                    s.events.push(SessionEvent.GumpDisposed { gump: gid })
+                    ses2_audio_sound(mut s, 0x0055, 0, 0, 0)
+                }
+            }
+        }
+    }
+}
+
+pub fn ses_spellbook_apply_content(
+    mut s: Session,
+    serial: u32,
+    graphic: u16,
+    book_type: u16,
+    move spell_ids: Vec<u16>,
+    created_item: bool,
+) {
+    let _ = created_item
+    let mut_item = if s.state.world.get_item(serial.to_u64()) is .Some(it) {
+        if it.is_destroyed {
+            classicuo.world.WorldItem.new(serial.to_u64())
+        } else {
+            it
+        }
+    } else {
+        classicuo.world.WorldItem.new(serial.to_u64())
+    }
+    // Clear any previous spell child items.
+    let old_children = mut_item.children.clone()
+    for child_serial in old_children {
+        if s.state.world.get_item(child_serial) is .Some(child) {
+            if child.container == serial {
+                let _ = s.state.world.remove_item(child_serial, true)
+            }
+        }
+    }
+    mut_item.graphic = graphic
+    mut_item.is_destroyed = false
+    mut_item.children = Vec.new()
+    let _ = s.state.world.items.insert(serial.to_u64(), mut_item.clone())
+
+    for i in 0..spell_ids.len() {
+        let sid = spell_ids[i]
+        let child_serial = sid.to_u64()
+        let child = classicuo.world.WorldItem.new(child_serial)
+        child.graphic = 0x1F2E
+        child.amount = sid
+        child.container = serial
+        child.root_container = serial.to_u64()
+        let _ = s.state.world.items.insert(child_serial, child)
+        if s.state.world.get_item(serial.to_u64()) is .Some(cur) {
+            cur.children.push(child_serial)
+            let _ = s.state.world.items.insert(serial.to_u64(), cur)
+        }
+    }
+    let _ = s.spellbook_contents.insert(serial, spell_ids.clone());
+    let _ = s.spellbook_book_types.insert(serial, book_type);
+    if s.spellbook_gump_id(serial) is .Some(_) {
+        let _ = ses_spellbook_refresh(mut s, serial);
+    }
+}
+
+pub fn ses_spellbook_update_gumps(mut s: Session, now: u64) {
+    let keys = s.spellbook_states.keys_view().to_vec()
+    for gid in keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            continue
+        }
+        let .Some(g_base) = s.spellbook_states.get_cloned(gid) else {
+            continue
+        }
+        let g = g_base
+        let item_exists = if s.state.world.get_item(g.local_serial.to_u64()) is .Some(it) {
+            !it.is_destroyed
+        } else {
+            false
+        }
+        let active = s.active_spell_icons.clone()
+        classicuo.gumps.SpellbookGump.update(
+            mut g,
+            mut s.p5.ui,
+            now,
+            item_exists,
+            s.last_left_click_ms,
+            active,
+        )
+        if g.id < s.p5.ui.controls.len() {
+            g.x = s.p5.ui.controls[g.id].x
+            g.y = s.p5.ui.controls[g.id].y
+        }
+        let _ = s.spellbook_states.insert(gid, g);
+        ses_spellbook_flush_events(mut s, gid)
+    }
+    ses_spellbook_reconcile_disposed(mut s)
+}
+
+pub fn ses_spellbook_handle_update_contents(mut s: Session, gump: u64) {
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        return
+    }
+    if s.spellbook_states.get_cloned(gump) is .Some(g) {
+        let _ = ses_spellbook_refresh(mut s, g.local_serial);
+    }
+}
+
+priv fn ses_spellbook_find_icon_index(g: classicuo.gumps.SpellbookGump, target: u64) -> Option<u64> {
+    for i in 0..g.icons.len() {
+        if g.icons[i].control_id == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ses_spellbook_find_label_index(g: classicuo.gumps.SpellbookGump, target: u64) -> Option<u64> {
+    for i in 0..g.labels.len() {
+        if g.labels[i].control_id == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ses_spellbook_handle_mouse_up(
+    mut s: Session,
+    gump: u64,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) {
+    let .Some(g_base) = s.spellbook_states.get_cloned(gump) else {
+        return
+    }
+    let g = g_base
+    if target == g.hit_box {
+        classicuo.gumps.SpellbookGump.on_hitbox_mouse_up(mut g, mut s.p5.ui, button)
+    } else if target == g.page_corner_left || target == g.page_corner_right {
+        let serial: i32 = if target == g.page_corner_left { 0 } else { 1 }
+        classicuo.gumps.SpellbookGump.on_page_corner_click(
+            mut g,
+            mut s.p5.ui,
+            serial,
+            button,
+            0,
+            0,
+        )
+    } else if ses_spellbook_find_label_index(g, target) is .Some(idx) {
+        classicuo.gumps.SpellbookGump.on_spell_label_mouse_up(
+            mut g,
+            idx,
+            button,
+            0,
+            0,
+        )
+    } else if ses_spellbook_find_icon_index(g, target) is .Some(idx) {
+        let mods = classicuo.gumps.SpellIconEditModifiers {
+            ctrl_down: s.p5.ui.ctrl_down,
+            alt_down: s.p5.ui.alt_down,
+            fast_spells_assign: s.profile.fast_spells_assign,
+        }
+        let _ = classicuo.gumps.SpellbookGump.on_icon_mouse_up(
+            mut g,
+            idx,
+            button,
+            mods,
+        )
+    }
+    let _ = s.spellbook_states.insert(gump, g);
+    ses_spellbook_flush_events(mut s, gump)
+}
+
+pub fn ses_spellbook_handle_double_click(
+    mut s: Session,
+    gump: u64,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) {
+    let .Some(g_base) = s.spellbook_states.get_cloned(gump) else {
+        return
+    }
+    let g = g_base
+    if target == g.pic_base {
+        classicuo.gumps.SpellbookGump.on_pic_mouse_double_click(
+            mut g,
+            mut s.p5.ui,
+            button,
+        )
+    } else if target == g.page_corner_left || target == g.page_corner_right {
+        let serial: i32 = if target == g.page_corner_left { 0 } else { 1 }
+        classicuo.gumps.SpellbookGump.on_page_corner_double_click(
+            mut g,
+            mut s.p5.ui,
+            serial,
+            button,
+        )
+    } else if ses_spellbook_find_icon_index(g, target) is .Some(idx) {
+        let _ = classicuo.gumps.SpellbookGump.on_icon_double_click(
+            mut g,
+            idx,
+            button,
+        )
+    } else if ses_spellbook_find_label_index(g, target) is .Some(idx) {
+        let _ = classicuo.gumps.SpellbookGump.on_spell_label_double_click(
+            mut g,
+            s.p5.ui,
+            idx,
+            button,
+        )
+    }
+    let _ = s.spellbook_states.insert(gump, g);
+    ses_spellbook_flush_events(mut s, gump)
+}
+
+pub fn ses_spellbook_handle_button(mut s: Session, gump: u64, button_id: i32) {
+    let .Some(g_base) = s.spellbook_states.get_cloned(gump) else {
+        return
+    }
+    let g = g_base
+    classicuo.gumps.SpellbookGump.on_button_click(mut g, mut s.p5.ui, button_id)
+    let _ = s.spellbook_states.insert(gump, g);
+    ses_spellbook_flush_events(mut s, gump)
+}
+
+pub fn ses_spellbook_handle_drag_begin(
+    mut s: Session,
+    gump: u64,
+    x: i32,
+    y: i32,
+) {
+    let .Some(g_base) = s.spellbook_states.get_cloned(gump) else {
+        return
+    }
+    let g = g_base
+    let target_opt: Option<u64> = if s.p5.ui.mouse_over is .Some(cid) {
+        .Some(cid)
+    } else {
+        s.p5.ui.hit_test(x, y)
+    }
+    let .Some(target) = target_opt else {
+        return
+    }
+    if ses_spellbook_find_icon_index(g, target) is .Some(idx) {
+        let px = s.p5.ui.mouse_position.x
+        let py = s.p5.ui.mouse_position.y
+        let _ = classicuo.gumps.SpellbookGump.on_icon_drag_begin(mut g, idx, px, py)
+    }
+    let _ = s.spellbook_states.insert(gump, g);
+    ses_spellbook_flush_events(mut s, gump)
+}
