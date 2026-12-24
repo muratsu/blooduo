@@ -52,6 +52,455 @@ test "game_mechanics drop preserves item hold so DenyMoveItem restores the item"
     assert !s.state.cursor.item_hold.is_enabled() && !s.state.cursor.item_hold.dropped
 }
 
+test "game_mechanics cursor state machine updates targeting war dragging loading and direction" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_events()
+
+    // Mouse outside the game bounds keeps the non-direction default cursor.
+    s.ui_mouse_move(-1, -1)
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x2073
+    assert s.p5.cursor.graphic == 0x2073
+
+    // Targeting selects cursor index 12 in the war/peace row.
+    let _ = s.state.world.target.set_targeting(.Object, 5, .Neutral)
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x2076
+    assert s.p5.cursor.graphic == 0x2076
+
+    // War mode uses row 1 (0x205F for targeting).
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        p.in_war_mode = true
+        let _ = s.state.world.mobiles.insert(0x1122_3344, p)
+    }
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x205F
+    let _ = s.state.world.target.cancel_target()
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x205C
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        p.in_war_mode = false
+        let _ = s.state.world.mobiles.insert(0x1122_3344, p)
+    }
+
+    // UI dragging selects the drag cursor index 8.
+    s.p5.ui.dragging = .Some(s.p5.ui.root)
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x2072
+    s.p5.ui.dragging = .None
+
+    // Loading selects index 13.
+    s.state.cursor.is_loading = true
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x2077
+    s.state.cursor.is_loading = false
+
+    // Editable control under the mouse selects index 14.
+    let gid = s.p5.ui.new_gump(s.p5.ui.root, 0, 0, 100, 100, .None, 0x11, 0x22)
+    let cid = s.p5.ui.new_control()
+    s.p5.ui.controls[cid].x = 0
+    s.p5.ui.controls[cid].y = 0
+    s.p5.ui.controls[cid].width = 80
+    s.p5.ui.controls[cid].height = 80
+    s.p5.ui.controls[cid].accept_mouse_input = true
+    s.p5.ui.controls[cid].accept_keyboard_input = true
+    s.p5.ui.controls[cid].is_editable = true
+    s.p5.ui.add(gid, cid, 0)
+    s.ui_mouse_move(20, 20)
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x2078
+    s.p5.ui.dispose(gid)
+    s.p5.ui.dispose(cid)
+
+    // Over the world the cursor follows the mouse direction around the camera center.
+    s.ui_mouse_move(420, 240)
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x206C
+    s.ui_mouse_move(320, 240)
+    let _ = s.tick(16.0f32)
+    assert s.state.cursor.graphic == 0x206B
+}
+
+test "game_mechanics cursor fixed item hold releases when mouse enters art rect" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_events()
+
+    let h = s.state.cursor.item_hold
+    h.set_enabled(true)
+    h.serial = 0x4000_0001
+    h.graphic = 0x0EED
+    h.displayed_graphic = 0x0EED
+    h.is_fixed_position = true
+    h.fixed_x = 200
+    h.fixed_y = 200
+    s.state.cursor.item_hold = h
+    s.state.cursor.is_dragging_cursor_forced = true
+    s.ui_mouse_move(200, 200)
+    let _ = s.tick(16.0f32)
+    assert !s.state.cursor.item_hold.is_fixed_position
+    assert s.state.cursor.item_hold.fixed_x == 0 && s.state.cursor.item_hold.fixed_y == 0
+    assert !s.p5.cursor.item_hold.is_fixed_position
+    // Dragging cursor forced used index 8.
+    assert s.state.cursor.graphic == 0x2072
+}
+
+test "game_mechanics walk request guards failed queue paralysis and run restrictions" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // Frozen player is rejected on 6.0.1.42+.
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        p.flags = classicuo.game.FLAG_FROZEN
+        let _ = s.state.world.mobiles.insert(0x1122_3344, p)
+    }
+    assert !s.request_action(.Walk { direction: .East, run: false })
+    assert ses_find_outgoing(s.drain_outgoing(), 0x02) is .None
+    assert !s.set_auto_walk(1004, 1000, 0, 0)
+    assert s.auto_walk_target() is .None
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        p.flags = 0
+        let _ = s.state.world.mobiles.insert(0x1122_3344, p)
+    }
+
+    // WalkingFailed and max queued steps reject new requests.
+    s.state.walker.walking_failed = true
+    assert !s.request_action(.Walk { direction: .East, run: false })
+    s.state.walker.walking_failed = false
+    s.state.walker.steps_count = classicuo.game.MAX_STEP_COUNT
+    assert !s.request_action(.Walk { direction: .East, run: false })
+    assert ses_find_outgoing(s.drain_outgoing(), 0x02) is .None
+    s.state.walker.steps_count = 0
+
+    // CantRun speed mode drops the run flag from the request.
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        p.speed_mode = .CantRun
+        let _ = s.state.world.mobiles.insert(0x1122_3344, p)
+    }
+    assert s.request_action(.Walk { direction: .East, run: true })
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0x02) is .Some(walk) {
+        assert (walk.bytes[1] & 0x80) == 0
+    } else {
+        assert false
+    }
+}
+
+test "game_mechanics UOAM chat emits UoAssist message signal" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    s.ensure_system_chat()
+    s.set_system_chat_mode(classicuo.gumps.ChatMode.UoamChat)
+    s.system_chat_submit("hello uoam")
+    let events = s.drain_events()
+    let saw_signal = false
+    for ev in events {
+        if ev is .UoAssist { signal } {
+            if signal is .Message { text } {
+                if text == "hello uoam" {
+                    saw_signal = true
+                }
+            }
+        }
+    }
+    assert saw_signal
+}
+
+test "game_mechanics skill and spell last indices ignore negative casts" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.UseSkill { index: 7 })
+    let _ = s.drain_outgoing()
+    assert s.last_skill_index == 7
+    assert !s.request_action(.UseSkill { index: -1 })
+    assert s.last_skill_index == 7
+    assert s.request_action(.CastSpell { index: 42, book_serial: .None })
+    let _ = s.drain_outgoing()
+    assert s.last_spell_index == 42
+    assert !s.request_action(.CastSpell { index: -1, book_serial: .None })
+    assert s.last_spell_index == 42
+}
+
+test "game_mechanics weather generate prints system message and plays initial effects" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    let snow: Vec<u8> = [2, 10, 20]
+    assert ses_inject(mut s, 0x65, snow) == 1
+    let ev_snow = s.drain_events()
+    let saw_snow_msg = false
+    let saw_wind = false
+    for ev in ev_snow {
+        match ev {
+            .Message { text, hue, message_type, .. } => {
+                if text == "It begins to snow." && hue == 1154 && message_type is .System {
+                    saw_snow_msg = true
+                }
+            },
+            .Sound { sound } => {
+                if sound == 0x014 {
+                    saw_wind = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert saw_snow_msg && saw_wind
+
+    let storm: Vec<u8> = [1, 10, 20]
+    assert ses_inject(mut s, 0x65, storm) == 1
+    let ev_storm = s.drain_events()
+    let saw_storm_msg = false
+    let saw_thunder = false
+    for ev in ev_storm {
+        match ev {
+            .Message { text, .. } => {
+                if text == "A fierce storm approaches." {
+                    saw_storm_msg = true
+                }
+            },
+            .Sound { sound } => {
+                if sound == 0x028 {
+                    saw_thunder = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert saw_storm_msg && saw_thunder
+}
+
+test "game_mechanics auto-open doors on direction change and walking closes bank" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let player_serial = s.state.world.player_serial ?? 0
+    let door: u64 = 0x4000_0900
+    let d = classicuo.world.WorldItem.new(door)
+    d.graphic = 0x068D
+    d.x = 1001
+    d.y = 1000
+    d.z = 0
+    d.is_door = true
+    assert s.state.world.add_item(move d)
+
+    // No request when auto-open doors is disabled.
+    assert !ses_try_open_doors(mut s)
+    s.profile.auto_open_doors = true
+    let _ = s.drain_outgoing()
+
+    let bank_serial: u64 = 0x4000_0910
+    let bank = classicuo.world.WorldItem.new(bank_serial)
+    bank.graphic = 0x0E7C
+    bank.container = player_serial.to_u32()
+    bank.layer = .Bank
+    assert s.state.world.add_item(move bank)
+    let child_serial: u64 = 0x4000_0911
+    let child = classicuo.world.WorldItem.new(child_serial)
+    child.graphic = 0x0EED
+    child.container = bank_serial.to_u32()
+    assert s.state.world.add_item(move child)
+    assert s.state.world.attach_item_to_container(child_serial, bank_serial)
+    let extra = s.state.item_extra(bank_serial.to_u32())
+    extra.opened = true
+    s.state.set_item_extra(bank_serial.to_u32(), extra)
+
+    assert s.request_action(.Walk { direction: .East, run: false })
+    let out = s.drain_outgoing()
+    assert ses_find_outgoing(out, 0x02) is .Some(_)
+    let open_door = ses_find_outgoing(out, 0x12) ?? OutgoingPacket { id: 0, bytes: Vec.new() }
+    assert open_door.id == 0x12 && open_door.bytes.len() > 0 && open_door.bytes[0] == 0x12
+    assert s.state.world.get_item(child_serial) is .None
+    assert s.state.item_extra(bank_serial.to_u32()).opened == false
+    assert s.p5.opened_items.contains(bank_serial) == false
+}
+
+test "game_mechanics Grab target picks up and moves item into the grab bag" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let player_serial = s.state.world.player_serial ?? 0
+    let bag_serial: u64 = 0x4000_0800
+    let bag = classicuo.world.WorldItem.new(bag_serial)
+    bag.graphic = 0x0E75
+    bag.container = player_serial.to_u32()
+    bag.layer = .Backpack
+    assert s.state.world.add_item(move bag)
+
+    let item_serial: u64 = 0x4000_0801
+    assert gmp_add_ground_item(mut s, item_serial, 0x0EED, 1000, 1000, 0)
+    if s.state.world.items.get_cloned(item_serial) is .Some(it) {
+        it.amount = 3
+        let _ = s.state.world.items.insert(item_serial, it)
+    }
+    s.profile.grab_bag_serial = 0
+    let t = s.state.world.target
+    let _ = t.set_targeting(.Grab, 9, .Neutral)
+    s.state.world.target = t
+
+    assert s.request_action(.TargetObject {
+        serial: item_serial,
+        cursor_id: 9,
+        target_type: .Neutral,
+    })
+    let out = s.drain_outgoing()
+    let pickup = ses_find_outgoing(out, 0x07) ?? OutgoingPacket { id: 0, bytes: Vec.new() }
+    assert pickup.id == 0x07
+    let pr = classicuo.io.StackDataReader.new(pickup.bytes.view_of())
+    assert pr.read_u8() == 0x07
+    assert pr.read_u32_be() == item_serial.to_u32()
+    assert pr.read_u16_be() == 3
+    let drop = ses_find_outgoing(out, 0x08) ?? OutgoingPacket { id: 0, bytes: Vec.new() }
+    assert drop.id == 0x08
+    let dr = classicuo.io.StackDataReader.new(drop.bytes.view_of())
+    assert dr.read_u8() == 0x08
+    assert dr.read_u32_be() == item_serial.to_u32()
+    assert dr.read_u16_be() == 0xFFFF && dr.read_u16_be() == 0xFFFF
+    let _dz = dr.read_i8()
+    let _slot = dr.read_u8()
+    assert dr.read_u32_be() == bag_serial.to_u32()
+    assert !s.state.world.target.is_targeting
+    assert s.state.world.target.targeting_state is .Grab
+}
+
+test "game_mechanics target cursor criminal query sends packet only on confirm" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let mob_serial: u64 = 0x0000_2002
+    let mob = classicuo.world.WorldMobile.new(mob_serial)
+    mob.graphic = 0x0190
+    mob.x = 1002
+    mob.y = 1003
+    mob.z = -2
+    mob.notoriety = .Innocent
+    assert s.state.world.add_mobile(mob)
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        p.notoriety = .Innocent
+        let _ = s.state.world.mobiles.insert(0x1122_3344, p)
+    }
+    s.profile.enabled_criminal_action_query = true
+
+    let t = s.state.world.target
+    let _ = t.set_targeting(.Object, 0x0102_0304, .Harmful)
+    s.state.world.target = t
+    assert s.request_action(.TargetObject {
+        serial: mob_serial,
+        cursor_id: 0x0102_0304,
+        target_type: .Harmful,
+    })
+    assert ses_find_outgoing(s.drain_outgoing(), 0x6C) is .None
+    assert s.misc_question_states.len() == 1
+    assert s.state.world.target.is_targeting
+    assert s.state.world.target.last_target_info.serial == mob_serial
+    let qkeys = s.misc_question_states.keys_view().to_vec()
+    let ok = if s.misc_question_states.get_cloned(qkeys[0]) is .Some(q) {
+        q.gump.ok_button
+    } else {
+        0u64
+    }
+    assert ok != 0u64 && s.ui_click_control(ok)
+    let out = s.drain_outgoing()
+    let target_pkt = ses_find_outgoing(out, 0x6C) ?? OutgoingPacket { id: 0, bytes: Vec.new() }
+    assert target_pkt.id == 0x6C
+    let r = classicuo.io.StackDataReader.new(target_pkt.bytes.view_of())
+    assert r.read_u8() == 0x6C && r.read_u8() == 0
+    assert r.read_u32_be() == 0x0102_0304
+    assert r.read_u8() == 1
+    assert r.read_u32_be() == mob_serial.to_u32()
+    assert r.read_u16_be() == 1002 && r.read_u16_be() == 1003
+    assert r.read_u16_be() == 0xFFFE && r.read_u16_be() == 0x0190
+    assert !s.state.world.target.is_targeting
+
+    // Cancel leaves the cursor active and emits nothing.
+    let t2 = s.state.world.target
+    let _ = t2.set_targeting(.Object, 0x0102_0305, .Harmful)
+    s.state.world.target = t2
+    assert s.request_action(.TargetObject {
+        serial: mob_serial,
+        cursor_id: 0x0102_0305,
+        target_type: .Harmful,
+    })
+    let qkeys2 = s.misc_question_states.keys_view().to_vec()
+    let cancel = if s.misc_question_states.get_cloned(qkeys2[0]) is .Some(q) {
+        q.gump.cancel_button
+    } else {
+        0u64
+    }
+    assert cancel != 0u64 && s.ui_click_control(cancel)
+    assert ses_find_outgoing(s.drain_outgoing(), 0x6C) is .None
+    assert s.state.world.target.is_targeting
+
+    // Beneficial queries only flag criminal/murderer/gray targets when enabled.
+    if s.state.world.mobiles.get_cloned(mob_serial) is .Some(m) {
+        m.notoriety = .Criminal
+        let _ = s.state.world.mobiles.insert(mob_serial, m)
+    }
+    s.profile.enabled_beneficial_criminal_action_query = true
+    let t3 = s.state.world.target
+    let _ = t3.set_targeting(.Object, 0x0102_0306, .Beneficial)
+    s.state.world.target = t3
+    assert s.request_action(.TargetObject {
+        serial: mob_serial,
+        cursor_id: 0x0102_0306,
+        target_type: .Beneficial,
+    })
+    assert s.misc_question_states.len() == 1
+    let qkeys3 = s.misc_question_states.keys_view().to_vec()
+    let ok3 = if s.misc_question_states.get_cloned(qkeys3[0]) is .Some(q) {
+        q.gump.ok_button
+    } else {
+        0u64
+    }
+    assert ok3 != 0u64 && s.ui_click_control(ok3)
+    let out3 = s.drain_outgoing()
+    let pkt3 = ses_find_outgoing(out3, 0x6C) ?? OutgoingPacket { id: 0, bytes: Vec.new() }
+    assert pkt3.id == 0x6C && pkt3.bytes.len() >= 7 && pkt3.bytes[6] == 2
+    assert !s.state.world.target.is_targeting
+}
+
+test "game_mechanics weapon ability lookup and player ability refresh" {
+    let (fp, fs) = classicuo.game.player_weapon_abilities(0, 0, .None, .None).set()
+    assert fp is .ParalyzingBlow && fs is .Disarm
+    let (hp, hs) = classicuo.game.player_weapon_abilities(0x0F43, 0, .None, .None).set()
+    assert hp is .ArmorIgnore && hs is .Disarm
+    // Animation-graphic neighbor fallback: graphic 0x0907 matched through 0x0906.
+    let (np, ns) = classicuo.game.player_weapon_abilities(0x0907, 42, .Some(42), .Some(7)).set()
+    assert np is .CrushingBlow && ns is .Dismount
+
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let player_serial = s.state.world.player_serial ?? 0
+    let weapon_serial: u64 = 0x4000_0950
+    let weapon = classicuo.world.WorldItem.new(weapon_serial)
+    weapon.graphic = 0x0F43
+    weapon.container = player_serial.to_u32()
+    weapon.layer = .OneHanded
+    assert s.state.world.add_item(move weapon)
+    ses_state_refresh_player_abilities(mut s, player_serial)
+    let p = s.state.world.player() ?? classicuo.world.WorldMobile.new(0)
+    assert p.abilities_primary == 1 && p.abilities_secondary == 5
+    let _ = s.state.world.remove_item(weapon_serial, true)
+    ses_state_refresh_player_abilities(mut s, player_serial)
+    let p2 = s.state.world.player() ?? classicuo.world.WorldMobile.new(0)
+    assert p2.abilities_primary == 11 && p2.abilities_secondary == 5
+}
+
 test "game_mechanics equip preserves item hold and resolves tile data layer" {
     let s = Session.new(classicuo.configuration.Settings.new())
     assert ses_stage_login(mut s, 0x1122_3344)

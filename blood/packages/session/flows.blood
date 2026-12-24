@@ -27,12 +27,35 @@ priv fn ses_request_walk(
     let .Some(player) = s.state.world.player() else {
         return false
     }
+    if player.is_destroyed
+        || s.state.walker.walking_failed
+        || s.state.walker.steps_count >= classicuo.game.MAX_STEP_COUNT
+    {
+        return false
+    }
+    if s.version >= classicuo.utility.CV_60142
+        && (player.flags & classicuo.game.FLAG_FROZEN) != 0
+    {
+        return false
+    }
+    let .Some(st_base) = ses_state_get_mobile_state(mut s, player.serial) else {
+        return false
+    }
+    let st = st_base
+    let mut_run = run || s.profile.always_run
+    let stamina_known = st.stamina_max > 0 || s.state.player_stats.stamina_max > 0
+    if st.speed_mode.code() >= classicuo.game.CharacterSpeedType.CantRun.code()
+        || (stamina_known && st.stamina <= 1 && !st.is_dead())
+        || ((player.flags & classicuo.game.FLAG_HIDDEN) != 0 && s.profile.always_run_unless_hidden)
+    {
+        mut_run = false
+    }
     let dir_code = classicuo.game.Direction.code(direction) & 0x07
     let seq = s.walk_sequence
     s.walk_sequence = classicuo.game.next_walk_sequence(seq)
     let fast_walk = s.state.walker.fast_walk_stack.get_value()
     let len = s.net.packet_length(0x02)
-    let bytes = classicuo.network.build_walk_request(len, dir_code, seq, run, fast_walk)
+    let bytes = classicuo.network.build_walk_request(len, dir_code, seq, mut_run, fast_walk)
     ses_queue_packet(mut s, 0x02, bytes)
 
     let dx: i32 = if dir_code == 1 || dir_code == 2 || dir_code == 3 {
@@ -55,6 +78,11 @@ priv fn ses_request_walk(
         mob.direction = direction
         let _ = s.state.world.mobiles.insert(player.serial, mob)
     }
+    ses_close_bank(mut s)
+    if old_dir_code != dir_code {
+        // `Entity.Direction` setter -> PlayerMobile.OnDirectionChanged -> TryOpenDoors.
+        let _ = ses_try_open_doors(mut s)
+    }
     s.state.walker_player.x = player.x
     s.state.walker_player.y = player.y
     s.state.walker_player.z = player.z
@@ -76,7 +104,7 @@ priv fn ses_request_walk(
             old_direction: classicuo.game.Direction.code(player.direction),
             sequence: seq,
             accepted: false,
-            running: run,
+            running: mut_run,
             no_rotation: false,
             timer: s.now_ms,
             x: nx,
@@ -91,7 +119,7 @@ priv fn ses_request_walk(
     let same_dir = old_dir_code == dir_code
     let walk_delay = if same_dir {
         classicuo.game.time_to_complete_movement(
-            classicuo.game.MovementMode { run, mounted: false },
+            classicuo.game.MovementMode { run: mut_run, mounted: false },
         )
     } else {
         classicuo.game.turn_delay(false)
@@ -99,7 +127,7 @@ priv fn ses_request_walk(
     s.state.walker.last_step_request_time = s.now_ms + walk_delay.to_i64()
     s.events.push(SessionEvent.WalkRequested {
         direction,
-        run,
+        run: mut_run,
         sequence: seq,
         fast_walk,
     })
@@ -281,18 +309,7 @@ priv fn ses_apply_world_events(
             },
             .PlayerAbilitiesRefresh => {
                 if s.state.world.player_serial is .Some(ps) {
-                    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
-                        s.events.push(SessionEvent.Ability {
-                            serial: ps,
-                            index: (p.abilities_primary & 0x7F),
-                            active: (p.abilities_primary & 0x80) != 0,
-                        })
-                        s.events.push(SessionEvent.Ability {
-                            serial: ps,
-                            index: (p.abilities_secondary & 0x7F),
-                            active: (p.abilities_secondary & 0x80) != 0,
-                        })
-                    }
+                    ses_state_refresh_player_abilities(mut s, ps)
                 }
             },
             .HouseRemoved { serial } => {
@@ -329,6 +346,8 @@ priv fn ses_apply_world_events(
                 }
                 s.state.world.range_x = x.to_i32()
                 s.state.world.range_y = y.to_i32()
+                let _ = ses_try_open_doors(mut s)
+                let _ = ses_try_open_corpses(mut s)
             },
             .ClearSteps => {
                 s.state.walker.reset()
@@ -417,6 +436,7 @@ priv fn ses_tick(mut s: Session, elapsed_ms: f32) -> Vec<RenderCommand> {
     // 3. Convert UI events into session events and gump response packets.
     let _ = s.process_ui_events()
     ses_house_sync_gump(mut s)
+    let _ = ses_update_cursor(mut s)
 
     // 3b. Update overhead gumps, handler menu, text containers and world text.
     ses_overheads_update(mut s, s.now_ms.to_u64())

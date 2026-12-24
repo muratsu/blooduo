@@ -545,6 +545,36 @@ priv fn ses2_request_create_character(
     ok
 }
 
+/// Criminal/beneficial target-cursor confirmation predicate from
+/// `TargetManager.Target(uint serial)`.
+priv fn ses2_target_needs_criminal_query(
+    s: Session,
+    serial: u64,
+    target_type: classicuo.game.TargetType,
+) -> bool {
+    if !classicuo.game.is_mobile(serial.to_u32()) {
+        return false
+    }
+    let .Some(player) = s.state.world.player() else { return false }
+    if player.serial == serial {
+        return false
+    }
+    if !(player.notoriety is .Innocent || player.notoriety is .Ally) {
+        return false
+    }
+    let .Some(mobile) = s.state.world.mobiles.get_cloned(serial) else { return false }
+    if target_type is .Harmful {
+        return s.profile.enabled_criminal_action_query && mobile.notoriety is .Innocent
+    }
+    if target_type is .Beneficial {
+        return s.profile.enabled_beneficial_criminal_action_query
+            && (mobile.notoriety is .Criminal
+                || mobile.notoriety is .Murderer
+                || mobile.notoriety is .Gray)
+    }
+    false
+}
+
 priv fn ses2_request_target_object(
     mut s: Session,
     serial: u64,
@@ -602,9 +632,64 @@ priv fn ses2_request_target_object(
         if ses_target_set_grab_bag(mut s, serial) {
             return true
         }
+        if s.state.world.target.targeting_state is .Grab {
+            if s.state.world.get_entity_kind(serial) is .Some(_) {
+                if itm is .Some(item) {
+                    let ctx = ses_action_context(s)
+                    let hold = s.state.cursor.item_hold
+                    let result = classicuo.world.grab_item(
+                        mut s.state.world,
+                        mut hold,
+                        serial,
+                        item.amount,
+                        0,
+                        ctx,
+                    )
+                    s.state.cursor.item_hold = hold
+                    s.p5.cursor.item_hold = hold
+                    ses_apply_game_events(mut s, result.events)
+                    s.state.world.object_to_remove = 0
+                    s.p5.world = s.state.world.clone()
+                    ses_paperdoll_refresh_all(mut s)
+                }
+                classicuo.game.TargetState.clear_targeting_without_cancel(
+                    mut s.state.world.target,
+                )
+                s.target = s.state.world.target
+                return true
+            }
+        }
+        let is_player = s.state.world.player_serial == .Some(serial)
+        let cursor_state = s.state.world.target.targeting_state
+        let object_target_cursor = cursor_state is .MultiPlacement
+            || cursor_state is .Position
+            || cursor_state is .Object
+            || cursor_state is .HueCommandTarget
+            || cursor_state is .SetTargetClientSide
+        if object_target_cursor
+            && ses2_target_needs_criminal_query(s, serial, s.state.world.target.targeting_type)
+        {
+            if !is_player {
+                let t = s.state.world.target
+                t.last_target_info.set_entity(serial)
+                s.state.world.target = t
+            }
+            if ses_misc_open_criminal_target_query(
+                mut s,
+                serial,
+                s.state.world.target.target_cursor_id,
+                s.state.world.target.targeting_type,
+                graphic,
+                x,
+                y,
+                z,
+            ) {
+                s.target = s.state.world.target
+                return true
+            }
+        }
         let client_side = s.state.world.target.targeting_state is .SetTargetClientSide
         let hue_target = s.state.world.target.targeting_state is .HueCommandTarget
-        let is_player = s.state.world.player_serial == .Some(serial)
         if s.state.world.target.target_entity(serial, is_player, x, y, z, graphic) is .Some(bytes) {
             let id: u8 = if bytes.len() > 0 { bytes[0] } else { 0x6C }
             ses_queue_packet(mut s, id, bytes)
@@ -656,18 +741,28 @@ priv fn ses2_request_target_position(
     }
     if s.state.world.target.is_targeting {
         let client_side = s.state.world.target.targeting_state is .SetTargetClientSide
-        if s.state.world.target.target_ground(graphic, x, y, z) is .Some(bytes) {
+        // `TargetManager.Target(ushort graphic, ...)`: newer clients target the
+        // surface top (z + static height) when clicking a surface static.
+        let target_z = z
+        if s.version >= classicuo.utility.CV_7090 && graphic != 0 {
+            if s.dataset is .Some(ds) {
+                if ds.static_tile(graphic.to_u64()) is .Some(tile) && tile.is_surface() {
+                    target_z = (z.to_i32() + tile.height().to_i32()).to_i8()
+                }
+            }
+        }
+        if s.state.world.target.target_ground(graphic, x, y, target_z) is .Some(bytes) {
             let id: u8 = if bytes.len() > 0 { bytes[0] } else { 0x6C }
             ses_queue_packet(mut s, id, bytes)
             s.target = s.state.world.target
             if client_side {
-                let _ = ses_inspector_open_ground(mut s, x, y, z)
+                let _ = ses_inspector_open_ground(mut s, x, y, target_z)
             }
             return true
         }
         if client_side {
             s.target = s.state.world.target
-            let _ = ses_inspector_open_ground(mut s, x, y, z)
+            let _ = ses_inspector_open_ground(mut s, x, y, target_z)
             return true
         }
         return false
@@ -778,8 +873,9 @@ priv fn ses2_apply_world_action(
         },
         .UseSkill { index } => {
             let state = classicuo.world.GameActionState.new()
+            state.last_skill_index = s.last_skill_index
             let events = classicuo.world.use_skill(mut state, index)
-            s.last_skill_index = index
+            s.last_skill_index = state.last_skill_index
             ses2_send_simple_world_events(mut s, events)
         },
         .UseCombatAbility { index } => {
@@ -788,12 +884,13 @@ priv fn ses2_apply_world_action(
         },
         .CastSpell { index, book_serial } => {
             let state = classicuo.world.GameActionState.new()
+            state.last_spell_index = s.last_spell_index
             let events = if book_serial is .Some(serial) {
                 classicuo.world.cast_spell_from_book(mut state, index, serial)
             } else {
                 classicuo.world.cast_spell(mut state, index)
             }
-            s.last_spell_index = index
+            s.last_spell_index = state.last_spell_index
             ses2_send_simple_world_events(mut s, events)
         },
         .ChangeWarMode { war } => {
