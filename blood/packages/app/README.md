@@ -10,7 +10,9 @@ transport encryption, `classicuo.session.Session` packet/login/game flows, and r
 - `--self-check` — headless subsystem simulation without UO data files.
 - `--render-demo` / `--world-demo` — render representative frames to PNG through the real
   `UODataSet` + `uo_renderer` world pipeline (requires a data directory with map/art files).
-- `--window` / `--headless` — present frames in a native window or force software/PNG output.
+- `--window` / `--headless` — present frames through native Metal in a window or offscreen PNG output.
+  Rendering never falls back to CPU software frames: the world, UI overlay and perf HUD are separate
+  Metal surfaces composited by the native window (or read back explicitly for PNG/automation capture).
 - `--frames N`, `--output PATH` — frame count and PNG output path.
 - `--data-dir PATH` — load/inspect a UO installation (`UODataSet`); live and render pipelines use
   `UorWorldRenderer` when map+art are available.
@@ -58,10 +60,13 @@ recording sink for the legacy adapter test, but live runs use `AudioEngineAdapte
 `App9WorldStage` owns a `UorWorldRenderer` + loaded `UODataSet` and reuses the asset
 cache across frames. When a data directory yields usable map/art data, render-demo,
 window, and live pipelines compose a scene from the loaded map/art/gumps/fonts
-(player camera in-game, map center otherwise) and call
-`UorWorldRenderer.render_frame`. Without usable map/art data, render-demo/window/live
-rendering fails with a clear “UO data directory … required” error instead of drawing
-placeholder frames. The stage synchronizes its dataset/map index from
+(player camera in-game, map center otherwise). Windowed and headless pipelines render
+world, UI overlay (including fixed 640x480 login screens scaled to fit), and perf HUD
+through native Metal surfaces; any Metal/window failure stops the run instead of
+falling back to software rendering. The CPU `SoftwareBackend` remains only as the
+deterministic rasterizer for unit tests and non-GPU fixture checks. Without usable map/art data, render-demo/window/live rendering
+fails with a clear “UO data directory … required” error instead of drawing placeholder
+frames. The stage synchronizes its dataset/map index from
 session map-loader revisions, map patches (`0xBF 0x18`), UltimaLive `0x3F`/`0x40` chunk
 overrides and `MapChanged`/`MapDestroyed` events, and applies `AnimatedStaticsManager` offsets
 plus the session tooltip overlay (background, border, per-tag/notoriety/item-color HTML tooltip runs with plain OPL fallback), the
@@ -96,9 +101,10 @@ drained `LoginUiAction`s are applied through `LoginUi.apply_action`/`Session.req
 CreateCharacter, Back, Quit, popup dismissal, settings/audio hooks). Resizes update both the
 login UI canvas and `Session.resize`.
 
-Each frame renders the `UorWorldRenderer` world/scene frame first, then overlays the active
-tree through `classicuo.ui_renderer` (`draw_ui_over_frame`), using the loaded `UODataSet` as
-the gump/art texture provider. Login screens render directly from the UI tree/provider. Once the session enters game, the overlay switches to a cloned session UI
+Each window frame renders the `UorWorldRenderer` world through Metal, then renders the active
+UI tree through a transparent Metal overlay surface (`UiOverlayCache.render_gpu`) using the
+loaded `UODataSet` as the gump/art texture provider. Login screens render through Metal at
+fit-to-window scale. Once the session enters game, the overlay switches to a cloned session UI
 tree (`Session.ui_tree()`) containing server gumps/containers; mouse/key/text input is routed
 to `Session.request_action(.Input(...))`, gump button clicks send `0xB1` responses and dispose
 the gump, and arrow/WASD keys still send walk requests when no text field has focus. The
@@ -108,8 +114,7 @@ Window focus drives `GameController` pacing: unfocused live loops use the 217 ms
 `ReduceFPSWhenInactive` interval when the profile enables it. Key down/up/text events
 are normalized through `KeyboardState` and routed by `GameController` so plugin hotkey
 gates, UI/scene key handlers and `PrintScreen` screenshots stay consistent across the
-interactive and world paths. `PrintScreen` captures the current software frame (or
-Metal readback) and writes `Data/Client/Screenshots/screenshot_<timestamp>.png` with the
+interactive and world paths. `PrintScreen` captures the current Metal frame via readback and writes `Data/Client/Screenshots/screenshot_<timestamp>.png` with the
 shared `app5_write_png`/`screenshot_plan` helpers. Transport disconnects call
 `Session.on_transport_disconnected`: in-game reconnect switches to a reconnect LoginScene
 and re-dials a fresh login socket when the session reconnects, while non-reconnect

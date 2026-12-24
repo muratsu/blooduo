@@ -27,7 +27,7 @@ pub struct Renderer {
     pub frame_active: bool
     pub scissor_depth: u64
     pub brightlight: f32
-    priv software: classicuo.graphics.SoftwareBackend
+    priv software: Option<classicuo.graphics.SoftwareBackend>
     priv hue_lut: Option<Vec<u8>>
     priv solid_textures: Map<u32, classicuo.graphics.TextureId>
     priv present_count: u64
@@ -42,7 +42,7 @@ pub fn Renderer.new(width: u32, height: u32) -> Renderer {
         frame_active: false,
         scissor_depth: 0,
         brightlight: 1.0f32,
-        software: classicuo.graphics.SoftwareBackend.new(width, height),
+        software: .None,
         hue_lut: .None,
         solid_textures: Map.new(),
         present_count: 0,
@@ -54,7 +54,21 @@ pub fn Renderer.present_count(r: Renderer) -> u64 {
 }
 
 pub fn Renderer.software_stats(r: Renderer) -> classicuo.graphics.SoftwareStats {
-    r.software.stats()
+    match r.software {
+        .Some(sw) => sw.stats(),
+        .None => classicuo.graphics.SoftwareStats {
+            frames: 0,
+            presents: 0,
+            draw_calls: 0,
+            quads: 0,
+            triangles: 0,
+            uploads: 0,
+            live_textures: 0,
+            live_targets: 0,
+            width: r.width,
+            height: r.height,
+        },
+    }
 }
 
 pub fn Renderer.has_hue_lut(r: Renderer) -> bool {
@@ -63,7 +77,6 @@ pub fn Renderer.has_hue_lut(r: Renderer) -> bool {
 
 pub fn Renderer.set_brightlight(mut r: Renderer, value: f32) {
     r.brightlight = std.f32.clamp(value, 0.0, 1.0)
-    r.software.set_brightlight(r.brightlight)
 }
 
 /// Stores a 512x1024 ClassicUO hue LUT for the software backend (validated size).
@@ -585,18 +598,41 @@ pub fn Renderer.present(
     mut r: Renderer,
 ) -> Option<classicuo.graphics.SoftwareFrame> fails { classicuo.graphics.GraphicsError } {
     let cmds = r.present_commands()?
-    let lut: Option<Vec<u8>> = if r.hue_lut is .Some(saved) {
-        .Some(saved.clone())
-    } else {
-        .None
+    if r.software is .None {
+        r.software = .Some(classicuo.graphics.SoftwareBackend.new(r.width, r.height))
     }
-    if lut is .Some(bytes) {
-        let _ = r.software.set_hue_lut(move bytes)
+    let sw_opt = std.mem.take(mut r.software)
+    match move sw_opt {
+        .Some(sw) => {
+            let lut: Option<Vec<u8>> = if r.hue_lut is .Some(saved) {
+                .Some(saved.clone())
+            } else {
+                .None
+            }
+            if lut is .Some(bytes) {
+                let _ = sw.set_hue_lut(move bytes)
+            }
+            sw.set_brightlight(r.brightlight)
+            let submit_res: Result<u64, classicuo.graphics.GraphicsError> = try {
+                .Ok(classicuo.graphics.submit(mut sw, move cmds)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move submit_res {
+                .Ok(_) => {
+                    let frame = sw.presented()
+                    r.software = .Some(sw)
+                    r.present_count += 1
+                    frame
+                },
+                .Err(err) => {
+                    r.software = .Some(sw)
+                    fail err
+                },
+            }
+        },
+        .None => .None,
     }
-    r.software.set_brightlight(r.brightlight)
-    let _ = classicuo.graphics.submit(mut r.software, move cmds)?
-    r.present_count += 1
-    r.software.presented()
 }
 
 /// Renders the current frame into a caller-supplied SoftwareBackend.
@@ -616,6 +652,39 @@ pub fn Renderer.present_to_software(
     software.set_brightlight(r.brightlight)
     let _ = classicuo.graphics.submit(mut software, move cmds)?
     software.presented()
+}
+
+/// Submits the current frame's command stream to a caller-owned Metal backend,
+/// optionally scaling/offsetting the canvas into a target-sized surface.
+pub fn Renderer.present_metal(
+    mut r: Renderer,
+    mut metal: classicuo.graphics.MetalBackend,
+    target_w: u32,
+    target_h: u32,
+    scale_x: f32,
+    scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> bool needs { classicuo.graphics.NativeMetal } fails { classicuo.graphics.GraphicsError } {
+    let cmds = r.present_commands()?
+    if r.hue_lut is .Some(saved) {
+        if !metal.has_hue_lut() {
+            let _ = metal.set_hue_lut(saved.clone())
+        }
+    }
+    metal.set_brightlight(r.brightlight)
+    let transformed = classicuo.graphics.transform_commands(
+        move cmds,
+        scale_x,
+        scale_y,
+        offset_x,
+        offset_y,
+        target_w,
+        target_h,
+    )
+    let _ = metal.submit(move transformed)?
+    r.present_count += 1
+    true
 }
 
 /// Encodes the presented frame to a deterministic RGBA PNG.

@@ -2,10 +2,9 @@
 //
 // Wires a real `classicuo.netio.TcpNetClient` socket to `classicuo.session.Session`,
 // advances the session on a paced ~fps frame loop using `std.sys.Clock`, and renders
-// every frame through the ported `classicuo.renderer.Renderer` Gpu pipeline
-// (`GpuBatcher2D` -> `CommandEncoder` -> `SoftwareBackend`) with sprites, shapes,
-// `GpuSpriteFont` text and session-derived UI controls. Headless runs keep the last
-// software frame for optional PNG recording; windowed runs also poll
+// live window frames through native Metal surfaces (world, UI overlay and perf HUD
+// layers composited by the window). Headless automation/screenshot runs keep the
+// deterministic readback frame for optional PNG recording; windowed runs poll
 // `UiWindowBackend` events and map them into session input and scene handlers.
 
 namespace classicuo.app
@@ -134,6 +133,10 @@ priv struct App8LiveRuntime {
     perf_prev_textures: u64
     perf_prev_allocations: u64
     perf_gpu_readbacks_pending: u64
+    perf_gpu: PerfGpuOverlay
+    gpu_world_surface: u64
+    gpu_ui_surface: u64
+    gpu_perf_surface: u64
     perf_json_written: bool
     perf_json_error: str
     timing: App8LiveTiming
@@ -675,6 +678,10 @@ priv fn app11_live_start_core(
         perf_prev_textures: 0u64,
         perf_prev_allocations: 0u64,
         perf_gpu_readbacks_pending: 0u64,
+        perf_gpu: PerfGpuOverlay.new(),
+        gpu_world_surface: 0u64,
+        gpu_ui_surface: 0u64,
+        gpu_perf_surface: 0u64,
         perf_json_written: false,
         perf_json_error: "",
         timing: app8_live_timing_new(),
@@ -1782,6 +1789,38 @@ priv fn app8_perf_note_readback(mut rt: App8LiveRuntime) {
     rt.perf_gpu_readbacks_pending += 1u64
 }
 
+/// Composites a GPU-layer readback (premultiplied RGB, straight alpha from the
+/// transparent Metal overlay surface) over an opaque base frame. Used only for
+/// explicit screenshot/record/debug captures, never for window presentation.
+priv fn app8_gpu_composite_overlay(
+    move base: classicuo.graphics.SoftwareFrame,
+    overlay: classicuo.graphics.SoftwareFrame,
+) -> classicuo.graphics.SoftwareFrame {
+    if base.width != overlay.width || base.height != overlay.height {
+        return base
+    }
+    let n = base.width.to_u64() * base.height.to_u64() * 4u64
+    if base.pixels.len() < n || overlay.pixels.len() < n {
+        return base
+    }
+    let i: u64 = 0
+    while i + 3u64 < n {
+        let a = overlay.pixels[i + 3u64].to_u64()
+        if a > 0u64 {
+            let inv = 255u64 - a
+            let r = overlay.pixels[i].to_u64() + base.pixels[i].to_u64() * inv / 255u64
+            let g = overlay.pixels[i + 1u64].to_u64() + base.pixels[i + 1u64].to_u64() * inv / 255u64
+            let b = overlay.pixels[i + 2u64].to_u64() + base.pixels[i + 2u64].to_u64() * inv / 255u64
+            base.pixels[i] = if r > 255u64 { 255u8 } else { r.to_u8() }
+            base.pixels[i + 1u64] = if g > 255u64 { 255u8 } else { g.to_u8() }
+            base.pixels[i + 2u64] = if b > 255u64 { 255u8 } else { b.to_u8() }
+            base.pixels[i + 3u64] = 255u8
+        }
+        i += 4u64
+    }
+    base
+}
+
 priv fn app9_live_enable_gpu(
     mut rt: App8LiveRuntime,
     mut win: classicuo.graphics.UiWindowBackend,
@@ -1801,6 +1840,7 @@ priv fn app9_live_enable_gpu(
                 return 0u64
             }
             if win.bind_external_surface(slot, surface, false) {
+                rt.gpu_world_surface = surface
                 return surface
             }
             0u64
@@ -1815,6 +1855,9 @@ priv fn app9_live_disable_gpu(
     slot: ui.ExternalSlot,
 ) needs { ui.WindowHost, ui.MacUnsafeHost, classicuo.graphics.NativeMetal } {
     win.clear_external_slot(slot)
+    rt.gpu_world_surface = 0u64
+    rt.gpu_ui_surface = 0u64
+    rt.gpu_perf_surface = 0u64
     let stage_opt = std.mem.take(mut rt.world)
     match move stage_opt {
         .Some(stage) => {
@@ -1825,13 +1868,16 @@ priv fn app9_live_disable_gpu(
     }
 }
 
-/// One window frame through the native Metal world path. Returns
-/// `(handled, presented, last_surface, gpu_ok)`. When not in-game it returns
-/// `handled=false` so the caller renders the login/character screen on CPU.
+/// One window frame through the native Metal path. All visible layers (world,
+/// session UI overlay, perf overlay, login screen) are rendered on Metal surfaces
+/// and composited by the native window; there is no CPU software fallback.
+/// Returns `(handled, presented, last_world_surface, metal_ok)`.
 priv fn app8_live_gpu_window_frame(
     mut rt: App8LiveRuntime,
     mut win: classicuo.graphics.UiWindowBackend,
     slot: ui.ExternalSlot,
+    overlay_slot: ui.ExternalSlot,
+    extra_slot: ui.ExternalSlot,
     last_surface: u64,
 ) -> (bool, bool, u64, bool)
     needs {
@@ -1862,31 +1908,60 @@ priv fn app8_live_gpu_window_frame(
     let snap = rt.session.snapshot()
     let in_game = snap.in_game || snap.phase == .InGame
     if !in_game {
-        // GPU is enabled: avoid populating the shared asset cache through the CPU
-        // stage renderer before the first GPU frame. Render the login UI directly.
-        let mut_frame: Option<classicuo.graphics.SoftwareFrame> = .None
+        let primary_surface: u64 = 0u64
         if rt.interactive is .Some(_) {
-            mut_frame = app11_interactive_login_overlay(mut rt)?
+            if app11_interactive_login_gpu(mut rt)? is .Some(pair) {
+                primary_surface = pair.0
+            }
         }
-        let frame = match mut_frame {
-            .Some(f) => f,
-            .None => classicuo.graphics.SoftwareFrame.new(
-                rt.width,
-                rt.height,
-                [2u8, 3u8, 5u8, 255u8],
-            ),
+        let presented_ok = if primary_surface != 0u64 {
+            if primary_surface != rt.gpu_world_surface {
+                if !win.bind_external_surface(slot, primary_surface, true) {
+                    let _ = write_line("gpu: login surface bind failed")
+                    rt.render_failed = true
+                    return (true, false, last_surface, true)
+                }
+                rt.gpu_world_surface = primary_surface
+            }
+            win.present_gpu_layers(.Some(slot), .None, .None, rt.width, rt.height)
+        } else {
+            // Non-interactive login backdrop: present only the native Metal window.
+            win.present_gpu_layers(.None, .None, .None, rt.width, rt.height)
         }
-        let shown = app8_perf_overlay_frame(mut rt, move frame)
-        let upload = shown.width.to_u64() * shown.height.to_u64() * 4u64
-        rt.frames_rendered += 1
-        rt.last_frame = .Some(shown.clone())
-        let ok = win.present_frame(shown)
-        if !ok {
-            let _ = write_line("gpu: login present_frame failed")
+        if !presented_ok {
+            let _ = write_line("gpu: login present_gpu_layers failed")
             rt.render_failed = true
         }
-        app8_perf_frame_done(mut rt, upload)
-        return (true, ok, last_surface, true)
+        let need_capture = rt.record_path is .Some(_)
+            || rt.screenshot_requests > rt.screenshots_written
+            || (!rt.automation.dir.is_empty() && !rt.automation.layer.is_empty())
+        if need_capture {
+            if primary_surface != 0u64 {
+                if app11_interactive_login_gpu_readback(rt) is .Some(frame) {
+                    app8_perf_note_readback(mut rt)
+                    rt.last_frame = .Some(frame.clone())
+                    if !rt.automation.dir.is_empty() && !rt.automation.layer.is_empty() {
+                        rt.automation.world = .Some(frame.clone())
+                    }
+                }
+            } else if rt.record_path is .Some(_)
+                || rt.screenshot_requests > rt.screenshots_written
+            {
+                // Capture-only opaque clear matching the native dark backdrop.
+                rt.last_frame = .Some(classicuo.graphics.SoftwareFrame.new(
+                    rt.width,
+                    rt.height,
+                    [2u8, 3u8, 5u8, 255u8],
+                ))
+            }
+        }
+        rt.frames_rendered += 1u64
+        if !rt.automation.dir.is_empty() {
+            rt.automation.last_metal = true
+            rt.automation.metal = true
+        }
+        app8_perf_frame_done(mut rt, 0u64)
+        return (true, presented_ok, primary_surface, true)
     }
     let stage_opt = std.mem.take(mut rt.world)
     match move stage_opt {
@@ -1906,112 +1981,341 @@ priv fn app8_live_gpu_window_frame(
             match move gpu_outcome {
                 .Ok(stats_opt) => {
                     if stats_opt is .Some(_) {
-                        rt.world_frames += 1
-                        if rt.screenshot_requests > rt.screenshots_written {
-                            if stage.renderer.debug_readback() is .Some(readback) {
-                                rt.last_frame = .Some(readback)
-                                app8_perf_note_readback(mut rt)
-                            }
-                        }
-                        let surface = stage.gpu_surface()
+                        rt.world_frames += 1u64
+                        let world_surface = stage.gpu_surface()
                         rt.world = .Some(stage)
-                        let bound_surface = last_surface
-                        let mut_gpu_ok = true
-                        if surface != 0u64 && (surface != last_surface || resized) {
-                            if win.bind_external_surface(slot, surface, false) {
-                                bound_surface = surface
-                            } else {
-                                mut_gpu_ok = false
+                        if world_surface == 0u64 {
+                            let _ = write_line("gpu: world surface unavailable")
+                            rt.render_failed = true
+                            return (true, false, last_surface, true)
+                        }
+                        if resized || world_surface != rt.gpu_world_surface || world_surface != last_surface {
+                            if !win.bind_external_surface(slot, world_surface, false) {
+                                let _ = write_line("gpu: world surface bind failed")
+                                rt.render_failed = true
+                                return (true, false, last_surface, true)
+                            }
+                            rt.gpu_world_surface = world_surface
+                        }
+                        let overlay_surface: u64 = 0u64
+                        if rt.interactive is .Some(_) {
+                            if app11_interactive_overlay_gpu(mut rt)? is .Some(pair) {
+                                overlay_surface = pair.0
                             }
                         }
-                        if !mut_gpu_ok || surface == 0u64 {
-                            let _ = write_line("gpu: external surface bind failed (surface=${surface}), falling back")
+                        if overlay_surface != 0u64 && overlay_surface != rt.gpu_ui_surface {
+                            if !win.bind_external_surface(overlay_slot, overlay_surface, true) {
+                                let _ = write_line("gpu: ui overlay surface bind failed")
+                                rt.render_failed = true
+                                return (true, false, last_surface, true)
+                            }
+                            rt.gpu_ui_surface = overlay_surface
                         }
-                        if mut_gpu_ok && surface != 0u64 {
-                            let overlay_base: Option<classicuo.graphics.SoftwareFrame> = if rt.interactive is .Some(_) {
-                                match app11_interactive_overlay_only(mut rt)? {
-                                    .Some(pair) => .Some(pair.0),
-                                    .None => .None,
-                                }
+                        let perf_surface: u64 = 0u64
+                        if rt.perf_overlay {
+                            let perf_opt = rt.perf_gpu.render(
+                                perf_summary(rt.perf),
+                                true,
+                                rt.width,
+                                rt.height,
+                            )?
+                            if perf_opt is .Some(surface) {
+                                perf_surface = surface
+                            }
+                        }
+                        if perf_surface != 0u64 && perf_surface != rt.gpu_perf_surface {
+                            if !win.bind_external_surface(extra_slot, perf_surface, true) {
+                                let _ = write_line("gpu: perf overlay surface bind failed")
+                                rt.render_failed = true
+                                return (true, false, last_surface, true)
+                            }
+                            rt.gpu_perf_surface = perf_surface
+                        }
+                        let overlay_arg: Option<ui.ExternalSlot> = if overlay_surface != 0u64 {
+                            .Some(overlay_slot)
+                        } else {
+                            .None
+                        }
+                        let extra_arg: Option<ui.ExternalSlot> = if perf_surface != 0u64 {
+                            .Some(extra_slot)
+                        } else {
+                            .None
+                        }
+                        let ok = win.present_gpu_layers(
+                            .Some(slot),
+                            overlay_arg,
+                            extra_arg,
+                            rt.width,
+                            rt.height,
+                        )
+                        if !ok {
+                            let _ = write_line("gpu: present_gpu_layers failed")
+                            rt.render_failed = true
+                        }
+                        let layer_capture = !rt.automation.dir.is_empty() && !rt.automation.layer.is_empty()
+                        let need_capture = rt.record_path is .Some(_)
+                            || rt.screenshot_requests > rt.screenshots_written
+                            || layer_capture
+                        if need_capture {
+                            let world_frame: Option<classicuo.graphics.SoftwareFrame> = .None
+                            let stage_opt2 = std.mem.take(mut rt.world)
+                            match move stage_opt2 {
+                                .Some(stage2) => {
+                                    world_frame = stage2.renderer.debug_readback()
+                                    if world_frame is .Some(_) { app8_perf_note_readback(mut rt) }
+                                    rt.world = .Some(stage2)
+                                },
+                                .None => { rt.world = .None },
+                            }
+                            let ui_frame: Option<classicuo.graphics.SoftwareFrame> = if overlay_surface != 0u64 {
+                                let f = app11_interactive_overlay_gpu_readback(rt)
+                                if f is .Some(_) { app8_perf_note_readback(mut rt) }
+                                f
                             } else {
                                 .None
                             }
-                            let overlay = app8_perf_overlay_option(mut rt, move overlay_base, rt.width, rt.height)
-                            let upload = if overlay is .Some(_) {
-                                rt.width.to_u64() * rt.height.to_u64() * 4u64
+                            let perf_frame: Option<classicuo.graphics.SoftwareFrame> = if perf_surface != 0u64 {
+                                let f = rt.perf_gpu.read_pixels()
+                                if f is .Some(_) { app8_perf_note_readback(mut rt) }
+                                f
                             } else {
-                                0u64
+                                .None
                             }
-                            rt.frames_rendered += 1
-                            if !rt.automation.dir.is_empty() { rt.automation.last_metal = true }
-                            if !rt.automation.layer.is_empty() {
+                            if layer_capture {
                                 rt.automation.metal = true
-                                if rt.world is .Some(active) {
-                                    rt.automation.world = active.renderer.debug_readback()
-                                    app8_perf_note_readback(mut rt)
+                                if world_frame is .Some(f) {
+                                    rt.automation.world = .Some(f.clone())
                                 }
-                                rt.automation.overlay = overlay.clone()
+                                if ui_frame is .Some(f) {
+                                    rt.automation.overlay = .Some(f.clone())
+                                }
                             }
-                            let ok = win.present_world_overlay(slot, overlay, rt.width, rt.height)
-                            if !ok {
-                                let _ = write_line("gpu: present_world_overlay failed")
-                                rt.render_failed = true
+                            if world_frame is .Some(base_world) {
+                                let frame = base_world
+                                if ui_frame is .Some(ui_f) {
+                                    frame = app8_gpu_composite_overlay(move frame, ui_f)
+                                }
+                                if perf_frame is .Some(perf_f) {
+                                    frame = app8_gpu_composite_overlay(move frame, perf_f)
+                                }
+                                rt.last_frame = .Some(frame)
                             }
-                            app8_perf_frame_done(mut rt, upload)
-                            return (true, ok, bound_surface, mut_gpu_ok)
                         }
-                        // Binding failed (e.g. resize): fall through to CPU for this frame.
-                        let maybe = app8_live_render_frame(mut rt)?
-                        if maybe is .Some(base) {
-                            let overlaid = if rt.interactive is .Some(_) {
-                                app11_interactive_overlay(mut rt, base)?
-                            } else {
-                                base
-                            }
-                            let frame = app8_perf_overlay_frame(mut rt, move overlaid)
-                            let upload = frame.width.to_u64() * frame.height.to_u64() * 4u64
-                            rt.frames_rendered += 1
-                            rt.last_frame = .Some(frame.clone())
-                            if !win.present_frame(frame) {
-                                let _ = write_line("gpu: fallback present_frame failed")
-                                rt.render_failed = true
-                            }
-                            app8_perf_frame_done(mut rt, upload)
-                            return (true, false, bound_surface, false)
+                        if !rt.automation.dir.is_empty() {
+                            rt.automation.last_metal = true
+                            rt.automation.metal = true
                         }
-                        return (true, false, bound_surface, false)
+                        app8_perf_frame_done(mut rt, 0u64)
+                        return (true, ok, world_surface, true)
                     }
                     rt.world = .Some(stage)
-                    let _ = write_line("gpu: render_session_gpu returned no frame, falling back")
+                    let _ = write_line("gpu: render_session_gpu returned no frame")
+                    rt.render_failed = true
+                    return (true, false, last_surface, true)
                 },
                 .Err(err) => {
                     rt.world = .Some(stage)
-                    let _ = write_line("gpu: render_session_gpu failed, falling back")
                     fail err
                 },
             }
         },
-        .None => {},
-    }
-    // Metal backend unavailable/disabled: render this frame on CPU.
-    let maybe = app8_live_render_frame(mut rt)?
-    if maybe is .Some(base) {
-        let overlaid = if rt.interactive is .Some(_) {
-            app11_interactive_overlay(mut rt, base)?
-        } else {
-            base
-        }
-        let frame = app8_perf_overlay_frame(mut rt, move overlaid)
-        let upload = frame.width.to_u64() * frame.height.to_u64() * 4u64
-        rt.frames_rendered += 1
-        rt.last_frame = .Some(frame.clone())
-        if !win.present_frame(frame) {
+        .None => {
+            let _ = write_line("gpu: world stage unavailable")
             rt.render_failed = true
-        }
-        app8_perf_frame_done(mut rt, upload)
-        return (true, false, last_surface, false)
+            return (true, false, last_surface, true)
+        },
     }
-    (true, false, last_surface, false)
+}
+
+/// One offscreen live frame through native Metal surfaces (headless automation /
+/// recording). No software rasterizer is used when the world dataset is attached;
+/// only explicit screenshot/record/debug captures read pixels back to CPU.
+priv fn app8_live_gpu_headless_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
+    needs {
+        classicuo.netio.NativeNet,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.sys.Fs,
+        std.sys.Clock,
+        classicuo.graphics.NativeMetal,
+        classicuo.audio_engine.NativeCoreAudio,
+        std.sys.Stdio,
+    } fails { classicuo.graphics.GraphicsError } {
+    if rt.render_failed {
+        return .None
+    }
+    rt.perf_now_ns = std.sys.Clock.now()
+    perf_frame_begin(mut rt.perf, rt.perf_now_ns)
+    app8_live_prepare(mut rt, rt.perf_now_ns)
+    if rt.should_close || rt.render_failed {
+        return .None
+    }
+    let snap = rt.session.snapshot()
+    let in_game = snap.in_game || snap.phase == .InGame
+    if !in_game {
+        let primary_surface: u64 = if rt.interactive is .Some(_) {
+            match app11_interactive_login_gpu(mut rt)? {
+                .Some(pair) => pair.0,
+                .None => 0u64,
+            }
+        } else {
+            0u64
+        }
+        let layer_capture = !rt.automation.dir.is_empty() && !rt.automation.layer.is_empty()
+        let need_capture = rt.record_path is .Some(_)
+            || rt.screenshot_requests > rt.screenshots_written
+            || layer_capture
+        if need_capture {
+            if primary_surface != 0u64 {
+                if app11_interactive_login_gpu_readback(rt) is .Some(frame) {
+                    app8_perf_note_readback(mut rt)
+                    rt.last_frame = .Some(frame.clone())
+                    if layer_capture {
+                        rt.automation.world = .Some(frame.clone())
+                    }
+                }
+            } else if rt.record_path is .Some(_)
+                || rt.screenshot_requests > rt.screenshots_written
+            {
+                rt.last_frame = .Some(classicuo.graphics.SoftwareFrame.new(
+                    rt.width,
+                    rt.height,
+                    [2u8, 3u8, 5u8, 255u8],
+                ))
+            }
+        }
+        rt.frames_rendered += 1u64
+        if !rt.automation.dir.is_empty() {
+            rt.automation.last_metal = true
+            rt.automation.metal = true
+        }
+        app8_live_flush_screenshots(mut rt)
+        app8_perf_frame_done(mut rt, 0u64)
+        return rt.last_frame.clone()
+    }
+    let stage_opt = std.mem.take(mut rt.world)
+    match move stage_opt {
+        .Some(stage) => {
+            let resized = stage.width != rt.width || stage.height != rt.height
+            if resized {
+                stage.resize_gpu(rt.width, rt.height)
+            }
+            let gpu_outcome: Result<
+                Option<classicuo.uo_renderer.UorFrameStats>,
+                classicuo.graphics.GraphicsError,
+            > = try {
+                .Ok(stage.render_session_gpu(rt.session)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move gpu_outcome {
+                .Ok(stats_opt) => {
+                    if stats_opt is .Some(_) {
+                        rt.world_frames += 1u64
+                        let world_surface = stage.gpu_surface()
+                        rt.world = .Some(stage)
+                        if world_surface == 0u64 {
+                            let _ = write_line("gpu: world surface unavailable")
+                            rt.render_failed = true
+                            return .None
+                        }
+                        let overlay_surface: u64 = if rt.interactive is .Some(_) {
+                            match app11_interactive_overlay_gpu(mut rt)? {
+                                .Some(pair) => pair.0,
+                                .None => 0u64,
+                            }
+                        } else {
+                            0u64
+                        }
+                        let perf_surface: u64 = if rt.perf_overlay {
+                            match rt.perf_gpu.render(
+                                perf_summary(rt.perf),
+                                true,
+                                rt.width,
+                                rt.height,
+                            )? {
+                                .Some(surface) => surface,
+                                .None => 0u64,
+                            }
+                        } else {
+                            0u64
+                        }
+                        let layer_capture = !rt.automation.dir.is_empty() && !rt.automation.layer.is_empty()
+                        let need_capture = rt.record_path is .Some(_)
+                            || rt.screenshot_requests > rt.screenshots_written
+                            || layer_capture
+                        if need_capture {
+                            let world_frame: Option<classicuo.graphics.SoftwareFrame> = .None
+                            let stage_opt2 = std.mem.take(mut rt.world)
+                            match move stage_opt2 {
+                                .Some(stage2) => {
+                                    world_frame = stage2.renderer.debug_readback()
+                                    if world_frame is .Some(_) { app8_perf_note_readback(mut rt) }
+                                    rt.world = .Some(stage2)
+                                },
+                                .None => { rt.world = .None },
+                            }
+                            let ui_frame: Option<classicuo.graphics.SoftwareFrame> = if overlay_surface != 0u64 {
+                                let f = app11_interactive_overlay_gpu_readback(rt)
+                                if f is .Some(_) { app8_perf_note_readback(mut rt) }
+                                f
+                            } else {
+                                .None
+                            }
+                            let perf_frame: Option<classicuo.graphics.SoftwareFrame> = if perf_surface != 0u64 {
+                                let f = rt.perf_gpu.read_pixels()
+                                if f is .Some(_) { app8_perf_note_readback(mut rt) }
+                                f
+                            } else {
+                                .None
+                            }
+                            if layer_capture {
+                                rt.automation.metal = true
+                                if world_frame is .Some(f) {
+                                    rt.automation.world = .Some(f.clone())
+                                }
+                                if ui_frame is .Some(f) {
+                                    rt.automation.overlay = .Some(f.clone())
+                                }
+                            }
+                            if world_frame is .Some(base_world) {
+                                let frame = base_world
+                                if ui_frame is .Some(ui_f) {
+                                    frame = app8_gpu_composite_overlay(move frame, ui_f)
+                                }
+                                if perf_frame is .Some(perf_f) {
+                                    frame = app8_gpu_composite_overlay(move frame, perf_f)
+                                }
+                                rt.last_frame = .Some(frame)
+                            }
+                        }
+                        rt.frames_rendered += 1u64
+                        if !rt.automation.dir.is_empty() {
+                            rt.automation.last_metal = true
+                            rt.automation.metal = true
+                        }
+                        app8_live_flush_screenshots(mut rt)
+                        app8_perf_frame_done(mut rt, 0u64)
+                        return rt.last_frame.clone()
+                    }
+                    rt.world = .Some(stage)
+                    let _ = write_line("gpu: render_session_gpu returned no frame")
+                    rt.render_failed = true
+                    .None
+                },
+                .Err(err) => {
+                    rt.world = .Some(stage)
+                    fail err
+                },
+            }
+        },
+        .None => {
+            let _ = write_line("gpu: world stage unavailable")
+            rt.render_failed = true
+            .None
+        },
+    }
 }
 
 priv fn app8_live_shutdown(mut rt: App8LiveRuntime)
@@ -2588,6 +2892,7 @@ priv fn app8_live_run_headless(
     std.sys.Stdio,
     std.sys.Env,
     classicuo.audio_engine.NativeCoreAudio,
+    classicuo.graphics.NativeMetal,
 } {
     let started = app8_live_start_safe(
         version,
@@ -2646,7 +2951,22 @@ priv fn app8_live_run_headless(
             break
         }
         let frame_start = std.sys.Clock.now()
-        let _ = app8_live_frame_safe(mut rt)
+        let outcome: Result<
+            Option<classicuo.graphics.SoftwareFrame>,
+            classicuo.graphics.GraphicsError,
+        > = try {
+            .Ok(app8_live_gpu_headless_frame(mut rt)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move outcome {
+            .Ok(_) => {},
+            .Err(err) => {
+                let _ = err
+                let _ = write_line("gpu: Metal frame failed; software fallback disabled")
+                rt.render_failed = true
+            },
+        }
         let _ = rt.session.ensure_character_profile()
         let _ = rt.session.flush_profile_persistence(options.settings_path)
         if rt.render_failed {
@@ -2655,6 +2975,16 @@ priv fn app8_live_run_headless(
         frame_idx += 1
         app8_live_pace(frame_start, app8_live_interval_for(rt))
     }
+    let stage_opt = std.mem.take(mut rt.world)
+    match move stage_opt {
+        .Some(stage) => {
+            stage.destroy_gpu()
+            rt.world = .Some(stage)
+        },
+        .None => {},
+    }
+    rt.perf_gpu.destroy_gpu()
+    app11_interactive_gpu_shutdown(mut rt)
     let finished = app8_live_finish(mut rt)
     let report = app8_live_report(rt, finished)
     app8_print_live_report(report, finished)
@@ -2763,7 +3093,7 @@ priv fn app8_live_run_window(
         .Err(message) => {
             let _ = write_line("error: $message")
             return 1
-        }
+        },
         .Ok(runtime) => runtime,
     }
     if !options.create_character.is_empty() {
@@ -2795,32 +3125,37 @@ priv fn app8_live_run_window(
         height: rt.height,
     })
     if !win.is_open() {
-        let _ = write_line("window: unavailable, falling back to headless live loop")
+        let _ = write_line("error: window unavailable; native Metal presentation requires a window")
         let finished = app8_live_finish(mut rt)
         let report = app8_live_report(rt, finished)
         app8_print_live_report(report, finished)
-        return app8_live_run_headless(
-            options,
-            version,
-            protocol,
-            settings,
-            profile,
-            host,
-            port,
-            profile_file,
-            global_profile,
-        )
+        return 1
     }
-    let gpu_slot_opt = ui.ExternalSlot.new(1u32)
-    let gpu_enabled = false
-    let gpu_surface: u64 = 0
-    if options.record is .None && gpu_slot_opt is .Some(slot) {
-        gpu_surface = app9_live_enable_gpu(mut rt, mut win, slot)
-        if gpu_surface != 0u64 {
-            gpu_enabled = true
-            let _ = write_line("gpu: native Metal world renderer active")
-        }
+    let primary_slot_opt = ui.ExternalSlot.new(1u32)
+    let overlay_slot_opt = ui.ExternalSlot.new(2u32)
+    let extra_slot_opt = ui.ExternalSlot.new(3u32)
+    if primary_slot_opt is .None || overlay_slot_opt is .None || extra_slot_opt is .None {
+        let _ = write_line("error: native external texture slots unavailable")
+        win.close()
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        app8_print_live_report(report, finished)
+        return 1
     }
+    let .Some(primary_slot) = primary_slot_opt else { return 1 }
+    let .Some(overlay_slot) = overlay_slot_opt else { return 1 }
+    let .Some(extra_slot) = extra_slot_opt else { return 1 }
+    let mut_gpu_surface = app9_live_enable_gpu(mut rt, mut win, primary_slot)
+    if mut_gpu_surface == 0u64 {
+        let _ = write_line("error: native Metal renderer unavailable")
+        win.close()
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        app8_print_live_report(report, finished)
+        return 1
+    }
+    let gpu_surface = mut_gpu_surface
+    let _ = write_line("gpu: native Metal renderer active (world + UI layers)")
     let start_ns = std.sys.Clock.now()
     let frame_idx: u64 = 0
     let presented: u64 = 0
@@ -2844,60 +3179,47 @@ priv fn app8_live_run_window(
             app8_live_apply_event(mut rt, mapped)
         }
         if !rt.should_close {
-            let frame_done = false
-            if gpu_enabled && gpu_slot_opt is .Some(slot) {
-                let outcome: Result<
-                    (bool, bool, u64, bool),
-                    classicuo.graphics.GraphicsError,
-                > = try {
-                    .Ok(app8_live_gpu_window_frame(mut rt, mut win, slot, gpu_surface)?)
-                } catch {
-                    err => .Err(err),
-                }
-                match move outcome {
-                    .Ok(pair) => {
-                        frame_done = pair.0
-                        if pair.0 {
-                            if pair.1 {
-                                presented += 1
-                            }
-                            gpu_surface = pair.2
-                            gpu_enabled = pair.3
-                        }
-                    },
-                    .Err(err) => {
-                        let _ = err
-                        let _ = write_line("gpu: frame error, falling back to CPU")
-                        if gpu_slot_opt is .Some(slot) {
-                            app9_live_disable_gpu(mut rt, mut win, slot)
-                        }
-                        gpu_enabled = false
-                        gpu_surface = 0u64
-                        frame_done = false
-                    },
-                }
+            let outcome: Result<
+                (bool, bool, u64, bool),
+                classicuo.graphics.GraphicsError,
+            > = try {
+                .Ok(app8_live_gpu_window_frame(
+                    mut rt,
+                    mut win,
+                    primary_slot,
+                    overlay_slot,
+                    extra_slot,
+                    gpu_surface,
+                )?)
+            } catch {
+                err => .Err(err),
             }
-            if !frame_done {
-                let maybe_frame = app8_live_frame_safe(mut rt)
-                rt.window_runtime.apply_backend(mut win)
-                let _ = rt.session.ensure_character_profile()
-                let _ = rt.session.flush_profile_persistence(options.settings_path)
-                if maybe_frame is .Some(frame) {
-                    if win.present_frame(frame) {
-                        presented += 1
-                    } else {
+            match move outcome {
+                .Ok(pair) => {
+                    if pair.1 {
+                        presented += 1u64
+                    }
+                    gpu_surface = pair.2
+                    if !pair.3 {
                         rt.render_failed = true
                     }
-                }
+                },
+                .Err(err) => {
+                    let _ = err
+                    let _ = write_line("gpu: Metal frame failed; software fallback disabled")
+                    rt.render_failed = true
+                },
             }
+            let _ = rt.session.ensure_character_profile()
+            let _ = rt.session.flush_profile_persistence(options.settings_path)
             frame_idx += 1
             app8_live_flush_screenshots(mut rt)
             app8_live_pace(frame_start, app8_live_interval_for(rt))
         }
     }
-    if gpu_slot_opt is .Some(slot) {
-        app9_live_disable_gpu(mut rt, mut win, slot)
-    }
+    app9_live_disable_gpu(mut rt, mut win, primary_slot)
+    rt.perf_gpu.destroy_gpu()
+    app11_interactive_gpu_shutdown(mut rt)
     win.close()
     let finished = app8_live_finish(mut rt)
     let report = app8_live_report(rt, finished)

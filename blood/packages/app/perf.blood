@@ -563,3 +563,194 @@ pub fn perf_draw_overlay(
 priv fn min_i32(a: i32, b: i32) -> i32 {
     if a < b { a } else { b }
 }
+
+
+// ── Metal perf overlay ────────────────────────────────────────────────────────
+
+/// Persistent tiny GPU renderer for the optional performance HUD. It uses solid
+/// 1x1 textures and batched quads so the overlay is rasterized entirely by Metal,
+/// never by the CPU software rasterizer.
+pub struct PerfGpuOverlay {
+    priv renderer: Option<classicuo.renderer.Renderer>
+    priv metal: Option<classicuo.graphics.MetalBackend>
+    priv width: u32
+    priv height: u32
+    priv tex_bg: Option<classicuo.graphics.TextureId>
+    priv tex_border: Option<classicuo.graphics.TextureId>
+    priv tex_text: Option<classicuo.graphics.TextureId>
+}
+
+pub fn PerfGpuOverlay.new() -> PerfGpuOverlay {
+    PerfGpuOverlay {
+        renderer: .None,
+        metal: .None,
+        width: 0u32,
+        height: 0u32,
+        tex_bg: .None,
+        tex_border: .None,
+        tex_text: .None,
+    }
+}
+
+priv fn perf_quad(x: i32, y: i32, w: i32, h: i32) -> classicuo.graphics.SpriteQuad {
+    classicuo.graphics.SpriteQuad.axis_aligned(
+        x.to_f32(),
+        y.to_f32(),
+        w.to_f32(),
+        h.to_f32(),
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        classicuo.graphics.HueParams.none(),
+    )
+}
+
+/// Renders the perf HUD into a transparent GPU surface when `enabled`.
+/// Returns the IOSurface pointer, or `.None` when disabled/unavailable.
+pub fn PerfGpuOverlay.render(
+    mut p: PerfGpuOverlay,
+    summary: PerfSummary,
+    enabled: bool,
+    width: u32,
+    height: u32,
+) -> Option<u64> needs { classicuo.graphics.NativeMetal } fails { classicuo.graphics.GraphicsError } {
+    if !enabled || width == 0u32 || height == 0u32 {
+        return .None
+    }
+    let resized = p.width != width || p.height != height || p.renderer is .None || p.metal is .None
+    if resized {
+        let old_metal = std.mem.take(mut p.metal)
+        match move old_metal {
+            .Some(m) => m.destroy(),
+            .None => {},
+        }
+        p.metal = .None
+        p.renderer = .None
+        let m = classicuo.graphics.MetalBackend.new(width, height)
+        if !m.is_ready() {
+            m.destroy()
+            return .None
+        }
+        p.metal = .Some(m)
+        p.renderer = .Some(classicuo.renderer.Renderer.new(width, height))
+        p.width = width
+        p.height = height
+        p.tex_bg = .None
+        p.tex_border = .None
+        p.tex_text = .None
+    }
+    let renderer_opt = std.mem.take(mut p.renderer)
+    let mut_surface: Option<u64> = .None
+    match move renderer_opt {
+        .Some(r) => {
+            let metal_opt = std.mem.take(mut p.metal)
+            match move metal_opt {
+                .Some(m) => {
+                    let result: Result<Option<u64>, classicuo.graphics.GraphicsError> = try {
+                        if p.tex_bg is .None {
+                            let bg = r.create_texture_rgba8(1u32, 1u32, [8u8, 12u8, 20u8, 210u8])?
+                            p.tex_bg = .Some(bg)
+                        }
+                        if p.tex_border is .None {
+                            let border = r.create_texture_rgba8(1u32, 1u32, [80u8, 150u8, 220u8, 255u8])?
+                            p.tex_border = .Some(border)
+                        }
+                        if p.tex_text is .None {
+                            let text = r.create_texture_rgba8(1u32, 1u32, [232u8, 240u8, 224u8, 255u8])?
+                            p.tex_text = .Some(text)
+                        }
+                        let .Some(tex_bg) = p.tex_bg else { fail .TextureMissing }
+                        let .Some(tex_border) = p.tex_border else { fail .TextureMissing }
+                        let .Some(tex_text) = p.tex_text else { fail .TextureMissing }
+                        let lines = perf_overlay_lines(summary)
+                        let scale: i32 = if width >= 480u32 && height >= 320u32 { 2 } else { 1 }
+                        let mut_max: u64 = 0
+                        for i in 0..lines.len() {
+                            let n = lines[i].len()
+                            if n > mut_max { mut_max = n }
+                        }
+                        let char_w = 4i32 * scale
+                        let line_h = 7i32 * scale
+                        let pad = 3i32 * scale
+                        let panel_w = min_i32(width.to_i32(), pad * 2 + mut_max.to_i32() * char_w)
+                        let panel_h = min_i32(height.to_i32(), pad * 2 + lines.len().to_i32() * line_h)
+                        r.begin_frame(color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))?
+                        let bg_quads: Vec<classicuo.graphics.SpriteQuad> = []
+                        bg_quads.push(perf_quad(0, 0, panel_w, panel_h))
+                        let border_quads: Vec<classicuo.graphics.SpriteQuad> = []
+                        border_quads.push(perf_quad(0, 0, panel_w, scale))
+                        border_quads.push(perf_quad(0, panel_h - scale, panel_w, scale))
+                        let text_quads: Vec<classicuo.graphics.SpriteQuad> = []
+                        let line_y = pad
+                        for i in 0..lines.len() {
+                            let line = lines[i]
+                            let glyph_x = pad
+                            for c: u32 in line.chars() {
+                                let glyph = perf_glyph(c)
+                                let row: u64 = 0
+                                while row < 5u64 {
+                                    let bits = glyph[row]
+                                    let col: u64 = 0
+                                    while col < 3u64 {
+                                        let bit = 4u64 >> col
+                                        if bits.to_u64() & bit != 0u64 {
+                                            let px = glyph_x + (col.to_i32() * scale)
+                                            let py = line_y + (row.to_i32() * scale)
+                                            text_quads.push(perf_quad(px, py, scale, scale))
+                                        }
+                                        col += 1u64
+                                    }
+                                    row += 1u64
+                                }
+                                glyph_x += char_w
+                            }
+                            line_y += line_h
+                        }
+                        let _ = r.batcher.draw_batch(tex_bg, move bg_quads, 0.0f32)?
+                        let _ = r.batcher.draw_batch(tex_border, move border_quads, 0.0f32)?
+                        if text_quads.len() > 0u64 {
+                            let _ = r.batcher.draw_batch(tex_text, move text_quads, 0.0f32)?
+                        }
+                        let _ = r.present_metal(mut m, width, height, 1.0f32, 1.0f32, 0.0f32, 0.0f32)?
+                        let surface = m.iosurface_ptr()
+                        let out: Option<u64> = if surface != 0u64 { .Some(surface) } else { .None }
+                        .Ok(out)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    p.renderer = .Some(r)
+                    p.metal = .Some(m)
+                    match result {
+                        .Ok(surface) => { mut_surface = surface },
+                        .Err(err) => fail err,
+                    }
+                },
+                .None => { p.renderer = .Some(r) },
+            }
+        },
+        .None => {},
+    }
+    mut_surface
+}
+
+/// Explicit debug capture of the perf overlay surface.
+pub fn PerfGpuOverlay.read_pixels(p: PerfGpuOverlay) -> Option<classicuo.graphics.SoftwareFrame>
+    needs { classicuo.graphics.NativeMetal } {
+    match p.metal {
+        .Some(m) => m.read_pixels(),
+        .None => .None,
+    }
+}
+
+/// Releases GPU resources for the perf overlay.
+pub fn PerfGpuOverlay.destroy_gpu(mut p: PerfGpuOverlay) needs { classicuo.graphics.NativeMetal } {
+    let old_metal = std.mem.take(mut p.metal)
+    match move old_metal {
+        .Some(m) => m.destroy(),
+        .None => {},
+    }
+    p.renderer = .None
+    p.width = 0u32
+    p.height = 0u32
+}

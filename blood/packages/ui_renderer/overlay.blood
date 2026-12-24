@@ -19,6 +19,17 @@ pub struct UiOverlayResult {
     pub revision: u64
 }
 
+/// Result of one GPU (Metal) UI overlay render. `surface` is the IOSurface pointer
+/// of the transparent/opaque overlay backbuffer, bound as an external window layer.
+pub struct UiGpuOverlayResult {
+    pub surface: u64
+    pub stats: UiDrawStats
+    pub reused: bool
+    pub state_digest: u64
+    pub revision: u64
+    pub rendered: bool
+}
+
 /// Stateful UI-only overlay cache: one persistent renderer/texture cache plus the
 /// last rendered frame, stats and deterministic digests. Resize, provider/dataset
 /// changes, explicit invalidation (reappearance/login/CPU fallback) or state digest
@@ -35,6 +46,9 @@ pub struct UiOverlayCache {
     priv revision: u64
     priv cached_frame: Option<classicuo.graphics.SoftwareFrame>
     priv cached_stats: UiDrawStats
+    priv metal: Option<classicuo.graphics.MetalBackend>
+    priv target_w: u32
+    priv target_h: u32
     pub renders: u64
     pub reused: u64
 }
@@ -52,6 +66,9 @@ pub fn UiOverlayCache.new() -> UiOverlayCache {
         revision: 0u64,
         cached_frame: .None,
         cached_stats: UiDrawStats {},
+        metal: .None,
+        target_w: 0u32,
+        target_h: 0u32,
         renders: 0u64,
         reused: 0u64,
     }
@@ -95,7 +112,31 @@ pub fn UiOverlayCache.clear(mut c: UiOverlayCache) {
     c.cached_frame = .None
     c.state_digest = 0u64
     c.provider_valid = false
+    c.provider_key = 0u64
     c.renderer.clear_cache()
+    // Force the next GPU render to recreate its backend/renderer and texture IDs.
+    c.target_w = 0u32
+    c.target_h = 0u32
+}
+
+/// Reads back the current GPU overlay surface pixels (only on explicit capture/debug).
+pub fn UiOverlayCache.read_pixels(c: UiOverlayCache) -> Option<classicuo.graphics.SoftwareFrame>
+    needs { classicuo.graphics.NativeMetal } {
+    match c.metal {
+        .Some(m) => m.read_pixels(),
+        .None => .None,
+    }
+}
+
+/// Releases GPU resources held by this cache (shutdown teardown).
+pub fn UiOverlayCache.destroy_gpu(mut c: UiOverlayCache) needs { classicuo.graphics.NativeMetal } {
+    let metal_opt = std.mem.take(mut c.metal)
+    match move metal_opt {
+        .Some(m) => m.destroy(),
+        .None => {},
+    }
+    c.target_w = 0u32
+    c.target_h = 0u32
 }
 
 /// Renders the UI tree over a transparent full-viewport frame, reusing cached
@@ -181,6 +222,144 @@ pub fn UiOverlayCache.render<P: UiTextureProvider>(
         state_digest,
         frame_digest,
         revision: c.revision,
+    }
+}
+
+/// GPU counterpart of `render_ui_only`: renders the UI tree into a transparent
+/// Metal surface at `width` x `height` (or `clear` for opaque screens), optionally
+/// scaled/offset into a `target_w` x `target_h` surface. Unchanged UI/options reuse
+/// the existing surface without re-encoding or CPU uploads.
+pub fn UiOverlayCache.render_gpu<P: UiTextureProvider>(
+    mut c: UiOverlayCache,
+    width: u32,
+    height: u32,
+    ui: classicuo.ui.Ui,
+    provider: P,
+    clear: color.Rgba,
+    opts: UiDrawOptions,
+    provider_key: u64,
+    external_key: u64,
+    target_w: u32,
+    target_h: u32,
+    scale_x: f32,
+    scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> UiGpuOverlayResult needs { classicuo.graphics.NativeMetal } fails { classicuo.graphics.GraphicsError } {
+    let tw = if target_w == 0u32 { width } else { target_w }
+    let th = if target_h == 0u32 { height } else { target_h }
+    if tw == 0u32 || th == 0u32 || width == 0u32 || height == 0u32 {
+        fail .ZeroSize
+    }
+    let resized = width != c.width || height != c.height || tw != c.target_w || th != c.target_h
+    if resized {
+        let metal_opt = std.mem.take(mut c.metal)
+        match move metal_opt {
+            .Some(m) => m.destroy(),
+            .None => {},
+        }
+        c.width = width
+        c.height = height
+        c.target_w = tw
+        c.target_h = th
+        c.renderer = UiRenderer.new(width, height)
+        c.valid = false
+        c.cached_frame = .None
+        c.state_digest = 0u64
+        c.provider_key = provider_key
+        c.provider_valid = true
+    } else if !c.provider_valid || c.provider_key != provider_key {
+        c.renderer.clear_cache()
+        let metal_opt = std.mem.take(mut c.metal)
+        match move metal_opt {
+            .Some(m) => m.destroy(),
+            .None => {},
+        }
+        c.provider_key = provider_key
+        c.provider_valid = true
+        c.valid = false
+        c.cached_frame = .None
+        c.state_digest = 0u64
+    }
+    let state_digest = ui_overlay_state_digest(width, height, ui, clear, opts, external_key)
+    state_digest = uir_digest_mix(state_digest, tw.to_u64())
+    state_digest = uir_digest_mix(state_digest, th.to_u64())
+    state_digest = uir_digest_f32(state_digest, scale_x)
+    state_digest = uir_digest_f32(state_digest, scale_y)
+    state_digest = uir_digest_f32(state_digest, offset_x)
+    state_digest = uir_digest_f32(state_digest, offset_y)
+    if c.valid && c.state_digest == state_digest {
+        if c.metal is .Some(_) {
+            let surface = match c.metal {
+                .Some(m) => m.iosurface_ptr(),
+                .None => 0u64,
+            }
+            if surface != 0u64 {
+                c.reused += 1u64
+                return UiGpuOverlayResult {
+                    surface,
+                    stats: c.cached_stats.clone(),
+                    reused: true,
+                    state_digest,
+                    revision: c.revision,
+                    rendered: false,
+                }
+            }
+        }
+    }
+    if c.metal is .None {
+        let m = classicuo.graphics.MetalBackend.new(tw, th)
+        if !m.is_ready() {
+            m.destroy()
+            fail .InvalidCommand
+        }
+        c.metal = .Some(m)
+    }
+    let metal_opt = std.mem.take(mut c.metal)
+    match move metal_opt {
+        .Some(m) => {
+            let outcome: Result<UiDrawStats, classicuo.graphics.GraphicsError> = try {
+                .Ok(c.renderer.render_gpu(
+                    mut m,
+                    ui,
+                    provider,
+                    clear,
+                    opts,
+                    tw,
+                    th,
+                    scale_x,
+                    scale_y,
+                    offset_x,
+                    offset_y,
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            match move outcome {
+                .Ok(stats) => {
+                    let surface = m.iosurface_ptr()
+                    c.metal = .Some(m)
+                    c.cached_stats = stats.clone()
+                    c.state_digest = state_digest
+                    c.valid = true
+                    c.revision += 1u64
+                    c.renders += 1u64
+                    UiGpuOverlayResult {
+                        surface,
+                        stats,
+                        reused: false,
+                        state_digest,
+                        revision: c.revision,
+                        rendered: true,
+                    }
+                },
+                .Err(err) => {
+                    c.metal = .Some(m)
+                    fail err
+                },
+            }
+        },
+        .None => fail .InvalidCommand,
     }
 }
 

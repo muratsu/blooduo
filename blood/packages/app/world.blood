@@ -263,6 +263,31 @@ pub fn App9WorldStage.render_session(
     (frame, stats)
 }
 
+/// Renders the default world-demo camera through Metal (`window` / `--world-demo`).
+pub fn App9WorldStage.render_default_gpu(
+    mut s: App9WorldStage,
+) -> Option<classicuo.uo_renderer.UorFrameStats>
+    needs { classicuo.graphics.NativeMetal } fails { classicuo.graphics.GraphicsError } {
+    if s.renderer.metal is .None {
+        if !s.renderer.enable_metal(s.dataset) {
+            return .None
+        }
+    }
+    let cam = match s.camera {
+        .Some(c) => c,
+        .None => app9_default_camera(s.dataset),
+    }
+    let scene = app9_world_scene_at(s.dataset, cam.0, cam.1, cam.2, 0u64)
+    let out = s.renderer.render_frame_gpu(s.dataset, scene)?
+    if out is .Some(stats) {
+        s.last_stats = stats.clone()
+        s.frames += 1u64
+        .Some(stats)
+    } else {
+        .None
+    }
+}
+
 /// Renders one live frame through the native Metal backend. Returns `.None` when
 /// Metal is unavailable or disabled.
 pub fn App9WorldStage.enable_gpu(
@@ -1205,6 +1230,102 @@ pub fn app9_render_world_demo_frames(
     (last_frame, report)
 }
 
+/// Offline world demo through native Metal; only one explicit readback is done for
+/// the PNG output after all frames have rendered on the GPU.
+priv fn app9_render_world_demo_frames_gpu(
+    set: classicuo.asset_set.UODataSet,
+    width: u32,
+    height: u32,
+    camera_x: i32,
+    camera_y: i32,
+    camera_z: i32,
+    frames: u64,
+) -> (classicuo.graphics.SoftwareFrame, App9WorldReport)
+    needs { classicuo.graphics.NativeMetal }
+    fails { classicuo.graphics.GraphicsError } {
+    let count = if frames == 0u64 { 1u64 } else { frames }
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let renderer = classicuo.uo_renderer.UorWorldRenderer.new(w, h)
+    if !renderer.enable_metal(set) {
+        fail .InvalidCommand
+    }
+    let pending: u64 = 0
+    let total_tiles = 0u64
+    let total_land = 0u64
+    let total_statics = 0u64
+    let total_multi = 0u64
+    let total_mobiles = 0u64
+    let total_items = 0u64
+    let total_effects = 0u64
+    let total_weather = 0u64
+    let total_gumps = 0u64
+    let total_texts = 0u64
+    let total_lights = 0u64
+    let total_culled = 0u64
+    let total_sprites = 0u64
+    while pending < count {
+        let scene = app9_world_scene_at(set, camera_x, camera_y, camera_z, 0u64)
+        let out = renderer.render_frame_gpu(set, scene)?
+        if out is .Some(stats) {
+            total_tiles += stats.tiles_scanned
+            total_land += stats.land_drawn
+            total_statics += stats.statics_drawn
+            total_multi += stats.multi_parts_drawn
+            total_mobiles += stats.mobiles_drawn
+            total_items += stats.items_drawn
+            total_effects += stats.effects_drawn
+            total_weather += stats.weather_drawn
+            total_gumps += stats.gumps_drawn
+            total_texts += stats.texts_drawn
+            total_lights += stats.lights_drawn
+            total_culled += stats.sprites_culled
+            total_sprites += stats.sprites_total
+        } else {
+            fail .NoCompletedFrame
+        }
+        pending += 1u64
+    }
+    let .Some(frame) = renderer.debug_readback() else {
+        fail .NoCompletedFrame
+    }
+    let last_hash = app5_pixel_hash(frame)
+    let cache = renderer.cache_stats()
+    let report = App9WorldReport {
+        frames: count,
+        width: frame.width,
+        height: frame.height,
+        hash: last_hash,
+        tiles_scanned: total_tiles,
+        land_drawn: total_land,
+        statics_drawn: total_statics,
+        multi_parts_drawn: total_multi,
+        mobiles_drawn: total_mobiles,
+        items_drawn: total_items,
+        effects_drawn: total_effects,
+        weather_drawn: total_weather,
+        gumps_drawn: total_gumps,
+        texts_drawn: total_texts,
+        lights_drawn: total_lights,
+        sprites_culled: total_culled,
+        sprites_total: total_sprites,
+        textures_created: cache.textures_created,
+        cache_hits: cache.hits,
+        cache_misses: cache.misses,
+        renderer_frames: renderer.frames,
+        pathfind_terrain: set.maps_loaded() && set.tiledata_loaded(),
+        auto_walk_steps: 0,
+        targeting: false,
+        selected_target: 0,
+    }
+    let metal_opt = std.mem.take(mut renderer.metal)
+    match move metal_opt {
+        .Some(m) => m.destroy(),
+        .None => {},
+    }
+    (frame, report)
+}
+
 priv fn app9_world_report_line(report: App9WorldReport, world_used: bool) -> str {
     let line = "pipeline: world=$world_used, frames=${report.frames}, "
     line.push("size=${report.width}x${report.height}, draws=${report.draws()}, ")
@@ -1223,14 +1344,14 @@ pub fn app9_run_headless_world(
     version: u32,
     language: str,
     profile: classicuo.configuration.Profile,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, classicuo.graphics.NativeMetal } {
     let _ = version
     let _ = language
     let _ = profile
     let path = app5_output_path(options)
     let cam = app9_default_camera(set)
     let rendered: Result<(classicuo.graphics.SoftwareFrame, App9WorldReport), classicuo.graphics.GraphicsError> = try {
-        let pair = app9_render_world_demo_frames(
+        let pair = app9_render_world_demo_frames_gpu(
             set,
             APP5_FRAME_WIDTH,
             APP5_FRAME_HEIGHT,
@@ -1241,7 +1362,7 @@ pub fn app9_run_headless_world(
         )?
         .Ok(pair)
     } catch {
-        _ => .Err(classicuo.graphics.GraphicsError.InvalidCommand),
+        err => .Err(err),
     }
     match rendered {
         .Ok(pair) => {
@@ -1273,7 +1394,13 @@ pub fn app9_run_window_world(
     version: u32,
     language: str,
     profile: classicuo.configuration.Profile,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    ui.WindowHost,
+    ui.MacUnsafeHost,
+    classicuo.graphics.NativeMetal,
+} {
     let desc = classicuo.graphics.WindowDesc {
         title: "classicuo.app world",
         width: APP5_FRAME_WIDTH,
@@ -1281,12 +1408,32 @@ pub fn app9_run_window_world(
     }
     let win = classicuo.graphics.UiWindowBackend.open(desc)
     if !win.is_open() {
-        let _ = write_line("window: unavailable, falling back to headless world PNG")
-        return app9_run_headless_world(options, set, version, language, profile)
+        let _ = write_line("error: window unavailable; native Metal presentation requires a window")
+        return 1
     }
+    let slot_opt = ui.ExternalSlot.new(1u32)
+    if slot_opt is .None {
+        let _ = write_line("error: native external texture slot unavailable")
+        win.close()
+        return 1
+    }
+    let .Some(primary_slot) = slot_opt else { return 1 }
     let path = app5_output_path(options)
     let stage = App9WorldStage.new(set, APP5_FRAME_WIDTH, APP5_FRAME_HEIGHT)
-    let total = App9WorldReport {
+    if !stage.enable_gpu() {
+        let _ = write_line("error: native Metal renderer unavailable")
+        win.close()
+        return 1
+    }
+    let surface0 = stage.gpu_surface()
+    if surface0 == 0u64 || !win.bind_external_surface(primary_slot, surface0, false) {
+        let _ = write_line("error: native Metal surface bind failed")
+        stage.destroy_gpu()
+        win.close()
+        return 1
+    }
+    let surface = surface0
+    let mut_total = App9WorldReport {
         frames: 0,
         width: APP5_FRAME_WIDTH,
         height: APP5_FRAME_HEIGHT,
@@ -1313,8 +1460,6 @@ pub fn app9_run_window_world(
         targeting: false,
         selected_target: 0,
     }
-    let last_frame = classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0u8, 0u8, 0u8, 0u8])
-    let last_hash = 0u64
     let mapped_events = 0u64
     let presented = 0u64
     let should_close = false
@@ -1330,59 +1475,85 @@ pub fn app9_run_window_world(
                 should_close = true
             }
             if mapped is .Resize { width, height } {
-                stage.resize(width, height)
+                stage.resize_gpu(width, height)
             }
         }
         if !should_close {
-            let rendered: Result<(classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats), classicuo.graphics.GraphicsError> = try {
-                .Ok(stage.render_default()?)
+            let rendered: Result<
+                Option<classicuo.uo_renderer.UorFrameStats>,
+                classicuo.graphics.GraphicsError,
+            > = try {
+                .Ok(stage.render_default_gpu()?)
             } catch {
-                err => .Err(err)
+                err => .Err(err),
             }
-            match rendered {
-                .Ok(pair) => {
-                    let frame = pair.0
-                    let stats = pair.1
-                    total.tiles_scanned += stats.tiles_scanned
-                    total.land_drawn += stats.land_drawn
-                    total.statics_drawn += stats.statics_drawn
-                    total.multi_parts_drawn += stats.multi_parts_drawn
-                    total.mobiles_drawn += stats.mobiles_drawn
-                    total.items_drawn += stats.items_drawn
-                    total.effects_drawn += stats.effects_drawn
-                    total.weather_drawn += stats.weather_drawn
-                    total.gumps_drawn += stats.gumps_drawn
-                    total.texts_drawn += stats.texts_drawn
-                    total.lights_drawn += stats.lights_drawn
-                    total.sprites_culled += stats.sprites_culled
-                    total.sprites_total += stats.sprites_total
-                    last_hash = app5_pixel_hash(frame)
-                    last_frame = frame
-                    total.frames += 1u64
-                    if win.present_frame(last_frame) {
-                        presented += 1u64
-                    } else {
+            let gpu_opt: Option<classicuo.uo_renderer.UorFrameStats> = match move rendered {
+                .Ok(v) => v,
+                .Err(err) => {
+                    let _ = write_line("error: window world Metal pipeline failed ($err)")
+                    failed = true
+                    .None
+                },
+            }
+            if gpu_opt is .Some(stats) {
+                mut_total.tiles_scanned += stats.tiles_scanned
+                mut_total.land_drawn += stats.land_drawn
+                mut_total.statics_drawn += stats.statics_drawn
+                mut_total.multi_parts_drawn += stats.multi_parts_drawn
+                mut_total.mobiles_drawn += stats.mobiles_drawn
+                mut_total.items_drawn += stats.items_drawn
+                mut_total.effects_drawn += stats.effects_drawn
+                mut_total.weather_drawn += stats.weather_drawn
+                mut_total.gumps_drawn += stats.gumps_drawn
+                mut_total.texts_drawn += stats.texts_drawn
+                mut_total.lights_drawn += stats.lights_drawn
+                mut_total.sprites_culled += stats.sprites_culled
+                mut_total.sprites_total += stats.sprites_total
+                let new_surface = stage.gpu_surface()
+                if new_surface == 0u64 || new_surface != surface {
+                    if !win.bind_external_surface(primary_slot, new_surface, false) {
+                        let _ = write_line("error: native Metal surface rebind failed")
                         failed = true
                     }
                 }
-                .Err(err) => {
-                    let _ = write_line("error: window world pipeline failed ($err)")
-                    failed = true
+                let surface_now = if new_surface != 0u64 { new_surface } else { surface }
+                if !failed {
+                    if win.present_gpu_layers(.Some(primary_slot), .None, .None, stage.width, stage.height) {
+                        presented += 1u64
+                        mut_total.frames += 1u64
+                    } else {
+                        let _ = write_line("error: native Metal presentation failed")
+                        failed = true
+                    }
                 }
+                surface = surface_now
+            } else if !failed {
+                let _ = write_line("error: native Metal world renderer returned no frame")
+                failed = true
             }
         }
         i += 1u64
     }
-    win.close()
-    total.width = last_frame.width
-    total.height = last_frame.height
-    total.hash = last_hash
     let cache = stage.renderer.cache_stats()
-    total.textures_created = cache.textures_created
-    total.cache_hits = cache.hits
-    total.cache_misses = cache.misses
-    total.renderer_frames = stage.renderer.frames
-    let _ = write_line(app9_world_report_line(total, true))
+    mut_total.textures_created = cache.textures_created
+    mut_total.cache_hits = cache.hits
+    mut_total.cache_misses = cache.misses
+    mut_total.renderer_frames = stage.renderer.frames
+    mut_total.pathfind_terrain = stage.dataset.maps_loaded() && stage.dataset.tiledata_loaded()
+    let last_frame_opt = stage.renderer.debug_readback()
+    let has_frame = last_frame_opt is .Some(_)
+    let last_frame = match move last_frame_opt {
+        .Some(f) => f,
+        .None => classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0u8, 0u8, 0u8, 0u8]),
+    }
+    if has_frame {
+        mut_total.hash = app5_pixel_hash(last_frame)
+    }
+    mut_total.width = last_frame.width
+    mut_total.height = last_frame.height
+    stage.destroy_gpu()
+    win.close()
+    let _ = write_line(app9_world_report_line(mut_total, true))
     let window_line = "window: presented=${presented} frames, mapped_events=${mapped_events}, closed=true"
     let _ = write_line(window_line)
     let written = try {

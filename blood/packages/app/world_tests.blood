@@ -221,7 +221,7 @@ test "world renderer renders synthetic preloaded dataset frames deterministicall
 }
 
 test "headless world pipeline writes png through render-demo path" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, classicuo.graphics.NativeMetal } {
         let set = app9_test_dataset()
         let options = default_options()
         options.command = .RenderDemo
@@ -255,7 +255,7 @@ test "headless world pipeline writes png through render-demo path" {
 }
 
 test "world stage renders metadata files loaded from a synthetic data dir" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, classicuo.graphics.NativeMetal } {
         let set = app9_test_dataset()
         let files = set.loaded_files()
         assert files.len() >= 6u64
@@ -1169,5 +1169,139 @@ test "world stage skips world map text spans when the canvas baked them" {
             }
         }
         assert !saw_overlay_text
+    }
+}
+
+
+test "gpu overlay cache renders through Metal scales fixed canvas and reuses unchanged surface" {
+    provide { classicuo.graphics.NativeMetal } {
+        if !classicuo.graphics.metal_available() {
+            return
+        }
+        let provider = classicuo.ui_renderer.UiMemoryTextures.new()
+        assert provider.add_gump_solid(0x20, 4, 4, [200, 40, 20, 255])
+        let ui = classicuo.ui.Ui.new(64, 48)
+        let _pic = ui.new_gump_pic(ui.root, 20, 20, 4, 4, 0x20, 0)
+        let opts = classicuo.ui_renderer.UiDrawOptions {
+            draw_base_backgrounds: false,
+            draw_placeholders: false,
+        }
+        let clear = color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        let cache = classicuo.ui_renderer.UiOverlayCache.new()
+        let r1 = cache.render_gpu(64, 48, ui, provider, clear, opts, 7u64, 9u64, 64, 48, 1.0f32, 1.0f32, 0.0f32, 0.0f32)?
+        assert r1.surface != 0u64 && r1.rendered && !r1.reused
+        assert r1.revision == 1u64 && r1.stats.sprites_drawn >= 1u64
+        let frame = cache.read_pixels() ?? classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0, 0, 0, 0])
+        let .Some(px) = frame.pixel(21u32, 21u32) else { assert false; return }
+        assert px == [200, 40, 20, 255]
+        let .Some(transparent) = frame.pixel(2u32, 2u32) else { assert false; return }
+        assert transparent == [0, 0, 0, 0]
+
+        let r2 = cache.render_gpu(64, 48, ui, provider, clear, opts, 7u64, 9u64, 64, 48, 1.0f32, 1.0f32, 0.0f32, 0.0f32)?
+        assert r2.reused && !r2.rendered && r2.surface == r1.surface
+        assert r2.revision == 1u64 && cache.renders == 1u64 && cache.reused == 1u64
+
+        let target_clear = color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let r3 = cache.render_gpu(64, 48, ui, provider, target_clear, opts, 7u64, 10u64, 128, 96, 2.0f32, 2.0f32, 0.0f32, 0.0f32)?
+        assert r3.rendered && !r3.reused
+        let scaled = cache.read_pixels() ?? classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0, 0, 0, 0])
+        assert scaled.width == 128u32 && scaled.height == 96u32
+        let .Some(px3) = scaled.pixel(43u32, 43u32) else { assert false; return }
+        assert px3 == [200, 40, 20, 255]
+        let .Some(bg3) = scaled.pixel(2u32, 2u32) else { assert false; return }
+        assert bg3 == [0, 0, 0, 255]
+        cache.destroy_gpu()
+    }
+}
+
+test "world stage and perf overlay render through native Metal surfaces" {
+    provide { std.sys.MemFs, classicuo.graphics.NativeMetal } {
+        if !classicuo.graphics.metal_available() {
+            return
+        }
+        let set = app9_test_dataset()
+        let stage = App9WorldStage.new(set, 160u32, 120u32)
+        app9_stage_set_camera(mut stage, 3, 3, 0)
+        assert stage.enable_gpu()
+        let gpu_stats = stage.render_default_gpu()?
+        assert gpu_stats is .Some(_)
+        assert stage.gpu_surface() != 0u64
+        let frame = stage.renderer.debug_readback() ?? classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0, 0, 0, 0])
+        assert app9_test_pixel_rgb(frame, 70u32, 60u32, [0, 255, 0])
+        assert stage.renderer.frames >= 1u64
+        stage.destroy_gpu()
+
+        let perf = PerfGpuOverlay.new()
+        let summary = PerfSummary { frames: 32u64, interval_median_ns: 16_000_000u64, draw_calls: 120u64 }
+        let surface = perf.render(summary, true, 320u32, 240u32)?
+        assert surface is .Some(_)
+        let perf_frame = perf.read_pixels() ?? classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0, 0, 0, 0])
+        let .Some(corner) = perf_frame.pixel(1u32, 1u32) else { assert false; return }
+        assert corner[3] > 0u8
+        perf.destroy_gpu()
+    }
+}
+
+test "interactive login and in-game UI render through Metal surfaces" {
+    provide {
+        classicuo.netio.NativeNet,
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+        classicuo.audio_engine.NativeCoreAudio,
+        classicuo.graphics.NativeMetal,
+    } {
+        if !classicuo.graphics.metal_available() {
+            return
+        }
+        let version = classicuo.utility.CV_706000
+        let settings = classicuo.configuration.Settings.new()
+        let profile = classicuo.configuration.Profile.new()
+        let rt = app11_live_start(
+            version,
+            0u32,
+            settings,
+            profile,
+            "offline",
+            0u16,
+            640u32,
+            480u32,
+            60u64,
+            .None,
+        )?
+        app8_test_attach_world(mut rt, 640u32, 480u32)
+        rt.automation.offline = true
+        let login = app11_interactive_login_gpu(mut rt)?
+        assert login is .Some(_)
+        let login_frame = app11_interactive_login_gpu_readback(rt) ?? classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0, 0, 0, 0])
+        assert login_frame.width == 640u32 && login_frame.height == 480u32
+        // Opaque black-clear login canvas has drawn non-black UI controls.
+        let mut_changed = false
+        let ly = 0u32
+        while ly < 480u32 {
+            let lx = 0u32
+            while lx < 640u32 {
+                if login_frame.pixel(lx, ly) is .Some(px) {
+                    if px[0] > 20u8 || px[1] > 20u8 || px[2] > 20u8 {
+                        mut_changed = true
+                    }
+                }
+                lx += 16u32
+            }
+            ly += 16u32
+        }
+        assert mut_changed
+        // Enter the world and render the transparent UI overlay surface.
+        let _ = app8_test_stage_session_in_game(mut rt.session, version, 0x1122_3344)
+        let overlay = app11_interactive_overlay_gpu(mut rt)?
+        assert overlay is .Some(_)
+        let overlay_frame = app11_interactive_overlay_gpu_readback(rt) ?? classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0, 0, 0, 0])
+        assert overlay_frame.width == 640u32 && overlay_frame.height == 480u32
+        app11_interactive_gpu_shutdown(mut rt)
+        app8_live_shutdown(mut rt)
     }
 }
