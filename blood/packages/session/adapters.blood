@@ -103,7 +103,12 @@ priv fn ses_enter_game_scene(mut s: Session) {
 priv fn ses_action_context(s: Session) -> classicuo.world.ActionContext {
     let profile = classicuo.world.ActionProfile.default()
     profile.enable_music = s.profile.enable_music
+    profile.use_alternate_journal = s.profile.use_alternate_journal
+    profile.enabled_criminal_action_query = s.profile.enabled_criminal_action_query
+    profile.hold_shift_to_split_stack = s.profile.hold_shift_to_split_stack
+    profile.hold_shift_for_context = s.profile.hold_shift_for_context
     profile.speech_hue = s.profile.speech_hue
+    profile.grab_bag_serial = s.profile.grab_bag_serial.to_u64()
     let ctx = classicuo.world.ActionContext.new(profile, ses_action_ui_state(s))
     ctx.version = s.version
     ctx.language = ses_language(s)
@@ -608,6 +613,27 @@ priv fn ses_dispose_gump_kind(
     kind: classicuo.packets.GumpKind,
     serial: Option<u32>,
 ) {
+    if kind is .SplitMenu {
+        let keys = s.split_menu_states.keys_view().to_vec()
+        for gid in keys {
+            if s.split_menu_states.get_cloned(gid) is .Some(g) {
+                let matches = if serial is .Some(value) {
+                    s.p5.ui.controls[g.id].local_serial == value
+                } else {
+                    true
+                }
+                if matches {
+                    if g.id < s.p5.ui.controls.len() && !s.p5.ui.controls[g.id].is_disposed {
+                        s.p5.ui.dispose(g.id)
+                    }
+                    let _ = s.split_menu_states.remove(gid)
+                    s.events.push(SessionEvent.GumpDisposed { gump: gid })
+                    return
+                }
+            }
+        }
+        return
+    }
     let ui_kind: classicuo.ui.GumpType = match kind {
         .PaperDoll => .PaperDoll,
         .Container => .Container,
@@ -620,6 +646,9 @@ priv fn ses_dispose_gump_kind(
             s.p5.ui.dispose(id)
             let _ = s.paperdoll_states.remove(id)
             let _ = s.container_states.remove(id)
+            if ui_kind == .MiniMap {
+                s.minimap_open = false
+            }
             s.events.push(SessionEvent.GumpDisposed { gump: id })
         }
         return
@@ -632,6 +661,9 @@ priv fn ses_dispose_gump_kind(
             s.p5.ui.dispose(i)
             let _ = s.paperdoll_states.remove(i)
             let _ = s.container_states.remove(i)
+            if ui_kind == .MiniMap {
+                s.minimap_open = false
+            }
             s.events.push(SessionEvent.GumpDisposed { gump: i })
             return
         }
@@ -768,8 +800,8 @@ priv fn ses_apply_packet5_actions(
                 s.events.push(SessionEvent.Log { message: "container_opened" })
             },
             .OpenCorpses { player } => {
-                let events = classicuo.world.open_corpse(mut s.state.world, player, ses_action_context(s))
-                ses_apply_game_events(mut s, events.events)
+                let _ = player
+                let _ = ses_try_open_corpses(mut s)
             },
             .SetWalkerWalkingFailed { serial, value } => {
                 let _ = serial
@@ -1080,8 +1112,43 @@ priv fn ses_apply_packet_action(
                 s.ctx2.wmap.set_ack_received()
             },
             .WMapSetEnable { enabled } => {
-                let _ = enabled
-                s.events.push(SessionEvent.Log { message: "wmap_set_enable" })
+                let input = classicuo.game.WorldMapEnableInput {
+                    has_new_movement: (s.p5.features.flags & classicuo.game.CLF_NEW_MOVEMENT_SYSTEM) != 0,
+                    encrypted: false,
+                    requested: enabled,
+                }
+                if s.ctx2.wmap.set_enable(input) {
+                    let options = classicuo.game.WorldMapRequestOptions {
+                        in_game: s.phase == .InGame,
+                        enabled: true,
+                        force: true,
+                    }
+                    if s.ctx2.wmap.request_party_guild_info(s.now_ms.to_u64(), options) {
+                        let len = s.net.packet_length(0xF0)
+                        let guild = classicuo.network.build_query_guild_position(len)
+                        ses_queue_packet(mut s, 0xF0, guild)
+                        if s.ctx3.party.leader != 0 {
+                            let mut_party_out_of_range = false
+                            for i in 0..10u64 {
+                                if s.ctx3.party.member_serial(i) is .Some(ms) {
+                                    let missing = s.state.world.mobiles.get_cloned(ms.to_u64()) is .None
+                                    let far = if s.state.world.mobiles.get_cloned(ms.to_u64()) is .Some(m) {
+                                        m.distance > s.state.world.view_range.to_i32()
+                                    } else {
+                                        true
+                                    }
+                                    if missing || far {
+                                        mut_party_out_of_range = true
+                                    }
+                                }
+                            }
+                            if mut_party_out_of_range {
+                                let party = classicuo.network.build_query_party_position(len)
+                                ses_queue_packet(mut s, 0xF0, party)
+                            }
+                        }
+                    }
+                }
             },
             .WMapAddOrUpdate { serial, x, y, hits, map, is_guild } => {
                 let options = classicuo.game.WorldMapUpdateOptions {
@@ -1111,7 +1178,7 @@ priv fn ses_apply_packet_action(
                 ses_queue_packet(mut s, id, bytes)
             },
             .TryOpenCorpses => {
-                s.events.push(SessionEvent.Log { message: "try_open_corpses" })
+                let _ = ses_try_open_corpses(mut s)
             },
             .BoatAddStep { serial, x, y, z, .. } => {
                 if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
@@ -1721,14 +1788,19 @@ priv fn ses_apply_packet1_actions(
             },
             .DenyMoveItemBranch { branch, serial } => {
                 let _ = branch
-                let _ = serial
-                s.events.push(SessionEvent.Log { message: "deny_move_item" })
+                if s.state.world.object_to_remove == serial.to_u64() {
+                    s.state.world.object_to_remove = 0
+                }
             },
             .EndDraggingItem => {
                 s.state.cursor.is_dragging_cursor_forced = false
             },
             .DropItemAccepted => {
-                s.events.push(SessionEvent.Log { message: "drop_item_accepted" })
+                let hold = s.state.cursor.item_hold
+                hold.set_enabled(false)
+                hold.dropped = false
+                s.state.cursor.item_hold = hold
+                s.p5.cursor.item_hold = hold
             },
         }
     }
@@ -1741,6 +1813,11 @@ priv fn ses_dispose_gump_by_server(mut s: Session, serial: u32) -> bool {
             && s.p5.ui.controls[i].server_serial == serial
         {
             s.p5.ui.dispose(i)
+            let _ = s.paperdoll_states.remove(i)
+            let _ = s.container_states.remove(i)
+            let _ = s.split_menu_states.remove(i)
+            let _ = s.question_states.remove(i)
+            let _ = s.shop_states.remove(i)
             s.events.push(SessionEvent.GumpDisposed { gump: i })
             return true
         }
@@ -1849,7 +1926,9 @@ priv fn ses_apply_packet2_actions(
                 ses_queue_packet(mut s, 0xBF, bytes)
             },
             .DoubleClickDelayed { serial } => {
-                s.game.double_click_delayed(serial.to_u32())
+                if s.state.world.player_serial != .Some(serial) {
+                    s.game.double_click_delayed(serial.to_u32())
+                }
             },
             .SendClientType => {
                 let len = s.net.packet_length(0xBF)
@@ -2652,6 +2731,7 @@ priv fn ses_apply_game_events(
             },
             .OpenMiniMap { toggle_size } => {
                 let _ = toggle_size
+                s.minimap_open = true
                 s.events.push(SessionEvent.UiTree {
                     kind: .Updated,
                     control: 0,
@@ -2661,6 +2741,8 @@ priv fn ses_apply_game_events(
             },
             .OpenWorldMap { create } => {
                 let _ = create
+                s.world_map_open = true
+                s.world_map_disposed = false
                 s.events.push(SessionEvent.UiTree {
                     kind: .Updated,
                     control: 0,
@@ -2695,14 +2777,17 @@ priv fn ses_apply_game_events(
                 }
             },
             .OpenAbilitiesBook => {
-                let _ = ses2_open_generic_gump(mut s, 100, 100, 300, 300, 0)
+                if !s.combat_book_open {
+                    let gid = ses2_open_generic_gump(mut s, 100, 100, 300, 300, 0)
+                    s.combat_book_open = true
+                    s.combat_book_gump = .Some(gid)
+                }
             },
             .DoubleClickQueued { serial } => {
                 s.game.double_click_delayed(serial.to_u32())
             },
             .ShowCriminalQuery { serial } => {
-                let _ = serial
-                s.events.push(SessionEvent.Log { message: "criminal_query" })
+                ses_show_criminal_query(mut s, serial)
             },
             .ClosePartyInvite => {
                 s.events.push(SessionEvent.Log { message: "close_party_invite" })
@@ -2723,9 +2808,7 @@ priv fn ses_apply_game_events(
                 ses_queue_packet(mut s, 0xBF, bytes)
             },
             .OpenSplitMenu { serial, x, y, amount } => {
-                let _ = serial
-                let _ = amount
-                let _ = ses2_open_generic_gump(mut s, x, y, 200, 120, serial.to_u32())
+                let _ = ses_open_split_menu(mut s, serial, x, y, amount)
             },
             .PickUpRequest { serial, amount } => {
                 let len = s.net.packet_length(0x07).to_i64()
@@ -2779,9 +2862,9 @@ priv fn ses_apply_game_events(
                 ses_queue_packet(mut s, 0x9B, bytes)
             },
             .QuestMenuRequest => {
-                let len = s.net.packet_length(0xBF)
+                let len = s.net.packet_length(0xD7)
                 let bytes = classicuo.network.build_quest_menu_request(len, ses2_player_serial(s))
-                ses_queue_packet(mut s, 0xBF, bytes)
+                ses_queue_packet(mut s, 0xD7, bytes)
             },
             .ProfileRequest { serial } => {
                 ses2_send_profile_request(mut s, serial)
@@ -2809,9 +2892,9 @@ priv fn ses_apply_game_events(
                 ses_queue_packet(mut s, id, bytes)
             },
             .GuildMenuRequest => {
-                let len = s.net.packet_length(0xBF)
+                let len = s.net.packet_length(0xD7)
                 let bytes = classicuo.network.build_guild_menu_request(len, ses2_player_serial(s))
-                ses_queue_packet(mut s, 0xBF, bytes)
+                ses_queue_packet(mut s, 0xD7, bytes)
             },
             .StatLockChange { stat, state } => {
                 let len = s.net.packet_length(0xBF)
@@ -2886,6 +2969,8 @@ priv fn ses_apply_game_events(
                 ses_queue_packet(mut s, 0xBF, bytes)
             },
             .ResetGrabBagSerial => {
+                s.profile.grab_bag_serial = 0u32
+                s.ctx2.profile.grab_bag_serial = 0u32
                 s.events.push(SessionEvent.Log { message: "reset_grab_bag_serial" })
             },
             .ShowPaperdoll { serial, minimize } => {

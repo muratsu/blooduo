@@ -1,0 +1,542 @@
+// Non-gump world/action wiring and local-gump state maintenance for `Session`.
+//
+// Criminal-action confirmation, split-stack menu flow, auto-opening corpses,
+// container eye/tick updates and local gump state cleanup live here so the shared
+// packet/UI dispatchers only need small, localized hooks.
+
+namespace classicuo.session
+
+pub struct SessionQuestionGump {
+    pub gump: classicuo.gumps.QuestionGump
+    pub serial: u64
+}
+
+// ── Criminal action query ───────────────────────────────────────────────────
+
+pub fn ses_show_criminal_query(mut s: Session, serial: u64) {
+    if s.question_states.len() > 0 {
+        return
+    }
+    let g = classicuo.gumps.QuestionGump.new(
+        mut s.p5.ui,
+        "This may flag\nyou criminal!",
+        200,
+        120,
+    )
+    let _ = s.question_states.insert(g.id, SessionQuestionGump { gump: g, serial });
+    s.events.push(SessionEvent.GumpOpened {
+        gump: g.id,
+        gump_type: .None,
+        local_serial: 0u32,
+        server_serial: 0u32,
+    })
+}
+
+priv fn ses_question_resolve(mut s: Session, gid: u64, button_id: i32) -> bool {
+    let .Some(state) = s.question_states.get_cloned(gid) else { return false }
+    let g = state.gump
+    let serial = state.serial
+    let answer = classicuo.gumps.QuestionGump.on_button_click(
+        mut s.p5.ui,
+        mut g,
+        button_id,
+    )
+    if answer is .None {
+        return false
+    }
+    let _ = s.question_states.remove(gid)
+    s.events.push(SessionEvent.GumpDisposed { gump: gid })
+    if answer == .Some(true) && serial != 0u64 {
+        let len = s.net.packet_length(0x05).to_i64()
+        let bytes = classicuo.network.build_attack_request(len, serial.to_u32())
+        ses_queue_packet(mut s, 0x05, bytes)
+    }
+    true
+}
+
+// ── Split stack menu ────────────────────────────────────────────────────────
+
+pub fn ses_open_split_menu(
+    mut s: Session,
+    serial: u64,
+    x: i32,
+    y: i32,
+    amount: u16,
+) -> u64 {
+    if amount <= 1u16 {
+        return 0u64
+    }
+    let keys = s.split_menu_states.keys_view().to_vec()
+    for gid in keys {
+        if s.split_menu_states.get_cloned(gid) is .Some(g) {
+            if s.p5.ui.controls[g.id].local_serial == serial.to_u32() {
+                return g.id
+            }
+        }
+    }
+    let opt = classicuo.gumps.SplitMenuGump.new(
+        mut s.p5.ui,
+        serial.to_u32(),
+        classicuo.renderer.Point.new(x, y),
+        .Some(amount.to_u32()),
+    )
+    let .Some(menu) = opt else { return 0u64 }
+    let gid = menu.id
+    let mouse = s.p5.ui.mouse_position
+    s.p5.ui.controls[gid].x = mouse.x - 80
+    s.p5.ui.controls[gid].y = mouse.y - 40
+    s.p5.ui.controls[gid].local_serial = serial.to_u32()
+    s.p5.ui.controls[gid].server_serial = 0u32
+    let _ = s.split_menu_states.insert(gid, menu);
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .None,
+        local_serial: serial.to_u32(),
+        server_serial: 0u32,
+    })
+    gid
+}
+
+pub fn ses_split_menu_set_amount(mut s: Session, amount: u16) -> bool {
+    let keys = s.split_menu_states.keys_view().to_vec()
+    if keys.len() == 0 {
+        return false
+    }
+    let gid = keys[keys.len() - 1u64]
+    let .Some(state) = s.split_menu_states.get_cloned(gid) else { return false }
+    let g = state
+    if g.id >= s.p5.ui.controls.len() || s.p5.ui.controls[g.id].is_disposed {
+        let _ = s.split_menu_states.remove(gid)
+        return false
+    }
+    let _ = classicuo.gumps.SplitMenuGump.set_text(
+        mut s.p5.ui,
+        mut g,
+        ses_uint_text(amount.to_i32()),
+    )
+    ses_split_menu_sync_label(mut s, g)
+    let _ = s.split_menu_states.insert(gid, g);
+    true
+}
+
+priv fn ses_uint_text(value: i32) -> str {
+    let text = ""
+    text.push_i64(value.to_i64())
+    text
+}
+
+priv fn ses_split_menu_sync_label(mut s: Session, g: classicuo.gumps.SplitMenuGump) {
+    if g.text_box_control < s.p5.ui.controls.len()
+        && !s.p5.ui.controls[g.text_box_control].is_disposed
+    {
+        let text = classicuo.textedit.StbTextBox.text(g.text_box)
+        let w = s.p5.ui.controls[g.text_box_control].width
+        let h = s.p5.ui.controls[g.text_box_control].height
+        s.p5.ui.set_label_text(g.text_box_control, text, w, h)
+    }
+}
+
+priv fn ses_split_menu_apply_pickup(
+    mut s: Session,
+    pickup: classicuo.gumps.SplitMenuPickup,
+) -> bool {
+    if s.phase != .InGame || s.state.cursor.item_hold.is_enabled() {
+        return false
+    }
+    let ctx = ses_action_context(s)
+    let mut_hold = s.state.cursor.item_hold
+    let plan = classicuo.world.pick_up(
+        mut s.state.world,
+        mut mut_hold,
+        pickup.serial.to_u64(),
+        pickup.x,
+        pickup.y,
+        pickup.amount,
+        .Some(classicuo.game.Point.new(pickup.x, pickup.y)),
+        false,
+        ctx,
+    )
+    if !plan.ok {
+        return false
+    }
+    s.state.cursor.item_hold = mut_hold
+    s.p5.cursor.item_hold = mut_hold
+    ses_apply_game_events(mut s, plan.events)
+    s.state.world.object_to_remove = 0
+    s.p5.world = s.state.world.clone()
+    true
+}
+
+pub fn ses_split_menu_confirm(mut s: Session, gid: u64) -> bool {
+    let .Some(state) = s.split_menu_states.get_cloned(gid) else { return false }
+    let g = state
+    if g.id >= s.p5.ui.controls.len() || s.p5.ui.controls[g.id].is_disposed {
+        let _ = s.split_menu_states.remove(gid)
+        s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        return false
+    }
+    let pickup = classicuo.gumps.SplitMenuGump.on_ok_mouse_up(
+        mut s.p5.ui,
+        mut g,
+        .Left,
+    )
+    let _ = s.split_menu_states.remove(gid)
+    s.events.push(SessionEvent.GumpDisposed { gump: gid })
+    if pickup is .Some(p) {
+        let _ = ses_split_menu_apply_pickup(mut s, p)
+        return true
+    }
+    false
+}
+
+pub fn ses_split_menu_click_control(mut s: Session, id: u64) -> bool {
+    let keys = s.split_menu_states.keys_view().to_vec()
+    for gid in keys {
+        if s.split_menu_states.get_cloned(gid) is .Some(g) {
+            if id == g.ok_button {
+                return ses_split_menu_confirm(mut s, gid)
+            }
+        }
+    }
+    false
+}
+
+priv fn ses_split_menu_handle_text_event(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let keys = s.split_menu_states.keys_view().to_vec()
+    for gid in keys {
+        let .Some(state) = s.split_menu_states.get_cloned(gid) else { continue }
+        let g = state
+        if g.id >= s.p5.ui.controls.len() || s.p5.ui.controls[g.id].is_disposed {
+            continue
+        }
+        if ev.target != g.text_box_control {
+            continue
+        }
+        if ev.kind == .KeyDown
+            && (ev.key == classicuo.input.KEY_RETURN || ev.key == classicuo.input.KEY_KP_ENTER)
+        {
+            return ses_split_menu_confirm(mut s, gid)
+        }
+        if ev.kind == .TextInput && ev.code >= 0 {
+            let input = ""
+            input.push_scalar(ev.code.to_u32())
+            let _ = classicuo.textedit.StbTextBox.on_text_input(mut g.text_box, input)
+            classicuo.gumps.SplitMenuGump.on_text_changed(mut s.p5.ui, mut g)
+            ses_split_menu_sync_label(mut s, g)
+            let _ = s.split_menu_states.insert(gid, g);
+            return true
+        }
+        if ev.kind == .KeyDown {
+            if ui10_key_to_text_box_key(ev.key) is .Some(key) {
+                let mods = classicuo.textedit.KeyModifiers {
+                    ctrl: (ev.mods & classicuo.input.MOD_CTRL) != 0,
+                    shift: (ev.mods & classicuo.input.MOD_SHIFT) != 0,
+                }
+                let _ = classicuo.textedit.StbTextBox.on_key_down(
+                    mut g.text_box,
+                    key,
+                    mods,
+                    "",
+                )
+                classicuo.gumps.SplitMenuGump.on_text_changed(mut s.p5.ui, mut g)
+                ses_split_menu_sync_label(mut s, g)
+                let _ = s.split_menu_states.insert(gid, g);
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ── Container tick / sounds / cleanup ───────────────────────────────────────
+
+pub fn ses_container_drop_sound(mut s: Session) -> bool {
+    let mouse = s.p5.ui.mouse_position
+    let .Some(hit) = s.p5.ui.hit_test(mouse.x, mouse.y) else { return false }
+    if hit >= s.p5.ui.controls.len() || s.p5.ui.controls[hit].is_disposed {
+        return false
+    }
+    let .Some(gid) = ui10_parent_gump(s.p5.ui, hit) else { return false }
+    if gid >= s.p5.ui.controls.len()
+        || s.p5.ui.controls[gid].gump_type != .Container
+        || s.p5.ui.controls[gid].is_disposed
+    {
+        return false
+    }
+    let .Some(state) = s.container_states.get_cloned(gid) else { return false }
+    let cg = state
+    cg.last_sound = .Some(classicuo.gumps.CONTAINER_DROP_SOUND)
+    let _ = s.container_states.insert(gid, cg);
+    s.events.push(SessionEvent.Sound { sound: classicuo.gumps.CONTAINER_DROP_SOUND })
+    true
+}
+
+pub fn ses_container_close_sound(mut s: Session, gid: u64) -> bool {
+    let .Some(state) = s.container_states.get_cloned(gid) else { return false }
+    let cg = state
+    let sound = cg.data.closed_sound
+    if sound != 0u16 {
+        cg.last_sound = .Some(sound)
+        let _ = s.container_states.insert(gid, cg);
+        s.events.push(SessionEvent.Sound { sound })
+        return true
+    }
+    false
+}
+
+pub fn ses_update_container_gumps(mut s: Session, now: u64) {
+    let keys = s.container_states.keys_view().to_vec()
+    for gid in keys {
+        let .Some(state_base) = s.container_states.get_cloned(gid) else { continue }
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = s.container_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+            continue
+        }
+        let state = state_base
+        let snapshot = ses_container_snapshot(s, state.serial, state.graphic)
+        classicuo.gumps.container_gump_update(
+            mut s.p5.ui,
+            mut state,
+            .Some(snapshot),
+            s.profile.clone(),
+            now.to_i64(),
+        )
+        if !state.valid
+            || state.gump >= s.p5.ui.controls.len()
+            || s.p5.ui.controls[state.gump].is_disposed
+        {
+            let _ = s.container_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        } else {
+            let _ = s.container_states.insert(gid, state);
+        }
+    }
+}
+
+pub fn ses_update_split_menus(mut s: Session) {
+    let keys = s.split_menu_states.keys_view().to_vec()
+    for gid in keys {
+        let .Some(state_base) = s.split_menu_states.get_cloned(gid) else { continue }
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = s.split_menu_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+            continue
+        }
+        let g = state_base
+        let serial = s.p5.ui.controls[g.id].local_serial.to_u64()
+        let alive = if s.state.world.get_item(serial) is .Some(it) {
+            !it.is_destroyed
+        } else {
+            false
+        }
+        let keep = classicuo.gumps.SplitMenuGump.update(mut s.p5.ui, mut g, alive)
+        if keep {
+            let _ = s.split_menu_states.insert(gid, g);
+        } else {
+            let _ = s.split_menu_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+}
+
+pub fn ses_cleanup_local_gumps(mut s: Session) {
+    let pd_keys = s.paperdoll_states.keys_view().to_vec()
+    for gid in pd_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = s.paperdoll_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+    let cg_keys = s.container_states.keys_view().to_vec()
+    for gid in cg_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = s.container_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+    let sm_keys = s.split_menu_states.keys_view().to_vec()
+    for gid in sm_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = s.split_menu_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+    let q_keys = s.question_states.keys_view().to_vec()
+    for gid in q_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = s.question_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+    let shop_keys = s.shop_states.keys_view().to_vec()
+    for gid in shop_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = s.shop_states.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+    if s.skills_state.clone() is .Some(g) {
+        if g.id >= s.p5.ui.controls.len() || s.p5.ui.controls[g.id].is_disposed {
+            s.skills_state = .None
+            s.events.push(SessionEvent.GumpDisposed { gump: g.id })
+        }
+    }
+    if s.status_state.clone() is .Some(g) {
+        if g.id >= s.p5.ui.controls.len() || s.p5.ui.controls[g.id].is_disposed {
+            s.status_state = .None
+            s.events.push(SessionEvent.GumpDisposed { gump: g.id })
+        }
+    }
+    if s.journal_state.clone() is .Some(g) {
+        if g.gump >= s.p5.ui.controls.len() || s.p5.ui.controls[g.gump].is_disposed {
+            s.journal_state = .None
+            s.events.push(SessionEvent.GumpDisposed { gump: g.gump })
+        }
+    }
+    if s.health_bar_state.clone() is .Some(g) {
+        if g.id >= s.p5.ui.controls.len() || s.p5.ui.controls[g.id].is_disposed {
+            s.health_bar_state = .None
+            s.events.push(SessionEvent.GumpDisposed { gump: g.id })
+        }
+    }
+    if s.combat_book_gump is .Some(gid) {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            s.combat_book_open = false
+            s.combat_book_gump = .None
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+    if s.world_map_open && !s.world_map_disposed {
+        for i in 0..s.p5.ui.controls.len() {
+            if s.p5.ui.controls[i].kind == .Gump
+                && s.p5.ui.controls[i].gump_type == .WorldMap
+                && s.p5.ui.controls[i].is_disposed
+            {
+                s.world_map_disposed = true
+            }
+        }
+    }
+    let tb_keys = s.ui10_text_boxes.keys_view().to_vec()
+    for id in tb_keys {
+        if id >= s.p5.ui.controls.len() || s.p5.ui.controls[id].is_disposed {
+            let _ = s.ui10_text_boxes.remove(id)
+        }
+    }
+}
+
+// ── Auto-open corpses / delayed double click ────────────────────────────────
+
+pub fn ses_try_open_corpses(mut s: Session) -> bool {
+    if !s.profile.auto_open_corpses {
+        return false
+    }
+    let options = s.profile.corpse_open_options
+    if (options == 1 || options == 3) && s.state.world.target.is_targeting {
+        return false
+    }
+    let .Some(ps) = s.state.world.player_serial else { return false }
+    let .Some(player) = s.state.world.mobiles.get_cloned(ps) else { return false }
+    if (options == 2 || options == 3) && (player.flags & classicuo.game.FLAG_HIDDEN) != 0 {
+        return false
+    }
+    let range = s.profile.auto_open_corpse_range.to_i32()
+    let keys = s.state.world.items.keys_view().to_vec()
+    let to_open: Vec<u64> = Vec.new()
+    for serial in keys {
+        if player.auto_opened_corpses.contains(serial) {
+            continue
+        }
+        if s.state.world.items.get_cloned(serial) is .Some(it) {
+            let d = if it.distance > 0 {
+                it.distance
+            } else {
+                classicuo.utility.distance(
+                    player.x.to_i32(),
+                    player.y.to_i32(),
+                    it.x.to_i32(),
+                    it.y.to_i32(),
+                )
+            }
+            if !it.is_destroyed && it.is_corpse() && d <= range {
+                to_open.push(serial)
+            }
+        }
+    }
+    if to_open.len() == 0 {
+        return false
+    }
+    let p = player
+    for serial in to_open {
+        p.auto_opened_corpses.push(serial)
+        s.game.double_click_delayed(serial.to_u32())
+    }
+    let _ = s.state.world.mobiles.insert(ps, p);
+    true
+}
+
+pub fn ses_process_delayed_click(mut s: Session) -> bool {
+    let world_copy = s.state.world.clone()
+    let clicked = s.game.use_item_queue.update(
+        s.now_ms.to_u64(),
+        { serial => world_copy.contains(serial.to_u64()) },
+    )
+    let .Some(serial) = clicked else { return false }
+    if s.phase != .InGame {
+        return false
+    }
+    let ctx = ses_action_context(s)
+    let events = classicuo.world.double_click(mut s.state.world, serial.to_u64(), ctx)
+    ses_apply_game_events(mut s, events)
+    true
+}
+
+// ── UI event hooks ──────────────────────────────────────────────────────────
+
+pub fn ses_world_misc_handle_ui_event(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if ev.kind == .ButtonClick {
+        let q_keys = s.question_states.keys_view().to_vec()
+        for gid in q_keys {
+            if gid == ev.target {
+                if ses_question_resolve(mut s, gid, ev.code.to_i32()) {
+                    return true
+                }
+            }
+        }
+    }
+    if ev.kind == .ButtonClick
+        || ev.kind == .MouseUp
+        || ev.kind == .PageChanged
+    {
+        let keys = s.split_menu_states.keys_view().to_vec()
+        for gid in keys {
+            if s.split_menu_states.get_cloned(gid) is .Some(g) {
+                let click_ok = (ev.kind == .ButtonClick
+                    && (ev.target == gid || ev.code.to_i32() == 0))
+                    || (ev.kind == .MouseUp
+                        && ev.button == .Left
+                        && (ev.target == g.ok_button || ev.target == gid))
+                    || (ev.kind == .PageChanged && ev.target == gid)
+                if click_ok {
+                    return ses_split_menu_confirm(mut s, gid)
+                }
+            }
+        }
+    }
+    if ev.kind == .KeyDown
+        || ev.kind == .TextInput
+        || ev.kind == .FocusEnter
+        || ev.kind == .FocusLost
+    {
+        if ses_split_menu_handle_text_event(mut s, ev) {
+            return true
+        }
+    }
+    false
+}
