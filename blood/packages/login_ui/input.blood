@@ -36,7 +36,9 @@ priv fn lui_apply_name_edit(mut m: LoginUi) {
     if m.creation.gump != 0 {
         let field = m.creation.name_field
         m.ui.controls[field].label.text = text.clone()
-        if !text.trim().is_empty() {
+        if !text.trim().is_empty()
+            && classicuo.gumps.validate_character_name(text.trim(), m.version) == 0
+        {
             lui_set_name_error(mut m, false)
         }
     }
@@ -186,32 +188,19 @@ priv fn lui_set_server_hover(mut m: LoginUi, list_index: i64, entered: bool) {
 priv fn lui_apply_profession(
     mut m: LoginUi,
     info: classicuo.assets.ProfessionInfo,
-) {
-    let stats = info.stats_val()
-    m.character.strength = if stats[0] < 0 { 0 } else { stats[0].to_u16() }
-    m.character.intelligence = if stats[1] < 0 { 0 } else { stats[1].to_u16() }
-    m.character.dexterity = if stats[2] < 0 { 0 } else { stats[2].to_u16() }
-    let defs = info.skill_def_val()
-    let skills_count = classicuo.gumps.char_creation_skills_count(m.version)
-    let count = if skills_count < 4 { skills_count } else { 4 }
-    for i in 0..count {
-        let skill_i64 = defs[i].skill_index()
-        if skill_i64 < 0 {
-            continue
-        }
-        let skill_index = skill_i64.to_u64()
-        if skill_index >= m.character.skills.len() {
-            continue
-        }
-        let value = defs[i].value()
-        let stored_value: u16 = if value < 0 { 0 } else { value.to_u16() }
-        m.character.skills[skill_index].value_fixed = stored_value
-        m.character.skills[skill_index].base_fixed = 0
-        m.character.skills[skill_index].cap_fixed = 0
-        m.character.skills[skill_index].lock = .Locked
+) -> i32 {
+    let result = classicuo.session.creation_apply_profession(
+        mut m.character,
+        info,
+        m.version,
+        m.features.flags,
+    )
+    if result != 0 {
+        return result
     }
     m.character.name = m.character_name.trim().clone()
     m.character.race = .Human
+    0
 }
 
 priv fn lui_select_profession(mut m: LoginUi, index: i64) {
@@ -220,9 +209,13 @@ priv fn lui_select_profession(mut m: LoginUi, index: i64) {
     }
     let info_opt = m.profession_options.get_cloned(index.to_u64())
     let .Some(info) = info_opt else { return }
+    let result = lui_apply_profession(mut m, info)
+    if result != 0 {
+        m.show_popup(classicuo.session.creation_message_text(result, ""))
+        return
+    }
     m.selected_profession_index = index
     m.profession = index.to_u8()
-    lui_apply_profession(mut m, info)
     lui_set_creation_step(mut m, .City)
 }
 
@@ -244,6 +237,15 @@ priv fn lui_creation_next(mut m: LoginUi) {
             lui_set_name_error(mut m, true)
             return
         }
+        let invalid = classicuo.gumps.validate_character_name(name, m.version)
+        if invalid > 0 {
+            lui_set_name_error_text(
+                mut m,
+                true,
+                classicuo.session.creation_message_text(invalid, ""),
+            )
+            return
+        }
         m.character_name = name.clone()
         m.character.name = name.clone()
         classicuo.textedit.StbTextBox.set_text(mut m.name_edit, name)
@@ -263,6 +265,11 @@ priv fn lui_creation_create(mut m: LoginUi) {
     let name = m.character_name.trim()
     if name.is_empty() {
         m.show_popup(CREATION_NAME_ERROR_TEXT)
+        return
+    }
+    let invalid = classicuo.gumps.validate_character_name(name, m.version)
+    if invalid > 0 {
+        m.show_popup(classicuo.session.creation_message_text(invalid, ""))
         return
     }
     if m.cities.len() == 0
@@ -379,6 +386,7 @@ priv fn lui_handle_login_button(mut m: LoginUi, button_id: i32) -> bool {
             true
         },
         classicuo.gumps.LOGIN_BUTTON_CREDITS => {
+            let _ = m.open_credits()
             m.actions.push(.OpenCredits)
             true
         },
@@ -437,6 +445,9 @@ priv fn lui_handle_character_button(mut m: LoginUi, button_id: i32) -> bool {
 }
 
 priv fn lui_handle_button_click(mut m: LoginUi, target: u64, button_id: i32) -> bool {
+    if m.credits.is_open(m.ui) {
+        return true
+    }
     if target == m.background.gump {
         if m.background.quit_button is .Some(_) {
             m.background.events.push(.Exit)
@@ -474,6 +485,9 @@ priv fn lui_handle_button_click(mut m: LoginUi, target: u64, button_id: i32) -> 
 }
 
 priv fn lui_handle_value_changed(mut m: LoginUi, target: u64, code: i64) -> bool {
+    if m.credits.is_open(m.ui) {
+        return false
+    }
     if m.screen != .Login {
         return false
     }
@@ -626,6 +640,7 @@ pub fn LoginUi.handle_mouse_up(
         }
     }
     lui_clear_ui_events(mut m)
+    m.credits.sync(m.ui)
     handled
 }
 
@@ -761,6 +776,10 @@ pub fn LoginUi.key_down(mut m: LoginUi, key: u32, mods: u32) -> bool {
         }
         return false
     }
+    if m.credits.is_open(m.ui) {
+        let _ = m.credits.handle_key(mut m.ui, key)
+        return true
+    }
     if key == classicuo.input.KEY_TAB {
         let _ = m.focus_next()
         return true
@@ -840,7 +859,7 @@ pub fn LoginUi.key_up(mut m: LoginUi, key: u32, mods: u32) -> bool {
 /// Printable text input into the focused account, password or character-name field.
 pub fn LoginUi.text_input(mut m: LoginUi, code_point: u32) -> bool {
     lui_clear_ui_events(mut m)
-    if m.popup_visible {
+    if m.popup_visible || m.credits.is_open(m.ui) {
         return false
     }
     let ch: str = ""

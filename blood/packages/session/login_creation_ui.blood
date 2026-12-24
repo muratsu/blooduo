@@ -1,0 +1,985 @@
+// Full character-creation flow and login-adjacent dialog wiring.
+//
+// The compact login UI keeps its three-page presentation, while this module wires
+// the full ported ClassicUO gump controllers (CreateCharAppearanceGump,
+// CreateCharProfessionGump, CreateCharTradeGump, CreateCharCityGump), the
+// CharCreationGump orchestrator, CreditsGump scrolling/music, and the complete
+// Send_CreateCharacter packet built from the real CreationCharacter state.
+
+namespace classicuo.session
+
+pub const CREATION_NAME_TOO_SHORT_CLILOC: i32 = 3000612
+pub const CREATION_NAME_INVALID_CLILOC: i32 = 3000611
+pub const CREATION_SKILL_GATED_CLILOC: i32 = 1063016
+pub const CREATION_SKILLS_DUPLICATE_CLILOC: i32 = 1080032
+pub const CREATION_OLD_SKILLS_CLILOC: str = "You must have three unique skills chosen!"
+pub const LOGIN_CREDITS_MUSIC_TRACK: i32 = 8
+pub const LOGIN_CREDITS_WIDTH: i32 = 640
+pub const LOGIN_CREDITS_HEIGHT: i32 = 480
+pub const LOGIN_CREDITS_TEXT_WIDTH: i32 = 400
+
+/// Resolves the cliloc ids emitted by the creation gumps to displayable text.
+pub fn creation_message_text(cliloc: i32, fallback: str) -> str {
+    if cliloc == CREATION_NAME_TOO_SHORT_CLILOC {
+        return "That name is too short."
+    }
+    if cliloc == CREATION_NAME_INVALID_CLILOC {
+        return "That name is invalid."
+    }
+    if cliloc == CREATION_SKILL_GATED_CLILOC {
+        return "You cannot choose that skill."
+    }
+    if cliloc == CREATION_SKILLS_DUPLICATE_CLILOC {
+        return "You must choose unique skills."
+    }
+    if !fallback.is_empty() {
+        return fallback.clone()
+    }
+    std.text.show(cliloc)
+}
+
+/// Default human male appearance produced by CreateCharAppearanceGump before any
+/// picker changes: graphic 0x0190, shoes 0x1710 hue 0x0384, pants 0x152F,
+/// shirt 0x1518, hair 8251, skin hue 1002 and hair/beard palette hue 1102.
+pub fn default_creation_character() -> classicuo.gumps.CreationCharacter {
+    let c = classicuo.gumps.CreationCharacter.new(classicuo.gumps.G1_SKILL_COUNT)
+    c.race = .Human
+    c.is_female = false
+    c.female_flag = false
+    c.graphic = 0x0190
+    c.hue = 1002
+    c.items.push(classicuo.gumps.CreationItem {
+        serial: 0x4000_0000 + classicuo.game.Layer.Shoes.code().to_u32(),
+        graphic: 0x1710,
+        hue: 0x0384,
+        layer: .Shoes,
+    })
+    c.items.push(classicuo.gumps.CreationItem {
+        serial: 0x4000_0000 + classicuo.game.Layer.Pants.code().to_u32(),
+        graphic: 0x152F,
+        hue: 2,
+        layer: .Pants,
+    })
+    c.items.push(classicuo.gumps.CreationItem {
+        serial: 0x4000_0000 + classicuo.game.Layer.Shirt.code().to_u32(),
+        graphic: 0x1518,
+        hue: 2,
+        layer: .Shirt,
+    })
+    c.items.push(classicuo.gumps.CreationItem {
+        serial: 0x4000_0000 + classicuo.game.Layer.Hair.code().to_u32(),
+        graphic: 8251,
+        hue: 1102,
+        layer: .Hair,
+    })
+    c
+}
+
+/// Applies a profession's real skill/stat template to `character` using the
+/// CharCreationGump rules. Returns 0 on success or 1063016 when Bushido/Ninjitsu
+/// was chosen without CLF_SAMURAI_NINJA (earlier assigned skills are cleared).
+pub fn creation_apply_profession(
+    mut character: classicuo.gumps.CreationCharacter,
+    info: classicuo.assets.ProfessionInfo,
+    version: u32,
+    feature_flags: u32,
+) -> i32 {
+    let skills_count = classicuo.gumps.char_creation_skills_count(version)
+    let defs = info.skill_def_val()
+    let stats = info.stats_val()
+    let allow_samurai_ninja = (feature_flags & classicuo.game.CLF_SAMURAI_NINJA) != 0
+    for i in 0..skills_count {
+        let skill_i64 = defs[i].skill_index()
+        if skill_i64 < 0 {
+            continue
+        }
+        let skill_index = skill_i64.to_u64()
+        if skill_index >= character.skills.len() {
+            continue
+        }
+        if !allow_samurai_ninja && (skill_index == 52 || skill_index == 53) {
+            for k in 0..i {
+                let prev_i64 = defs[k].skill_index()
+                if prev_i64 >= 0 {
+                    let prev = prev_i64.to_u64()
+                    if prev < character.skills.len() {
+                        character.skills[prev].value_fixed = 0
+                        character.skills[prev].base_fixed = 0
+                        character.skills[prev].cap_fixed = 0
+                        character.skills[prev].lock = .Locked
+                    }
+                }
+            }
+            return CREATION_SKILL_GATED_CLILOC
+        }
+        let value = defs[i].value()
+        let stored_value: u16 = if value < 0 { 0 } else { value.to_u16() }
+        character.skills[skill_index].value_fixed = stored_value
+        character.skills[skill_index].base_fixed = 0
+        character.skills[skill_index].cap_fixed = 0
+        character.skills[skill_index].lock = .Locked
+    }
+    character.strength = if stats[0] < 0 { 0 } else { stats[0].to_u16() }
+    character.intelligence = if stats[1] < 0 { 0 } else { stats[1].to_u16() }
+    character.dexterity = if stats[2] < 0 { 0 } else { stats[2].to_u16() }
+    0
+}
+
+/// Builds the exact `Send_CreateCharacter` (0x00 / 0xF8) packet from a full
+/// `CreationCharacter`, including race/gender, attributes, top skills, skin/hair,
+/// clothing hues, city, slot and profession.
+pub fn build_creation_character_packet(
+    packet_length: i64,
+    version: u32,
+    protocol: u32,
+    character: classicuo.gumps.CreationCharacter,
+    city_index: i32,
+    profession: u8,
+    client_ip: u32,
+    slot: u32,
+) -> Vec<u8> {
+    let skills = Vec.with_capacity<classicuo.network.CharacterSkill>(character.skills.len())
+    for i in 0..character.skills.len() {
+        let skill = character.skills[i]
+        skills.push(classicuo.network.CharacterSkill {
+            index: skill.index.to_u8(),
+            value_fixed: skill.value_fixed,
+        })
+    }
+    let hair: Option<classicuo.network.CharacterItem> = match character.find_item(.Hair) {
+        .Some(item) => .Some(classicuo.network.CharacterItem {
+            graphic: item.graphic,
+            hue: item.hue,
+        }),
+        .None => .None,
+    }
+    let beard: Option<classicuo.network.CharacterItem> = match character.find_item(.Beard) {
+        .Some(item) => .Some(classicuo.network.CharacterItem {
+            graphic: item.graphic,
+            hue: item.hue,
+        }),
+        .None => .None,
+    }
+    let shirt_hue: Option<u16> = match character.find_item(.Shirt) {
+        .Some(item) => .Some(item.hue),
+        .None => .None,
+    }
+    let pants_hue: Option<u16> = match character.find_item(.Pants) {
+        .Some(item) => .Some(item.hue),
+        .None => .None,
+    }
+    let name = character.name.trim()
+    classicuo.network.build_create_character(
+        packet_length,
+        version,
+        protocol,
+        name.clone(),
+        character.race,
+        character.is_female || character.female_flag,
+        character.strength,
+        character.dexterity,
+        character.intelligence,
+        character.hue,
+        skills.view_of(),
+        hair,
+        beard,
+        shirt_hue,
+        pants_hue,
+        city_index,
+        client_ip,
+        slot,
+        profession,
+    )
+}
+
+/// Sends a full character-creation request from the current character state.
+/// Mirrors LoginScene.CreateCharacter slot selection, last-character save, packet
+/// bytes and CharacterCreationDone step transition.
+pub fn Session.request_creation_character(
+    mut s: Session,
+    character: classicuo.gumps.CreationCharacter,
+    city_index: i32,
+    profession: u8,
+) -> bool {
+    if !s.connected {
+        return false
+    }
+    if s.login.current_login_step != .CharacterSelection
+        && s.login.current_login_step != .CharacterCreation
+    {
+        return false
+    }
+    let name = character.name.trim()
+    if name.is_empty() {
+        return false
+    }
+    let c2 = character.clone()
+    c2.name = name.clone()
+    let slot: u64 = s.login.characters.len()
+    for i in 0..s.login.characters.len() {
+        if s.login.characters[i].is_empty() {
+            slot = i
+            break
+        }
+    }
+    s.login.last_characters.save(
+        s.login.account.clone(),
+        s.login.server_name.clone(),
+        name,
+    )
+    s.login.current_login_step = .CharacterCreationDone
+    let modern = s.version >= classicuo.utility.CV_70160
+    let packet_id: u8 = if modern { 0xF8 } else { 0x00 }
+    let len = s.net.packet_length(0x00).to_i64()
+    let bytes = build_creation_character_packet(
+        len,
+        s.version,
+        s.protocol,
+        c2,
+        city_index,
+        profession,
+        s.local_ip,
+        slot.to_u32(),
+    )
+    ses_queue_packet(mut s, packet_id, bytes)
+    s.events.push(SessionEvent.CharacterCreateRequested {
+        name,
+        slot: slot.to_u32(),
+    })
+    ses_emit_login_step(mut s)
+    true
+}
+
+priv fn lcf_remove_child(mut ui: classicuo.ui.Ui, parent: u64, id: u64) {
+    if id == 0 || id >= ui.controls.len() {
+        return
+    }
+    if ui.controls[id].is_disposed {
+        return
+    }
+    if ui.controls[id].parent is .Some(p) {
+        let _ = parent
+        ui.remove(p, id)
+    }
+    ui.dispose(id)
+}
+
+priv fn lcf_clear_opt_gump(
+    mut ui: classicuo.ui.Ui,
+    parent: u64,
+    id: u64,
+    other: u64,
+) {
+    if id != 0 {
+        lcf_remove_child(mut ui, parent, id)
+    }
+    if other != 0 && other != id {
+        lcf_remove_child(mut ui, parent, other)
+    }
+}
+
+/// Full ClassicUO character-creation controller built from the ported gump models.
+pub struct CreationFlow {
+    pub orchestrator: classicuo.gumps.CharCreationGump
+    pub appearance: classicuo.gumps.CreateCharAppearanceGump
+    pub profession: Option<classicuo.gumps.CreateCharProfessionGump>
+    pub trade: Option<classicuo.gumps.CreateCharTradeGump>
+    pub city: Option<classicuo.gumps.CreateCharCityGump>
+    pub professions: classicuo.assets.Professions
+    pub cities: Vec<classicuo.gumps.CityInfo>
+    pub trade_skills: Vec<classicuo.gumps.TradeSkillOption>
+    pub maps_default_size: Vec<(i32, i32)>
+    pub profession_parent: Option<classicuo.assets.ProfessionInfo>
+    pub finished: bool
+    pub intent: Option<classicuo.gumps.CreateCharacterIntent>
+    pub last_message: str
+    pub last_cliloc: i32
+    pub back_to_login: bool
+    pub events: Vec<classicuo.gumps.CharCreationEvent>
+}
+
+pub fn CreationFlow.new(
+    mut ui: classicuo.ui.Ui,
+    parent: u64,
+    init: classicuo.gumps.CharCreationInit,
+    professions: classicuo.assets.Professions,
+    cities: Vec<classicuo.gumps.CityInfo>,
+    trade_skills: Vec<classicuo.gumps.TradeSkillOption>,
+    maps_default_size: Vec<(i32, i32)>,
+) -> CreationFlow {
+    let version = init.version
+    let language = init.language.clone()
+    let features = init.features
+    let locked = init.locked
+    let orchestrator = classicuo.gumps.CharCreationGump.new(
+        mut ui,
+        parent,
+        classicuo.gumps.CharCreationInit {
+            version,
+            language: language.clone(),
+            features,
+            locked,
+        },
+    )
+    if orchestrator.appearance_gump is .Some(old) {
+        if old != 0 && !ui.controls[old].is_disposed {
+            ui.remove(orchestrator.gump, old)
+            ui.dispose(old)
+        }
+    }
+    let appearance = classicuo.gumps.CreateCharAppearanceGump.new(
+        mut ui,
+        orchestrator.gump,
+        classicuo.gumps.CreateCharAppearanceInit {
+            version,
+            language: language.clone(),
+            features,
+            locked,
+        },
+    )
+    ui.controls[appearance.gump].page = 1
+    ui.set_active_page(appearance.gump, 1)
+    let final_orchestrator = orchestrator
+    final_orchestrator.appearance_gump = .Some(appearance.gump)
+    ui.change_page(final_orchestrator.gump, 1)
+    CreationFlow {
+        orchestrator: final_orchestrator,
+        appearance,
+        profession: .None,
+        trade: .None,
+        city: .None,
+        professions: professions.clone(),
+        cities: cities.clone(),
+        trade_skills: trade_skills.clone(),
+        maps_default_size: maps_default_size.clone(),
+        profession_parent: .None,
+        finished: false,
+        intent: .None,
+        last_message: "",
+        last_cliloc: 0,
+        back_to_login: false,
+        events: Vec.new(),
+    }
+}
+
+priv fn lcf_collect_orchestrator(mut f: CreationFlow) -> Option<i32> {
+    let events = std.mem.take(mut f.orchestrator.events)
+    let message: Option<i32> = .None
+    for ev in move events {
+        match ev {
+            .MessageBox { cliloc } => {
+                message = .Some(cliloc)
+            },
+            .ShowMessage { text } => {
+                f.last_message = text.clone()
+            },
+            .CreateCharacter(intent) => {
+                f.intent = .Some(intent)
+                f.finished = true
+            },
+            .StepBackToLogin => {
+                f.back_to_login = true
+            },
+            .LoadingButton { button_id } => {
+                let _ = button_id
+            },
+            .PageChanged { page } => {
+                let _ = page
+            },
+        }
+    }
+    message
+}
+
+priv fn lcf_show_message(mut f: CreationFlow, mut ui: classicuo.ui.Ui, text: str) {
+    f.last_message = text.clone()
+    f.events.push(classicuo.gumps.CharCreationEvent.ShowMessage { text: text.clone() })
+    f.orchestrator.show_message(mut ui, text)
+}
+
+priv fn lcf_handle_orchestrator_message(mut f: CreationFlow, mut ui: classicuo.ui.Ui) {
+    if lcf_collect_orchestrator(mut f) is .Some(cliloc) {
+        f.last_cliloc = cliloc
+        let text = creation_message_text(cliloc, "")
+        lcf_show_message(mut f, mut ui, text)
+    }
+}
+
+pub fn CreationFlow.on_appearance_click(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    button_id: i32,
+) -> bool {
+    if f.finished {
+        return false
+    }
+    if f.orchestrator.current_step != .Appearance {
+        return false
+    }
+    classicuo.gumps.CreateCharAppearanceGump.on_button_click(mut f.appearance, mut ui, button_id)
+    let events = std.mem.take(mut f.appearance.events)
+    for ev in move events {
+        match ev {
+            .StepBack => {
+                f.orchestrator.step_back(mut ui, 1)
+                let _ = lcf_collect_orchestrator(mut f)
+            },
+            .ShowMessage { cliloc } => {
+                f.last_cliloc = cliloc
+                let text = creation_message_text(cliloc, "")
+                lcf_show_message(mut f, mut ui, text)
+            },
+            .NextCharacter { character } => {
+                f.orchestrator.set_character(mut ui, character)
+                let _ = lcf_collect_orchestrator(mut f)
+                f.profession_parent = .None
+                lcf_enter_profession(mut f, mut ui, .None)
+            },
+        }
+    }
+    true
+}
+
+pub fn CreationFlow.appearance_set_name(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    text: str,
+) {
+    classicuo.gumps.CreateCharAppearanceGump.set_name_text(mut f.appearance, mut ui, text)
+}
+
+pub fn CreationFlow.appearance_input_name(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    code_point: u32,
+) {
+    classicuo.gumps.CreateCharAppearanceGump.input_name_text(mut f.appearance, mut ui, code_point)
+}
+
+pub fn CreationFlow.appearance_hair_option(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    index: i32,
+) -> bool {
+    classicuo.gumps.CreateCharAppearanceGump.set_hair_option(mut f.appearance, mut ui, index)
+}
+
+pub fn CreationFlow.appearance_facial_option(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    index: i32,
+) -> bool {
+    classicuo.gumps.CreateCharAppearanceGump.set_facial_option(mut f.appearance, mut ui, index)
+}
+
+pub fn CreationFlow.appearance_color(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    picker_index: u64,
+    selected_index: i32,
+) {
+    if picker_index >= f.appearance.color_pickers.len() || selected_index < 0 {
+        return
+    }
+    classicuo.gumps.CreateCharAppearanceGump.on_color_box_mouse_click(
+        mut f.appearance,
+        mut ui,
+        picker_index,
+        .Left,
+    )
+    let picker = f.appearance.color_pickers[picker_index].clone()
+    let column = selected_index % picker.columns
+    let row = selected_index / picker.columns
+    let px = column * picker.cell_w + 1
+    let py = row * picker.cell_h + 1
+    classicuo.gumps.CreateCharAppearanceGump.on_picker_box_mouse_up(
+        mut f.appearance,
+        mut ui,
+        picker_index,
+        px,
+        py,
+        .Left,
+    )
+}
+
+priv fn lcf_enter_profession(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    parent_info: Option<classicuo.assets.ProfessionInfo>,
+) {
+    let old_page = f.orchestrator.page2_gump ?? 0
+    let old_model = if f.profession is .Some(p) { p.gump } else { 0 }
+    lcf_clear_opt_gump(mut ui, f.orchestrator.gump, old_page, old_model)
+    f.orchestrator.page2_gump = .None
+    f.profession = .None
+    f.profession_parent = parent_info.clone()
+    let p = classicuo.gumps.CreateCharProfessionGump.new(
+        mut ui,
+        f.orchestrator.gump,
+        f.professions,
+        parent_info,
+        f.orchestrator.language,
+    )
+    let pid = p.gump
+    ui.controls[pid].page = 2
+    f.orchestrator.page2_gump = .Some(pid)
+    f.profession = .Some(p)
+    ui.change_page(f.orchestrator.gump, 2)
+}
+
+pub fn CreationFlow.profession_select(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    index: u64,
+) -> bool {
+    if f.orchestrator.current_step != .ChooseProfession {
+        return false
+    }
+    let .Some(p) = f.profession.clone() else { return false }
+    if index >= p.choices.len() {
+        return false
+    }
+    let p2 = p
+    classicuo.gumps.CreateCharProfessionGump.on_choice_mouse_up(
+        mut p2,
+        mut ui,
+        index,
+        .Left,
+    )
+    let events = std.mem.take(mut p2.events)
+    f.profession = .Some(p2)
+    for ev in move events {
+        match ev {
+            .SelectCategory(info) => {
+                lcf_enter_profession(mut f, mut ui, .Some(info.clone()))
+            },
+            .SelectProfession(info) => {
+                f.orchestrator.set_profession(mut ui, info)
+                let message = lcf_collect_orchestrator(mut f)
+                if message is .Some(cliloc) {
+                    f.last_cliloc = cliloc
+                    lcf_show_message(mut f, mut ui, creation_message_text(cliloc, ""))
+                } else if f.orchestrator.current_step == .ChooseTrade {
+                    lcf_enter_trade(mut f, mut ui)
+                } else if f.orchestrator.current_step == .ChooseCity {
+                    lcf_enter_city(mut f, mut ui)
+                }
+            },
+            .ReturnToTopLevel => {
+                lcf_enter_profession(mut f, mut ui, .None)
+            },
+            .StepBack => {
+                f.orchestrator.step_back(mut ui, 1)
+                let _ = lcf_collect_orchestrator(mut f)
+            },
+        }
+    }
+    true
+}
+
+pub fn CreationFlow.profession_back(mut f: CreationFlow, mut ui: classicuo.ui.Ui) -> bool {
+    if f.orchestrator.current_step != .ChooseProfession {
+        return false
+    }
+    let .Some(p) = f.profession.clone() else { return false }
+    let p2 = p
+    classicuo.gumps.CreateCharProfessionGump.on_button_click(
+        mut p2,
+        mut ui,
+        classicuo.gumps.CHAR_PROFESSION_BUTTON_PREV,
+    )
+    let events = std.mem.take(mut p2.events)
+    f.profession = .Some(p2)
+    for ev in move events {
+        match ev {
+            .ReturnToTopLevel => {
+                lcf_enter_profession(mut f, mut ui, .None)
+            },
+            .StepBack => {
+                let old_page = f.orchestrator.page2_gump ?? 0
+                let old_model = if f.profession is .Some(pm) { pm.gump } else { 0 }
+                lcf_clear_opt_gump(mut ui, f.orchestrator.gump, old_page, old_model)
+                f.profession = .None
+                f.orchestrator.page2_gump = .None
+                f.orchestrator.step_back(mut ui, 1)
+                let _ = lcf_collect_orchestrator(mut f)
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn lcf_enter_trade(mut f: CreationFlow, mut ui: classicuo.ui.Ui) {
+    let old_page = f.orchestrator.page3_gump ?? 0
+    let old_model = if f.trade is .Some(t) { t.gump } else { 0 }
+    lcf_clear_opt_gump(mut ui, f.orchestrator.gump, old_page, old_model)
+    f.orchestrator.page3_gump = .None
+    f.trade = .None
+    // CreateCharTradeGump's constructor resets every live skill before the trade
+    // sliders/combos are applied; mirror that on the orchestrator character.
+    for skill in mut f.orchestrator.character.skills {
+        skill.value_fixed = 0
+        skill.base_fixed = 0
+        skill.cap_fixed = 0
+        skill.lock = .Locked
+    }
+    let t = classicuo.gumps.CreateCharTradeGump.new(
+        mut ui,
+        f.orchestrator.gump,
+        f.orchestrator.version,
+        f.orchestrator.language,
+        f.orchestrator.locked,
+        mut f.orchestrator.character.clone(),
+        f.trade_skills,
+    )
+    let tid = t.gump
+    ui.controls[tid].page = 3
+    f.orchestrator.page3_gump = .Some(tid)
+    f.trade = .Some(t)
+    ui.change_page(f.orchestrator.gump, 3)
+}
+
+priv fn lcf_enter_city(mut f: CreationFlow, mut ui: classicuo.ui.Ui) {
+    let old_page = f.orchestrator.page4_gump ?? 0
+    let old_model = if f.city is .Some(c) { c.gump } else { 0 }
+    lcf_clear_opt_gump(mut ui, f.orchestrator.gump, old_page, old_model)
+    f.orchestrator.page4_gump = .None
+    f.city = .None
+    let profession_byte: u8 = 0
+    if f.orchestrator.selected_profession is .Some(info) {
+        let desc = info.description_index()
+        if desc > 0 {
+            profession_byte = desc.to_u8()
+        }
+    }
+    let c = classicuo.gumps.CreateCharCityGump.new(
+        mut ui,
+        f.orchestrator.gump,
+        classicuo.gumps.CitySelectionInit {
+            version: f.orchestrator.version,
+            profession: profession_byte,
+            cities: f.cities.clone(),
+            maps_default_size: f.maps_default_size.clone(),
+        },
+    )
+    let cid = c.gump
+    if c.no_city_found {
+        f.last_message = classicuo.gumps.CITY_NO_CITY_FOUND_MESSAGE
+        f.orchestrator.show_message(mut ui, classicuo.gumps.CITY_NO_CITY_FOUND_MESSAGE)
+        return
+    }
+    if c.selected_city is .Some(city) {
+        f.orchestrator.set_city(city.index)
+    }
+    ui.controls[cid].page = 4
+    f.orchestrator.page4_gump = .Some(cid)
+    f.city = .Some(c)
+    ui.change_page(f.orchestrator.gump, 4)
+}
+
+// Helper so CreationFlow doesn't need a separate version field; version is
+// available on the orchestrator.
+pub fn CreationFlow.version_of(f: CreationFlow) -> u32 {
+    f.orchestrator.version
+}
+
+pub fn CreationFlow.trade_select_attribute(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    index: u64,
+    value: i32,
+) -> bool {
+    let .Some(t) = f.trade.clone() else { return false }
+    let t2 = t
+    let changed = classicuo.gumps.CreateCharTradeGump.set_attribute_slider(
+        mut t2,
+        mut ui,
+        index,
+        value,
+    )
+    f.trade = .Some(t2)
+    changed
+}
+
+pub fn CreationFlow.trade_select_skill_slider(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    index: u64,
+    value: i32,
+) -> bool {
+    let .Some(t) = f.trade.clone() else { return false }
+    let t2 = t
+    let changed = classicuo.gumps.CreateCharTradeGump.set_skill_slider(
+        mut t2,
+        mut ui,
+        index,
+        value,
+    )
+    f.trade = .Some(t2)
+    changed
+}
+
+pub fn CreationFlow.trade_select_skill(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    combo_index: u64,
+    option_index: i32,
+) -> bool {
+    let .Some(t) = f.trade.clone() else { return false }
+    let t2 = t
+    let ok = classicuo.gumps.CreateCharTradeGump.select_skill(
+        mut t2,
+        mut ui,
+        combo_index,
+        option_index,
+    )
+    f.trade = .Some(t2)
+    ok
+}
+
+pub fn CreationFlow.trade_click(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    button_id: i32,
+) -> bool {
+    if f.orchestrator.current_step != .ChooseTrade {
+        return false
+    }
+    let .Some(t) = f.trade.clone() else { return false }
+    let t2 = t
+    let character = f.orchestrator.character.clone()
+    let accepted = classicuo.gumps.CreateCharTradeGump.on_button_click(
+        mut t2,
+        mut ui,
+        mut character,
+        button_id,
+    )
+    let events = std.mem.take(mut t2.events)
+    f.trade = .Some(t2)
+    if accepted {
+        let name = f.orchestrator.character.name.clone()
+        character.name = name
+        f.orchestrator.character = character
+        f.orchestrator.set_attributes(mut ui, true)
+        let _ = lcf_collect_orchestrator(mut f)
+        lcf_enter_city(mut f, mut ui)
+        return true
+    }
+    for ev in move events {
+        match ev {
+            .StepBack => {
+                let old_page = f.orchestrator.page3_gump ?? 0
+                let old_model = if f.trade is .Some(tm) { tm.gump } else { 0 }
+                lcf_clear_opt_gump(mut ui, f.orchestrator.gump, old_page, old_model)
+                f.trade = .None
+                f.orchestrator.page3_gump = .None
+                f.orchestrator.step_back(mut ui, 1)
+                let message = lcf_collect_orchestrator(mut f)
+                if message is .Some(cliloc) {
+                    f.last_cliloc = cliloc
+                    lcf_show_message(mut f, mut ui, creation_message_text(cliloc, ""))
+                } else {
+                    f.profession_parent = .None
+                    lcf_enter_profession(mut f, mut ui, .None)
+                }
+            },
+            .ValidationFailed { cliloc, fallback } => {
+                f.last_cliloc = cliloc
+                let text = creation_message_text(cliloc, fallback)
+                lcf_show_message(mut f, mut ui, text)
+            },
+            .AttributesAccepted { strength, intelligence, dexterity } => {
+                let _ = strength
+                let _ = intelligence
+                let _ = dexterity
+            },
+        }
+    }
+    false
+}
+
+pub fn CreationFlow.city_click(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    button_id: i32,
+) -> bool {
+    if f.orchestrator.current_step != .ChooseCity {
+        return false
+    }
+    let .Some(c) = f.city.clone() else { return false }
+    let c2 = c
+    let handled = classicuo.gumps.CreateCharCityGump.on_button_click(mut c2, mut ui, button_id)
+    let events = std.mem.take(mut c2.events)
+    f.city = .Some(c2)
+    for ev in move events {
+        match ev {
+            .NoCityFound => {
+                f.last_message = classicuo.gumps.CITY_NO_CITY_FOUND_MESSAGE
+            },
+            .CitySelected { list_index, city_info_index } => {
+                let _ = list_index
+                f.orchestrator.set_city(city_info_index)
+            },
+            .Finish { city_index, profession } => {
+                if city_index is .Some(idx) {
+                    f.orchestrator.set_city(idx)
+                }
+                let intent = f.orchestrator.create_character(mut ui, profession)
+                f.intent = .Some(intent)
+                f.finished = true
+                ui.controls[f.orchestrator.gump].is_visible = false
+                let _ = lcf_collect_orchestrator(mut f)
+            },
+            .StepBack { steps } => {
+                let old_page = f.orchestrator.page4_gump ?? 0
+                let old_model = if f.city is .Some(cm) { cm.gump } else { 0 }
+                f.orchestrator.step_back(mut ui, steps)
+                let message = lcf_collect_orchestrator(mut f)
+                if old_page != 0 || old_model != 0 {
+                    lcf_clear_opt_gump(mut ui, f.orchestrator.gump, old_model, old_page)
+                }
+                f.city = .None
+                if message is .Some(cliloc) {
+                    f.last_cliloc = cliloc
+                    lcf_show_message(mut f, mut ui, creation_message_text(cliloc, ""))
+                } else if f.orchestrator.current_step == .ChooseTrade {
+                    f.orchestrator.page4_gump = .None
+                    lcf_enter_trade(mut f, mut ui)
+                } else if f.orchestrator.current_step == .ChooseProfession {
+                    f.orchestrator.page4_gump = .None
+                    f.profession_parent = .None
+                    lcf_enter_profession(mut f, mut ui, .None)
+                }
+            },
+        }
+    }
+    handled
+}
+
+pub fn CreationFlow.loading_button(
+    mut f: CreationFlow,
+    mut ui: classicuo.ui.Ui,
+    button_id: i32,
+) -> bool {
+    if f.orchestrator.loading_gump_id is .None {
+        return false
+    }
+    f.orchestrator.on_loading_button_click(mut ui, button_id)
+    true
+}
+
+pub fn CreationFlow.update(mut f: CreationFlow, mut ui: classicuo.ui.Ui) {
+    if f.orchestrator.current_step == .ChooseCity {
+        let .Some(c) = f.city.clone() else { return }
+        let c2 = c
+        classicuo.gumps.CreateCharCityGump.update(mut c2, mut ui)
+        f.city = .Some(c2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Credits overlay
+// ---------------------------------------------------------------------------
+
+/// Active credits dialog state for the login UI. `open` creates a real
+/// CreditsGump (0x0500 background, scrolling CREDITS_TEXT, track 8 request),
+/// `update` advances scrolling, and right-click/Escape/Return close it.
+pub struct CreditsOverlay {
+    pub gump: Option<classicuo.gumps.CreditsGump>
+    pub pending_music: Option<i32>
+}
+
+pub fn CreditsOverlay.new() -> CreditsOverlay {
+    CreditsOverlay { gump: .None, pending_music: .None }
+}
+
+pub fn CreditsOverlay.is_open(self_: CreditsOverlay, ui: classicuo.ui.Ui) -> bool {
+    if self_.gump is .Some(g) {
+        return g.id < ui.controls.len() && !ui.controls[g.id].is_disposed
+    }
+    false
+}
+
+pub fn CreditsOverlay.open(
+    mut self_: CreditsOverlay,
+    mut ui: classicuo.ui.Ui,
+    width: i32,
+    height: i32,
+    text_width: i32,
+) -> u64 {
+    if self_.gump is .Some(g) {
+        if g.id < ui.controls.len() && !ui.controls[g.id].is_disposed {
+            return g.id
+        }
+    }
+    let g = classicuo.gumps.CreditsGump.new(mut ui, width, height, text_width)
+    let id = g.id
+    let g2 = g
+    if g2.take_music_request() is .Some(track) {
+        self_.pending_music = .Some(track)
+    }
+    self_.gump = .Some(g2)
+    id
+}
+
+pub fn CreditsOverlay.close(mut self_: CreditsOverlay, mut ui: classicuo.ui.Ui) {
+    if self_.gump is .Some(g) {
+        if g.id < ui.controls.len() && !ui.controls[g.id].is_disposed {
+            ui.dispose(g.id)
+        }
+    }
+    self_.gump = .None
+}
+
+pub fn CreditsOverlay.update(
+    mut self_: CreditsOverlay,
+    mut ui: classicuo.ui.Ui,
+    now: u64,
+) -> bool {
+    if !self_.is_open(ui) {
+        self_.gump = .None
+        return false
+    }
+    let .Some(g) = self_.gump else { return false }
+    let g2 = g
+    let changed = classicuo.gumps.CreditsGump.update(mut ui, mut g2, now)
+    if g2.take_music_request() is .Some(track) {
+        self_.pending_music = .Some(track)
+    }
+    self_.gump = .Some(g2)
+    changed
+}
+
+pub fn CreditsOverlay.take_music_request(mut self_: CreditsOverlay) -> Option<i32> {
+    let request = self_.pending_music
+    self_.pending_music = .None
+    request
+}
+
+pub fn CreditsOverlay.sync(mut self_: CreditsOverlay, ui: classicuo.ui.Ui) {
+    if self_.gump is .Some(g) {
+        if g.id >= ui.controls.len() || ui.controls[g.id].is_disposed {
+            self_.gump = .None
+        }
+    }
+}
+
+pub fn CreditsOverlay.handle_key(
+    mut self_: CreditsOverlay,
+    mut ui: classicuo.ui.Ui,
+    key: u32,
+) -> bool {
+    if !self_.is_open(ui) {
+        self_.gump = .None
+        return false
+    }
+    if key == classicuo.input.KEY_ESCAPE
+        || key == classicuo.input.KEY_RETURN
+        || key == classicuo.input.KEY_KP_ENTER
+    {
+        self_.close(mut ui)
+        return true
+    }
+    false
+}
