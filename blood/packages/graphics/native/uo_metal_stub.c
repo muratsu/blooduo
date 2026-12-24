@@ -35,3 +35,14 @@ int64_t uo_metal_destroy_render_target(uint64_t handle, uint64_t id) { (void)han
 int64_t uo_metal_draw_triangles(uint64_t handle, uint64_t source_kind, uint64_t source_id, const float *verts, size_t vert_len, uint64_t triangle_count) {
     (void)handle; (void)source_kind; (void)source_id; (void)verts; (void)vert_len; (void)triangle_count; return 0;
 }
+uint64_t uo_metal_buffer_allocations(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_buffer_reuses(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_buffer_bytes_allocated(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_pooled_buffers(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_draw_submissions(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_draw_calls(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_triangles(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_encoded_bytes(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_frame_encodes(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_last_encode_ns(uint64_t handle) { (void)handle; return 0u; }
+uint64_t uo_metal_last_present_ns(uint64_t handle) { (void)handle; return 0u; }

@@ -614,3 +614,234 @@ test "metal backend matches software effect blend states" {
         assert metal_run_effect_blends()?
     }
 }
+
+priv fn metal_frame_close(a: SoftwareFrame, b: SoftwareFrame, tol: i32) -> bool {
+    if a.width != b.width || a.height != b.height {
+        return false
+    }
+    let y: u32 = 0u32
+    while y < a.height {
+        let x: u32 = 0u32
+        while x < a.width {
+            if !metal_close_px(metal_frame_px(a, x, y), metal_frame_px(b, x, y), tol) {
+                return false
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    true
+}
+
+priv fn metal_frame_equal(a: SoftwareFrame, b: SoftwareFrame) -> bool {
+    if a.width != b.width || a.height != b.height {
+        return false
+    }
+    let y: u32 = 0u32
+    while y < a.height {
+        let x: u32 = 0u32
+        while x < a.width {
+            if metal_frame_px(a, x, y) != metal_frame_px(b, x, y) {
+                return false
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    true
+}
+
+// Mixed shader-mode batch plus a second submission so one frame exercises
+// shader-mode grouping, intra-frame buffer reuse and cross-frame slot reuse.
+priv fn metal_pool_frame_commands() -> Vec<Command> fails { GraphicsError } {
+    let enc = CommandEncoder.new(8, 8)
+    let tex = enc.create_texture(4, 4, [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        200, 100, 50, 255, 50, 100, 200, 255, 20, 220, 120, 255, 240, 20, 160, 255,
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        250, 240, 230, 255, 220, 210, 200, 255, 190, 180, 170, 255, 160, 150, 140, 255,
+    ])?
+    enc.begin_frame(mblack())?
+    enc.set_blend(.Opaque)
+    let quads: Vec<SpriteQuad> = []
+    quads.push(SpriteQuad.axis_aligned(
+        0.0f32, 0.0f32, 2.0f32, 8.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(),
+    ))
+    quads.push(SpriteQuad.axis_aligned(
+        2.0f32, 0.0f32, 2.0f32, 8.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(),
+    ))
+    let land = HueParams { hue: 0.0f32, shader: SHADER_LAND, alpha: 1.0f32 }
+    quads.push(SpriteQuad.axis_aligned(
+        4.0f32, 0.0f32, 2.0f32, 8.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, land,
+    ))
+    assert enc.draw_sprite_batch(tex, move quads, 0.0f32)?
+    let land2 = HueParams { hue: 0.0f32, shader: SHADER_LAND, alpha: 1.0f32 }
+    enc.draw_sprite(tex, 6.0f32, 0.0f32, 2.0f32, 8.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, land2, 0.0f32)?
+    enc.end_frame()?
+    enc.present()?
+    enc.destroy_texture(tex)?
+    enc.take_commands()
+}
+
+priv fn metal_pool_reuse_parity() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    let s0 = mb.stats()
+    if s0.buffer_allocations != 0u64 || s0.buffer_reuses != 0u64
+        || s0.buffer_bytes_allocated != 0u64 || s0.pooled_buffers != 0u64
+        || s0.draw_submissions != 0u64 || s0.draw_calls != 0u64
+        || s0.triangles != 0u64 || s0.encoded_bytes != 0u64
+        || s0.frame_encodes != 0u64 {
+        mb.destroy()
+        return false
+    }
+
+    let cmds = metal_pool_frame_commands()?
+    let cmds2 = cmds.clone()
+    let sw = SoftwareBackend.new(8, 8)
+    let _ = submit(mut sw, cmds.clone())?
+    let .Some(sframe) = sw.presented() else {
+        mb.destroy()
+        return false
+    }
+
+    let _ = mb.submit(cmds)?
+    let .Some(frame1) = mb.presented() else {
+        mb.destroy()
+        return false
+    }
+    let s1 = mb.stats()
+    let ok = true
+    if s1.buffer_allocations != 1u64 || s1.buffer_reuses != 1u64 {
+        ok = false
+    }
+    if s1.pooled_buffers != 1u64 || s1.buffer_bytes_allocated < 65536u64 {
+        ok = false
+    }
+    if s1.draw_submissions != 2u64 || s1.draw_calls != 3u64 {
+        ok = false
+    }
+    if s1.triangles != 8u64 || s1.encoded_bytes != 1056u64 {
+        ok = false
+    }
+    if s1.frame_encodes != 1u64 {
+        ok = false
+    }
+    if s1.buffer_allocations + s1.buffer_reuses != s1.draw_submissions {
+        ok = false
+    }
+    if !metal_frame_close(frame1, sframe, 2) {
+        ok = false
+    }
+
+    // Second frame begins after the first completed via presented(), so the
+    // same pooled buffer must be reused without another allocation.
+    let _ = mb.submit(cmds2)?
+    let .Some(frame2) = mb.presented() else {
+        mb.destroy()
+        return false
+    }
+    let s2 = mb.stats()
+    if s2.buffer_allocations != 1u64 || s2.buffer_reuses != 3u64 {
+        ok = false
+    }
+    if s2.pooled_buffers != 1u64 || s2.buffer_bytes_allocated != s1.buffer_bytes_allocated {
+        ok = false
+    }
+    if s2.draw_submissions != 4u64 || s2.draw_calls != 6u64 {
+        ok = false
+    }
+    if s2.triangles != 16u64 || s2.encoded_bytes != 2112u64 {
+        ok = false
+    }
+    if s2.frame_encodes != 2u64 {
+        ok = false
+    }
+    if s2.buffer_allocations + s2.buffer_reuses != s2.draw_submissions {
+        ok = false
+    }
+    if mb.buffer_allocations() != s2.buffer_allocations
+        || mb.buffer_reuses() != s2.buffer_reuses
+        || mb.draw_calls() != s2.draw_calls
+        || mb.triangles() != s2.triangles
+        || mb.encoded_bytes() != s2.encoded_bytes {
+        ok = false
+    }
+    if !metal_frame_equal(frame2, frame1) || !metal_frame_close(frame2, sframe, 2) {
+        ok = false
+    }
+    mb.destroy()
+    ok
+}
+
+test "metal backend vertex buffer pool reuses slots with output parity" {
+    provide { NativeMetal } {
+        assert metal_pool_reuse_parity()?
+    }
+}
+
+priv fn metal_pool_large_batch() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let mb = MetalBackend.new(16, 16)
+    if !mb.is_ready() {
+        return true
+    }
+    let enc = CommandEncoder.new(16, 16)
+    let tex = enc.create_texture(2, 2, [
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255,
+    ])?
+    enc.begin_frame(mblack())?
+    enc.set_blend(.Opaque)
+    let quads: Vec<SpriteQuad> = []
+    let i: u64 = 0u64
+    while i < 600u64 {
+        quads.push(SpriteQuad.axis_aligned(
+            0.0f32, 0.0f32, 16.0f32, 16.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(),
+        ))
+        i += 1u64
+    }
+    assert enc.draw_sprite_batch(tex, move quads, 0.0f32)?
+    enc.end_frame()?
+    enc.present()?
+    enc.destroy_texture(tex)?
+    let cmds = enc.take_commands()
+    let sw = SoftwareBackend.new(16, 16)
+    let _ = submit(mut sw, cmds.clone())?
+    let .Some(sframe) = sw.presented() else {
+        mb.destroy()
+        return false
+    }
+    let _ = mb.submit(cmds)?
+    let .Some(mframe) = mb.presented() else {
+        mb.destroy()
+        return false
+    }
+    let s = mb.stats()
+    let ok = s.buffer_allocations == 1u64
+        && s.buffer_reuses == 0u64
+        && s.buffer_bytes_allocated >= 158400u64
+        && s.pooled_buffers == 1u64
+        && s.draw_submissions == 1u64
+        && s.draw_calls == 1u64
+        && s.triangles == 1200u64
+        && s.encoded_bytes == 158400u64
+        && s.frame_encodes == 1u64
+        && s.buffer_allocations + s.buffer_reuses == s.draw_submissions
+        && metal_frame_close(mframe, sframe, 2)
+    mb.destroy()
+    ok
+}
+
+test "metal backend vertex buffer pool grows for large batches" {
+    provide { NativeMetal } {
+        assert metal_pool_large_batch()?
+    }
+}

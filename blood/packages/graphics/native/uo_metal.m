@@ -13,11 +13,18 @@
 #import <QuartzCore/QuartzCore.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
+#if defined(__APPLE__) && __has_include(<os/signpost.h>)
+#import <os/signpost.h>
+#define UO_METAL_HAS_SIGNPOSTS 1
+#else
+#define UO_METAL_HAS_SIGNPOSTS 0
+#endif
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 typedef struct UoTexEntry {
     uint64_t id;
@@ -31,6 +38,22 @@ typedef struct UoTexList {
     size_t len;
     size_t cap;
 } UoTexList;
+
+typedef struct UoVBufferSlot {
+    id<MTLBuffer> buffer;
+    size_t capacity;
+    // Command buffer that last referenced this slot; retained until completion.
+    id<MTLCommandBuffer> last_cmd;
+} UoVBufferSlot;
+
+typedef struct UoVBufferPool {
+    UoVBufferSlot *slots;
+    size_t len;
+    size_t cap;
+    // Current frame's active staging region, reset at BeginFrame.
+    size_t arena_slot; // SIZE_MAX when no slot is active for this frame
+    size_t arena_offset;
+} UoVBufferPool;
 
 typedef struct UoMetal {
     id<MTLDevice> device;
@@ -71,6 +94,27 @@ typedef struct UoMetal {
     uint32_t presented_h;
     int presented_pending;
     int64_t last_error;
+
+    // Reusable shared vertex-buffer pool with per-command-buffer completion tracking.
+    UoVBufferPool vbuffers;
+
+    // Native instrumentation counters exposed through uo_metal_* getters.
+    uint64_t buffer_allocations;
+    uint64_t buffer_reuses;
+    uint64_t buffer_bytes_allocated;
+    uint64_t draw_submissions;
+    uint64_t draw_calls;
+    uint64_t triangles;
+    uint64_t encoded_bytes;
+    uint64_t frame_encodes;
+    uint64_t encode_start_ns;
+    uint64_t last_encode_ns;
+    uint64_t last_present_ns;
+
+#if UO_METAL_HAS_SIGNPOSTS
+    os_signpost_id_t frame_spid;
+#endif
+    int frame_sp_open;
 } UoMetal;
 
 static const char *UO_METAL_SHADER =
@@ -335,6 +379,227 @@ static void uo_list_clear(UoTexList *l) {
     l->cap = 0;
 }
 
+static uint64_t uo_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static size_t uo_align_up(size_t value, size_t alignment) {
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+typedef struct UoSignpostSpan {
+    int active;
+#if UO_METAL_HAS_SIGNPOSTS
+    os_log_t log;
+    os_signpost_id_t id;
+#endif
+} UoSignpostSpan;
+
+#if UO_METAL_HAS_SIGNPOSTS
+static os_log_t uo_sp_log(void) {
+    static os_log_t log = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create("com.blooduo.metal", "render");
+    });
+    return log;
+}
+#endif
+
+static void uo_sp_frame_begin(UoMetal *m, uint32_t w, uint32_t h) {
+    m->frame_sp_open = 0;
+#if UO_METAL_HAS_SIGNPOSTS
+    os_log_t log = uo_sp_log();
+    if (!os_signpost_enabled(log)) return;
+    os_signpost_id_t sid = os_signpost_id_generate(log);
+    if (sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID) return;
+    m->frame_spid = sid;
+    m->frame_sp_open = 1;
+    os_signpost_interval_begin(log, sid, "frame-encode", "width=%u height=%u", w, h);
+#else
+    (void)m; (void)w; (void)h;
+#endif
+}
+
+static void uo_sp_frame_end(UoMetal *m) {
+    if (!m->frame_sp_open) return;
+#if UO_METAL_HAS_SIGNPOSTS
+    os_log_t log = uo_sp_log();
+    os_signpost_interval_end(log, m->frame_spid, "frame-encode");
+#endif
+    m->frame_sp_open = 0;
+}
+
+static void uo_sp_present_begin(UoSignpostSpan *span, uint32_t w, uint32_t h) {
+    span->active = 0;
+#if UO_METAL_HAS_SIGNPOSTS
+    os_log_t log = uo_sp_log();
+    if (!os_signpost_enabled(log)) return;
+    os_signpost_id_t sid = os_signpost_id_generate(log);
+    if (sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID) return;
+    span->log = log;
+    span->id = sid;
+    span->active = 1;
+    os_signpost_interval_begin(log, sid, "present", "width=%u height=%u", w, h);
+#else
+    (void)span; (void)w; (void)h;
+#endif
+}
+
+static void uo_sp_present_end(UoSignpostSpan *span) {
+#if UO_METAL_HAS_SIGNPOSTS
+    if (span->active) {
+        os_signpost_interval_end(span->log, span->id, "present");
+        span->active = 0;
+    }
+#else
+    (void)span;
+#endif
+}
+
+static void uo_sp_readback_begin(UoSignpostSpan *span, uint32_t w, uint32_t h) {
+    span->active = 0;
+#if UO_METAL_HAS_SIGNPOSTS
+    os_log_t log = uo_sp_log();
+    if (!os_signpost_enabled(log)) return;
+    os_signpost_id_t sid = os_signpost_id_generate(log);
+    if (sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID) return;
+    span->log = log;
+    span->id = sid;
+    span->active = 1;
+    os_signpost_interval_begin(log, sid, "readback", "width=%u height=%u", w, h);
+#else
+    (void)span; (void)w; (void)h;
+#endif
+}
+
+static void uo_sp_readback_end(UoSignpostSpan *span) {
+#if UO_METAL_HAS_SIGNPOSTS
+    if (span->active) {
+        os_signpost_interval_end(span->log, span->id, "readback");
+        span->active = 0;
+    }
+#else
+    (void)span;
+#endif
+}
+
+static void uo_sp_draw_event(UoMetal *m, uint64_t triangles, uint64_t draws, size_t bytes) {
+#if UO_METAL_HAS_SIGNPOSTS
+    os_log_t log = uo_sp_log();
+    if (!os_signpost_enabled(log)) return;
+    os_signpost_id_t sid = os_signpost_id_make_with_pointer(log, (const void *)m);
+    if (sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID) return;
+    os_signpost_event_emit(log, sid, "draw", "triangles=%llu draws=%llu bytes=%zu",
+        (unsigned long long)triangles, (unsigned long long)draws, bytes);
+#else
+    (void)m; (void)triangles; (void)draws; (void)bytes;
+#endif
+}
+
+static void uo_vbuf_pool_clear(UoVBufferPool *p) {
+    if (!p) return;
+    for (size_t i = 0; i < p->len; i++) {
+        if (p->slots[i].last_cmd) { [p->slots[i].last_cmd release]; p->slots[i].last_cmd = nil; }
+        if (p->slots[i].buffer) { [p->slots[i].buffer release]; p->slots[i].buffer = nil; }
+    }
+    free(p->slots);
+    p->slots = NULL;
+    p->len = 0;
+    p->cap = 0;
+    p->arena_slot = SIZE_MAX;
+    p->arena_offset = 0;
+}
+
+static int uo_vbuf_slot_reusable(UoVBufferSlot *s) {
+    if (!s || !s->buffer) return 0;
+    if (!s->last_cmd) return 1;
+    MTLCommandBufferStatus st = [s->last_cmd status];
+    return st == MTLCommandBufferStatusCompleted || st == MTLCommandBufferStatusError;
+}
+
+static int uo_vbuf_pool_append(UoMetal *m, id<MTLBuffer> buf, size_t capacity) {
+    UoVBufferPool *p = &m->vbuffers;
+    if (p->len == p->cap) {
+        size_t ncap = p->cap ? p->cap * 2u : 4u;
+        UoVBufferSlot *ns = (UoVBufferSlot *)realloc(p->slots, ncap * sizeof(UoVBufferSlot));
+        if (!ns) return 0;
+        p->slots = ns;
+        p->cap = ncap;
+    }
+    UoVBufferSlot *slot = &p->slots[p->len];
+    slot->buffer = buf; // takes ownership of the +1 from newBufferWithLength
+    slot->capacity = capacity;
+    slot->last_cmd = nil;
+    p->len++;
+    return 1;
+}
+
+// Reserves `bytes` in the current frame arena (or a completed pooled slot),
+// returning the slot index and aligned byte offset. Reused storage is only
+// taken from slots whose last command buffer has completed.
+static int uo_vbuf_acquire(UoMetal *m, size_t bytes, size_t *out_slot, size_t *out_offset) {
+    if (!m || !out_slot || !out_offset || bytes == 0u) return 0;
+    if (!m->cmd) return 0;
+    UoVBufferPool *p = &m->vbuffers;
+    const size_t align = 256u;
+
+    if (p->arena_slot != SIZE_MAX && p->arena_slot < p->len) {
+        size_t off = uo_align_up(p->arena_offset, align);
+        UoVBufferSlot *s = &p->slots[p->arena_slot];
+        if (off <= s->capacity && bytes <= s->capacity - off) {
+            p->arena_offset = off + bytes;
+            *out_slot = p->arena_slot;
+            *out_offset = off;
+            m->buffer_reuses += 1u;
+            return 1;
+        }
+    }
+
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < p->len; i++) {
+        UoVBufferSlot *s = &p->slots[i];
+        if (!uo_vbuf_slot_reusable(s)) continue;
+        if (s->capacity < bytes) continue;
+        if (best == SIZE_MAX || s->capacity < p->slots[best].capacity) best = i;
+    }
+
+    int allocated = 0;
+    size_t slot = best;
+    if (slot == SIZE_MAX) {
+        const size_t min_capacity = 64u * 1024u;
+        size_t capacity = bytes > min_capacity ? bytes : min_capacity;
+        capacity = uo_align_up(capacity, 4096u);
+        id<MTLBuffer> buf = [m->device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+        if (!buf) return 0;
+        if (!uo_vbuf_pool_append(m, buf, capacity)) {
+            [buf release];
+            return 0;
+        }
+        slot = p->len - 1u;
+        allocated = 1;
+    }
+
+    UoVBufferSlot *s = &p->slots[slot];
+    if (s->last_cmd != m->cmd) {
+        if (s->last_cmd) [s->last_cmd release];
+        s->last_cmd = [m->cmd retain];
+    }
+    p->arena_slot = slot;
+    p->arena_offset = bytes;
+    *out_slot = slot;
+    *out_offset = 0u;
+    if (allocated) {
+        m->buffer_allocations += 1u;
+        m->buffer_bytes_allocated += (uint64_t)s->capacity;
+    } else {
+        m->buffer_reuses += 1u;
+    }
+    return 1;
+}
+
 static void uo_end_encoder(UoMetal *m) {
     if (m->enc) {
         [m->enc endEncoding];
@@ -575,6 +840,7 @@ static uint64_t uo_metal_create_internal(uint32_t width, uint32_t height) {
         m->brightlight = 1.0f;
         m->clamp_enabled = 1u;
         m->blend = 0u;
+        m->vbuffers.arena_slot = SIZE_MAX;
         if (!uo_pipeline_ensure(m)) {
             [m->queue release];
             [m->device release];
@@ -609,6 +875,7 @@ void uo_metal_destroy(uint64_t handle) {
     @autoreleasepool {
         UoMetal *m = (UoMetal *)(uintptr_t)handle;
         if (!m) return;
+        uo_sp_frame_end(m);
         uo_end_encoder(m);
         if (m->cmd) { [m->cmd release]; m->cmd = nil; }
         if (m->last_committed) {
@@ -616,6 +883,7 @@ void uo_metal_destroy(uint64_t handle) {
             [m->last_committed release];
             m->last_committed = nil;
         }
+        uo_vbuf_pool_clear(&m->vbuffers);
         uo_list_clear(&m->textures);
         uo_list_clear(&m->targets);
         if (m->hue_lut) { [m->hue_lut release]; m->hue_lut = nil; }
@@ -705,6 +973,11 @@ int64_t uo_metal_begin_frame(uint64_t handle, uint32_t width, uint32_t height, u
         m->blend = 0u;
         m->filter_linear = 0u;
         m->clamp_enabled = 1u;
+        m->vbuffers.arena_slot = SIZE_MAX;
+        m->vbuffers.arena_offset = 0u;
+        m->frame_encodes += 1u;
+        m->encode_start_ns = uo_now_ns();
+        uo_sp_frame_begin(m, width, height);
         uint8_t r = (uint8_t)((rgba_packed >> 24) & 255u);
         uint8_t g = (uint8_t)((rgba_packed >> 16) & 255u);
         uint8_t b = (uint8_t)((rgba_packed >> 8) & 255u);
@@ -718,12 +991,17 @@ int64_t uo_metal_end_frame(uint64_t handle) {
     UoMetal *m = (UoMetal *)(uintptr_t)handle;
     if (!m || !m->frame_active) return 0;
     uo_commit_current(m);
+    uint64_t now = uo_now_ns();
+    m->last_encode_ns = now >= m->encode_start_ns ? now - m->encode_start_ns : 0u;
+    uo_sp_frame_end(m);
     m->frame_active = 0;
     return 1;
 }
 
 static int uo_read_texture_rgba(UoMetal *m, id<MTLTexture> tex, uint32_t w, uint32_t h, uint8_t *out) {
     if (!m || !tex || !out) return 0;
+    UoSignpostSpan span;
+    uo_sp_readback_begin(&span, w, h);
     if (m->last_committed) {
         [m->last_committed waitUntilCompleted];
     }
@@ -733,6 +1011,7 @@ static int uo_read_texture_rgba(UoMetal *m, id<MTLTexture> tex, uint32_t w, uint
         if (m->last_committed) [m->last_committed waitUntilCompleted];
     }
     [tex getBytes:out bytesPerRow:(NSUInteger)w * 4u fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    uo_sp_readback_end(&span);
     return 1;
 }
 
@@ -743,16 +1022,27 @@ int64_t uo_metal_present(uint64_t handle) {
     // defer the CPU readback until presented_copy/read_pixels is actually asked.
     uint32_t w = m->width;
     uint32_t h = m->height;
+    uint64_t start_ns = uo_now_ns();
+    UoSignpostSpan span;
+    uo_sp_present_begin(&span, w, h);
     size_t len = (size_t)w * (size_t)h * 4u;
     if (m->presented_len < len) {
         uint8_t *buf = (uint8_t *)realloc(m->presented, len);
-        if (!buf) return 0;
+        if (!buf) {
+            uint64_t now = uo_now_ns();
+            m->last_present_ns = now >= start_ns ? now - start_ns : 0u;
+            uo_sp_present_end(&span);
+            return 0;
+        }
         m->presented = buf;
     }
     m->presented_len = len;
     m->presented_w = w;
     m->presented_h = h;
     m->presented_pending = 1;
+    uint64_t end_ns = uo_now_ns();
+    m->last_present_ns = end_ns >= start_ns ? end_ns - start_ns : 0u;
+    uo_sp_present_end(&span);
     return 1;
 }
 
@@ -931,7 +1221,15 @@ int64_t uo_metal_destroy_render_target(uint64_t handle, uint64_t tid) {
 int64_t uo_metal_draw_triangles(uint64_t handle, uint64_t source_kind, uint64_t source_id, const float *verts, size_t vert_len, uint64_t triangle_count) {
     UoMetal *m = (UoMetal *)(uintptr_t)handle;
     if (!m || !m->frame_active || !verts || triangle_count == 0) return 0;
-    (void)vert_len;
+    // One triangle = 3 vertices = 33 floats = 132 bytes; vertex 0 carries the
+    // shader mode (matching SoftwareBackend, which shades each triangle with v0.shader).
+    const size_t floats_per_tri = 33u;
+    const size_t bytes_per_tri = floats_per_tri * sizeof(float);
+    if (triangle_count > (uint64_t)(SIZE_MAX / bytes_per_tri)) return 0;
+    size_t total_floats = (size_t)triangle_count * floats_per_tri;
+    if (vert_len < total_floats) return 0;
+    size_t total_bytes = (size_t)triangle_count * bytes_per_tri;
+
     uint32_t tex_w = 0, tex_h = 0;
     id<MTLTexture> src = uo_resolve_source(m, source_kind, source_id, &tex_w, &tex_h);
     if (!src) return 0;
@@ -941,13 +1239,13 @@ int64_t uo_metal_draw_triangles(uint64_t handle, uint64_t source_kind, uint64_t 
         uo_ensure_encoder(m);
         if (!m->enc) return 0;
 
-        // One triangle = 3 vertices = 33 floats; vertex 0 carries the shader mode
-        // (matching SoftwareBackend, which shades each triangle with v0.shader).
-        const size_t floats_per_tri = 33u;
-        size_t total_verts = (size_t)triangle_count * 3u;
-        size_t total_floats = total_verts * 11u;
-        id<MTLBuffer> vbuf = [m->device newBufferWithBytes:verts length:total_floats * sizeof(float) options:MTLResourceStorageModeShared];
-        if (!vbuf) return 0;
+        size_t buf_slot = 0;
+        size_t base_offset = 0;
+        if (!uo_vbuf_acquire(m, total_bytes, &buf_slot, &base_offset)) return 0;
+        id<MTLBuffer> vbuf = m->vbuffers.slots[buf_slot].buffer;
+        uint8_t *dst = (uint8_t *)[vbuf contents];
+        if (!dst) return 0;
+        memcpy(dst + base_offset, verts, total_bytes);
 
         int slot = uo_blend_mode_slot(m->blend);
         [m->enc setRenderPipelineState:m->pipelines[slot]];
@@ -959,6 +1257,7 @@ int64_t uo_metal_draw_triangles(uint64_t handle, uint64_t source_kind, uint64_t 
         uo_apply_scissor(m);
 
         // Group consecutive triangles with the same shader mode into one draw call.
+        uint64_t encoded_draws = 0u;
         size_t start_tri = 0;
         uint32_t group_shader = 0;
         for (size_t t = 0; t < (size_t)triangle_count; t++) {
@@ -979,11 +1278,12 @@ int64_t uo_metal_draw_triangles(uint64_t handle, uint64_t source_kind, uint64_t 
                 dp.linear_filter = m->filter_linear;
                 dp.clamp_enabled = m->clamp_enabled;
                 dp.has_lut = m->hue_lut ? 1u : 0u;
-                [m->enc setVertexBuffer:vbuf offset:(start_tri * 3u * 11u * sizeof(float)) atIndex:0];
+                [m->enc setVertexBuffer:vbuf offset:(base_offset + start_tri * 3u * 11u * sizeof(float)) atIndex:0];
                 [m->enc setVertexBytes:&dp length:sizeof(dp) atIndex:1];
                 [m->enc setFragmentBytes:&dp length:sizeof(dp) atIndex:0];
                 [m->enc setFragmentTexture:src atIndex:0];
                 [m->enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)(group_tris * 3u)];
+                encoded_draws += 1u;
                 start_tri = t;
                 group_shader = shader;
             }
@@ -1000,13 +1300,73 @@ int64_t uo_metal_draw_triangles(uint64_t handle, uint64_t source_kind, uint64_t 
             dp.linear_filter = m->filter_linear;
             dp.clamp_enabled = m->clamp_enabled;
             dp.has_lut = m->hue_lut ? 1u : 0u;
-            [m->enc setVertexBuffer:vbuf offset:(start_tri * 3u * 11u * sizeof(float)) atIndex:0];
+            [m->enc setVertexBuffer:vbuf offset:(base_offset + start_tri * 3u * 11u * sizeof(float)) atIndex:0];
             [m->enc setVertexBytes:&dp length:sizeof(dp) atIndex:1];
             [m->enc setFragmentBytes:&dp length:sizeof(dp) atIndex:0];
             [m->enc setFragmentTexture:src atIndex:0];
             [m->enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)(group_tris * 3u)];
+            encoded_draws += 1u;
         }
-        [vbuf release];
+        m->draw_submissions += 1u;
+        m->draw_calls += encoded_draws;
+        m->triangles += triangle_count;
+        m->encoded_bytes += (uint64_t)total_bytes;
+        uo_sp_draw_event(m, triangle_count, encoded_draws, total_bytes);
     }
     return 1;
+}
+
+uint64_t uo_metal_buffer_allocations(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->buffer_allocations : 0u;
+}
+
+uint64_t uo_metal_buffer_reuses(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->buffer_reuses : 0u;
+}
+
+uint64_t uo_metal_buffer_bytes_allocated(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->buffer_bytes_allocated : 0u;
+}
+
+uint64_t uo_metal_pooled_buffers(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? (uint64_t)m->vbuffers.len : 0u;
+}
+
+uint64_t uo_metal_draw_submissions(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->draw_submissions : 0u;
+}
+
+uint64_t uo_metal_draw_calls(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->draw_calls : 0u;
+}
+
+uint64_t uo_metal_triangles(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->triangles : 0u;
+}
+
+uint64_t uo_metal_encoded_bytes(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->encoded_bytes : 0u;
+}
+
+uint64_t uo_metal_frame_encodes(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->frame_encodes : 0u;
+}
+
+uint64_t uo_metal_last_encode_ns(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->last_encode_ns : 0u;
+}
+
+uint64_t uo_metal_last_present_ns(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->last_present_ns : 0u;
 }

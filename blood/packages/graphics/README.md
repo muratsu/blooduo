@@ -14,6 +14,16 @@ concrete backends and a real-window adapter:
   `ui.engine.HostEvent`s into `WindowEvent`s. Requires `ui.WindowHost` (FFI).
 - **`HeadlessWindow`** — in-memory `WindowBackend` for event-loop/present tests in CI.
 
+On macOS, **`MetalBackend`** (`metal_backend.blood` + `native/uo_metal.m`) is a real
+native GPU backend over the same `Command` stream. Vertex data is written into a
+completion-tracked pool of shared `MTLBuffer`s that is reused within and across
+frames (and grows for large batches) instead of allocating per draw call.
+`MetalBackend.stats()` / the counters on `MetalStats` expose buffer allocations,
+reuses, draw submissions/calls, triangles, encoded bytes and frame-encode/present
+timing; `uo_metal.m` emits Instruments signposts under subsystem
+`com.blooduo.metal`, category `render` (frame encode, draw, present, readback)
+only when signposts are runtime-enabled.
+
 No FNA/XNA, no SDL, no GPU driver calls live in this package yet. The command model is
 the seam where a future Metal/Vulkan/D3D12/WebGPU driver plugs in.
 
