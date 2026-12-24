@@ -46,6 +46,12 @@ pub fn TcpNetClient.connect(
     port: u16,
 ) -> classicuo.network.ParsedEndpoint needs { std.sys.Net, std.sys.Dns } fails { classicuo.network.NetClientError } {
     let endpoint = classicuo.network.parse_endpoint(host, port)?
+    // C# NetClient.SetupSocket disposes the previous wrapper before dialing the new
+    // endpoint; close any live transport here so reconnecting the same client does
+    // not silently keep the old socket.
+    if c.transport.is_connected() {
+        c.transport.dispose()
+    }
     let connect_error = c.transport.connect(endpoint.host, endpoint.port)
     c.adapter.prepare_connect(connect_error, c.transport.local_ip())
     let _ = c.client.connect(mut c.adapter, endpoint.host, port)?
@@ -65,19 +71,27 @@ pub fn TcpNetClient.send(mut c: TcpNetClient, message: [u8], skip_encryption: bo
     c.client.try_send(message, skip_encryption)
 }
 
+pub fn TcpNetClient.pending_write_len(c: TcpNetClient) -> u64 {
+    c.transport.pending_write_len()
+}
+
 /// Dequeues NetClient's encrypted send queue into the staging adapter, then writes the
-/// staged bytes to the real socket. Any transport failure is fed back into NetClient
-/// via an adapter read error so its `Disconnected(code)` event and state stay in sync.
+/// staged bytes to the real socket. When no new bytes were staged, resumes any partial
+/// non-blocking outbox left by an earlier `EAGAIN`. Any transport failure is fed back
+/// into NetClient via an adapter read error so its `Disconnected(code)` event and state
+/// stay in sync.
 pub fn TcpNetClient.flush(
     mut c: TcpNetClient,
     tick: u32,
 ) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
     c.client.flush(mut c.adapter, tick)
     let staged = c.adapter.take_sent()
-    if staged.is_empty() {
-        return Option.None
+    let failure: Option<classicuo.network.SocketErrorCode> = Option.None
+    if !staged.is_empty() {
+        failure = c.transport.send(staged.view_of())
+    } else if c.transport.pending_write_len() > 0 {
+        failure = c.transport.flush_writes()
     }
-    let failure = c.transport.send(staged.view_of())
     if failure is .Some(code) {
         c.transport.dispose()
         c.adapter.feed_error(code)

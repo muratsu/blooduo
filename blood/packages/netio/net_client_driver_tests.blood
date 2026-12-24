@@ -156,3 +156,102 @@ test "tcp net client reports peer eof as disconnected event" {
         assert events[0] is .Disconnected(.Success)
     }
 }
+
+test "tcp net client reconnect disposes the previous socket and dials the new endpoint" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let server1 = LoopbackServer.start()?
+        defer server1.stop()
+        let server2 = LoopbackServer.start()?
+        defer server2.stop()
+        let c = TcpNetClient.new()
+        defer c.dispose()
+
+        let _ = c.connect("127.0.0.1", server1.port())?
+        let peer1 = server1.accept()?
+        defer std.sys.Net.close_quiet(move peer1)
+        let _ = c.client.take_events()
+
+        let _ = c.connect("127.0.0.1", server2.port())?
+        assert c.is_connected()
+        // Old socket was disposed during reconnect, so peer1 observes EOF.
+        assert loopback_read_exact(peer1, 1)?.len() == 0
+
+        let peer2 = server2.accept()?
+        defer std.sys.Net.close_quiet(move peer2)
+        assert c.send(b"NEW", true)
+        assert c.flush(0) is .None
+        assert ds_bytes_eq(loopback_read_exact(peer2, 3)?, b"NEW")
+        let events = c.client.take_events()
+        assert events.len() == 2
+        assert events[0] is .SocketSetup(classicuo.network.SocketWrapperType.TcpSocket)
+        assert events[1] is .Connected
+    }
+}
+
+priv fn ds_bytes_eq(data: [u8], expected: [u8]) -> bool {
+    if data.len() != expected.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "tcp net client flush resumes pending nonblocking writes" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let c = TcpNetClient.new()
+        defer c.dispose()
+        let _ = c.connect("127.0.0.1", server.port())?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let payload = Vec.zeroed_u8(8u64 * 1024u64 * 1024u64)
+        for i in 0..payload.len() {
+            payload[i] = (i % 251u64).to_u8()
+        }
+        assert c.send(payload.view_of(), true)
+        assert c.flush(0) is .None
+        let before = c.pending_write_len()
+        assert before > 0u64
+
+        let head = ds_drain_nonblocking(peer)?
+        assert head[0] == 0 && head[1] == 1 && head[251] == 0
+        // With the receiver buffer drained, an empty send queue still flushes the
+        // previously-left nonblocking outbox.
+        assert c.flush(1) is .None
+        let after = c.pending_write_len()
+        assert after < before
+    }
+}
+
+priv fn ds_drain_nonblocking(fd: std.os.Fd) -> Vec<u8>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let out: Vec<u8> = []
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let done = false
+    while !done {
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 65536)?
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => 0u64,
+            err => {
+                let _ = err
+                0u64
+            }
+        }
+        if got == 0u64 {
+            done = true
+        } else {
+            for i in 0..got {
+                out.push(chunk.byte(i))
+            }
+        }
+    }
+    out
+}
