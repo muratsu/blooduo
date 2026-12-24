@@ -1,0 +1,520 @@
+// Tests for session UI snapshots, interaction routing, gump replies,
+// resizing and login/world inspection APIs.
+
+namespace classicuo.session
+
+priv fn ui10_send_gump_packet(
+    mut s: Session,
+    sender: u32,
+    gump_id: u32,
+    x: i32,
+    y: i32,
+    layout: str,
+    lines: [str],
+) -> u64 {
+    let body: Vec<u8> = []
+    body.push_u32_be(sender)
+    body.push_u32_be(gump_id)
+    body.push_u32_be(x.to_u32())
+    body.push_u32_be(y.to_u32())
+    body.push_u16_be(layout.len().to_u16())
+    body.push_str(layout)
+    body.push_u16_be(lines.len().to_u16())
+    for line in lines {
+        let units = std.utf16.utf8_to_utf16(line)
+        body.push_u16_be(units.len().to_u16())
+        for u in units {
+            body.push_u16_be(u)
+        }
+    }
+    ses_inject(mut s, 0xB0, body)
+}
+
+priv fn ui10_find_by_kind(snap: UiSnapshot, kind: classicuo.ui.ControlKind) -> Option<u64> {
+    for i in 0..snap.controls.len() {
+        if snap.controls[i].kind == kind && !snap.controls[i].is_disposed {
+            return .Some(snap.controls[i].id)
+        }
+    }
+    .None
+}
+
+priv fn ui10_has_ui_event(events: [SessionEvent], kind: classicuo.ui.UiEventKind) -> bool {
+    for ev in events {
+        if ev is .Ui { kind: k, .. } {
+            if k == kind {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ui10_has_gump_response(events: [SessionEvent], gump: u64, button: i32) -> bool {
+    for ev in events {
+        if ev is .GumpResponse { gump: g, button: b, .. } {
+            if g == gump && b == button {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ui10_has_gump_disposed(events: [SessionEvent], gump: u64) -> bool {
+    for ev in events {
+        if ev is .GumpDisposed { gump: g } {
+            if g == gump {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "ui10_snapshot_resize_and_accessors" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let snap0 = s.ui_snapshot()
+    assert snap0.width == 1024 && snap0.height == 768
+    assert snap0.controls.len() >= 1 && snap0.root == 0
+    assert s.ui_viewport() == (1024, 768)
+    assert s.ui_control_count() == snap0.controls.len()
+
+    s.resize(800, 600)
+    let snap1 = s.ui_snapshot()
+    assert snap1.width == 800 && snap1.height == 600
+    assert s.ui_viewport() == (800, 600)
+    assert s.p5.ui.client_width == 800 && s.p5.ui.client_height == 600
+    assert s.p5.window_width == 800 && s.p5.window_height == 600
+    assert s.state.context.camera_width == 800 && s.state.context.camera_height == 600
+    assert s.ctx2.client_width == 800 && s.ctx2.client_height == 600
+    assert s.ctx2.viewport_width == 800 && s.ctx2.viewport_height == 600
+    if s.ui_control(s.p5.ui.root) is .Some(root) {
+        assert root.x == 0 && root.y == 0 && root.width == 800 && root.height == 600
+    } else {
+        assert false
+    }
+    s.resize(0, 500)
+    assert s.ui_viewport() == (800, 600)
+    assert s.ui_control(9999) is .None
+}
+
+test "ui10_login_snapshot_servers_characters_cities_features_and_player" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert s.connect("alice", "secret")
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let list: Vec<u8> = []
+    list.push_byte(0)
+    list.push_u16_be(1)
+    list.push_u16_be(3)
+    ses_pad_ascii(mut list, "Atlantic", 32)
+    list.push_byte(50)
+    list.push_byte(1)
+    list.push_u32_be(0x0102_0304)
+    assert ses_inject(mut s, 0xA8, list) == 1
+
+    let info = s.login_info()
+    assert info.login_step == .ServerSelection
+    assert info.account == "alice" && info.password == "secret"
+    assert info.connected && !info.characters_loaded
+    assert info.servers.len() == 1
+    assert info.servers[0].name == "Atlantic"
+    assert info.servers[0].index == 3 && info.servers[0].list_index == 0
+    assert info.servers[0].address == 0x0102_0304 && info.servers[0].percent_full == 50
+    assert s.server_count() == 1 && s.server_names()[0] == "Atlantic"
+    assert s.login_step() == .ServerSelection
+    assert s.login_account() == "alice" && s.login_password() == "secret"
+    assert s.popup_message() == ""
+    assert s.login_snapshot().servers.len() == 1
+
+    s.login.characters.push("Hero")
+    s.login.characters.push("Mage")
+    s.login.cities.push(classicuo.scenes.CityInfo.new(
+        1,
+        "Britain",
+        "Britain",
+        "A city",
+        100,
+        200,
+        0,
+        0,
+        false,
+    ))
+    s.login.popup_message = "oops"
+    s.login.characters_loaded = true
+    s.p5.features.set_flags(
+        classicuo.game.CLF_CONTEXT_MENU | classicuo.game.CLF_7_CHARACTER_SLOT,
+        s.version,
+    )
+    s.state.world.locked_features = 16
+
+    let chars = s.characters()
+    assert chars.len() == 2 && chars[0].name == "Hero" && chars[1].name == "Mage"
+    assert chars[1].index == 1
+    let cities = s.cities()
+    assert cities.len() == 1 && cities[0].city == "Britain" && cities[0].index == 1
+    assert s.city_names()[0] == "Britain" && s.city_count() == 1
+    assert s.character_count() == 2
+    let info2 = s.login_state()
+    assert info2.popup_message == "oops" && info2.characters_loaded
+    assert info2.characters[1].name == "Mage" && info2.cities[0].city == "Britain"
+    assert info2.features.flags == (classicuo.game.CLF_CONTEXT_MENU | classicuo.game.CLF_7_CHARACTER_SLOT)
+    assert info2.features.max_chars == 7 && info2.features.popup_enabled
+    assert info2.features.locked_features == 16
+    assert s.locked_features() == 16
+    assert s.features_info().max_chars == 7
+    assert s.features().flags == info2.features.flags
+
+    // Stage into game to check player/entity accessors.
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    assert s2.player_info() is .Some(_)
+    if s2.player_info() is .Some(pinfo) {
+        assert pinfo.serial == 0x1122_3344
+        assert pinfo.x == 1000 && pinfo.y == 1000 && pinfo.z == 0
+    } else {
+        assert false
+    }
+    assert s2.entity_info(0x1122_3344) is .Some(_)
+    if s2.entity(0x1122_3344) is .Some(einfo) {
+        assert einfo.is_mobile && einfo.kind == .Mobile && einfo.serial == 0x1122_3344
+    } else {
+        assert false
+    }
+    assert s2.entities().len() >= 1
+    assert s2.login_details().player is .Some(_)
+}
+
+test "ui10_create_gump_button_switch_text_entry_response_and_dispose" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    let layout = "resizepic 0 0 0x0D60 300 200\nbutton 10 20 0x0FA5 0x0FA6 1 0 7\ncheckbox 10 60 0x00D2 0x00D3 1 21\ntextentry 10 90 200 20 0x0444 22 1\n"
+    assert ui10_send_gump_packet(mut s, 0x22, 7, 100, 120, layout, ["", "Hello"]) == 1
+    assert s.snapshot().gumps == 1
+
+    let snap = s.ui_snapshot()
+    assert snap.gumps.len() == 1
+    let gump_id = snap.gumps[0]
+    let button_id = ui10_find_by_kind(snap, .Button) ?? 0
+    let checkbox_id = ui10_find_by_kind(snap, .Checkbox) ?? 0
+    let label_id = ui10_find_by_kind(snap, .Label) ?? 0
+    assert button_id != 0 && checkbox_id != 0 && label_id != 0
+
+    if s.ui_control(button_id) is .Some(bsnap) {
+        assert bsnap.button_id == 7 && bsnap.button_action == .Activate
+        assert bsnap.graphic == 0x0FA5 && bsnap.graphic_pressed == 0x0FA6
+        assert bsnap.parent_gump == .Some(gump_id)
+    } else {
+        assert false
+    }
+    if s.ui_control(label_id) is .Some(lsnap) {
+        assert lsnap.text == "Hello" && lsnap.has_text_box && lsnap.is_editable
+        assert lsnap.text_max_chars == 255
+    } else {
+        assert false
+    }
+    if s.ui_control(checkbox_id) is .Some(cs) {
+        assert cs.is_checked && cs.local_serial == 21
+        assert cs.graphic_active == 0x00D3 && cs.graphic_inactive == 0x00D2
+    } else {
+        assert false
+    }
+
+    // Type through the routed input queue: append X then backspace it.
+    assert s.request_action(.Input(.TextInput { code_point: 88 }))
+    let _ = s.tick(16.0f32)
+    if s.ui_control(label_id) is .Some(typed) {
+        assert typed.text == "HelloX" && typed.text_caret == 6
+    } else {
+        assert false
+    }
+    assert s.request_action(.Input(.KeyDown { key: classicuo.input.KEY_BACKSPACE, mods: 0 }))
+    let _ = s.tick(16.0f32)
+    if s.ui_control(label_id) is .Some(typed_back) {
+        assert typed_back.text == "Hello" && typed_back.text_caret == 5
+    } else {
+        assert false
+    }
+
+    // Toggle checkbox off/on through the control-click API.
+    assert s.ui_click_control(checkbox_id)
+    if s.ui_control(checkbox_id) is .Some(off) {
+        assert !off.is_checked
+    } else {
+        assert false
+    }
+    assert s.ui_click_control(checkbox_id)
+    if s.ui_control(checkbox_id) is .Some(on) {
+        assert on.is_checked
+    } else {
+        assert false
+    }
+
+    // Click the server gump button by control id.
+    assert s.ui_activate_control(button_id)
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        assert reader.read_u8() == 0xB1
+        let length = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button = reader.read_u32_be()
+        assert local == 0x22 && server == 7 && button == 7
+        let switches = reader.read_u32_be()
+        assert switches == 1 && reader.read_u32_be() == 21
+        let entries = reader.read_u32_be()
+        assert entries == 1
+        assert reader.read_u16_be() == 22
+        let text_len = reader.read_u16_be()
+        assert text_len == 5 && reader.read_unicode_be(5) == "Hello"
+        assert reply.bytes.len() == length.to_u64()
+    } else {
+        assert false
+    }
+    assert s.snapshot().gumps == 0
+    if s.ui_control(gump_id) is .Some(gump_snap) {
+        assert gump_snap.is_disposed
+    } else {
+        assert false
+    }
+    let events = s.drain_events()
+    assert ui10_has_gump_response(events, gump_id, 7)
+    assert ui10_has_gump_disposed(events, gump_id)
+    assert ui10_has_ui_event(events, .ButtonClick)
+}
+
+test "ui10_create_gump_coordinate_click_and_event_pump" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    let layout = "resizepic 0 0 0x0D60 220 140\nbutton 10 20 0x0FA5 0x0FA6 1 0 3\n"
+    assert ui10_send_gump_packet(mut s, 0x33, 9, 100, 120, layout, [""]) == 1
+    let snap = s.ui_snapshot()
+    let gump_id = snap.gumps[0]
+    let button_id = ui10_find_by_kind(snap, .Button) ?? 0
+    assert button_id != 0
+    if s.ui_control(button_id) is .Some(b) {
+        // Zero-size server button; coordinate fallback still hits it.
+        assert s.ui_click_at(b.screen_x + 2, b.screen_y + 2)
+    } else {
+        assert false
+    }
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        let _id = reader.read_u8()
+        let _len = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button = reader.read_u32_be()
+        assert local == 0x33 && server == 9 && button == 3
+    } else {
+        assert false
+    }
+    assert s.snapshot().gumps == 0
+    let events = s.drain_events()
+    assert ui10_has_gump_response(events, gump_id, 3)
+
+    // process_ui_events drains directly queued UI events deterministically.
+    let layout2 = "textentry 5 5 120 18 0x0444 44 0\n"
+    assert ui10_send_gump_packet(mut s, 0x34, 10, 50, 50, layout2, ["Typed"]) == 1
+    let snap2 = s.ui_snapshot()
+    let field_id = ui10_find_by_kind(snap2, .Label) ?? 0
+    assert field_id != 0
+    let _ = s.process_ui_events()
+    s.p5.ui.text_input(65)
+    let drained = s.process_ui_events()
+    assert drained.len() == 1 && drained[0].kind == .TextInput
+    if s.ui_control(field_id) is .Some(field) {
+        assert field.text == "TypedA"
+    } else {
+        assert false
+    }
+
+    // Physical mouse input over a zero-size server button also activates it.
+    let layout3 = "resizepic 0 0 0x0D60 200 120\nbutton 10 20 0x0FA5 0x0FA6 1 0 5\n"
+    assert ui10_send_gump_packet(mut s, 0x35, 11, 100, 120, layout3, [""]) == 1
+    let snap3 = s.ui_snapshot()
+    let button3 = ui10_find_by_kind(snap3, .Button) ?? 0
+    assert button3 != 0
+    if s.ui_control(button3) is .Some(b3) {
+        let cx = b3.screen_x + 2
+        let cy = b3.screen_y + 2
+        assert s.request_action(.Input(.MouseMove { x: cx, y: cy }))
+        assert s.request_action(.Input(.MouseDown { x: cx, y: cy, button: .Left }))
+        assert s.request_action(.Input(.MouseUp { x: cx, y: cy, button: .Left }))
+        let _ = s.tick(16.0f32)
+    } else {
+        assert false
+    }
+    let out3 = s.drain_outgoing()
+    if ses_find_outgoing(out3, 0xB1) is .Some(reply3) {
+        let reader3 = classicuo.io.StackDataReader.new(reply3.bytes.view_of())
+        let _id = reader3.read_u8()
+        let _len = reader3.read_u16_be()
+        let local3 = reader3.read_u32_be()
+        let server3 = reader3.read_u32_be()
+        let button3_id = reader3.read_u32_be()
+        assert local3 == 0x35 && server3 == 11 && button3_id == 5
+    } else {
+        assert false
+    }
+}
+
+test "ui10_mouse_routing_double_click_wheel_and_button_click" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let gid = s.p5.ui.new_gump(s.p5.ui.root, 50, 50, 200, 150, .None, 0x44, 0x55)
+    s.p5.ui.controls[gid].can_move = true
+    let btn = s.p5.ui.new_button(gid, 20, 20, 60, 24, 9, .Activate, 0)
+    s.p5.ui.set_button_graphics(btn, 0x111, 0x222, 0x333, 60, 24)
+    let cb = s.p5.ui.new_checkbox(gid, 20, 70, 16, 16, "", 0, 0, 0x00D2, 0x00D3)
+    s.p5.ui.controls[cb].local_serial = 77
+    s.p5.ui.controls[cb].checkbox.is_checked = true
+    let _ = s.drain_events()
+
+    // Mouse move + double click + wheel reach the UI tree.
+    assert s.request_action(.Input(.MouseMove { x: 80, y: 80 }))
+    let _ = s.tick(16.0f32)
+    assert s.request_action(.Input(.MouseDoubleClick { x: 80, y: 80, button: .Left }))
+    let _ = s.tick(16.0f32)
+    assert s.request_action(.Input(.MouseWheel {
+        x: 80,
+        y: 80,
+        delta: .WheelScrollDown,
+    }))
+    let _ = s.tick(16.0f32)
+    let events = s.drain_events()
+    assert ui10_has_ui_event(events, .MouseOver)
+    assert ui10_has_ui_event(events, .MouseDoubleClick)
+    assert ui10_has_ui_event(events, .MouseWheel)
+    if s.ui_control(cb) is .Some(cbs) {
+        assert cbs.is_checked && cbs.local_serial == 77
+    } else {
+        assert false
+    }
+
+    // Physical mouse down/up over the sized button activates it.
+    assert s.request_action(.Input(.MouseMove { x: 80, y: 80 }))
+    assert s.request_action(.Input(.MouseDown { x: 80, y: 80, button: .Left }))
+    assert s.request_action(.Input(.MouseUp { x: 80, y: 80, button: .Left }))
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        let _id = reader.read_u8()
+        let _len = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button = reader.read_u32_be()
+        let switches = reader.read_u32_be()
+        assert local == 0x44 && server == 0x55 && button == 9
+        assert switches == 1 && reader.read_u32_be() == 77
+    } else {
+        assert false
+    }
+    assert s.snapshot().gumps == 0
+    let events2 = s.drain_events()
+    assert ui10_has_gump_response(events2, gid, 9)
+    assert ui10_has_gump_disposed(events2, gid)
+}
+
+test "ui10_right_click_closes_and_drag_moves_gump" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let gid = s.p5.ui.new_gump(s.p5.ui.root, 300, 300, 120, 80, .None, 0x45, 0x66)
+    s.p5.ui.controls[gid].can_move = true
+    let pic = s.p5.ui.new_resize_pic(gid, 0, 0, 120, 80, 0x0D60, 9)
+    s.p5.ui.controls[pic].can_close_with_right_click = true
+    let _ = s.drain_events()
+
+    // Right click on the gump replies with button 0 and disposes it.
+    assert s.request_action(.Input(.MouseMove { x: 320, y: 320 }))
+    assert s.request_action(.Input(.MouseDown { x: 320, y: 320, button: .Right }))
+    assert s.request_action(.Input(.MouseUp { x: 320, y: 320, button: .Right }))
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        let _id = reader.read_u8()
+        let _len = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button = reader.read_u32_be()
+        assert local == 0x45 && server == 0x66 && button == 0
+    } else {
+        assert false
+    }
+    assert s.snapshot().gumps == 0
+    let events = s.drain_events()
+    assert ui10_has_gump_response(events, gid, 0)
+    assert ui10_has_gump_disposed(events, gid)
+    assert s.p5.gump_positions.get_cloned(0x66) is .Some(_)
+
+    // Drag a movable gump with real mouse movement.
+    let gid2 = s.p5.ui.new_gump(s.p5.ui.root, 50, 50, 120, 80, .None, 0x46, 0x67)
+    s.p5.ui.controls[gid2].can_move = true
+    let _pic2 = s.p5.ui.new_resize_pic(gid2, 0, 0, 120, 80, 0x0D60, 9)
+    let _ = s.drain_events()
+    assert s.request_action(.Input(.MouseMove { x: 60, y: 60 }))
+    assert s.request_action(.Input(.MouseDown { x: 60, y: 60, button: .Left }))
+    assert s.request_action(.Input(.MouseMove { x: 90, y: 80 }))
+    assert s.request_action(.Input(.MouseUp { x: 90, y: 80, button: .Left }))
+    let _ = s.tick(16.0f32)
+    if s.ui_control(gid2) is .Some(gs) {
+        assert gs.x == 80 && gs.y == 70 && gs.can_move
+    } else {
+        assert false
+    }
+    let events2 = s.drain_events()
+    assert ui10_has_ui_event(events2, .DragBegin)
+    assert ui10_has_ui_event(events2, .DragEnd)
+    assert s.snapshot().gumps == 1
+}
+
+test "ui10_direct_ui_button_click_event_pump_radio_checkbox_and_text_entry" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let layout = "resizepic 0 0 0x0D60 240 160\nbutton 10 20 0x0FA5 0x0FA6 1 0 4\nradio 10 60 0x00D2 0x00D3 1 31\ncheckbox 10 80 0x00D2 0x00D3 1 32\ntextentry 10 110 180 20 0x0444 41 1\n"
+    assert ui10_send_gump_packet(mut s, 0x36, 12, 80, 80, layout, ["", "Hi"]) == 1
+    let snap = s.ui_snapshot()
+    let gump_id = snap.gumps[0]
+    let button_id = ui10_find_by_kind(snap, .Button) ?? 0
+    assert button_id != 0
+    // Bypass the session helpers: dispatch into the raw Ui, dispose the gump,
+    // then let the session event pump reconstruct the 0xB1 reply.
+    s.p5.ui.on_button_click(button_id, 4)
+    let drained = s.process_ui_events()
+    let saw_click = false
+    for ev in drained {
+        if ev.kind == .ButtonClick && ev.target == gump_id {
+            saw_click = true
+        }
+    }
+    assert saw_click
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        let _id = reader.read_u8()
+        let _len = reader.read_u16_be()
+        let local = reader.read_u32_be()
+        let server = reader.read_u32_be()
+        let button = reader.read_u32_be()
+        assert local == 0x36 && server == 12 && button == 4
+        let switches = reader.read_u32_be()
+        assert switches == 2
+        assert reader.read_u32_be() == 31 && reader.read_u32_be() == 32
+        let entries = reader.read_u32_be()
+        assert entries == 1 && reader.read_u16_be() == 41
+        let text_len = reader.read_u16_be()
+        assert text_len == 2 && reader.read_unicode_be(2) == "Hi"
+    } else {
+        assert false
+    }
+    assert s.snapshot().gumps == 0
+}
