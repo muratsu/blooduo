@@ -35,3 +35,240 @@ test "world map maps cache hash path store load and clear" {
         assert s.map_cache_clear() == 0u64
     }
 }
+
+priv fn mc_test_map_bytes(blocks: u64, tile: u16, alternate_z: bool) -> Vec<u8> {
+    let map = Vec.zeroed_u8(blocks * classicuo.assets.MAP_BLOCK_SIZE)
+    let b: u64 = 0
+    while b < blocks {
+        let base = b * classicuo.assets.MAP_BLOCK_SIZE + 4u64
+        let cell: u64 = 0
+        while cell < 64u64 {
+            map.put_u16_le(base + cell * 3u64, tile)
+            if alternate_z {
+                map[base + cell * 3u64 + 2u64] = if (cell % 2u64) == 0u64 { 0u8 } else { 5u8 }
+            }
+            cell += 1u64
+        }
+        b += 1u64
+    }
+    map
+}
+
+priv fn mc_test_options(alternate_z: bool) -> classicuo.asset_set.AssetSetOptions {
+    let opts = classicuo.asset_set.AssetSetOptions.new()
+    opts.version = classicuo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    let map_bytes = mc_test_map_bytes(32u64, 5u16, alternate_z)
+    opts.add_preload("map0.mul", map_bytes)
+    opts.add_preload("staidx0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE))
+    opts.add_preload("statics0.mul", Vec.new<u8>())
+    opts.add_preload("tiledata.mul", Vec.zeroed_u8(
+        512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE + classicuo.assets.OLD_STATIC_GROUP_SIZE,
+    ))
+    opts.add_preload("hues.mul", Vec.zeroed_u8(classicuo.assets.HUES_GROUP_SIZE))
+    let radar = Vec.zeroed_u8(512u64 * 2u64)
+    radar.put_u16_le(0u64, 0x7C00u16)
+    radar.put_u16_le(5u64 * 2u64, 0x001Fu16)
+    opts.add_preload("radarcol.mul", radar)
+    opts
+}
+
+priv fn mc_test_profile() -> classicuo.configuration.Profile {
+    let p = classicuo.configuration.Profile.new()
+    p.world_map_width = 64
+    p.world_map_height = 64
+    p.world_map_zoom_index = 4
+    p.world_map_flip_map = false
+    p.world_map_show_markers = false
+    p.world_map_show_markers_names = false
+    p.world_map_show_mobiles = false
+    p.world_map_show_multis = false
+    p.world_map_show_party = false
+    p.world_map_show_coordinates = false
+    p.world_map_show_mouse_coordinates = false
+    p.world_map_show_player_name = false
+    p.world_map_show_player_bar = false
+    p.world_map_show_group_name = false
+    p.world_map_show_group_bar = false
+    p.world_map_show_grid_if_zoomed = false
+    p
+}
+
+priv fn mc_test_prepare_session(
+    mut s: Session,
+    dir: str,
+) {
+    s.set_profile(mc_test_profile())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    if s.state.world.mobiles.get_cloned(0x1122_3344u64) is .Some(player) {
+        player.x = 16u16
+        player.y = 16u16
+        let _ = s.state.world.mobiles.insert(0x1122_3344u64, player)
+    }
+    s.set_marker_directory(dir)
+}
+
+priv fn mc_test_green_cache_png() -> Option<Vec<u8>> {
+    let pixels: Vec<u32> = Vec.filled(66u64 * 34u64, 0xFF00_FF00u32)
+    let raster = WorldMapCacheRaster {
+        width: 66,
+        height: 34,
+        pixels,
+        content_hash: "",
+        data_revision: 0u64,
+    }
+    encode_map_cache_png(raster)
+}
+
+test "world map maps cache png feeds world map base pixels and falls back direct" {
+    provide { std.sys.MemFs } {
+        let map_bytes = mc_test_map_bytes(32u64, 5u16, false)
+        let empty: Vec<u8> = Vec.new()
+        let hash = map_cache_content_hash(map_bytes.view_of(), empty.view_of())
+        let path = map_cache_path("/game/Data/Client/MapsCache", 0, hash.clone())
+        std.sys.Fs.make_dir_all("/game/Data/Client/MapsCache")?
+        let sentinel = mc_test_green_cache_png() ?? return
+        std.sys.Fs.write(path.clone(), sentinel.clone())?
+
+        let s = Session.new(classicuo.configuration.Settings.new())
+        mc_test_prepare_session(mut s, "/game/Data/Client")
+        s.load_dataset(mc_test_options(false))
+        assert s.world_map_cache_content_hash(0) == .Some(hash.clone())
+        assert s.world_map_cache_file_path(0) == .Some(path.clone())
+        let loaded = ses_world_map_cached_raster(s, 0, 64, 32) ?? return
+        assert loaded.width == 66 && loaded.height == 34
+        assert loaded.content_hash == hash.clone()
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert s.request_action(.OpenWorldMap)
+        let _ = s.tick(16.0f32)
+        let c = s.world_map_canvas() ?? return
+        assert c.map_cache_used && c.map_cache_hash == hash.clone()
+        // Sentinel cache painted the base map green (direct dataset tile is blue).
+        assert c.pixel(20, 20) == .Some(0xFF00_FF00u32)
+        assert c.pixel(40, 20) == .Some(0xFF00_FF00u32)
+        assert c.pixel(0, 0) == .Some(0u32)
+        // Valid cache files are reused, not overwritten.
+        let stored = std.sys.Fs.read(path.clone())?
+        assert stored == sentinel
+
+        // Clearing the in-memory cache (set_dataset) falls back to direct sampling.
+        let s2 = Session.new(classicuo.configuration.Settings.new())
+        mc_test_prepare_session(mut s2, "/game/Data/Client")
+        let set2 = classicuo.asset_set.UODataSet.load(mc_test_options(false))
+        s2.set_dataset(set2)
+        let _ = s2.drain_events()
+        let _ = s2.drain_outgoing()
+        assert s2.request_action(.OpenWorldMap)
+        let _ = s2.tick(16.0f32)
+        let c2 = s2.world_map_canvas() ?? return
+        assert !c2.map_cache_used && c2.map_cache_hash.is_empty()
+        assert c2.pixel(20, 20) == .Some(0xFFFF_0000u32)
+    }
+}
+
+test "world map maps cache builds stores and replaces invalid cache png" {
+    provide { std.sys.MemFs } {
+        let map_bytes = mc_test_map_bytes(32u64, 5u16, false)
+        let empty: Vec<u8> = Vec.new()
+        let hash = map_cache_content_hash(map_bytes.view_of(), empty.view_of())
+        let path = map_cache_path("/game/Data/ClientGen/MapsCache", 0, hash.clone())
+        std.sys.Fs.make_dir_all("/game/Data/ClientGen/MapsCache")?
+        std.sys.Fs.write(path.clone(), b"notpng")?
+
+        let s = Session.new(classicuo.configuration.Settings.new())
+        mc_test_prepare_session(mut s, "/game/Data/ClientGen")
+        s.load_dataset(mc_test_options(false))
+        let written = std.sys.Fs.read(path.clone())?
+        assert written.len() > 20u64
+        assert written[0] == 0x89u8 && written[1] == 0x50u8 && written[2] == 0x4Eu8 && written[3] == 0x47u8
+        let header = image.inspect(written.view_of(), image.Caps.default())?
+        assert header.w == 66u32 && header.h == 34u32
+        assert s.prepare_world_map_cache(0)
+
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert s.request_action(.OpenWorldMap)
+        let _ = s.tick(16.0f32)
+        let c = s.world_map_canvas() ?? return
+        assert c.map_cache_used
+        assert c.pixel(20, 20) == .Some(0xFFFF_0000u32)
+
+        // A fresh session loads the valid stored PNG and leaves it untouched.
+        let s2 = Session.new(classicuo.configuration.Settings.new())
+        mc_test_prepare_session(mut s2, "/game/Data/ClientGen")
+        s2.load_dataset(mc_test_options(false))
+        let loaded2 = ses_world_map_cached_raster(s2, 0, 64, 32) ?? return
+        assert loaded2.width == 66 && loaded2.height == 34
+        let stored2 = std.sys.Fs.read(path.clone())?
+        assert stored2 == written
+    }
+}
+
+test "world map maps cache generated raster matches direct sampling with z shading" {
+    provide { std.sys.MemFs } {
+        let map_bytes = mc_test_map_bytes(32u64, 5u16, true)
+        let empty: Vec<u8> = Vec.new()
+        let hash = map_cache_content_hash(map_bytes.view_of(), empty.view_of())
+        let path = map_cache_path("/game/Data/ClientZ/MapsCache", 0, hash.clone())
+        std.sys.Fs.make_dir_all("/game/Data/ClientZ/MapsCache")?
+
+        let s_cache = Session.new(classicuo.configuration.Settings.new())
+        mc_test_prepare_session(mut s_cache, "/game/Data/ClientZ")
+        s_cache.load_dataset(mc_test_options(true))
+        assert std.sys.Fs.exists(path)?
+        let _ = s_cache.drain_events()
+        let _ = s_cache.drain_outgoing()
+        assert s_cache.request_action(.OpenWorldMap)
+        let _ = s_cache.tick(16.0f32)
+        let c_cache = s_cache.world_map_canvas() ?? return
+        assert c_cache.map_cache_used
+
+        let s_direct = Session.new(classicuo.configuration.Settings.new())
+        mc_test_prepare_session(mut s_direct, "/game/Data/ClientZ")
+        let set_direct = classicuo.asset_set.UODataSet.load(mc_test_options(true))
+        s_direct.set_dataset(set_direct)
+        let _ = s_direct.drain_events()
+        let _ = s_direct.drain_outgoing()
+        assert s_direct.request_action(.OpenWorldMap)
+        let _ = s_direct.tick(16.0f32)
+        let c_direct = s_direct.world_map_canvas() ?? return
+        assert !c_direct.map_cache_used
+        assert c_cache.pixels == c_direct.pixels
+    }
+}
+
+test "world map maps cache raster is reused by the session mini-map" {
+    provide { std.sys.MemFs } {
+        let map_bytes = mc_test_map_bytes(32u64, 5u16, false)
+        let empty: Vec<u8> = Vec.new()
+        let hash = map_cache_content_hash(map_bytes.view_of(), empty.view_of())
+        let path = map_cache_path("/game/Data/ClientMini/MapsCache", 0, hash.clone())
+        std.sys.Fs.make_dir_all("/game/Data/ClientMini/MapsCache")?
+        let sentinel = mc_test_green_cache_png() ?? return
+        std.sys.Fs.write(path.clone(), sentinel)?
+
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        if s.state.world.mobiles.get_cloned(0x1122_3344u64) is .Some(p) {
+            p.x = 3
+            p.y = 3
+            let _ = s.state.world.mobiles.insert(0x1122_3344u64, p)
+        }
+        s.set_marker_directory("/game/Data/ClientMini")
+        s.load_dataset(mc_test_options(false))
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert s.request_action(.OpenMiniMap)
+        let _ = s.tick(16.0f32)
+        let st = s.minimap_state() ?? return
+        let pixels = st.small_pixels ?? return
+        let green: u64 = 0
+        let blue: u64 = 0
+        for px in pixels {
+            if px == 0xFF00_FF00u32 { green += 1u64 }
+            if px == 0xFFFF_0000u32 { blue += 1u64 }
+        }
+        assert green > 0u64 && blue == 0u64
+    }
+}

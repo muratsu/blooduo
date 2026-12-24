@@ -121,6 +121,7 @@ pub fn Session.map_cache_store(
 
 /// `reset_map_cache`: deletes `*.png` files under `Data/Client/MapsCache`.
 pub fn Session.map_cache_clear(mut s: Session) -> u64 needs { std.sys.Fs } {
+    s.world_map_cache_rasters.clear()
     let dir = s.map_cache_directory()
     let names: Vec<str> = try {
         if std.sys.Fs.exists(dir)? {
@@ -150,4 +151,427 @@ pub fn Session.map_cache_clear(mut s: Session) -> u64 needs { std.sys.Fs } {
         }
     }
     removed
+}
+
+// ── Cached full-map raster (C# LoadMap texture cache) ──────────────────────
+
+/// Largest generated map texture we will build synchronously in the headless
+/// session (existing caches can still be loaded when smaller than image caps).
+pub const MAP_CACHE_MAX_BUILD_PIXELS: u64 = 8_000_000u64
+
+pub struct WorldMapCacheRaster {
+    pub width: i32
+    pub height: i32
+    /// Packed `0xAABBGGRR` pixels, matching `WorldMapCanvas`.
+    pub pixels: Vec<u32>
+    pub content_hash: str
+    pub data_revision: u64
+}
+
+pub fn WorldMapCacheRaster.matches_map(r: WorldMapCacheRaster, map_w: i32, map_h: i32) -> bool {
+    if map_w <= 0 || map_h <= 0 {
+        return false
+    }
+    (r.width == map_w + 2 && r.height == map_h + 2) || (r.width == map_w && r.height == map_h)
+}
+
+pub fn WorldMapCacheRaster.pixel_at(r: WorldMapCacheRaster, x: i32, y: i32) -> Option<u32> {
+    if x < 0 || y < 0 || x >= r.width || y >= r.height {
+        return .None
+    }
+    let at = y.to_u64() * r.width.to_u64() + x.to_u64()
+    if at >= r.pixels.len() {
+        return .None
+    }
+    .Some(r.pixels[at])
+}
+
+/// Samples the cached map for world tile `(x, y)`, supporting both C# LoadMap's
+/// `+1` offset texture (`map_width+2`) and raw map-sized test fixtures.
+pub fn WorldMapCacheRaster.sample_world(
+    r: WorldMapCacheRaster,
+    map_w: i32,
+    map_h: i32,
+    x: i32,
+    y: i32,
+) -> Option<u32> {
+    if !r.matches_map(map_w, map_h) {
+        return .None
+    }
+    let offset: i32 = if r.width == map_w + 2 { 1 } else { 0 }
+    r.pixel_at(x + offset, y + offset)
+}
+
+pub fn decode_map_cache_png(bytes: [u8]) -> Option<WorldMapCacheRaster> {
+    if bytes.len() < 8u64 {
+        return .None
+    }
+    let decoded: Option<image.Image> = try {
+        .Some(image.decode(bytes, image.Caps.default())?)
+    } catch {
+        image.Error.Malformed => .None,
+        image.Error.Unsupported => .None,
+        image.Error.PixelLimit { .. } => .None,
+    }
+    let .Some(img) = decoded else { return .None }
+    if img.w == 0u32 || img.h == 0u32 || img.w > 32768u32 || img.h > 32768u32 {
+        return .None
+    }
+    let count = img.w.to_u64() * img.h.to_u64()
+    if count > 32_000_000u64 || img.pixels.len() < count * 4u64 {
+        return .None
+    }
+    let pixels: Vec<u32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let at = i * 4u64
+        let r = img.pixels[at].to_u32()
+        let g = img.pixels[at + 1u64].to_u32()
+        let b = img.pixels[at + 2u64].to_u32()
+        let a = img.pixels[at + 3u64].to_u32()
+        pixels.push(r | (g << 8) | (b << 16) | (a << 24))
+        i += 1u64
+    }
+    .Some(WorldMapCacheRaster {
+        width: img.w.to_i32(),
+        height: img.h.to_i32(),
+        pixels,
+        content_hash: "",
+        data_revision: 0u64,
+    })
+}
+
+pub fn encode_map_cache_png(raster: WorldMapCacheRaster) -> Option<Vec<u8>> {
+    if raster.width <= 0 || raster.height <= 0 {
+        return .None
+    }
+    let count = raster.width.to_u64() * raster.height.to_u64()
+    if raster.pixels.len() < count {
+        return .None
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(count * 4u64)
+    for p in raster.pixels {
+        rgba.push((p & 255u32).to_u8())
+        rgba.push(((p >> 8) & 255u32).to_u8())
+        rgba.push(((p >> 16) & 255u32).to_u8())
+        rgba.push(((p >> 24) & 255u32).to_u8())
+    }
+    let img = image.Image {
+        w: raster.width.to_u32(),
+        h: raster.height.to_u32(),
+        pixels: rgba,
+    }
+    let encoded: Option<Vec<u8>> = try {
+        .Some(image.png_encode(img)?)
+    } catch {
+        image.Error.Malformed => .None,
+        image.Error.Unsupported => .None,
+        image.Error.PixelLimit { .. } => .None,
+    }
+    encoded
+}
+
+priv fn mc_map_default_size(
+    ds: classicuo.asset_set.UODataSet,
+    map_u: u64,
+) -> Option<(i32, i32)> {
+    if ds.map_default_size(map_u) is .Some(sz) {
+        if sz.width() > 0 && sz.height() > 0 {
+            return .Some((sz.width().to_i32(), sz.height().to_i32()))
+        }
+    }
+    let sizes = classicuo.assets.default_map_sizes()
+    if map_u < sizes.len() {
+        let sz = sizes[map_u]
+        if sz.width() > 0 && sz.height() > 0 {
+            return .Some((sz.width().to_i32(), sz.height().to_i32()))
+        }
+    }
+    .None
+}
+
+priv fn mc_can_be_drawn_static(
+    ds: classicuo.asset_set.UODataSet,
+    version: u32,
+    graphic: u16,
+) -> bool {
+    if ds.static_tile(graphic.to_u64()) is .Some(tile) {
+        let lower_name = std.text.lower(tile.name())
+        let data = classicuo.game.CanBeDrawnTile {
+            in_bounds: true,
+            name_is_nodraw: lower_name.starts_with("nodraw"),
+            is_no_diagonal: tile.is_no_diagonal(),
+            is_animated: tile.is_animated(),
+            is_background: tile.is_background(),
+            is_surface: tile.is_surface(),
+        }
+        return classicuo.game.can_be_drawn_graphic(graphic, data, version, false)
+    }
+    true
+}
+
+priv fn mc_pack(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+}
+
+priv fn mc_shade_color(color: u32, z0: i8, z1: i8) -> u32 {
+    if ((color >> 24) & 0xFFu32) == 0u32 || z0 == z1 {
+        return color
+    }
+    let mut_r = (color & 255u32).to_f32()
+    let mut_g = ((color >> 8) & 255u32).to_f32()
+    let mut_b = ((color >> 16) & 255u32).to_f32()
+    if z0 < z1 {
+        mut_r = mut_r * 0.8f32
+        mut_g = mut_g * 0.8f32
+        mut_b = mut_b * 0.8f32
+    } else {
+        mut_r = mut_r * 1.25f32
+        mut_g = mut_g * 1.25f32
+        mut_b = mut_b * 1.25f32
+    }
+    if mut_r > 255.0f32 { mut_r = 255.0f32 }
+    if mut_g > 255.0f32 { mut_g = 255.0f32 }
+    if mut_b > 255.0f32 { mut_b = 255.0f32 }
+    mc_pack(mut_r.to_u8(), mut_g.to_u8(), mut_b.to_u8(), 255u8)
+}
+
+/// Builds the full `(map_w+2) x (map_h+2)` cached map texture from dataset
+/// blocks/statics (C# `LoadMap`), including its per-tile z shading.
+pub fn build_world_map_cache_raster(
+    ds: classicuo.asset_set.UODataSet,
+    version: u32,
+    map_u: u64,
+    map_w: i32,
+    map_h: i32,
+) -> Option<WorldMapCacheRaster> {
+    if !ds.maps_loaded() || map_w <= 0 || map_h <= 0 {
+        return .None
+    }
+    let cache_w = map_w + 2
+    let cache_h = map_h + 2
+    let total = cache_w.to_u64() * cache_h.to_u64()
+    if total > MAP_CACHE_MAX_BUILD_PIXELS {
+        return .None
+    }
+    let mut_block_w = ((map_w + 7) / 8).to_i64()
+    let mut_block_h = ((map_h + 7) / 8).to_i64()
+    if ds.map_block_size(map_u) is .Some(bs) {
+        if bs.width() > 0 && bs.height() > 0 {
+            mut_block_w = bs.width()
+            mut_block_h = bs.height()
+        }
+    }
+    let block_w = mut_block_w.to_i32()
+    let block_h = mut_block_h.to_i32()
+    let mut_block_count = (mut_block_w * mut_block_h).to_u64()
+    if ds.map_block_count(map_u) is .Some(c) {
+        mut_block_count = c
+    }
+    let pixels: Vec<u32> = Vec.filled(total, 0u32)
+    let zs: Vec<i8> = Vec.filled(total, -128i8)
+    let row = cache_w.to_u64()
+
+    let bx: i32 = 0
+    while bx < block_w {
+        let by: i32 = 0
+        while by < block_h {
+            let block_index = (bx.to_i64() * mut_block_h + by.to_i64()).to_u64()
+            if block_index >= mut_block_count {
+                break
+            }
+            if ds.map_block(map_u, block_index) is .Some(block) {
+                let sy: i32 = 0
+                while sy < 8 {
+                    let sx: i32 = 0
+                    while sx < 8 {
+                        let cell_index = (sy * 8 + sx).to_u64()
+                        if block.cell_at(cell_index) is .Some(cell) {
+                            let wx = bx * 8 + sx
+                            let wy = by * 8 + sy
+                            if wx < map_w && wy < map_h {
+                                let color16: u16 = 0x8000u16
+                                    | ds.radar_color((cell.tile_id() & 0x3FFFu16).to_i64())
+                                let at = (wy + 1).to_u64() * row + (wx + 1).to_u64()
+                                let packed32 = classicuo.utility.color16_to_32(color16)
+                                pixels[at] = mc_pack(
+                                    (packed32 & 255u32).to_u8(),
+                                    ((packed32 >> 8) & 255u32).to_u8(),
+                                    ((packed32 >> 16) & 255u32).to_u8(),
+                                    255u8,
+                                )
+                                zs[at] = cell.z()
+                            }
+                        }
+                        sx += 1
+                    }
+                    sy += 1
+                }
+                let statics = ds.map_statics(map_u, block_index)
+                for st in statics {
+                    let sc = st.color()
+                    if sc != 0u16 && sc != 0xFFFFu16 && mc_can_be_drawn_static(ds, version, sc) {
+                        let wx = bx * 8 + st.x().to_i32()
+                        let wy = by * 8 + st.y().to_i32()
+                        if wx >= 0 && wy >= 0 && wx < map_w && wy < map_h {
+                            let at = (wy + 1).to_u64() * row + (wx + 1).to_u64()
+                            if st.z() >= zs[at] {
+                                let color16: u16 = if st.hue() != 0u16 {
+                                    0x8000u16 | ds.hue_color16(16384u16, st.hue())
+                                } else {
+                                    0x8000u16 | ds.radar_color(sc.to_i64() + 0x4000i64)
+                                }
+                                let packed32 = classicuo.utility.color16_to_32(color16)
+                                pixels[at] = mc_pack(
+                                    (packed32 & 255u32).to_u8(),
+                                    ((packed32 >> 8) & 255u32).to_u8(),
+                                    ((packed32 >> 16) & 255u32).to_u8(),
+                                    255u8,
+                                )
+                                zs[at] = st.z()
+                            }
+                        }
+                    }
+                }
+            }
+            by += 1
+        }
+        bx += 1
+    }
+
+    // Same shading window and factors as the direct canvas sampler.
+    let wy: i32 = 0
+    while wy < map_h {
+        let wx: i32 = 0
+        while wx < map_w {
+            if wx > 1 && wy > 1 && wx < map_w - 1 && wy < map_h - 1 {
+                let at = (wy + 1).to_u64() * row + (wx + 1).to_u64()
+                let next_at = (wy + 2).to_u64() * row + (wx + 1).to_u64()
+                let color = pixels[at]
+                if ((color >> 24) & 0xFFu32) != 0u32 && zs[at] != zs[next_at] {
+                    pixels[at] = mc_shade_color(color, zs[at], zs[next_at])
+                }
+            }
+            wx += 1
+        }
+        wy += 1
+    }
+
+    .Some(WorldMapCacheRaster {
+        width: cache_w,
+        height: cache_h,
+        pixels,
+        content_hash: "",
+        data_revision: 0u64,
+    })
+}
+
+pub fn Session.world_map_cache_content_hash(s: Session, map_index: i32) -> Option<str> {
+    if map_index < 0 {
+        return .None
+    }
+    let .Some(ds) = s.dataset else { return .None }
+    let .Some(inputs) = ds.map_cache_hash_inputs(map_index.to_u64()) else { return .None }
+    .Some(map_cache_content_hash(inputs.0.view_of(), inputs.1.view_of()))
+}
+
+pub fn Session.world_map_cache_file_path(s: Session, map_index: i32) -> Option<str> {
+    let .Some(hash) = s.world_map_cache_content_hash(map_index) else { return .None }
+    .Some(s.map_cache_path_for(map_index, hash))
+}
+
+/// Returns the prepared in-memory cached raster for the current dataset revision.
+pub fn ses_world_map_cached_raster(
+    s: Session,
+    map_index: i32,
+    map_w: i32,
+    map_h: i32,
+) -> Option<WorldMapCacheRaster> {
+    if map_index < 0 {
+        return .None
+    }
+    let map_u = map_index.to_u64()
+    if s.world_map_cache_rasters.get_cloned(map_u) is .Some(r) {
+        if r.data_revision == s.map_data_revision && r.matches_map(map_w, map_h) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// Loads a matching `MapsCache` PNG or builds/stores one from dataset bytes.
+pub fn Session.prepare_world_map_cache(mut s: Session, map_index: i32) -> bool needs { std.sys.Fs } {
+    if map_index < 0 {
+        return false
+    }
+    let map_u = map_index.to_u64()
+    let .Some(ds) = s.dataset else { return false }
+    if !ds.maps_loaded() {
+        return false
+    }
+    if ds.has_live_map_files(map_u) || ds.map_patches_present(map_u) {
+        return false
+    }
+    let .Some(inputs) = ds.map_cache_hash_inputs(map_u) else { return false }
+    let hash = map_cache_content_hash(inputs.0.view_of(), inputs.1.view_of())
+    let .Some(dims) = mc_map_default_size(ds, map_u) else { return false }
+    let map_w = dims.0
+    let map_h = dims.1
+    if s.world_map_cache_rasters.get_cloned(map_u) is .Some(existing) {
+        if existing.content_hash == hash
+            && existing.data_revision == s.map_data_revision
+            && existing.matches_map(map_w, map_h)
+        {
+            return true
+        }
+    }
+    if s.map_cache_load(map_index, hash) is .Some(png) {
+        if decode_map_cache_png(png) is .Some(decoded) {
+            if decoded.matches_map(map_w, map_h) {
+                let raster = WorldMapCacheRaster {
+                    width: decoded.width,
+                    height: decoded.height,
+                    pixels: decoded.pixels,
+                    content_hash: hash,
+                    data_revision: s.map_data_revision,
+                }
+                let _ = s.world_map_cache_rasters.insert(map_u, raster)
+                return true
+            }
+        }
+    }
+    let built_opt = build_world_map_cache_raster(ds, s.version, map_u, map_w, map_h)
+    let .Some(built) = built_opt else { return false }
+    if encode_map_cache_png(built) is .Some(png) {
+        let _ = s.map_cache_store(map_index, hash, png.view_of())
+    }
+    let raster = WorldMapCacheRaster {
+        width: built.width,
+        height: built.height,
+        pixels: built.pixels,
+        content_hash: hash,
+        data_revision: s.map_data_revision,
+    }
+    let _ = s.world_map_cache_rasters.insert(map_u, raster)
+    true
+}
+
+pub fn Session.load_world_map_cache(mut s: Session, map_index: i32) -> bool needs { std.sys.Fs } {
+    s.prepare_world_map_cache(map_index)
+}
+
+/// Prewarms caches for every map with loaded raw inputs (used after dataset
+/// load or marker reload, mirroring C# LoadMap on map open/change).
+pub fn ses_prepare_all_world_map_caches(mut s: Session) needs { std.sys.Fs } {
+    let count = if s.dataset is .Some(ds) {
+        if !ds.maps_loaded() { return }
+        ds.maps_count()
+    } else {
+        return
+    }
+    let i: u64 = 0
+    while i < count {
+        let _ = s.prepare_world_map_cache(i.to_i32())
+        i += 1u64
+    }
 }
