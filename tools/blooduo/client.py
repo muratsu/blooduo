@@ -12,6 +12,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from accessibility import enrich_names
+
 CHILDREN = {}
 ROOT = Path(__file__).resolve().parents[2]
 HOME = Path(
@@ -211,6 +213,9 @@ ROLES = {
     "CheckerTrans": "image",
 }
 NAMES = {
+    "login.window": "Account login",
+    "servers.window": "Server selection",
+    "characters.window": "Character selection",
     "login.background.quit": "Quit",
     "servers.list": "Server list",
     "servers.entries": "Server entries",
@@ -468,6 +473,7 @@ def enrich(obs, session):
             n["name"] = n["name"].strip()
             if owner["key"]:
                 n["key"] = f"{owner['key']}.option.{n['option_index']}"
+    enrich_names(nodes)
     for field in ("keyboard_owner", "hover_owner"):
         owner = nodes.get(obs[field])
         if field == "hover_owner":
@@ -656,6 +662,7 @@ def select(obs, selector, multiple=False, include_hidden=False):
                 node["key"],
                 node["name"],
                 node.get("legacy_key"),
+                node.get("base_key"),
             )
         if not isinstance(query, dict) or not query:
             raise Error("INVALID_SELECTOR")
@@ -668,7 +675,11 @@ def select(obs, selector, multiple=False, include_hidden=False):
                     parent = nodes.get(parent["parent"])
                 if parent is None:
                     return False
-            elif key == "key" and value and value == node.get("legacy_key"):
+            elif (
+                key == "key"
+                and value
+                and value in (node.get("legacy_key"), node.get("base_key"))
+            ):
                 continue
             elif key == "text":
                 if not value or value not in (node.get("value"), node["name"]):
@@ -684,6 +695,15 @@ def select(obs, selector, multiple=False, include_hidden=False):
     ]
     if multiple:
         return matches
+    # A single control and its associated caption share the same name. Preserve
+    # explicit label queries and ambiguity between different controls.
+    if len(matches) == 2 and isinstance(selector, str):
+        for target, label in (matches, reversed(matches)):
+            if (
+                target.get("label_id") == label["id"]
+                and target["name"] == selector == label["name"]
+            ):
+                return target
     if len(matches) != 1:
         import difflib
 

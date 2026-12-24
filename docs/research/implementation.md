@@ -23,9 +23,9 @@ Unchecked items include partial implementations and features still awaiting test
 
 - [x] 13. Normalize LoginUi, character creation, in-game UI and server gumps into one tree format.
 - [x] 14. Issue short session-scoped element references such as @e12.
-- [ ] 15. Assign stable semantic keys to known controls and scoped identities to dynamic entries.
+- [x] 15. Assign stable semantic keys to known controls and scoped identities to dynamic entries.
 - [x] 16. Map each control kind to a role, including windows, labels, lists, tabs, fields and items.
-- [ ] 17. Name unlabeled graphics using explicit metadata, associated labels or known asset mappings.
+- [x] 17. Name unlabeled graphics using explicit metadata, associated labels or known asset mappings.
 - [x] 18. Report effective visibility, enablement, focus, hover, selection, checked state and safe values.
 - [x] 19. Expose local, screen and clipped bounds, scaling and an actionable point.
 - [x] 20. Preserve parentage, owning gump, pages, layers and stacking order.

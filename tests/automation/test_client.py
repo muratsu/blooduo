@@ -644,6 +644,75 @@ class Playtest(unittest.TestCase):
         c.request("reset")
         self.assertIsNone(c.request()["held_item"])
 
+    def test_window_names_and_editability(self):
+        c = self.c
+        for name, key in (
+            ("login", "login.window"),
+            ("servers", "servers.window"),
+            ("characters", "characters.window"),
+        ):
+            c.request("reset")
+            o = fixture(c, name)
+            window = select(o, key)
+            self.assertEqual(window["role"], "window")
+            self.assertFalse(window["editable"])
+            self.assertNotIn("fill", window["actions"])
+            if name == "login":
+                self.assertEqual(
+                    select(o, "login.password.frame")["name"], "Password background"
+                )
+            elif name == "characters":
+                self.assertEqual(
+                    select(o, "character.0.frame")["name"], "Character row background"
+                )
+        c.request("reset")
+        o = fixture(c, "paperdoll")
+        self.assertEqual(select(o, "paperdoll.slot.helmet")["name"], "Helmet slot")
+        self.assertEqual(select(o, "paperdoll.party")["name"], "Party manifest")
+        self.assertEqual(select(o, "paperdoll.profile")["name"], "Character profile")
+
+    def test_server_labels_and_stable_keys(self):
+        c = self.c
+        o = fixture(c, "gump")
+        field = select(o, "Message")
+        self.assertEqual(field["role"], "textbox")
+        self.assertEqual(field["name_source"], "label")
+        self.assertEqual(field["value"], "Hello")
+        execute(c, "fill", {"target": "Message", "text": "changed"})
+        self.assertEqual(select(c.request(), "Message")["value"], "changed")
+        execute(c, "click", {"target": "Enabled"})
+        self.assertFalse(select(c.request(), "gump.7.34.checkbox.21")["checked"])
+        layout = (
+            "resizepic 0 0 0x0D60 300 200\n"
+            "button 10 20 0x0FA5 0x0FA6 1 0 5\ntext 32 20 0 0\n"
+            "button 10 60 0x0FA5 0x0FA6 1 0 5\ntext 32 60 0 1\n"
+        )
+        before = c.request("feed", packet=list(gump(layout, ["First", "Second"])))
+        keys = [select(before, title)["key"] for title in ("First", "Second")]
+        self.assertNotEqual(*keys)
+        with self.assertRaisesRegex(Error, "AMBIGUOUS"):
+            select(before, "gump.7.34.button.5")
+        execute(c, "move", {"target": "gump.7.34", "to": [44, 32]})
+        self.assertEqual(
+            [select(c.request(), key)["name"] for key in keys], ["First", "Second"]
+        )
+        refreshed = c.request("feed", packet=list(gump(layout, ["One", "Two"])))
+        self.assertEqual(
+            [select(refreshed, key)["name"] for key in keys], ["One", "Two"]
+        )
+
+    def test_ambiguous_server_labels_remain_unnamed(self):
+        c = self.c
+        fixture(c, "world")
+        data = gump(
+            "resizepic 0 0 0x0D60 300 200\nbutton 60 20 0x0FA5 0x0FA6 1 0 5\n"
+            "text 20 20 0 0\ntext 80 20 0 1\n",
+            ["Left", "Right"],
+        )
+        o = c.request("feed", packet=list(data))
+        self.assertTrue(select(o, "gump.7.34.button.5")["name_fallback"])
+        self.assertIn("missing name", [r["issue"] for r in execute(c, "audit", {})])
+
     def test_control_role_coverage(self):
         types = (TOOLS.parents[1] / "blood/packages/ui/types.blood").read_text()
         body = types.split("pub enum ControlKind {", 1)[1].split("}", 1)[0]
@@ -699,7 +768,8 @@ class Playtest(unittest.TestCase):
         self.assertEqual(report["unseen"], [])
         self.assertTrue(all(row["nodes"] > 0 for row in report["kinds"].values()))
         self.assertEqual(report["fixtures"]["tabs"]["roles"]["tab"], 2)
-        self.assertNotIn("unmapped kind", report["issues"])
+        for issue in ("unmapped kind", "missing name", "missing key", "duplicate key"):
+            self.assertNotIn(issue, report["issues"])
         self.assertEqual(before, execute(c, "fingerprint", {}))
         obs = c.request()
         submit = select(obs, "login.submit")

@@ -6,6 +6,7 @@ import os
 import re
 import time
 from pathlib import Path
+from collections import Counter
 
 from client import Error, atomic, digest, load, select
 from fixtures import fixture, gump
@@ -895,6 +896,7 @@ ROLE_ACTIONS = {
 
 
 def audit(obs):
+    keys = Counter(n["key"] for n in obs["nodes"] if n["actionable"])
     for n in obs["nodes"]:
         issues = []
         if n["local_w"] <= 0 or n["local_h"] <= 0:
@@ -908,6 +910,11 @@ def audit(obs):
             or n["y"] + n["h"] <= 0
         ):
             issues.append("off screen")
+        if n["actionable"]:
+            if not n["key"]:
+                issues.append("missing key")
+            elif keys[n["key"]] > 1:
+                issues.append("duplicate key")
         if n["role"] == "unknown":
             issues.append("unmapped kind")
         required = ROLE_ACTIONS.get(n["role"], set())

@@ -70,16 +70,22 @@ PACKETS = {
     + bytes.fromhex(
         "a1 11223344 0078 005a a2 11223344 003c 001e a3 11223344 0050 0032"
     ),
-    "gump": gump(LAYOUT, ["", "Hello"]),
+    "gump": gump(
+        LAYOUT + "text 32 20 0 2\ntext 32 60 0 3\ntext 218 92 0 4\n",
+        ["", "Hello", "Submit", "Enabled", "Message"],
+    ),
     "tabs": gump(
         """resizepic 0 0 0x0D60 280 160
 button 15 15 0x0FA5 0x0FA6 0 1 0
 button 115 15 0x0FA5 0x0FA6 0 2 0
 page 1
 checkbox 15 65 0x00D2 0x00D3 1 31
+text 36 65 0 0
 page 2
 radio 15 65 0x00D2 0x00D3 0 32
-"""
+text 36 65 0 1
+""",
+        ["Show details", "Compact view"],
     ),
     "paperdoll": bytes.fromhex("88 11223344") + b"Hero".ljust(60, b"\0") + bytes([2]),
 }

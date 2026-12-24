@@ -225,6 +225,29 @@ key or name with `--ancestor`. Inspect returns the action names and their
 parameter requirements, excluding the target itself. Read-only sessions
 advertise no writable node actions.
 
+Server controls can take their names from a nearby caption. The association
+requires one non-editable label on the same page and under the same parent,
+within six pixels of the row center and 24 pixels of the control edge. A
+caption shared by multiple candidates stays unassigned. Existing text and
+tooltips take priority. In the offline `gump` fixture, try
+
+```sh
+$uo inspect Message
+$uo fill Message example
+$uo uncheck --role checkbox --name Enabled
+$uo click Submit
+```
+
+When a string matches a control and its associated label alone, single-target
+commands choose the control. Use `find --role label --name Message` for
+the caption itself. Inspect `name_source` and `label_id` for inferred names.
+
+When multiple server controls share a key, their individual keys include the
+page and local coordinates, plus an occurrence number for exact overlaps.
+These keys survive window movement. The original `base_key` still matches
+the group. Use `find` to disambiguate it. A server layout change can move
+a control, so refresh its key after a redesign.
+
 Use `snapshot --actionable` for reachable controls with owner IDs and
 hit points. Use `snapshot --full` for the entire undisposed tree, including
 hidden controls. Pass a previous snapshot or observe revision to
@@ -240,7 +263,8 @@ It creates a separate offline client, resets it between fixtures and stops
 it after the scan. The JSON report lists issues by fixture, default roles
 by Blood control kind, and kinds absent from the fixtures under `unseen`.
 Node counts include hidden controls. The audit checks visible controls
-for missing names, blocked input and missing actions. It inspects advertised
+for missing names, blocked input and missing actions. It also flags missing
+or repeated keys on actionable controls. It inspects advertised
 actions without invoking them. Use `audit` alone to inspect the attached UI.
 
 The ten fixtures cover all 25 native control kinds. The offline `gallery`
