@@ -1,0 +1,836 @@
+// Deterministic tests for the second packet-handler parity follow-up pass.
+
+namespace classicuo.session
+
+priv fn fup_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn fup_add_item(
+    mut s: Session,
+    serial: u32,
+    graphic: u16,
+    x: u16,
+    y: u16,
+) -> classicuo.world.WorldItem {
+    let it = classicuo.world.WorldItem.new(serial.to_u64())
+    it.graphic = graphic
+    it.x = x
+    it.y = y
+    let _ = s.state.world.add_item(it.clone())
+    it
+}
+
+priv fn fup_tile_hook(graphic: u16) -> Option<str> {
+    match graphic {
+        0x0EED => .Some("Gold"),
+        0x0EEE => .Some("Helmet"),
+        _ => .None,
+    }
+}
+
+priv fn fup_unicode_talk_body(
+    serial: u32,
+    graphic: u16,
+    msg_type: u8,
+    hue: u16,
+    name: str,
+    text: str,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(serial)
+    b.push_u16_be(graphic)
+    b.push_byte(msg_type)
+    b.push_u16_be(hue)
+    b.push_u16_be(0x1234)
+    b.push_str("ENU")
+    b.push_byte(0)
+    b.push_str(name)
+    b.push_byte(0)
+    while b.len() < 47 {
+        b.push_byte(0)
+    }
+    for c in text.chars() {
+        b.push_u16_be(c.to_u16())
+    }
+    b.push_u16_be(0)
+    b.view_of().to_vec()
+}
+
+priv fn fup_ascii_fonts_bytes() -> Vec<u8> {
+    let data: Vec<u8> = []
+    for _ in 0..2u64 {
+        data.push_byte(0)
+        for _ in 0..224u64 {
+            data.push_byte(4)
+            data.push_byte(14)
+            data.push_byte(0)
+            for _ in 0..56u64 {
+                data.push_u16_le(0)
+            }
+        }
+    }
+    data
+}
+
+priv fn fup_old_tiledata() -> Vec<u8> {
+    let data: Vec<u8> = []
+    for _ in 0..512u64 {
+        data.push_u32_le(0)
+        for _ in 0..32u64 {
+            data.push_u64_le(0)
+            data.push_u16_le(0)
+            for _ in 0..20u64 {
+                data.push_byte(0)
+            }
+        }
+    }
+    data.push_u32_le(0)
+    for entry in 0..32u64 {
+        let flags: u64 = if entry == 1 {
+            classicuo.assets.TILE_FLAG_MULTI_MOVABLE | classicuo.assets.TILE_FLAG_WEAPON
+        } else {
+            0
+        }
+        data.push_u64_le(flags)
+        data.push_byte(0)
+        data.push_byte(0)
+        data.push_u32_le(0)
+        data.push_u16_le(0)
+        data.push_u16_le(0)
+        data.push_u16_le(0)
+        data.push_byte(if entry == 2 { 3 } else { 0 })
+        for _ in 0..20u64 {
+            data.push_byte(0)
+        }
+    }
+    data
+}
+
+test "followup open container position cache override and default" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(800, 600)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    let serial: u32 = 0x4000_0040
+    let _ = fup_add_item(mut s, serial, 0x003C, 100, 100)
+    // Cached position wins over calculation.
+    s.state.ui.gump_positions.insert(serial, classicuo.packets.PacketPoint { x: 123, y: 456 })
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_u16_be(0x003C)
+    assert ses_inject(mut s, 0x24, body.clone()) == 1
+    let opened = s.drain_events()
+    let mut_gid: u64 = 0
+    for ev in opened {
+        if ev is .GumpOpened { gump, gump_type, .. } {
+            if gump_type == .Container {
+                mut_gid = gump
+            }
+        }
+    }
+    assert mut_gid != 0
+    assert s.p5.ui.controls[mut_gid].x == 123 && s.p5.ui.controls[mut_gid].y == 456
+
+    // Override top-right with a measured gump size.
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    s2.resize(800, 600)
+    let _ = s2.drain_events()
+    s2.ctx2.gump_sizes.insert(0x003C, classicuo.packets.PacketSize { width: 186, height: 159 })
+    let p = s2.profile.clone()
+    p.override_container_location = true
+    p.override_container_location_setting = 1
+    s2.set_profile(p)
+    let _ = fup_add_item(mut s2, serial, 0x003C, 100, 100)
+    assert ses_inject(mut s2, 0x24, body.clone()) == 1
+    let gid2 = ses_find_gump(s2.p5.ui, .Container, serial) ?? 0
+    assert gid2 != 0
+    assert s2.p5.ui.controls[gid2].x == 800 - 186 && s2.p5.ui.controls[gid2].y == 0
+
+    // Default flow with a texture adds the container step to the starting position.
+    let s3 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s3, 0x1122_3344)
+    s3.resize(800, 600)
+    let _ = s3.drain_events()
+    s3.ctx2.gump_sizes.insert(0x003C, classicuo.packets.PacketSize { width: 186, height: 159 })
+    let _ = fup_add_item(mut s3, serial, 0x003C, 100, 100)
+    assert ses_inject(mut s3, 0x24, body) == 1
+    let gid3 = ses_find_gump(s3.p5.ui, .Container, serial) ?? 0
+    assert gid3 != 0
+    assert s3.p5.ui.controls[gid3].x == 60 && s3.p5.ui.controls[gid3].y == 60
+}
+
+test "followup buy list hydrates extras and tile names cache" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.set_dataset_hooks(SessionDatasetHooks {
+        cliloc: .None,
+        tile_name: .Some(fup_tile_hook),
+        map_size: .None,
+        art_size: .None,
+    })
+    let _ = s.drain_events()
+
+    let vendor: u32 = 0x30
+    let container: u32 = 0x4000_0030
+    let child: u32 = 0x4000_0040
+    let mob = classicuo.world.WorldMobile.new(vendor.to_u64())
+    mob.name = "Vendor"
+    mob.children.push(container.to_u64())
+    let _ = s.state.world.add_mobile(mob)
+    let cont = classicuo.world.WorldItem.new(container.to_u64())
+    cont.container = vendor
+    cont.layer = .ShopBuy
+    cont.graphic = 0x2AF8
+    let _ = s.state.world.add_item(cont)
+    let item = classicuo.world.WorldItem.new(child.to_u64())
+    item.graphic = 0x0EED
+    item.amount = 2
+    let _ = s.state.world.add_item(item)
+    let _ = s.state.world.attach_item_to_container(child.to_u64(), container.to_u64())
+
+    let buy: Vec<u8> = []
+    buy.push_u32_be(container)
+    buy.push_byte(1)
+    buy.push_u32_be(77)
+    buy.push_byte(0)
+    assert ses_inject(mut s, 0x74, buy) == 1
+    assert s.ctx2.tile_names.get_cloned(0x0EED) == .Some("Gold")
+    if s.state.item_extras.get_cloned(child) is .Some(extra) {
+        assert extra.price == 77 && extra.name == "Gold"
+    } else {
+        assert false
+    }
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // Opening the vendor through 0x24 now sees the hydrated price/name.
+    let shop: Vec<u8> = []
+    shop.push_u32_be(vendor)
+    shop.push_u16_be(0x0030)
+    assert ses_inject(mut s, 0x24, shop) == 1
+    let events = s.drain_events()
+    let saw_item = false
+    for ev in events {
+        if ev is .ShopItem { serial, price, name, .. } {
+            if serial == child.to_u64() && price == 77 && name == "Gold" {
+                saw_item = true
+            }
+        }
+    }
+    assert saw_item
+
+    // SellList uses the tile name cache for empty names.
+    let sell: Vec<u8> = []
+    sell.push_u32_be(vendor)
+    sell.push_u16_be(1)
+    sell.push_u32_be(0x4000_0050)
+    sell.push_u16_be(0x0EEE)
+    sell.push_u16_be(0)
+    sell.push_u16_be(1)
+    sell.push_u16_be(5)
+    sell.push_u16_be(0)
+    assert ses_inject(mut s, 0x9E, sell) == 1
+    let sell_events = s.drain_events()
+    let saw_helmet = false
+    for ev in sell_events {
+        if ev is .ShopItem { serial, name, .. } {
+            if serial == 0x4000_0050 && name == "Helmet" {
+                saw_helmet = true
+            }
+        }
+    }
+    assert saw_helmet
+    assert s.ctx2.tile_names.get_cloned(0x0EEE) == .Some("Helmet")
+}
+
+test "followup equip item refreshes open container gump" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(800, 600)
+    let _ = s.drain_events()
+    let container: u32 = 0x4000_0044
+    let child: u32 = 0x4000_0045
+    let _ = fup_add_item(mut s, container, 0x0E75, 100, 100)
+    let open: Vec<u8> = []
+    open.push_u32_be(container)
+    open.push_u16_be(0x0E75)
+    assert ses_inject(mut s, 0x24, open) == 1
+    assert s.ctx2.ui.container_gumps.contains(container.to_u64())
+    let gid = ses_find_gump(s.p5.ui, .Container, container) ?? 0
+    assert gid != 0
+    // Add an item after the open clear and sync the gump contents.
+    let it = classicuo.world.WorldItem.new(child.to_u64())
+    it.graphic = 0x0EED
+    it.container = container
+    it.layer = .Invalid
+    it.amount = 1
+    let _ = s.state.world.add_item(it);
+    let _ = s.state.world.attach_item_to_container(child.to_u64(), container.to_u64())
+    ses_container_refresh(mut s, container)
+    if s.container_states.get_cloned(gid) is .Some(cg) {
+        assert cg.item_controls.len() == 1
+    } else {
+        assert false
+    }
+    let _ = s.drain_events()
+
+    let equip: Vec<u8> = []
+    equip.push_u32_be(child)
+    equip.push_u16_be(0x0EED)
+    equip.push_byte(0)
+    equip.push_byte(0x01)
+    equip.push_u32_be(0x1122_3344)
+    equip.push_u16_be(0x0481)
+    assert ses_inject(mut s, 0x2E, equip) == 1
+    if s.container_states.get_cloned(gid) is .Some(cg2) {
+        assert cg2.item_controls.len() == 0
+    } else {
+        assert false
+    }
+    if s.state.world.get_item(child.to_u64()) is .Some(moved) {
+        assert moved.container == 0x1122_3344
+    } else {
+        assert false
+    }
+}
+
+test "followup display map seeds session multi map texture cache" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        let facet: Vec<u8> = []
+        facet.push_u16_le(2)
+        facet.push_u16_le(1)
+        facet.push_u32_le(6)
+        facet.push_byte(1)
+        facet.push_u16_le(0x7FFF)
+        facet.push_byte(1)
+        facet.push_u16_le(0x7FFF)
+        opts.add_preload("facet0.mul", facet.view_of())
+        s.load_dataset(opts)
+        let _ = s.drain_events()
+        let serial: u32 = 0x4000_0020
+        let _ = fup_add_item(mut s, serial, 0x0E75, 100, 100)
+        let body: Vec<u8> = []
+        body.push_u32_be(serial)
+        body.push_u16_be(0x139D)
+        body.push_u16_be(0)
+        body.push_u16_be(0)
+        body.push_u16_be(2)
+        body.push_u16_be(1)
+        body.push_u16_be(10)
+        body.push_u16_be(10)
+        body.push_u16_be(0)
+        assert ses_inject(mut s, 0xF5, body) == 1
+        if s.ctx2.multi_map_textures.get_cloned(0) is .Some(sz) {
+            assert sz.width == 2 && sz.height == 1
+        } else {
+            assert false
+        }
+        let events = s.drain_events()
+        let saw_map = false
+        for ev in events {
+            if ev is .MapGump { serial: s2, .. } {
+                if s2 == serial.to_u64() {
+                    saw_map = true
+                }
+            }
+        }
+        assert saw_map
+        if s.map_gump_state(serial.to_u64()) is .Some(mg) {
+            assert mg.map_texture_width == 2 && mg.map_texture_height == 1
+        } else {
+            assert false
+        }
+    }
+}
+
+test "followup character animation uses dataset group replaces" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        opts.add_preload("Anim2.def", std.bytes.of_str("2 {5}\n"))
+        opts.add_preload("Anim1.def", std.bytes.of_str("2 {7}\n"))
+        s.load_dataset(opts)
+        let _ = s.drain_events()
+        let serial: u32 = 0x20
+        let mob = classicuo.world.WorldMobile.new(serial.to_u64())
+        mob.graphic = 400
+        let _ = s.state.world.add_mobile(mob)
+        let body: Vec<u8> = []
+        body.push_u32_be(serial)
+        body.push_u16_be(2)
+        body.push_u16_be(44)
+        body.push_u16_be(10)
+        body.push_byte(0)
+        body.push_byte(0)
+        body.push_byte(5)
+        assert ses_inject(mut s, 0x6E, body) == 1
+        if s.mobile_state(serial.to_u64()) is .Some(st) {
+            assert st.animation_group() == 5
+        } else {
+            assert false
+        }
+    }
+}
+
+test "followup open book frozen refresh keeps ctx2 header and count" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(1024, 768)
+    let _ = s.drain_events()
+    let serial: u32 = 0x4000_0070
+    let open: Vec<u8> = []
+    open.push_u32_be(serial)
+    open.push_byte(0)
+    open.push_byte(1)
+    open.push_u16_be(2)
+    open.push_u16_be(3)
+    open.push_str("Old")
+    open.push_u16_be(2)
+    open.push_str("Me")
+    assert ses_inject(mut s, 0xD4, open) == 1
+    let .Some(st) = ses_book_state(s, serial.to_u64()) else { assert false; return }
+    assert s.ui_focus_control(st.title_box)
+    assert s.request_action(.Input(.TextInput { code_point: 88 }))
+    let _ = s.tick(16.0f32)
+    assert ses_book_state(s, serial.to_u64()) is .Some(st2) && st2.header_dirty
+    let refresh: Vec<u8> = []
+    refresh.push_u32_be(serial)
+    refresh.push_byte(0)
+    refresh.push_byte(1)
+    refresh.push_u16_be(2)
+    refresh.push_u16_be(3)
+    refresh.push_str("Bad")
+    refresh.push_u16_be(3)
+    refresh.push_str("Guy")
+    assert ses_inject(mut s, 0xD4, refresh) == 1
+    if ses_book_state(s, serial.to_u64()) is .Some(st3) {
+        assert st3.conflict
+    } else {
+        assert false
+    }
+    if s.ctx2.ui.books.get_cloned(serial.to_u64()) is .Some(b) {
+        assert b.title == "Old" && b.author == "Me" && b.page_count == 2
+    } else {
+        assert false
+    }
+}
+
+test "followup gray menu uses measured wrapped heights" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        s.resize(800, 600)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        opts.add_preload("fonts.mul", fup_ascii_fonts_bytes().view_of())
+        s.load_dataset(opts)
+        let _ = s.drain_events()
+        let long_name = ""
+        for _ in 0..100 {
+            long_name.push("A")
+        }
+        let body: Vec<u8> = []
+        body.push_u32_be(0x4000_0101)
+        body.push_u16_be(0x56)
+        body.push_byte(4)
+        body.push_str("Gray")
+        body.push_byte(2)
+        body.push_u16_be(0)
+        body.push_u16_be(0x22)
+        body.push_byte(long_name.len().to_u8())
+        body.push_str(long_name)
+        body.push_u16_be(0)
+        body.push_u16_be(0)
+        body.push_byte(3)
+        body.push_str("Yes")
+        assert ses_inject(mut s, 0x7C, body) == 1
+        let events = s.drain_events()
+        let gray_gid: u64 = 0
+        for ev in events {
+            if ev is .GumpOpened { gump } {
+                if s.dialogs.gray_menus.contains(gump) {
+                    gray_gid = gump
+                }
+            }
+        }
+        assert gray_gid != 0
+        if s.gray_menu_state(gray_gid) is .Some(st) {
+            assert st.height == 168
+            assert st.radios.len() == 2
+            assert s.p5.ui.controls[st.radios[0]].y == 49
+            assert s.p5.ui.controls[st.radios[1]].y == 76
+        } else {
+            assert false
+        }
+        // The OK button sits at button_y = 101.
+        let ok_found = false
+        let parent = gray_gid
+        for i in 0..s.p5.ui.controls.len() {
+            if s.p5.ui.controls[i].kind == .Button
+                && s.p5.ui.controls[i].parent == .Some(parent)
+                && s.p5.ui.controls[i].button.button_id == 1
+            {
+                assert s.p5.ui.controls[i].y == 101
+                ok_found = true
+            }
+        }
+        assert ok_found
+    }
+}
+
+test "followup weather preserves unknown raw code" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let body: Vec<u8> = []
+    body.push_byte(4)
+    body.push_byte(10)
+    body.push_byte(20)
+    assert ses_inject(mut s, 0x65, body) == 1
+    if s.state.weather.weather_type is .Unknown(raw) {
+        assert raw == 4
+    } else {
+        assert false
+    }
+    let events = s.drain_events()
+    let saw = false
+    for ev in events {
+        if ev is .Weather { weather_type, count, temperature } {
+            if weather_type is .Unknown(4) && count == 10 && temperature == 20 {
+                saw = true
+            }
+        }
+    }
+    assert saw
+}
+
+test "followup custom house applies owner movable and component tile data" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.version = classicuo.utility.CV_7090
+        opts.base_path = "/missing_uo"
+        opts.add_preload("tiledata.mul", fup_old_tiledata().view_of())
+        s.load_dataset(opts)
+        let _ = s.drain_events()
+        let serial: u32 = 0x4000_0001
+        let it = classicuo.world.WorldItem.new(serial.to_u64())
+        it.graphic = 1
+        it.x = 100
+        it.y = 200
+        it.z = 10
+        it.hue = 0x44
+        it.is_multi = true
+        it.multi_info = .Some(classicuo.game.HouseRect.new(0, 0, 10, 10))
+        let _ = s.state.world.add_item(it)
+        let existing = classicuo.game.HouseState.new(serial, 1, false)
+        let _ = s.house_states.insert(serial, existing)
+        let extra = classicuo.packets.Packet5ItemExtra.new()
+        extra.want_update_multi = false
+        let _ = s.p5.item_extras.insert(serial.to_u64(), extra)
+
+        let raw: Vec<u8> = [0x00, 0x02, 1, 2, 3]
+        let comp = classicuo.utility.compress(raw.view_of())
+        let header: u32 = 5u32 << 16 | ((comp.len().to_u32() & 0xFF) << 8) | ((comp.len().to_u32() >> 8) & 0x0F)
+        let b: Vec<u8> = []
+        b.push_byte(0x03)
+        b.push_byte(1)
+        b.push_u32_be(serial)
+        b.push_u32_be(42)
+        b.push_bytes([1, 2, 3, 4])
+        b.push_byte(1)
+        b.push_u32_be(header)
+        for byte in comp {
+            b.push(byte)
+        }
+        assert ses_inject(mut s, 0xD8, b.view_of().to_vec()) == 1
+        if s.house_states.get_cloned(serial) is .Some(h) {
+            assert h.components.len() == 1
+            assert h.components[0].base.graphic == 2
+            assert h.components[0].is_movable
+            assert h.components[0].can_be_transparent == 0
+        } else {
+            assert false
+        }
+        if s.p5.item_extras.get_cloned(serial.to_u64()) is .Some(ex2) {
+            assert ex2.want_update_multi
+        } else {
+            assert false
+        }
+    }
+}
+
+test "followup boat moving non smooth recalculates house components" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.profile.use_smooth_boat_movement = false
+    let _ = s.drain_events()
+    let serial: u32 = 0x4000_0040
+    let boat = classicuo.world.WorldItem.new(serial.to_u64())
+    boat.x = 1000
+    boat.y = 1000
+    boat.z = 0
+    boat.graphic = 0x3E96
+    boat.hue = 0x123
+    let _ = s.state.world.add_item(boat)
+    s.state.world.house_manager.add(serial, 5)
+    let h = classicuo.game.HouseState.new(serial, 5, true)
+    let data = classicuo.game.TileDataInfo.new()
+    let _ = h.add(
+        0x100,
+        0,
+        1,
+        2,
+        0,
+        classicuo.game.HouseAddFlags { iscustom: true, ismovable: false },
+        data,
+    )
+    let comp = h.components[0].clone()
+    comp.multi_offset_x = 1
+    comp.multi_offset_y = 2
+    comp.multi_offset_z = 3
+    comp.state = classicuo.game.CHMOF_PREVIEW
+    h.components[0] = comp
+    let _ = s.house_states.insert(serial, h)
+    let pkt: Vec<u8> = []
+    pkt.push_u32_be(serial)
+    pkt.push_byte(4)
+    pkt.push_byte(2)
+    pkt.push_byte(2)
+    pkt.push_u16_be(1010)
+    pkt.push_u16_be(1020)
+    pkt.push_u16_be(5)
+    pkt.push_u16_be(0)
+    assert ses_inject(mut s, 0xF6, pkt) == 1
+    if s.house_states.get_cloned(serial) is .Some(h2) {
+        assert h2.components[0].base.x == 1011
+        assert h2.components[0].base.y == 1022
+        assert h2.components[0].base.z == 8
+        assert h2.components[0].base.offset_x == 0.0f32
+        assert h2.components[0].base.hue == 0x123
+        assert (h2.components[0].state & classicuo.game.CHMOF_PREVIEW) == 0
+    } else {
+        assert false
+    }
+}
+
+test "followup old client city descriptions read citytext enu" {
+    provide { std.sys.MemFs } {
+        let settings = classicuo.configuration.Settings.new()
+        let s = Session.with_version(settings, classicuo.utility.CV_7000)
+        assert s.connect("alice", "secret")
+        let _ = s.drain_outgoing()
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        let citytext = std.bytes.Bytes.new()
+        citytext.push_str("END")
+        citytext.push_byte(0)
+        citytext.push_str("Moonglow<City of Moonglow")
+        citytext.push_byte(0)
+        citytext.push_str("END")
+        citytext.push_byte(0)
+        opts.add_preload("citytext.enu", citytext.view_of())
+        s.load_dataset(opts)
+        let _ = s.drain_events()
+        let body: Vec<u8> = []
+        body.push_byte(1)
+        fup_pad_ascii(mut body, "Hero", 30)
+        for _ in 0..30 {
+            body.push_byte(0)
+        }
+        body.push_byte(1)
+        body.push_byte(1)
+        fup_pad_ascii(mut body, "Moonglow", 31)
+        fup_pad_ascii(mut body, "Lyceum", 31)
+        body.push_u32_be(0)
+        assert ses_inject(mut s, 0xA9, body) == 1
+        let cities = s.cities()
+        assert cities.len() == 1
+        assert cities[0].city == "Moonglow"
+        assert cities[0].description == "<City of Moonglow\n\n"
+    }
+}
+
+test "followup deny move item refreshes container gump" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(800, 600)
+    let _ = s.drain_events()
+    let container: u32 = 0x4000_0060
+    let child: u32 = 0x4000_0062
+    let _ = fup_add_item(mut s, container, 0x0E75, 100, 100)
+    let open: Vec<u8> = []
+    open.push_u32_be(container)
+    open.push_u16_be(0x0E75)
+    assert ses_inject(mut s, 0x24, open) == 1
+    let gid = ses_find_gump(s.p5.ui, .Container, container) ?? 0
+    assert gid != 0
+    let it = classicuo.world.WorldItem.new(child.to_u64())
+    it.graphic = 0x0EED
+    it.container = container
+    it.layer = .Backpack
+    it.amount = 1
+    let _ = s.state.world.add_item(it)
+    let _ = s.state.world.attach_item_to_container(child.to_u64(), container.to_u64())
+    ses_container_refresh(mut s, container)
+    if s.container_states.get_cloned(gid) is .Some(cg) {
+        assert cg.item_controls.len() == 1
+    } else {
+        assert false
+    }
+    let hold = s.state.cursor.item_hold
+    hold.serial = child
+    hold.graphic = 0x0EED
+    hold.layer = .Backpack
+    hold.container = container
+    hold.total_amount = 1
+    hold.x = 10
+    hold.y = 20
+    hold.z = 0
+    hold.set_enabled(true)
+    s.state.cursor.item_hold = hold
+    let deny: Vec<u8> = []
+    deny.push_byte(0)
+    assert ses_inject(mut s, 0x27, deny) == 1
+    assert s.state.world.get_item(child.to_u64()) is .None
+    if s.container_states.get_cloned(gid) is .Some(cg2) {
+        assert cg2.item_controls.len() == 0
+    } else {
+        assert false
+    }
+}
+
+test "followup enter world clears packet side tables" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let extra = s.state.item_extra(0x4000_0040)
+    extra.name = "Old"
+    s.state.set_item_extra(0x4000_0040, extra)
+    s.state.mobile_extras.insert(0x22, classicuo.packets.PacketMobileExtra.new())
+    s.state.trading_gumps.insert(7, classicuo.packets.PacketTradingGump.new(7, "x", 1, 2))
+    s.state.cliloc_requests.push(99)
+    s.state.custom_house_requests.push(0x4000_0001)
+    s.state.requested_grid_loot = 0x4000_0002
+    let p5extra = classicuo.packets.Packet5ItemExtra.new()
+    let _ = s.p5.item_extras.insert(0x4000_0040, p5extra)
+    let _ = s.p5.mobile_extras.insert(0x22, classicuo.packets.Packet5MobileExtra.new())
+    let enter: Vec<u8> = []
+    enter.push_u32_be(0x1122_3355)
+    enter.push_u32_be(0)
+    enter.push_u16_be(0x0190)
+    enter.push_u16_be(100)
+    enter.push_u16_be(200)
+    enter.push_u16_be(0)
+    enter.push_byte(0)
+    assert ses_inject(mut s, 0x1B, enter) == 1
+    assert s.state.item_extras.len() == 0
+    assert s.state.mobile_extras.len() == 0
+    assert s.state.trading_gumps.len() == 0
+    assert s.state.cliloc_requests.len() == 0
+    assert s.state.custom_house_requests.len() == 0
+    assert s.state.requested_grid_loot == 0
+    assert s.p5.item_extras.len() == 0
+    assert s.p5.mobile_extras.len() == 0
+}
+
+test "followup unicode talk spell format hue and party font three" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let mob = classicuo.world.WorldMobile.new(0x44)
+    mob.graphic = 400
+    mob.name = "Speaker"
+    let _ = s.state.world.add_mobile(mob)
+    s.profile.enabled_spell_format = true
+    s.profile.spell_display_format = "{power} [{spell}]"
+    s.profile.enabled_spell_hue = true
+    s.profile.benefic_hue = 10
+    s.profile.harmful_hue = 20
+    s.profile.neutral_hue = 30
+    let spell_body = fup_unicode_talk_body(0x44, 400, 10, 0x44, "Speaker", "In Por Ylem")
+    assert ses_inject(mut s, 0xAE, spell_body) == 1
+    let events = s.drain_events()
+    let saw_spell = false
+    for ev in events {
+        if ev is .Message { text, hue, message_type, .. } {
+            if message_type is .Spell && text == "In Por Ylem [Magic Arrow]" && hue == 20 {
+                saw_spell = true
+            }
+        }
+    }
+    assert saw_spell
+    let last_entry = s.journal.latest() ?? classicuo.game.JournalEntry {
+        font: 0,
+        hue: 0,
+        is_unicode: true,
+        name: "",
+        text: "",
+        text_type: .System,
+        time: 0,
+        message_type: .Regular,
+    }
+    assert last_entry.text == "In Por Ylem [Magic Arrow]" && last_entry.hue == 20
+
+    let _ = s.drain_events()
+    let member = classicuo.world.WorldMobile.new(0x10)
+    member.name = "Alice"
+    let _ = s.state.world.add_mobile(member)
+    let add: Vec<u8> = []
+    add.push_u16_be(6)
+    add.push_byte(1)
+    add.push_byte(2)
+    add.push_u32_be(0x10)
+    add.push_u32_be(0x1122_3344)
+    assert ses_inject(mut s, 0xBF, add) == 1
+    let _ = s.drain_events()
+    s.profile.override_all_fonts = false
+    s.profile.chat_font = 5
+    s.profile.overhead_party_messages = true
+    s.ensure_system_chat()
+    let _ = s.drain_events()
+    let msg: Vec<u8> = []
+    msg.push_u16_be(6)
+    msg.push_byte(3)
+    msg.push_u32_be(0x10)
+    for c in "hello".chars() {
+        msg.push_u16_be(c.to_u16())
+    }
+    msg.push_u16_be(0)
+    assert ses_inject(mut s, 0xBF, msg) == 1
+    let party_events = s.drain_events()
+    let saw_party_font = false
+    for ev in party_events {
+        if ev is .Message { message_type, font, .. } {
+            if message_type is .Party && font == 3 {
+                saw_party_font = true
+            }
+        }
+    }
+    assert saw_party_font
+    let lines = s.system_chat_entries()
+    assert lines.len() > 0 && lines[lines.len() - 1].font == 3
+    let texts = s.world_text_messages(0x10)
+    assert texts.len() > 0 && texts[texts.len() - 1].font == 3
+}
