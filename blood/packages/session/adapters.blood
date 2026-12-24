@@ -364,6 +364,9 @@ priv fn ses_apply_add_item(
     s.state.world = s.p5.world.clone()
     ses_apply_packet5_actions(mut s, actions)
     s.events.push(SessionEvent.ItemAdded { serial, container, graphic, amount })
+    if classicuo.game.is_item((container & 0xFFFF_FFFF).to_u32()) {
+        ses_container_refresh(mut s, (container & 0xFFFF_FFFF).to_u32())
+    }
 }
 
 priv fn ses_apply_clear_container(mut s: Session, container: u64, remove_unequipped: bool) {
@@ -376,6 +379,9 @@ priv fn ses_apply_clear_container(mut s: Session, container: u64, remove_unequip
     s.state.world = s.p5.world.clone()
     ses_apply_packet5_actions(mut s, actions)
     s.events.push(SessionEvent.ContainerCleared { container })
+    if classicuo.game.is_item((container & 0xFFFF_FFFF).to_u32()) {
+        ses_container_refresh(mut s, (container & 0xFFFF_FFFF).to_u32())
+    }
 }
 
 priv fn ses_find_gump(
@@ -424,20 +430,177 @@ priv fn ses_open_gump(
     id
 }
 
+priv fn ses_container_snapshot(
+    s: Session,
+    serial: u32,
+    graphic: u16,
+) -> classicuo.gumps.ContainerGumpContainer {
+    let container = classicuo.gumps.ContainerGumpContainer.new(serial, graphic)
+    if s.state.world.get_item(serial.to_u64()) is .Some(item) {
+        container.graphic = item.graphic
+        container.hue = item.hue
+        container.is_backpack = item.layer == .Backpack
+        container.is_destroyed = item.is_destroyed
+        let children = item.children.clone()
+        for child_serial in children {
+            if s.state.world.get_item(child_serial) is .Some(it) {
+                if it.is_destroyed || it.amount == 0 {
+                    continue
+                }
+                let entry = classicuo.gumps.ContainerGumpItem.new(
+                    it.serial.to_u32(),
+                    it.graphic,
+                    it.x.to_i32(),
+                    it.y.to_i32(),
+                )
+                entry.hue = it.hue
+                entry.amount = it.amount
+                entry.item_layer = classicuo.game.Layer.code(it.layer)
+                entry.is_wearable = it.is_wearable
+                entry.is_stackable = it.is_stackable
+                entry.is_container = it.layer == .Backpack || !it.children.is_empty()
+                if s.dataset is .Some(ds) {
+                    let info = ds.art_static(it.graphic.to_u64())
+                    if !info.is_empty() && info.width() > 0 && info.height() > 0 {
+                        entry.has_texture = true
+                        entry.texture_width = info.width().to_i32()
+                        entry.texture_height = info.height().to_i32()
+                    }
+                }
+                container.items.push(entry)
+            }
+        }
+        container.is_empty = container.items.len() == 0
+    }
+    container
+}
+
+priv fn ses_container_options(s: Session, state: classicuo.gumps.ContainerGump) -> classicuo.gumps.ContainerGumpOptions {
+    let opts = classicuo.gumps.ContainerGumpOptions.new(
+        s.version,
+        state.scale,
+        state.metrics,
+    )
+    opts
+}
+
+pub fn ses_container_refresh(mut s: Session, serial: u32) {
+    let gump_opt = ses_find_gump(s.p5.ui, .Container, serial)
+    let .Some(gump) = gump_opt else {
+        return
+    }
+    let .Some(state_base) = s.container_states.get_cloned(gump) else {
+        return
+    }
+    let state = state_base
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        let _ = s.container_states.remove(gump)
+        return
+    }
+    let snapshot = ses_container_snapshot(s, state.serial, state.graphic)
+    let opts = ses_container_options(s, state)
+    classicuo.gumps.container_gump_update_contents(
+        mut s.p5.ui,
+        mut state,
+        snapshot,
+        s.profile.clone(),
+        opts,
+    )
+    s.p5.ui.controls[gump].width = state.width
+    s.p5.ui.controls[gump].height = state.height
+    let _ = s.container_states.insert(gump, state);
+}
+
 priv fn ses_open_container_gump(
     mut s: Session,
     serial: u32,
+    graphic: u16,
+    playsound: bool,
     x: i32,
     y: i32,
 ) -> u64 {
     let gone = ses_find_gump(s.p5.ui, .Container, serial)
     if gone is .Some(existing) {
         s.p5.ui.dispose(existing)
+        let _ = s.container_states.remove(existing)
         s.events.push(SessionEvent.GumpDisposed { gump: existing })
     }
     let local = s.next_gump_serial
     s.next_gump_serial = s.next_gump_serial.wrapping_add(1)
-    ses_open_gump(mut s, .Container, x, y, 220, 180, local, serial)
+    let snapshot = ses_container_snapshot(s, serial, graphic)
+    let table = classicuo.game.make_default_containers()
+    let data = match table.get_view(graphic) {
+        .Some(d) => d,
+        .None => classicuo.game.ContainerData.new_simple(graphic, 0, 0, 44, 65, 186, 159),
+    }
+    let mut_nw = data.w
+    let mut_nh = data.h
+    let mut_iw = data.w
+    let mut_ih = data.h
+    if s.dataset is .Some(ds) {
+        if ds.gump(graphic.to_u64()) is .Some(info) && !info.is_empty() {
+            let gw = info.width().to_i32()
+            let gh = info.height().to_i32()
+            if gw > 0 && gh > 0 {
+                mut_nw = gw
+                mut_nh = gh
+                mut_iw = gw
+                mut_ih = gh
+            }
+        }
+        if data.iconized_graphic != 0 && ds.gump(data.iconized_graphic.to_u64()) is .Some(info) && !info.is_empty() {
+            let gw = info.width().to_i32()
+            let gh = info.height().to_i32()
+            if gw > 0 && gh > 0 {
+                mut_iw = gw
+                mut_ih = gh
+            }
+        }
+    }
+    let opts = classicuo.gumps.ContainerGumpOptions.new(
+        s.version,
+        1.0f32,
+        classicuo.gumps.ContainerGumpMetrics.new(mut_nw, mut_nh, mut_iw, mut_ih),
+    )
+    if s.dataset is .Some(ds) {
+        for gid_check in [0x775Eu16, 0x7760u16, 0x7762u16, 0x003Cu16] {
+            if ds.gump(gid_check.to_u64()) is .Some(info) && !info.is_empty() {
+                opts.available_gumps.push(gid_check)
+            }
+        }
+    }
+    let state = classicuo.gumps.ContainerGump.new(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        serial,
+        graphic,
+        playsound,
+        .Some(snapshot),
+        mut table,
+        s.profile.clone(),
+        opts,
+    )
+    let gid = state.gump
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        return 0u64
+    }
+    s.p5.ui.controls[gid].local_serial = local
+    s.p5.ui.controls[gid].server_serial = serial
+    s.p5.ui.controls[gid].x = x
+    s.p5.ui.controls[gid].y = y
+    s.p5.ui.controls[gid].width = state.width
+    s.p5.ui.controls[gid].height = state.height
+    if playsound && state.last_sound is .Some(sound) {
+        s.events.push(SessionEvent.Sound { sound })
+    }
+    let _ = s.container_states.insert(gid, state);
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .Container,
+        local_serial: local,
+        server_serial: serial,
+    })
+    gid
 }
 
 priv fn ses_dispose_gump_kind(
@@ -456,6 +619,7 @@ priv fn ses_dispose_gump_kind(
         if ses_find_gump(s.p5.ui, ui_kind, value) is .Some(id) {
             s.p5.ui.dispose(id)
             let _ = s.paperdoll_states.remove(id)
+            let _ = s.container_states.remove(id)
             s.events.push(SessionEvent.GumpDisposed { gump: id })
         }
         return
@@ -467,6 +631,7 @@ priv fn ses_dispose_gump_kind(
         {
             s.p5.ui.dispose(i)
             let _ = s.paperdoll_states.remove(i)
+            let _ = s.container_states.remove(i)
             s.events.push(SessionEvent.GumpDisposed { gump: i })
             return
         }
@@ -508,9 +673,13 @@ priv fn ses_apply_packet5_actions(
                 s.events.push(SessionEvent.Season { season, music_index })
             },
             .ItemRemoved { serial } => {
+                let container_serial = if s.state.world.get_item(serial) is .Some(it) { it.container } else { 0u32 }
                 let _ = s.state.world.remove_item(serial, true)
                 s.state.item_extras.remove(serial.to_u32())
                 let _ = s.p5.item_extras.remove(serial)
+                if classicuo.game.is_item(container_serial) {
+                    ses_container_refresh(mut s, container_serial)
+                }
             },
             .UpdateItemSA { id, payload } => {
                 let _ = id
@@ -610,6 +779,7 @@ priv fn ses_apply_packet5_actions(
             .WalkerDenyWalk { serial, sequence, x, y, z } => {
                 let _ = serial
                 s.walk_sequence = 0
+                s.state.walker.reset()
                 if s.state.world.player_serial is .Some(ps) {
                     if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
                         p.x = x.to_u16()
@@ -1159,9 +1329,7 @@ priv fn ses_apply_packet1_actions(
                 ses_queue_packet(mut s, 0xBF, bytes)
             },
             .OpenContainerGump { serial, graphic, playsound, x, y } => {
-                let _ = graphic
-                let _ = playsound
-                let _ = ses_open_container_gump(mut s, serial, x, y)
+                let _ = ses_open_container_gump(mut s, serial, graphic, playsound, x, y)
             },
             .DisposeGump { kind, serial } => {
                 ses_dispose_gump_kind(mut s, kind, serial)
@@ -1357,8 +1525,12 @@ priv fn ses_apply_packet1_actions(
                 }
             },
             .RemoveItem { serial, force } => {
+                let container_serial = if s.state.world.get_item(serial.to_u64()) is .Some(it) { it.container } else { 0u32 }
                 let _ = s.state.world.remove_item(serial.to_u64(), force)
                 let _ = s.p5.item_extras.remove(serial.to_u64())
+                if classicuo.game.is_item(container_serial) {
+                    ses_container_refresh(mut s, container_serial)
+                }
             },
             .RemoveMobile { serial } => {
                 let _ = s.state.world.remove_mobile(serial.to_u64(), true)
@@ -1567,28 +1739,28 @@ priv fn ses_dispose_gump_by_server(mut s: Session, serial: u32) -> bool {
 }
 
 priv fn ses_confirm_walk(mut s: Session, sequence: u8) {
-    let mut_x: Option<u16> = .None
-    let mut_y: Option<u16> = .None
-    let mut_z: i8 = 0
-    for i in 0..s.state.walker.steps_count.to_u64() {
-        if s.state.walker.step_infos[i].sequence == sequence {
-            mut_x = .Some(s.state.walker.step_infos[i].x)
-            mut_y = .Some(s.state.walker.step_infos[i].y)
-            mut_z = s.state.walker.step_infos[i].z
-        }
+    if !s.state.walker.last_confirm_valid {
+        return
     }
-    if mut_x is .Some(nx) && mut_y is .Some(ny) {
-        if s.state.world.player_serial is .Some(ps) {
-            if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
-                p.x = nx
-                p.y = ny
-                p.z = mut_z
-                p.distance = 0
-                let _ = s.state.world.mobiles.insert(ps, p)
+    let wp = s.state.walker_player
+    let nx = wp.x
+    let ny = wp.y
+    let nz = wp.z
+    if s.state.world.player_serial is .Some(ps) {
+        if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+            p.x = nx
+            p.y = ny
+            p.z = nz
+            p.distance = 0
+            if wp.direction < 8 {
+                p.direction = classicuo.game.Direction.from_code(wp.direction) ?? p.direction
             }
+            let _ = s.state.world.mobiles.insert(ps, p)
         }
-        s.events.push(SessionEvent.WalkConfirmed { sequence, x: nx, y: ny, z: mut_z })
     }
+    s.state.world.range_x = nx.to_i32()
+    s.state.world.range_y = ny.to_i32()
+    s.events.push(SessionEvent.WalkConfirmed { sequence, x: nx, y: ny, z: nz })
 }
 
 priv fn ses_apply_packet2_actions(
@@ -1785,15 +1957,7 @@ priv fn ses_apply_packet2_actions(
                 s.events.push(SessionEvent.Log { message: "ping_received" })
             },
             .RefreshContainerGump { serial } => {
-                for i in 0..s.p5.ui.controls.len() {
-                    if s.p5.ui.controls[i].kind == .Gump
-                        && !s.p5.ui.controls[i].is_disposed
-                        && s.p5.ui.controls[i].server_serial == serial.to_u32()
-                        && s.p5.ui.controls[i].gump_type == .Container
-                    {
-                        s.p5.ui.controls[i].invalidate_contents = true
-                    }
-                }
+                ses_container_refresh(mut s, serial.to_u32())
             },
             .RefreshPaperdoll { serial } => {
                 for i in 0..s.p5.ui.controls.len() {
