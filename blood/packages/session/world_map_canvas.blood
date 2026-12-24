@@ -680,6 +680,103 @@ priv fn wmc_notoriety_hue(s: Session, flag: classicuo.game.NotorietyFlag) -> u16
     }
 }
 
+/// Resolves `DrawMulti` dimensions from the house/multi bounds sources in C#
+/// order: `HouseState.bounds`, the item's `multi_info`, then `multi.mul` blocks.
+priv fn wmc_multi_bounds(s: Session, item: classicuo.world.WorldItem) -> (i32, i32) {
+    if s.house_states.get_cloned(item.serial.to_u32()) is .Some(house) {
+        let b = house.bounds
+        if b.x != 0 || b.y != 0 || b.width != 0 || b.height != 0 {
+            let w = (b.width - b.x).abs()
+            let h = (b.height - b.y).abs()
+            if w > 0 || h > 0 {
+                return (w, h)
+            }
+        }
+    }
+    if item.multi_info is .Some(r) {
+        let w = (r.width - r.x).abs()
+        let h = (r.height - r.y).abs()
+        if w > 0 || h > 0 {
+            return (w, h)
+        }
+    }
+    if s.dataset is .Some(ds) {
+        if ds.multi_loaded() {
+            let blocks = ds.multi(item.graphic.to_u64())
+            if !blocks.is_empty() {
+                let converted = Vec.with_capacity(blocks.len())
+                for b in blocks {
+                    converted.push(classicuo.game.MultiBlockInfo {
+                        id: b.id(),
+                        x: b.x(),
+                        y: b.y(),
+                        z: b.z(),
+                        is_visible: b.is_visible(),
+                        is_multi_movable: false,
+                    })
+                }
+                let bounds = classicuo.game.compute_multi_bounds(converted.view_of())
+                let w = (bounds.max_x - bounds.min_x).to_i32().abs()
+                let h = (bounds.max_y - bounds.min_y).to_i32().abs()
+                if w > 0 || h > 0 {
+                    return (w, h)
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// `DrawMulti`: dark gray solid rectangle, `(sW * zoom, sH * zoom)`, centered on
+/// the rotated multi point and rotated 45 degrees when the map is flipped.
+priv fn wmc_draw_multi_rect(
+    mut pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+    clip: classicuo.renderer.Rect,
+    cx: i32,
+    cy: i32,
+    rect_w: i32,
+    rect_h: i32,
+    flip_map: bool,
+) {
+    if rect_w <= 0 || rect_h <= 0 {
+        return
+    }
+    let cos = if flip_map {
+        std.f64.cos(std.f64.PI / 4.0)
+    } else {
+        1.0f64
+    }
+    let sin = if flip_map {
+        std.f64.sin(std.f64.PI / 4.0)
+    } else {
+        0.0f64
+    }
+    let hw = rect_w.to_f64() * 0.5f64
+    let hh = rect_h.to_f64() * 0.5f64
+    let x0 = std.f64.max(std.f64.floor(cx.to_f64() - hw - 2.0f64), clip.x.to_f64()).to_i32()
+    let x1 = std.f64.min(std.f64.ceil(cx.to_f64() + hw + 2.0f64), (clip.x + clip.width).to_f64()).to_i32()
+    let y0 = std.f64.max(std.f64.floor(cy.to_f64() - hw - hh - 2.0f64), clip.y.to_f64()).to_i32()
+    let y1 = std.f64.min(std.f64.ceil(cy.to_f64() + hw + hh + 2.0f64), (clip.y + clip.height).to_f64()).to_i32()
+    let color = wmc_color_darkgray()
+    let py = y0
+    while py < y1 {
+        let px = x0
+        while px < x1 {
+            let dx = px.to_f64() + 0.5f64 - cx.to_f64()
+            let dy = py.to_f64() + 0.5f64 - cy.to_f64()
+            let lx = cos * dx + sin * dy
+            let ly = -sin * dx + cos * dy
+            if lx >= -hw && lx < hw && ly >= -hh && ly < hh {
+                wmc_put_pixel(mut pixels, width, height, clip, px, py, color)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
 priv fn wmc_draw_hp_bar(
     mut canvas: WorldMapCanvas,
     clip: classicuo.renderer.Rect,
@@ -1223,7 +1320,7 @@ pub fn ses_world_map_canvas_build(
         }
     }
 
-    // House / boat multis as dark gray 4x4 markers when enabled.
+    // House / boat multis as dark gray bounds rectangles (`DrawMulti`).
     if st.settings.show_multis {
         let item_keys = s.state.world.items.keys_view().to_vec()
         item_keys.sort_by { a, b => a.cmp(b) }
@@ -1231,21 +1328,25 @@ pub fn ses_world_map_canvas_build(
             if s.state.world.get_item(key) is .Some(it) {
                 if it.is_multi && it.on_ground() && !it.is_destroyed {
                     let p = wmc_world_to_gump(st, gx, gy, half_w, half_h, it.x.to_i32(), it.y.to_i32())
-                    if p.x >= gx && p.x <= gx + mut_w - 8 - WORLD_MAP_DOT_SIZE
-                        && p.y >= gy && p.y <= gy + mut_h - 8 - WORLD_MAP_DOT_SIZE
+                    if p.x < gx || p.x > gx + mut_w - 8 - WORLD_MAP_DOT_SIZE
+                        || p.y < gy || p.y > gy + mut_h - 8 - WORLD_MAP_DOT_SIZE
                     {
-                        wmc_fill_rect(
-                            mut canvas.pixels,
-                            canvas.width,
-                            canvas.height,
-                            clip,
-                            p.x,
-                            p.y,
-                            WORLD_MAP_DOT_SIZE,
-                            WORLD_MAP_DOT_SIZE,
-                            wmc_color_darkgray(),
-                        )
+                        continue
                     }
+                    let (sw, sh) = wmc_multi_bounds(s, it)
+                    let rw = (sw.to_f32() * zoom).to_i32()
+                    let rh = (sh.to_f32() * zoom).to_i32()
+                    wmc_draw_multi_rect(
+                        mut canvas.pixels,
+                        canvas.width,
+                        canvas.height,
+                        clip,
+                        p.x,
+                        p.y,
+                        rw,
+                        rh,
+                        st.settings.flip_map,
+                    )
                 }
             }
         }
