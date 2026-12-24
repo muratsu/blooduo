@@ -44,6 +44,32 @@ priv struct App8FinishResult {
     write_error: str
 }
 
+/// Monotonic timing state for the live frame loop. Pure helpers make clock
+/// delta, catch-up capping and focus-resume behavior testable without wall time.
+priv struct App8LiveTiming {
+    last_ns: u64
+    synced: bool
+    was_active: bool
+    zero_next: bool
+    last_elapsed_ms: f64
+    last_raw_ms: f64
+    dropped_ms: f64
+    resyncs: u64
+}
+
+priv fn app8_live_timing_new() -> App8LiveTiming {
+    App8LiveTiming {
+        last_ns: 0u64,
+        synced: false,
+        was_active: true,
+        zero_next: false,
+        last_elapsed_ms: 0.0f64,
+        last_raw_ms: 0.0f64,
+        dropped_ms: 0.0f64,
+        resyncs: 0u64,
+    }
+}
+
 priv struct App8LiveRuntime {
     width: u32
     height: u32
@@ -124,6 +150,7 @@ priv struct App8LiveRuntime {
     perf_gpu_readbacks_pending: u64
     perf_json_written: bool
     perf_json_error: str
+    timing: App8LiveTiming
 }
 
 @derive(Eq)
@@ -688,6 +715,7 @@ priv fn app11_live_start_core(
         perf_gpu_readbacks_pending: 0u64,
         perf_json_written: false,
         perf_json_error: "",
+        timing: app8_live_timing_new(),
     }
 }
 
@@ -1899,6 +1927,7 @@ priv fn app8_live_prepare(mut rt: App8LiveRuntime, now_ns: u64 = 0u64)
         std.sys.Dns,
         std.sys.Poll,
         std.sys.Fs,
+        std.sys.Clock,
         classicuo.audio_engine.NativeCoreAudio,
     } {
     if rt.automation.offline && rt.automation.paused && rt.tick_count > 0
@@ -1929,12 +1958,29 @@ priv fn app8_live_prepare(mut rt: App8LiveRuntime, now_ns: u64 = 0u64)
     rt.session.plugin_tick()
     let _ = rt.session.plugin_process_draw_cmd_list()
     rt.tick_count += 1
-    let fps = if rt.fps < 1 { 1 } else { rt.fps }
-    let dt = 1000.0f32 / fps.to_f32()
+    if rt.is_active != rt.timing.was_active {
+        if rt.is_active {
+            rt.session.on_focus_gained()
+        } else {
+            rt.session.on_focus_lost()
+        }
+    }
+    let now_ns = if rt.automation.offline { 0u64 } else { std.sys.Clock.now() }
+    let dt_ms = app8_live_timing_next_ms(
+        mut rt.timing,
+        now_ns,
+        rt.automation.offline,
+        rt.fps,
+        rt.is_active,
+    )
     if rt.interactive is .Some(_) {
         app11_interactive_pre_tick(mut rt)
     }
-    let _ = rt.session.tick(dt)
+    if rt.automation.offline {
+        let _ = rt.session.tick(dt_ms.to_f32())
+    } else {
+        let _ = rt.session.tick_monotonic(dt_ms)
+    }
     app9_live_poll_connection_lost(mut rt)
     if rt.interactive is .Some(_) {
         app11_interactive_post_tick(mut rt)
@@ -2204,12 +2250,12 @@ priv fn app8_live_gpu_window_frame(
         std.sys.Dns,
         std.sys.Poll,
         std.sys.Fs,
+        std.sys.Clock,
         ui.WindowHost,
         ui.MacUnsafeHost,
         classicuo.graphics.NativeMetal,
         classicuo.audio_engine.NativeCoreAudio,
         std.sys.Stdio,
-        std.sys.Clock,
     }
     fails { classicuo.graphics.GraphicsError } {
     if rt.render_failed {
@@ -2740,6 +2786,92 @@ priv fn app8_live_interval_for(rt: App8LiveRuntime) -> u64 {
     } else {
         app8_live_interval_ns(rt.fps)
     }
+}
+
+priv fn app8_live_nominal_ms(fps: i64) -> f64 {
+    let f = if fps < 1 { 1i64 } else { fps }
+    1000.0f64 / f.to_f64()
+}
+
+/// Explicit sleep/resume hook: anchor the next live frame at `now_ns` and
+/// return zero elapsed once, dropping any suspended gap instead of catching up.
+priv fn app8_live_timing_resync(mut t: App8LiveTiming, now_ns: u64) {
+    t.last_ns = now_ns
+    t.synced = true
+    t.zero_next = true
+    t.resyncs += 1u64
+}
+
+/// Measures the next live frame's elapsed milliseconds from monotonic clock
+/// samples. Offline fixtures keep deterministic nominal stepping; live ticks use
+/// real clock deltas, clamp stalls to the session catch-up cap, and resync on
+/// focus restore so stale gaps never produce a burst of ticks.
+priv fn app8_live_timing_next_ms(
+    mut t: App8LiveTiming,
+    now_ns: u64,
+    offline: bool,
+    fps: i64,
+    active: bool,
+) -> f64 {
+    let nominal = app8_live_nominal_ms(fps)
+    if offline {
+        t.synced = false
+        t.was_active = active
+        t.zero_next = false
+        t.last_raw_ms = nominal
+        t.dropped_ms = 0.0f64
+        t.last_elapsed_ms = nominal
+        return nominal
+    }
+    if active && !t.was_active {
+        app8_live_timing_resync(mut t, now_ns)
+    }
+    t.was_active = active
+    if t.zero_next {
+        t.zero_next = false
+        t.last_ns = now_ns
+        t.last_raw_ms = 0.0f64
+        t.dropped_ms = 0.0f64
+        t.last_elapsed_ms = 0.0f64
+        return 0.0f64
+    }
+    if !t.synced {
+        t.synced = true
+        t.last_ns = now_ns
+        t.last_raw_ms = nominal
+        t.dropped_ms = 0.0f64
+        t.last_elapsed_ms = if nominal > classicuo.session.SESSION_MAX_CATCH_UP_MS {
+            classicuo.session.SESSION_MAX_CATCH_UP_MS
+        } else {
+            nominal
+        }
+        return t.last_elapsed_ms
+    }
+    if now_ns <= t.last_ns {
+        // Fixed/backward test clocks keep deterministic nominal stepping.
+        if now_ns < t.last_ns {
+            t.last_ns = now_ns
+        }
+        t.last_raw_ms = nominal
+        t.dropped_ms = 0.0f64
+        t.last_elapsed_ms = if nominal > classicuo.session.SESSION_MAX_CATCH_UP_MS {
+            classicuo.session.SESSION_MAX_CATCH_UP_MS
+        } else {
+            nominal
+        }
+        return t.last_elapsed_ms
+    }
+    let raw = (now_ns - t.last_ns).to_f64() / 1_000_000.0f64
+    t.last_ns = now_ns
+    t.last_raw_ms = raw
+    let step = if raw > classicuo.session.SESSION_MAX_CATCH_UP_MS {
+        classicuo.session.SESSION_MAX_CATCH_UP_MS
+    } else {
+        raw
+    }
+    t.dropped_ms = raw - step
+    t.last_elapsed_ms = step
+    step
 }
 
 priv fn app8_live_parse_i32_or(text: str, fallback: i32) -> i32 {

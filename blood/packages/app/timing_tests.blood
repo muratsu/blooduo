@@ -1,0 +1,143 @@
+// Tests for the live loop monotonic timing helper: real clock deltas not fixed
+// FPS, stall catch-up cap, focus loss/restore resync, offline deterministic
+// stepping and no stale walk burst on resume.
+
+namespace classicuo.app
+
+test "app_loop_timing_uses_monotonic_clock_delta_not_fixed_fps" {
+    let t = app8_live_timing_new()
+    let base = 1_000_000_000u64
+    let first = app8_live_timing_next_ms(mut t, base, false, 60i64, true)
+    assert first > 16.66f64 && first < 16.67f64
+
+    // Even with fps=60, a 33.33ms clock gap credits the real 33.33ms.
+    let slow30 = app8_live_timing_next_ms(mut t, base + 33_333_333u64, false, 60i64, true)
+    assert slow30 > 33.33f64 && slow30 < 33.34f64
+    let fast120 = app8_live_timing_next_ms(mut t, base + 41_666_666u64, false, 60i64, true)
+    assert fast120 > 8.33f64 && fast120 < 8.34f64
+
+    // One simulated second of 60 real 16.666ms frames tracks the reference clock.
+    let t60 = app8_live_timing_new()
+    let now = 5_000_000_000u64
+    let total = app8_live_timing_next_ms(mut t60, now, false, 60i64, true)
+    let sample = 1u64
+    while sample < 60u64 {
+        total += app8_live_timing_next_ms(
+            mut t60,
+            now + sample * 16_666_666u64,
+            false,
+            60i64,
+            true,
+        )
+        sample += 1u64
+    }
+    // First nominal frame + 59 measured clock deltas cover one reference second.
+    assert total > 999.9f64 && total < 1000.1f64
+    assert t60.dropped_ms == 0.0f64
+}
+
+test "app_loop_timing_caps_stalls_and_resyncs_focus_restore" {
+    let t = app8_live_timing_new()
+    let base = 1_000_000_000u64
+    let _ = app8_live_timing_next_ms(mut t, base, false, 60i64, true)
+
+    // Five-second stall advances only the bounded catch-up budget.
+    let stalled = app8_live_timing_next_ms(mut t, base + 5_000_000_000u64, false, 60i64, true)
+    assert stalled == classicuo.session.SESSION_MAX_CATCH_UP_MS
+    assert t.dropped_ms == 4750.0f64
+    assert t.resyncs == 0u64
+
+    // Inactive pacing (217ms) is below the catch-up cap and counts fully.
+    let unfocused = app8_live_timing_next_ms(
+        mut t,
+        base + 5_217_000_000u64,
+        false,
+        60i64,
+        false,
+    )
+    assert unfocused > 216.99f64 && unfocused < 217.01f64
+    assert t.dropped_ms == 0.0f64
+
+    // Focus restore drops a suspended gap and starts with a zero-elapsed frame.
+    let restored = app8_live_timing_next_ms(mut t, base + 9_000_000_000u64, false, 60i64, true)
+    assert restored == 0.0f64
+    assert t.resyncs == 1u64
+    assert t.dropped_ms == 0.0f64
+    let next = app8_live_timing_next_ms(mut t, base + 9_016_666_666u64, false, 60i64, true)
+    assert next > 16.66f64 && next < 16.67f64
+
+    // Explicit sleep/resume hook behaves the same way.
+    app8_live_timing_resync(mut t, 12_000_000_000u64)
+    let resumed = app8_live_timing_next_ms(mut t, 12_000_000_000u64, false, 60i64, true)
+    assert resumed == 0.0f64
+    assert t.resyncs == 2u64
+}
+
+test "app_loop_timing_offline_fixtures_keep_deterministic_steps" {
+    let t = app8_live_timing_new()
+    let a = app8_live_timing_next_ms(mut t, 0u64, true, 60i64, true)
+    let b = app8_live_timing_next_ms(mut t, 123_456_789u64, true, 30i64, true)
+    let c = app8_live_timing_next_ms(mut t, 987_654_321u64, true, 120i64, true)
+    assert a > 16.66f64 && a < 16.67f64
+    assert b > 33.33f64 && b < 33.34f64
+    assert c > 8.33f64 && c < 8.34f64
+    // Focus transitions do not perturb deterministic offline stepping.
+    let d = app8_live_timing_next_ms(mut t, 2_000_000_000u64, true, 60i64, false)
+    assert d > 16.66f64 && d < 16.67f64
+    assert t.dropped_ms == 0.0f64
+    assert t.resyncs == 0u64
+}
+
+test "offline live prepare preserves deterministic fractional stepping and focus cleanup" {
+    provide {
+        classicuo.netio.NativeNet,
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+        classicuo.audio_engine.NativeCoreAudio,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.fps = 60
+        let profile = classicuo.configuration.Profile.new()
+        profile.reduce_fps_when_inactive = true
+        let rt = app8_live_start(
+            version,
+            protocol,
+            settings,
+            profile,
+            "offline",
+            0u16,
+            APP8_FRAME_WIDTH,
+            APP8_FRAME_HEIGHT,
+            5u64,
+            .None,
+        )?
+        rt.automation.offline = true
+        assert rt.session.snapshot().tick_count == 0u64
+        let frame = 0u64
+        while frame < 30u64 {
+            app8_live_prepare(mut rt)
+            frame += 1u64
+        }
+        assert rt.session.snapshot().tick_count == 30u64
+        assert rt.session.snapshot().now_ms == 499i64 || rt.session.snapshot().now_ms == 500i64
+        assert rt.session.catch_up_dropped_ms() == 0.0f64
+        assert rt.session.clock_remainder_ms() >= 0.0f64 && rt.session.clock_remainder_ms() < 1.0f64
+
+        app8_live_apply_event(mut rt, App5InputEvent.Focus { focused: false })
+        app8_live_prepare(mut rt)
+        app8_live_apply_event(mut rt, App5InputEvent.Focus { focused: true })
+        app8_live_prepare(mut rt)
+        assert rt.session.snapshot().tick_count == 32u64
+        assert rt.session.snapshot().now_ms >= 532i64 && rt.session.snapshot().now_ms <= 534i64
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        assert report.frames >= 0u64
+    }
+}
