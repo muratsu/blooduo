@@ -49,7 +49,6 @@ pub fn EffectRequest.new(effect_type: GraphicEffectType, graphic: u16, hue: u16,
     }
 }
 
-@derive(Eq)
 pub struct EffectInstance {
     pub serial: u64
     pub kind: GraphicEffectType
@@ -77,6 +76,49 @@ pub struct EffectInstance {
     pub next_change_frame_time: i64,
     pub is_enabled: bool,
     pub is_destroyed: bool,
+    pub position_x: u16 = 0,
+    pub position_y: u16 = 0,
+    pub position_z: i8 = 0,
+    pub offset_x: f32 = 0.0,
+    pub offset_y: f32 = 0.0,
+    pub offset_z: f32 = 0.0,
+    pub angle_to_target: f32 = 0.0,
+    pub last_move_time: i64 = 0,
+}
+
+/// Entity snapshot used by `EffectManager.update` to follow live source/target
+/// objects without linking the game package to the world package.
+@derive(Copy)
+pub struct EffectAnchor {
+    pub x: u16 = 0
+    pub y: u16 = 0
+    pub z: i8 = 0
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+    pub offset_z: f32 = 0.0
+    pub is_destroyed: bool = false
+}
+
+pub fn EffectAnchor.new(x: u16, y: u16, z: i8) -> EffectAnchor {
+    EffectAnchor { x, y, z }
+}
+
+/// World context for one `EffectManager.Update` pass.
+@derive(Copy)
+pub struct EffectUpdateContext {
+    pub tick: u64 = 0
+    pub frame_interval: i32 = 0
+    pub frame_count: u8 = 0
+    pub player_x: i32 = 0
+    pub player_y: i32 = 0
+    pub player_z: i32 = 0
+    pub delta_seconds: f32 = 0.0
+    pub client_view_range: i32 = 24
+    pub has_player: bool = false
+}
+
+pub fn EffectUpdateContext.new(tick: u64) -> EffectUpdateContext {
+    EffectUpdateContext { tick }
 }
 
 /// Mirrors `EffectManager.CreateEffect`'s validation and GameEffect timing setup.
@@ -116,6 +158,14 @@ pub fn create_effect_instance(
         next_change_frame_time: 0,
         is_enabled: true,
         is_destroyed: false,
+        position_x: req.src_x,
+        position_y: req.src_y,
+        position_z: req.src_z,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        offset_z: 0.0,
+        angle_to_target: 0.0,
+        last_move_time: 0,
     }
 
     match req.effect_type {
@@ -132,6 +182,8 @@ pub fn create_effect_instance(
             instance.interval_ms = (d + speed.to_i32() * d).to_u32()
             instance.uses_source_entity = true
             instance.uses_target_entity = true
+            // MovingEffect wants +22 to the X offset.
+            instance.offset_x += 22.0
         }
         .DragEffect => {
             if req.graphic == 0 {
@@ -265,6 +317,272 @@ pub fn EffectManager.prune(mut m: EffectManager, tick: u64, client_view_range: i
             kept.push(e)
         }
     }
+    m.effects = kept
+    removed
+}
+
+priv fn effect_anchor_for(
+    anchors: Map<u64, EffectAnchor>,
+    serial: u32,
+) -> Option<EffectAnchor> {
+    if serial == 0 {
+        return .None
+    }
+    anchors.get_cloned(serial.to_u64())
+}
+
+priv fn effect_explosion_instance(
+    inst: EffectInstance,
+    serial: u64,
+    tick: u64,
+) -> EffectInstance {
+    EffectInstance {
+        serial,
+        kind: .FixedXyz,
+        source: 0,
+        target: 0,
+        graphic: 0x36CB,
+        hue: inst.hue,
+        src_x: inst.target_x,
+        src_y: inst.target_y,
+        src_z: inst.target_z,
+        target_x: inst.target_x,
+        target_y: inst.target_y,
+        target_z: inst.target_z,
+        speed: 0,
+        duration_ms: 400,
+        expire_at: tick.to_i64() + 400,
+        interval_ms: 50,
+        blend: inst.blend,
+        fixed_dir: false,
+        can_create_explosion: false,
+        uses_source_entity: false,
+        uses_target_entity: false,
+        anim_graphic: 0xFFFF,
+        anim_index: 0,
+        next_change_frame_time: 0,
+        is_enabled: true,
+        is_destroyed: false,
+        position_x: inst.target_x,
+        position_y: inst.target_y,
+        position_z: inst.target_z,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        offset_z: 0.0,
+        angle_to_target: 0.0,
+        last_move_time: 0,
+    }
+}
+
+/// Mirrors `MovingEffect.UpdateOffset` for the flat `EffectInstance` model.
+/// Returns true when the effect should be removed (destroyed); `explosion` is set
+/// when `CanCreateExplosionEffect` produced a fixed explosion.
+priv fn effect_update_moving(
+    mut inst: EffectInstance,
+    ctx: EffectUpdateContext,
+) -> (bool, bool) {
+    let sx = inst.src_x.to_i32()
+    let sy = inst.src_y.to_i32()
+    let sz = inst.src_z.to_i32()
+    let tx = inst.target_x.to_i32()
+    let ty = inst.target_y.to_i32()
+    let tz = inst.target_z.to_i32()
+    let offset_source_x = sx - ctx.player_x
+    let offset_source_y = sy - ctx.player_y
+    let offset_source_z = sz - ctx.player_z
+    let offset_target_x = tx - ctx.player_x
+    let offset_target_y = ty - ctx.player_y
+    let offset_target_z = tz - ctx.player_z
+    let source_x = ((offset_source_x - offset_source_y) * 22).to_f32() + inst.offset_x
+    let source_y = ((offset_source_x + offset_source_y) * 22 - offset_source_z * 4).to_f32()
+        + inst.offset_y
+    let target_x = ((offset_target_x - offset_target_y) * 22).to_f32()
+    let target_y = ((offset_target_x + offset_target_y) * 22 - offset_target_z * 4).to_f32()
+    let diff_x = target_x - source_x
+    let diff_y = target_y - source_y
+    let distance = std.f32.sqrt(diff_x * diff_x + diff_y * diff_y)
+    let frame_independent_speed = inst.interval_ms.to_f32() * ctx.delta_seconds
+    let s0_x: f32 = 0.0
+    let s0_y: f32 = 0.0
+    let angle_x: f32 = diff_x
+    let angle_y: f32 = diff_y
+    if distance > frame_independent_speed && distance > 0.0f32 {
+        let nx = diff_x / distance
+        let ny = diff_y / distance
+        s0_x = nx * frame_independent_speed
+        s0_y = ny * frame_independent_speed
+        angle_x = nx
+        angle_y = ny
+    } else {
+        s0_x = target_x
+        s0_y = target_y
+    }
+    if distance <= 22.0f32 {
+        return (true, inst.can_create_explosion)
+    }
+    let new_offset_x = (source_x / 22.0f32).to_i32()
+    let new_offset_y = (source_y / 22.0f32).to_i32()
+    let (new_coord_x, new_coord_y) = moving_tile_offset_to_xy(new_offset_x, new_offset_y)
+    let new_x = ctx.player_x + new_coord_x
+    let new_y = ctx.player_y + new_coord_y
+    if new_x == tx && new_y == ty {
+        return (true, inst.can_create_explosion)
+    }
+    inst.angle_to_target = std.f32.atan2(-angle_y, -angle_x)
+    if new_x != sx || new_y != sy {
+        let nx16 = new_x.to_u16()
+        let ny16 = new_y.to_u16()
+        inst.src_x = nx16
+        inst.src_y = ny16
+        inst.src_z = sz.to_i8()
+        inst.position_x = nx16
+        inst.position_y = ny16
+        inst.position_z = sz.to_i8()
+        let next_source_x = ((new_coord_x - new_coord_y) * 22).to_f32()
+        let next_source_y = ((new_coord_x + new_coord_y) * 22 - offset_source_z * 4).to_f32()
+        inst.offset_x = source_x - next_source_x
+        inst.offset_y = source_y - next_source_y
+    }
+    inst.offset_x += s0_x
+    inst.offset_y += s0_y
+    (false, false)
+}
+
+/// Mirrors `EffectManager.Update`: follows live source/target anchors, ticks every
+/// `GameEffect` subclass, creates moving-effect explosions and culls destroyed or
+/// out-of-range effects. Returns the number of removed effects.
+pub fn EffectManager.update(
+    mut m: EffectManager,
+    ctx: EffectUpdateContext,
+    frame_data: [i16],
+    anchors: Map<u64, EffectAnchor>,
+) -> u64 {
+    let kept: Vec<EffectInstance> = Vec.with_capacity(m.effects.len())
+    let pending: Vec<EffectInstance> = Vec.new()
+    let removed: u64 = 0
+    let next_serial = m.next_serial
+    for i in 0..m.effects.len() {
+        let inst = m.effects[i].clone()
+        let source_anchor: Option<EffectAnchor> = if inst.uses_source_entity {
+            effect_anchor_for(anchors, inst.source)
+        } else {
+            .None
+        }
+        let target_anchor: Option<EffectAnchor> = if inst.uses_target_entity {
+            effect_anchor_for(anchors, inst.target)
+        } else {
+            .None
+        }
+        match inst.kind {
+            .Lightning => {
+                if source_anchor is .Some(src) {
+                    inst.src_x = src.x
+                    inst.src_y = src.y
+                    inst.src_z = src.z
+                    inst.position_x = src.x
+                    inst.position_y = src.y
+                    inst.position_z = src.z
+                }
+                if inst.anim_index >= 10
+                    || (inst.expire_at >= 0 && inst.expire_at < ctx.tick.to_i64())
+                {
+                    inst.is_destroyed = true
+                } else {
+                    inst.anim_graphic = inst.graphic.wrapping_add(inst.anim_index.to_u16())
+                    if inst.next_change_frame_time < ctx.tick.to_i64() {
+                        inst.anim_index += 1
+                        inst.next_change_frame_time = ctx.tick.to_i64() + inst.interval_ms.to_i64()
+                    }
+                }
+            },
+            .DragEffect => {
+                if source_anchor is .Some(src) && src.is_destroyed {
+                    inst.is_destroyed = true
+                }
+                if !inst.is_destroyed {
+                    if inst.last_move_time > ctx.tick.to_i64() {
+                        // DragEffect.Update returns early before base.Update().
+                    } else {
+                        inst.offset_x += 8.0
+                        inst.offset_y += 8.0
+                        inst.last_move_time = ctx.tick.to_i64() + 20
+                        advance_effect_animation(mut inst, ctx.tick, ctx.frame_count, frame_data)
+                    }
+                }
+            },
+            .Moving => {
+                if source_anchor is .Some(src) {
+                    if src.is_destroyed {
+                        inst.is_destroyed = true
+                    } else {
+                        inst.src_x = src.x
+                        inst.src_y = src.y
+                        inst.src_z = src.z
+                    }
+                }
+                if target_anchor is .Some(dst) {
+                    inst.target_x = dst.x
+                    inst.target_y = dst.y
+                    inst.target_z = dst.z
+                }
+                if !inst.is_destroyed {
+                    advance_effect_animation(mut inst, ctx.tick, ctx.frame_count, frame_data)
+                }
+                if !inst.is_destroyed {
+                    let (remove, explode) = effect_update_moving(mut inst, ctx)
+                    if explode {
+                        pending.push(effect_explosion_instance(inst, next_serial, ctx.tick))
+                        next_serial += 1
+                    }
+                    if remove {
+                        inst.is_destroyed = true
+                    }
+                }
+            },
+            .FixedXyz | .FixedFrom => {
+                if source_anchor is .Some(src) {
+                    if src.is_destroyed {
+                        inst.is_destroyed = true
+                    } else {
+                        inst.src_x = src.x
+                        inst.src_y = src.y
+                        inst.src_z = src.z
+                        inst.position_x = src.x
+                        inst.position_y = src.y
+                        inst.position_z = src.z
+                        inst.offset_x = src.offset_x
+                        inst.offset_y = src.offset_y
+                        inst.offset_z = src.offset_z
+                    }
+                }
+                if !inst.is_destroyed {
+                    advance_effect_animation(mut inst, ctx.tick, ctx.frame_count, frame_data)
+                }
+            },
+            .ScreenFade | .Nothing => {
+                inst.is_destroyed = true
+            },
+        }
+        // Distance cull mirrors `f.Distance > World.ClientViewRange` after Update.
+        if !inst.is_destroyed && ctx.has_player {
+            let dx = (inst.position_x.to_i32() - ctx.player_x).abs()
+            let dy = (inst.position_y.to_i32() - ctx.player_y).abs()
+            let dist = if dx > dy { dx } else { dy }
+            if dist > ctx.client_view_range {
+                inst.is_destroyed = true
+            }
+        }
+        if inst.is_destroyed {
+            removed += 1
+        } else {
+            kept.push(inst)
+        }
+    }
+    // Explosion effects created during moving updates append at the back.
+    for exp in move pending {
+        kept.push(move exp)
+    }
+    m.next_serial = next_serial
     m.effects = kept
     removed
 }

@@ -1,0 +1,188 @@
+// Session integration for world weather, effect manager updates and damage DPS
+// bookkeeping. Rendering-facing snapshots live in `render_data.blood`.
+
+namespace classicuo.session
+
+pub fn ses_format_dps(tenths: i64) -> str {
+    let whole = if tenths < 0 { 0i64 - ((-tenths) / 10i64) } else { tenths / 10i64 }
+    let frac = if tenths < 0 { (-tenths) % 10i64 } else { tenths % 10i64 }
+    let out = std.text.show(whole)
+    if frac != 0i64 {
+        out.push(".")
+        out.push(std.text.show(frac))
+    }
+    out
+}
+
+/// Records a damage sample for DPS display and rewrites the newest overhead damage
+/// text when `ShowDPSWithDamageNumbers` is enabled, mirroring `OverheadDamage.Add`.
+pub fn ses_damage_record(mut s: Session, serial: u32, damage: i32, now: u64) {
+    let avg = if s.damage_averages.get_cloned(serial) is .Some(found) {
+        found
+    } else {
+        classicuo.utility.AverageOverTime.new(15000.0)
+    }
+    avg.add_value(now, damage.to_f64())
+    let _ = s.damage_averages.insert(serial, avg.clone())
+    if s.profile.show_dps_with_damage_numbers {
+        let raw = avg.last_average_per_second() * 10.0
+        let rounded = if raw >= 0.0 {
+            (raw + 0.5).to_i64()
+        } else {
+            (raw - 0.5).to_i64()
+        }
+        let text = std.text.show(damage)
+        text.push(" (DPS: ")
+        text.push(ses_format_dps(rounded))
+        text.push(")")
+        s.state.world_text.set_latest_damage_text(serial, text)
+    }
+}
+
+/// Mirrors `Weather.Draw`'s per-frame state update (timer expiry, count rescaling,
+/// wind and particle motion) using session viewport dimensions and draw origin 0,0.
+pub fn ses_weather_update(mut s: Session, now: u64) {
+    if s.phase != .InGame {
+        return
+    }
+    let width = s.p5.ui.client_width
+    let height = s.p5.ui.client_height
+    let had_weather = s.state.weather.current_weather is .Some(_)
+        || s.state.weather.count > 0
+        || s.state.weather.current_count > 0
+        || s.state.weather.timer > 0
+    let rng = s.weather_rng
+    let event = s.state.weather.update(
+        now,
+        width,
+        height,
+        0,
+        0,
+        mut rng,
+    )
+    s.weather_rng = rng
+    if event.reset && had_weather {
+        s.events.push(SessionEvent.Weather {
+            weather_type: s.state.weather.weather_type,
+            count: s.state.weather.count,
+            temperature: s.state.weather.temperature,
+        })
+    }
+    if event.thunder {
+        s.events.push(SessionEvent.Sound { sound: 0x028 })
+    }
+    if event.wind {
+        s.events.push(SessionEvent.Sound { sound: 0x014 })
+    }
+    s.ctx2.weather = s.state.weather.clone()
+}
+
+/// Mirrors `World.Update`'s `_effectManager.Update()` pass against real session
+/// entities: follows source/target anchors, ticks animations, moves moving effects,
+/// creates explosions and culls destroyed/out-of-range effects.
+pub fn ses_effects_update(mut s: Session, now: u64, delta_seconds: f32) {
+    if s.phase != .InGame {
+        return
+    }
+    let anchors: Map<u64, classicuo.game.EffectAnchor> = Map.new()
+    let mobile_keys = s.state.world.mobiles.keys_view().to_vec()
+    for key in mobile_keys {
+        if s.state.world.mobiles.get_cloned(key) is .Some(m) {
+            let a = classicuo.game.EffectAnchor.new(m.x, m.y, m.z)
+            a.is_destroyed = m.is_destroyed
+            let _ = anchors.insert(key, a)
+        }
+    }
+    let item_keys = s.state.world.items.keys_view().to_vec()
+    for key in item_keys {
+        if s.state.world.items.get_cloned(key) is .Some(it) {
+            let a = classicuo.game.EffectAnchor.new(it.x, it.y, it.z)
+            a.is_destroyed = it.is_destroyed
+            let _ = anchors.insert(key, a)
+        }
+    }
+    let px: i32 = 0
+    let py: i32 = 0
+    let pz: i32 = 0
+    let has_player = false
+    if s.state.world.player() is .Some(p) {
+        px = p.x.to_i32()
+        py = p.y.to_i32()
+        pz = p.z.to_i32()
+        has_player = true
+    } else {
+        px = s.state.world.range_x
+        py = s.state.world.range_y
+    }
+    let ctx = classicuo.game.EffectUpdateContext {
+        tick: now,
+        frame_interval: 1,
+        frame_count: 0,
+        player_x: px,
+        player_y: py,
+        player_z: pz,
+        delta_seconds,
+        client_view_range: s.state.world.view_range.to_i32(),
+        has_player,
+    }
+    let _ = s.effects.update(ctx, [], anchors)
+}
+
+pub fn ses_effect_count(s: Session) -> u64 {
+    s.effects.len()
+}
+
+pub fn ses_clear_effects(mut s: Session) {
+    s.effects.clear()
+}
+
+/// Clears world effects and resets weather like `GameScene.Unload`/`World.Clear`.
+pub fn ses_world_effects_clear(mut s: Session) {
+    s.effects.clear()
+    s.damage_averages.clear()
+    s.state.weather.reset()
+    s.ctx2.weather.reset()
+    s.weather_rng = classicuo.game.WeatherRng.new(1)
+}
+
+pub fn ses_weather_particles(
+    s: Session,
+    width: i32,
+    height: i32,
+) -> Vec<classicuo.game.WeatherRenderParticle> {
+    s.state.weather.render_particles(width, height, 0, 0)
+}
+
+pub fn ses_resolve_world_text_overheads(mut s: Session) {
+    let alive: Set<u32> = Set.new()
+    let mobile_keys = s.state.world.mobiles.keys_view().to_vec()
+    for key in mobile_keys {
+        if s.state.world.mobiles.get_cloned(key) is .Some(m) {
+            if !m.is_destroyed {
+                let _ = alive.insert(key.to_u32())
+            }
+        }
+    }
+    let item_keys = s.state.world.items.keys_view().to_vec()
+    for key in item_keys {
+        if s.state.world.items.get_cloned(key) is .Some(it) {
+            if !it.is_destroyed {
+                let _ = alive.insert(key.to_u32())
+            }
+        }
+    }
+    let corpse_lookup: Map<u32, u32> = Map.new()
+    for c in s.state.corpses.corpses_view() {
+        if s.state.world.items.contains(c.corpse_serial.to_u64()) {
+            let _ = corpse_lookup.insert(c.object_serial, c.corpse_serial)
+        }
+    }
+    s.state.world_text.resolve_overheads(
+        { key => alive.contains(key) },
+        { ser => corpse_lookup.get_cloned(ser) },
+    )
+}
+
+pub fn ses_world_text_damage_count(s: Session) -> u64 {
+    s.state.world_text.damage_count()
+}

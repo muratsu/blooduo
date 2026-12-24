@@ -1,0 +1,262 @@
+// Tests for session weather particle/state updates, effect manager updates and
+// damage/overhead/world text render data.
+
+namespace classicuo.session
+
+priv fn we_test_mobile(mut s: Session, serial: u64, name: str, x: u16, y: u16) {
+    let m = s.state.world.ensure_mobile(serial)
+    m.name = name.clone()
+    m.graphic = 0x0190
+    m.x = x
+    m.y = y
+    m.z = 0
+    let _ = s.state.world.mobiles.insert(serial, m)
+}
+
+priv fn we_test_set_player_tile(mut s: Session, serial: u64, x: u16, y: u16) {
+    if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
+        m.x = x
+        m.y = y
+        m.z = 0
+        let _ = s.state.world.mobiles.insert(serial, m)
+    }
+    s.state.world.range_x = x.to_i32()
+    s.state.world.range_y = y.to_i32()
+}
+
+test "session weather particles sync update and reset cleanup" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    let rain: Vec<u8> = []
+    rain.push_byte(0)
+    rain.push_byte(50)
+    rain.push_byte(10)
+    assert ses_inject(mut s, 0x65, rain) == 1
+    let snap = s.snapshot()
+    assert snap.weather_type is .Rain
+    assert snap.weather_count == 50
+    assert snap.weather_scaled_count > 0
+    assert snap.weather_current_count > 0
+    assert s.state.weather.timer > 0
+    assert s.state.weather.effects.len() == 255
+    assert s.ctx2.weather.current_count == s.state.weather.current_count
+
+    let weather = s.render_weather(1024, 768)
+    assert weather.active
+    assert weather.weather_type is .Rain
+    assert weather.count == 50 && weather.particles.len() > 0
+    assert weather.particles[0].kind is .RainLine
+    let before_x = s.state.weather.effects[0].x
+    let before_speed = s.state.weather.effects[0].speed_x
+
+    let _ = s.tick(100.0f32)
+    assert s.state.weather.last_tick == 100
+    assert s.ctx2.weather.last_tick == 100
+    assert s.state.weather.effects[0].speed_x != before_speed
+    assert s.state.weather.effects[0].x != before_x
+    assert s.render_weather_particles(1024, 768).len() > 0
+
+    // Switching to snow re-randomizes and emits snow rectangles.
+    let snow: Vec<u8> = []
+    snow.push_byte(2)
+    snow.push_byte(8)
+    snow.push_byte(0)
+    assert ses_inject(mut s, 0x65, snow) == 1
+    assert s.snapshot().weather_type is .Snow
+    assert s.snapshot().weather_scaled_count > 0
+    let weather_snow = s.render_weather(1024, 768)
+    assert weather_snow.weather_type is .Snow && weather_snow.particles.len() > 0
+    assert weather_snow.particles[0].kind is .Snow
+    let _ = s.tick(16.0f32)
+
+    // Timer expiry with no particles resets weather and emits a weather event.
+    s.state.weather.timer = 0
+    s.state.weather.current_count = 0
+    let _ = s.drain_events()
+    let _ = s.tick(16.0f32)
+    assert s.state.weather.current_weather is .None
+    assert s.state.weather.count == 0 && s.state.weather.current_count == 0
+    let saw_reset = false
+    for ev in s.drain_events() {
+        if ev is .Weather { weather_type, count, temperature } {
+            if weather_type is .Rain && count == 0 && temperature == 0 {
+                saw_reset = true
+            }
+        }
+    }
+    assert saw_reset
+
+    // Clearing the world resets weather and empty effects.
+    ses_world_effects_clear(mut s)
+    assert s.state.weather.current_weather is .None
+    assert s.ctx2.weather.current_weather is .None
+    assert s.effects.len() == 0
+}
+
+priv fn we_test_effect_packet(kind: u8, graphic: u16, src_x: u16, src_y: u16, target_x: u16, target_y: u16, duration: u8, explode: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_byte(kind)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u16_be(graphic)
+    body.push_u16_be(src_x)
+    body.push_u16_be(src_y)
+    body.push_byte(0)
+    body.push_u16_be(target_x)
+    body.push_u16_be(target_y)
+    body.push_byte(0)
+    body.push_byte(1)
+    body.push_byte(duration)
+    body.push_u16_be(0)
+    body.push_byte(if explode { 1 } else { 0 })
+    body.push_byte(0)
+    body
+}
+
+test "session effects update animate cull and expose render data" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    we_test_set_player_tile(mut s, 0x1122_3344, 1000, 1000)
+    let _ = s.tick(16.0f32)
+    let _ = s.drain_events()
+
+    // Fixed effect at a nearby tile renders and animates through the tick loop.
+    let fixed = we_test_effect_packet(2, 0x1234, 1002, 1000, 0, 0, 20, false)
+    assert ses_inject(mut s, 0x70, fixed) == 1
+    assert s.effects.len() == 1
+    assert s.snapshot().effects == 1
+    let rendered = s.render_effects()
+    assert rendered.len() == 1
+    assert rendered[0].graphic == 0x1234
+    assert rendered[0].x == 1002 && rendered[0].y == 1000
+    assert rendered[0].kind is .FixedXyz
+    let _ = s.tick(16.0f32)
+    let animated = s.render_effects()
+    assert animated.len() == 1 && animated[0].graphic == 0x1234
+    if s.effects.get_view(1) is .Some(inst) {
+        assert inst.anim_graphic == 0x1234
+    } else {
+        assert false
+    }
+    // Duration 20 * 50ms = 1000ms; expiry removes the effect and its render data.
+    let _ = s.tick(1100.0f32)
+    assert s.effects.len() == 0
+    assert s.snapshot().effects == 0
+    assert s.render_effects().len() == 0
+
+    // Effects beyond the client view range are pruned immediately on update.
+    let far = we_test_effect_packet(2, 0x1234, 1100, 1000, 0, 0, 20, false)
+    assert ses_inject(mut s, 0x70, far) == 1
+    assert s.effects.len() == 1
+    let _ = s.tick(16.0f32)
+    assert s.effects.len() == 0
+
+    // Moving effect advances its offset/angle and stays renderable.
+    let moving = we_test_effect_packet(0, 0x2000, 1000, 1000, 1003, 1000, 0, false)
+    assert ses_inject(mut s, 0x70, moving) == 1
+    assert s.effects.len() == 1
+    let id = s.effects.effects[0].serial
+    let _ = s.tick(100.0f32)
+    let moving_render = s.render_effects()
+    assert moving_render.len() == 1
+    assert moving_render[0].kind is .Moving
+    assert moving_render[0].offset_x != 0.0 || moving_render[0].offset_y != 0.0
+    if s.effects.get_view(id) is .Some(fx) {
+        assert fx.angle_to_target != 0.0
+    } else {
+        assert false
+    }
+}
+
+test "session world text overhead and damage render data cleanup" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    we_test_set_player_tile(mut s, 0x1122_3344, 1000, 1000)
+    we_test_mobile(mut s, 0x0000_0022, "Baker", 1005, 1002)
+    let _ = s.tick(16.0f32)
+    let _ = s.drain_events()
+
+    // Overhead speech is emitted with its text, hue, font and layout position.
+    let talk: Vec<u8> = []
+    talk.push_u32_be(0x0000_0022)
+    talk.push_u16_be(0)
+    talk.push_byte(0)
+    talk.push_u16_be(0x0044)
+    talk.push_u16_be(3)
+    ses_pad_ascii(mut talk, "Baker", 30)
+    talk.push_str("Fresh bread")
+    assert ses_inject(mut s, 0x1C, talk) == 1
+    let _ = s.tick(16.0f32)
+    let overhead = s.render_overhead_texts(s.now_ms.to_u64())
+    let saw_speech = false
+    for t in overhead {
+        if t.owner == 0x22u64 && t.text == "Fresh bread" {
+            assert !t.is_damage
+            assert t.font == 3
+            assert t.alpha == 255
+            assert t.hue == classicuo.game.message_fixed_color(0x0044)
+            assert t.x != 0 || t.y != 0
+            saw_speech = true
+        }
+    }
+    assert saw_speech
+
+    // Damage number render data includes DPS text, hue and vertical motion.
+    let dmg: Vec<u8> = []
+    dmg.push_u32_be(0x0000_0022)
+    dmg.push_u16_be(25)
+    assert ses_inject(mut s, 0x0B, dmg) == 1
+    assert s.state.world_text.has_damage(0x22)
+    let rendered = s.render_damage_numbers(s.now_ms.to_u64())
+    assert rendered.len() == 1
+    assert rendered[0].is_damage
+    assert rendered[0].owner == 0x22u64
+    assert rendered[0].text.starts_with("25")
+    assert rendered[0].text.contains("(DPS:")
+    assert rendered[0].hue == 0x0021
+    let y0 = rendered[0].y
+    let _ = s.tick(25.0f32)
+    let moved = s.render_damage_numbers(s.now_ms.to_u64())
+    assert moved.len() == 1
+    assert moved[0].offset_y == 1
+    assert moved[0].y == y0 - 1
+    assert s.snapshot().world_text_damages == 1
+    let combined = s.render_world_texts(s.now_ms.to_u64())
+    assert combined.len() >= 2
+    let _ = s.tick(1600.0f32)
+    assert s.state.world_text.damage_count() == 0
+    assert s.snapshot().world_text_damages == 0
+    assert s.render_damage_numbers(s.now_ms.to_u64()).len() == 0
+
+    // Destroyed entity damage relocates to its corpse item when present.
+    we_test_mobile(mut s, 0x0000_0023, "Skeleton", 1001, 1001)
+    let dmg2: Vec<u8> = []
+    dmg2.push_u32_be(0x0000_0023)
+    dmg2.push_u16_be(10)
+    assert ses_inject(mut s, 0x0B, dmg2) == 1
+    assert s.state.world_text.has_damage(0x23)
+    let corpse = s.state.world.ensure_item(0x4000_0101)
+    corpse.graphic = 0x2006
+    corpse.x = 1001
+    corpse.y = 1001
+    corpse.z = 0
+    let _ = s.state.world.items.insert(0x4000_0101u64, corpse)
+    let _ = s.state.corpses.add(0x4000_0101, 0x8000_0023, .North, false)
+    if s.state.world.mobiles.get_cloned(0x23) is .Some(m) {
+        m.is_destroyed = true
+        let _ = s.state.world.mobiles.insert(0x23, m)
+    }
+    let _ = s.tick(16.0f32)
+    assert !s.state.world_text.has_damage(0x23)
+    assert s.state.world_text.has_damage(0x4000_0101)
+    let corpse_damage = s.render_damage_numbers(s.now_ms.to_u64())
+    let saw_corpse = false
+    for d in corpse_damage {
+        if d.owner == 0x4000_0101u64 {
+            saw_corpse = true
+        }
+    }
+    assert saw_corpse
+}
