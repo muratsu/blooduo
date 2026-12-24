@@ -1,0 +1,296 @@
+// Deterministic tests for session wiring of scene lifecycle state: death screen,
+// quit/logout prompt, transport disconnect/reconnect, loading cursor and UoAssist.
+
+namespace classicuo.session
+
+priv fn scp_has_event_scene_login(events: [SessionEvent]) -> bool {
+    for ev in events {
+        if ev is .SceneChanged { scene } {
+            if scene == .Login {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn scp_has_event_disconnected(events: [SessionEvent]) -> bool {
+    for ev in events {
+        if ev is .Disconnected {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scp_has_uoa_add_multi(events: [SessionEvent]) -> bool {
+    for ev in events {
+        if ev is .UoAssist { signal } {
+            if signal is .AddMulti { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "session death screen packet arms timer and expires overlay" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    s.profile.enable_death_screen = true
+    let body: Vec<u8> = []
+    body.push_byte(0)
+    assert ses_inject(mut s, 0x2C, body) == 1
+    let state = s.death_screen_state()
+    assert state.in_game && state.player_is_dead
+    assert state.death_screen_timer == s.now_ms + classicuo.packets.DEATH_SCREEN_TIMER_MS
+    assert state.death_screen_timer > state.now_ticks
+    assert s.death_screen_active()
+    assert s.death_screen_draw_decision() is .DeathScreen
+    let bounds = classicuo.renderer.Rect.new(0, 0, 640, 480)
+    if s.death_screen_overlay_position(bounds, 100) is .Some(pos) {
+        assert pos.x == (320 - 50) && pos.y == 240
+    } else {
+        assert false
+    }
+    // The ported PlayerMobile state exposes the same timer.
+    assert ses_player_mobile_state(s).death_screen_timer
+        == s.ctx2.death_screen_timer
+
+    // Advance past the death duration; the world draw path resumes.
+    let _ = s.tick(1600.0f32)
+    assert !s.death_screen_active()
+    assert s.death_screen_draw_decision() is .World
+    assert s.death_screen_overlay_position(bounds, 100).is_none()
+    // Disabling the profile setting suppresses the death screen on new packets.
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    s2.profile.enable_death_screen = false
+    let body2: Vec<u8> = []
+    body2.push_byte(0)
+    assert ses_inject(mut s2, 0x2C, body2) == 1
+    assert !s2.death_screen_active()
+    assert s2.death_screen_draw_decision() is .World
+}
+
+test "session quit prompt branches on client feature and article state" {
+    // Overwrite-configuration feature set: accepting sends 0xD1 and keeps game scene.
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.p5.features.flags = classicuo.game.CLF_OWERWRITE_CONFIGURATION_BUTTON
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let gid = ses_misc_open_quit_question(mut s)
+    assert gid != 0u64
+    let ok_btn = if s.misc_question_states.get_cloned(gid) is .Some(qs) {
+        qs.gump.ok_button
+    } else {
+        0u64
+    }
+    assert ok_btn != 0u64
+    assert s.ui_click_control(ok_btn)
+    let out = s.drain_outgoing()
+    assert ses_find_outgoing(out, 0xD1) is .Some(_)
+    assert s.game.disconnection_requested
+    assert s.snapshot().scene == .Game
+    assert s.snapshot().phase == .InGame
+
+    // Feature clear: accepting disconnects and switches to a fresh LoginScene.
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    let _ = s2.drain_outgoing()
+    let _ = s2.drain_events()
+    let gid2 = ses_misc_open_quit_question(mut s2)
+    assert gid2 != 0u64
+    let ok2 = if s2.misc_question_states.get_cloned(gid2) is .Some(qs) {
+        qs.gump.ok_button
+    } else {
+        0u64
+    }
+    assert s2.ui_click_control(ok2)
+    assert ses_find_outgoing(s2.drain_outgoing(), 0xD1) is .None
+    let snap = s2.snapshot()
+    assert snap.phase == .Login && snap.scene == .Login && !snap.connected
+    assert s2.login.current_login_step == .Main
+    assert !s2.login.reconnect
+    assert s2.login.scene.is_loaded
+    assert s2.state.world.player().is_none()
+    let events = s2.drain_events()
+    assert scp_has_event_disconnected(events)
+    assert scp_has_event_scene_login(events)
+
+    // Cancelling the prompt changes nothing.
+    let s3 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s3, 0x1122_3344)
+    s3.p5.features.flags = classicuo.game.CLF_OWERWRITE_CONFIGURATION_BUTTON
+    let _ = s3.drain_events();
+    let _ = s3.drain_outgoing()
+    let gid3 = ses_misc_open_quit_question(mut s3)
+    assert gid3 != 0u64
+    let cancel = if s3.misc_question_states.get_cloned(gid3) is .Some(qs) {
+        qs.gump.cancel_button
+    } else {
+        0u64
+    }
+    assert s3.ui_click_control(cancel)
+    assert s3.last_question_answer() is .Some(false)
+    assert ses_find_outgoing(s3.drain_outgoing(), 0xD1) is .None
+    assert s3.snapshot().phase == .InGame
+    assert !s3.game.disconnection_requested
+}
+
+test "session logout packet honours disconnection request and login scene switch" {
+    // Without DisconnectionRequested the 0xD1 response is ignored.
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.p5.features.flags = classicuo.game.CLF_OWERWRITE_CONFIGURATION_BUTTON
+    let _ = s.drain_events()
+    let yes: Vec<u8> = []
+    yes.push_byte(1)
+    assert ses_inject(mut s, 0xD1, yes) == 1
+    assert s.snapshot().phase == .InGame
+    assert !scp_has_event_scene_login(s.drain_events())
+
+    // Requested disconnection + feature flag + server yes => disconnect + login.
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    s2.p5.features.flags = classicuo.game.CLF_OWERWRITE_CONFIGURATION_BUTTON
+    s2.game.disconnection_requested = true
+    let _ = s2.drain_events()
+    let yes2: Vec<u8> = []
+    yes2.push_byte(1)
+    assert ses_inject(mut s2, 0xD1, yes2) == 1
+    let snap = s2.snapshot()
+    assert snap.phase == .Login && snap.scene == .Login && !snap.connected
+    assert s2.login.current_login_step == .Main
+    let events = s2.drain_events()
+    assert scp_has_event_disconnected(events)
+    assert scp_has_event_scene_login(events)
+
+    // Server "no" warns and stays in game.
+    let s3 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s3, 0x1122_3344)
+    s3.p5.features.flags = classicuo.game.CLF_OWERWRITE_CONFIGURATION_BUTTON
+    s3.game.disconnection_requested = true
+    let _ = s3.drain_events()
+    let no: Vec<u8> = []
+    no.push_byte(0)
+    assert ses_inject(mut s3, 0xD1, no) == 1
+    assert s3.snapshot().phase == .InGame
+    let events3 = s3.drain_events()
+    let saw_warn = false
+    for ev in events3 {
+        if ev is .Log { message } {
+            if message.contains("server answered 'NO!'") {
+                saw_warn = true
+            }
+        }
+    }
+    assert saw_warn
+}
+
+test "session transport disconnect reconnects in game and resets login scene" {
+    // In-game with Reconnect: force-stop switches to a reconnect-enabled LoginScene
+    // on the next game update tick.
+    let settings = classicuo.configuration.Settings.new()
+    settings.reconnect = true
+    let s = Session.new(settings)
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let actions = s.on_transport_disconnected(1, "TimedOut")
+    assert actions.len() == 0
+    assert s.game.force_stop_scene
+    let _ = s.tick(16.0f32)
+    let snap = s.snapshot()
+    assert snap.phase == .Login && snap.scene == .Login && !snap.connected
+    assert s.login.reconnect
+    assert s.login.current_login_step == .Main
+    assert s.state.world.player().is_none()
+    let events = s.drain_events()
+    assert scp_has_event_disconnected(events)
+    assert scp_has_event_scene_login(events)
+
+    // In-game without Reconnect: connection-lost action, then OK returns to login.
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    let _ = s2.drain_events()
+    let actions2 = s2.on_transport_disconnected(1, "TimedOut")
+    assert actions2.len() == 1
+    match actions2[0] {
+        .ShowConnectionLost { message } => {
+            assert message == "Connection lost:\nTimed Out"
+        }
+        _ => assert false,
+    }
+    assert !s2.game.force_stop_scene
+    assert s2.snapshot().phase == .InGame
+    assert s2.on_connection_lost_message_box(false) == false
+    assert s2.snapshot().phase == .InGame
+    assert s2.on_connection_lost_message_box(true)
+    let snap2 = s2.snapshot()
+    assert snap2.phase == .Login && snap2.scene == .Login && !snap2.connected
+    assert !s2.login.reconnect
+    assert s2.login.current_login_step == .Main
+
+    // Login-scene disconnect shows popup/reconnect state and ignores character creation.
+    let settings3 = classicuo.configuration.Settings.new()
+    settings3.reconnect = true
+    let s3 = Session.new(settings3)
+    assert s3.connect("alice", "secret")
+    let _ = s3.drain_events()
+    let _ = s3.on_transport_disconnected(1, "ConnectionReset")
+    assert s3.login.current_login_step == .PopUpMessage
+    assert s3.login.reconnect
+    assert s3.login.popup_message.contains("Reconnect, please wait...`1`")
+    assert s3.login.popup_message.contains("Connection Reset")
+    let events3 = s3.drain_events()
+    assert scp_has_event_disconnected(events3)
+
+    let s4 = Session.new(classicuo.configuration.Settings.new())
+    assert s4.connect("alice", "secret")
+    s4.login.current_login_step = .CharacterCreation
+    let _ = s4.drain_events()
+    let actions4 = s4.on_transport_disconnected(1, "TimedOut")
+    assert actions4.len() == 0
+    assert s4.login.current_login_step == .CharacterCreation
+    assert !s4.login.reconnect
+}
+
+test "session loading cursor follows login scene step changes" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert s.connect("alice", "secret")
+    let _ = s.tick(16.0f32)
+    assert s.login.current_login_step == .VerifyingAccount
+    assert s.login.cursor_loading
+    assert s.state.cursor.is_loading && s.p5.cursor.is_loading
+
+    let error: Vec<u8> = []
+    error.push_byte(0)
+    assert ses_inject(mut s, 0x82, error) == 1
+    let _ = s.tick(16.0f32)
+    assert s.login.current_login_step == .PopUpMessage
+    assert !s.login.cursor_loading
+    assert !s.state.cursor.is_loading && !s.p5.cursor.is_loading
+}
+
+test "session uoassist add multi signal emits on ground multi update" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    // 0x1A UpdateItem with graphic >= 0x4000 dispatches kind=2 (multi).
+    let body: Vec<u8> = []
+    body.push_u32_be(0x4000_0101)
+    body.push_u16_be(0x4001)
+    body.push_u16_be(10)
+    body.push_u16_be(20)
+    body.push(3)
+    assert ses_inject(mut s, 0x1A, body) == 1
+    if s.state.world.items.get_cloned(0x4000_0101) is .Some(it) {
+        assert it.is_multi && it.x == 10 && it.y == 20
+    } else {
+        assert false
+    }
+    let events = s.drain_events()
+    assert scp_has_uoa_add_multi(events)
+}
