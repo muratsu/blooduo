@@ -10,7 +10,7 @@ namespace classicuo.netio
 
 pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 pub const WS_MAX_MESSAGE_SIZE: u64 = 1024 * 1024
-pub const WS_HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
+pub const WS_HANDSHAKE_TIMEOUT_NS: u64 = 15_000_000_000
 pub const WS_TLS_HANDSHAKE_TIMEOUT_NS: u64 = 15_000_000_000
 
 pub struct WebSocketTransport {
@@ -26,6 +26,18 @@ pub struct WebSocketTransport {
     priv mask_state: u64
     priv secure: bool
     priv pending_request: std.bytes.Bytes
+    priv extra_headers: Vec<str>
+    priv cookie: str
+    priv subprotocols: Vec<str>
+    priv selected_subprotocol: str
+    priv max_redirects: u64
+    priv redirects_followed: u64
+    priv current_host: str
+    priv current_port: u16
+    priv current_path: str
+    priv offer_deflate: bool
+    priv deflate_enabled: bool
+    priv message_compressed: bool
 }
 
 pub fn WebSocketTransport.new() -> WebSocketTransport {
@@ -42,6 +54,18 @@ pub fn WebSocketTransport.new() -> WebSocketTransport {
         mask_state: 0x9E37_79B9_7F4A_7C15,
         secure: false,
         pending_request: std.bytes.Bytes.new(),
+        extra_headers: Vec.new(),
+        cookie: "",
+        subprotocols: Vec.new(),
+        selected_subprotocol: "",
+        max_redirects: 5,
+        redirects_followed: 0,
+        current_host: "",
+        current_port: 0,
+        current_path: "/",
+        offer_deflate: false,
+        deflate_enabled: false,
+        message_compressed: false,
     }
 }
 
@@ -55,8 +79,91 @@ pub fn WebSocketTransport.set_tls_ca_der(mut w: WebSocketTransport, der: [u8]) {
     w.tls.set_ca_der(der)
 }
 
+/// Adds an extra HTTP request header sent on the Upgrade request (for example an
+/// Authorization or Origin header). Header names/values must not contain CR/LF.
+pub fn WebSocketTransport.add_header(mut w: WebSocketTransport, name: str, value: str) {
+    let n = name.trim()
+    let v = value.trim()
+    if n.is_empty() || n.contains("\r") || n.contains("\n") || v.contains("\r") || v.contains("\n") {
+        return
+    }
+    let line = n.clone()
+    line.push(": ")
+    line.push(v)
+    w.extra_headers.push(line)
+}
+
+/// Clears all extra request headers (cookies and subprotocols remain configured).
+pub fn WebSocketTransport.clear_headers(mut w: WebSocketTransport) {
+    w.extra_headers.clear()
+}
+
+/// Sets the `Cookie` request header value (empty clears it).
+pub fn WebSocketTransport.set_cookie(mut w: WebSocketTransport, cookie: str) {
+    if cookie.contains("\r") || cookie.contains("\n") {
+        return
+    }
+    w.cookie = cookie.trim().clone()
+}
+
+/// Offers WebSocket subprotocols in priority order via `Sec-WebSocket-Protocol`.
+pub fn WebSocketTransport.set_subprotocols(mut w: WebSocketTransport, protocols: [str]) {
+    w.subprotocols.clear()
+    for p in protocols {
+        let t = p.trim()
+        if !t.is_empty() {
+            w.subprotocols.push(t.clone())
+        }
+    }
+}
+
+/// The subprotocol selected by the server in the 101 response, or "" if none.
+pub fn WebSocketTransport.selected_subprotocol(w: WebSocketTransport) -> str {
+    w.selected_subprotocol.clone()
+}
+
+pub fn WebSocketTransport.requested_subprotocols(w: WebSocketTransport) -> [str] {
+    w.subprotocols.view_of()
+}
+
+/// Maximum number of HTTP redirects to follow (default 5; 0 disables redirects).
+pub fn WebSocketTransport.set_max_redirects(mut w: WebSocketTransport, max_redirects: u64) {
+    w.max_redirects = max_redirects
+}
+
+pub fn WebSocketTransport.max_redirects(w: WebSocketTransport) -> u64 {
+    w.max_redirects
+}
+
+pub fn WebSocketTransport.redirects_followed(w: WebSocketTransport) -> u64 {
+    w.redirects_followed
+}
+
+/// Offers RFC 7692 permessage-deflate with no-context-takeover on the Upgrade
+/// request. Incoming compressed binary messages are inflated and outgoing binary
+/// messages are deflated when the server accepts the extension.
+pub fn WebSocketTransport.enable_permessage_deflate(mut w: WebSocketTransport) {
+    w.offer_deflate = true
+}
+
+pub fn WebSocketTransport.permessage_deflate_negotiated(w: WebSocketTransport) -> bool {
+    w.deflate_enabled
+}
+
+pub fn WebSocketTransport.permessage_deflate_offered(w: WebSocketTransport) -> bool {
+    w.offer_deflate
+}
+
 pub fn WebSocketTransport.last_error(w: WebSocketTransport) -> i64 needs { NativeNet } {
     w.tls.last_error()
+}
+
+pub fn WebSocketTransport.set_proxy(mut w: WebSocketTransport, proxy: ProxyConfig) {
+    w.tls.set_proxy(proxy)
+}
+
+pub fn WebSocketTransport.clear_proxy(mut w: WebSocketTransport) {
+    w.tls.clear_proxy()
 }
 
 pub fn WebSocketTransport.is_tls(w: WebSocketTransport) -> bool {
@@ -89,8 +196,13 @@ pub fn WebSocketTransport.wait_writable(w: WebSocketTransport, timeout_ns: u64) 
 
 /// Encodes one masked client frame (FIN=1) with `opcode` and a 32-bit mask key.
 pub fn encode_websocket_frame(payload: [u8], opcode: u8, mask: u32) -> Vec<u8> {
+    encode_websocket_frame_flags(payload, opcode, mask, false)
+}
+
+/// Encodes one masked client frame (FIN=1) with optional RSV1 (permessage-deflate).
+pub fn encode_websocket_frame_flags(payload: [u8], opcode: u8, mask: u32, rsv1: bool) -> Vec<u8> {
     let out: Vec<u8> = []
-    let b0: u8 = 0x80 | (opcode & 0x0F)
+    let b0: u8 = (if rsv1 { 0xC0 } else { 0x80 }) | (opcode & 0x0F)
     out.push(b0)
     let len = payload.len()
     if len <= 125 {
@@ -140,15 +252,8 @@ priv fn find_header_end(data: [u8]) -> Option<u64> {
     Option.None
 }
 
-priv fn validate_handshake(text: str, expected: str) -> bool {
+priv fn ws_header_value(text: str, wanted_lower: str) -> Option<str> {
     let lines = std.text.split(text, "\r\n")
-    if lines.is_empty() {
-        return false
-    }
-    let first = lines[0]
-    if !(first.starts_with("HTTP/1.1 101") || first.starts_with("HTTP/1.0 101")) {
-        return false
-    }
     for i in 1..lines.len() {
         let line = lines[i]
         let colon = try {
@@ -157,14 +262,255 @@ priv fn validate_handshake(text: str, expected: str) -> bool {
             std.NotFound { .. } => line.len()
         }
         if colon < line.len() {
-            let name = line[0..colon].trim()
-            let value = line[colon + 1..].trim()
-            if std.text.lower(name) == "sec-websocket-accept" && value == expected {
-                return true
+            let name = std.text.lower(line[0..colon].trim())
+            if name == wanted_lower {
+                return Option.Some(line[colon + 1..].trim().clone())
             }
         }
     }
+    Option.None
+}
+
+priv fn ws_status_code(text: str) -> u16 {
+    let lines = std.text.split(text, "\r\n")
+    if lines.is_empty() {
+        return 0
+    }
+    let parts = std.text.split(lines[0], " ")
+    if parts.len() < 2 {
+        return 0
+    }
+    let code = try {
+        std.num.parse_u64(parts[1])?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    code.to_u16()
+}
+
+priv fn ws_token_contains(value: str, wanted: str) -> bool {
+    let parts = std.text.split(value, ",")
+    for p in parts {
+        if p.trim() == wanted {
+            return true
+        }
+    }
     false
+}
+
+priv fn ws_first_token(value: str) -> str {
+    let parts = std.text.split(value, ",")
+    if parts.is_empty() {
+        return ""
+    }
+    parts[0].trim().clone()
+}
+
+priv fn ws_last_slash(path: str) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            found = Option.Some(i)
+        }
+    }
+    found
+}
+
+priv fn ws_parse_u16_port(text: str, fallback: u16) -> u16 {
+    if text.is_empty() {
+        return fallback
+    }
+    let parsed = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => return 0,
+        std.Overflow { .. } => return 0,
+    }
+    if parsed == 0 || parsed > 65535 {
+        return 0
+    }
+    parsed.to_u16()
+}
+
+priv struct WsRedirectTarget {
+    host: str
+    port: u16
+    path: str
+    secure: bool
+}
+
+priv fn ws_parse_authority(authority: str, default_port: u16) -> Option<(str, u16)> {
+    if authority.is_empty() {
+        return Option.None
+    }
+    if authority.starts_with("[") {
+        let close = try {
+            std.text.find(authority, "]")?
+        } catch {
+            std.NotFound { .. } => return Option.None
+        }
+        if close <= 1 {
+            return Option.None
+        }
+        let host = authority[1..close].clone()
+        let rest = authority[close + 1..]
+        let port: u16 = if rest.is_empty() {
+            default_port
+        } else if rest.starts_with(":") {
+            let p = ws_parse_u16_port(rest[1..], default_port)
+            if p == 0 {
+                return Option.None
+            }
+            p
+        } else {
+            return Option.None
+        }
+        return Option.Some((host, port))
+    }
+    let colon = try {
+        std.text.find(authority, ":")?
+    } catch {
+        std.NotFound { .. } => authority.len()
+    }
+    if colon >= authority.len() {
+        return Option.Some((authority.clone(), default_port))
+    }
+    let host = authority[0..colon].clone()
+    if host.is_empty() || host.contains(":") || host.contains("[") || host.contains("]") {
+        return Option.None
+    }
+    let port = ws_parse_u16_port(authority[colon + 1..], default_port)
+    if port == 0 {
+        return Option.None
+    }
+    Option.Some((host, port))
+}
+
+priv fn ws_parse_redirect(
+    location: str,
+    cur_host: str,
+    cur_port: u16,
+    cur_path: str,
+    cur_secure: bool,
+) -> Option<WsRedirectTarget> {
+    let loc = location.trim()
+    if loc.is_empty() {
+        return Option.None
+    }
+    let lower = std.text.lower(loc)
+    if lower.starts_with("ws://") || lower.starts_with("wss://") || lower.starts_with("//") {
+        let secure = if lower.starts_with("wss://") {
+            true
+        } else if lower.starts_with("ws://") {
+            false
+        } else {
+            cur_secure
+        }
+        let scheme_len: u64 = if lower.starts_with("wss://") {
+            6
+        } else if lower.starts_with("ws://") {
+            5
+        } else {
+            2
+        }
+        let rest = loc[scheme_len..].clone()
+        let slash = try {
+            std.text.find(rest, "/")?
+        } catch {
+            std.NotFound { .. } => rest.len()
+        }
+        let authority = rest[0..slash].clone()
+        let path: str = if slash < rest.len() {
+            rest[slash..].clone()
+        } else {
+            "/".clone()
+        }
+        let default_port: u16 = if secure { 443 } else { 80 }
+        let parsed = ws_parse_authority(authority, default_port)
+        let (host, port) = match parsed {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        if host.is_empty() || path.is_empty() {
+            return Option.None
+        }
+        return Option.Some(WsRedirectTarget { host, port, path, secure })
+    }
+    if loc.starts_with("/") {
+        return Option.Some(WsRedirectTarget {
+            host: cur_host.clone(),
+            port: cur_port,
+            path: loc.clone(),
+            secure: cur_secure,
+        })
+    }
+    // Relative path: resolve against the directory of the current request path.
+    let last = ws_last_slash(cur_path)
+    let prefix: str = match last {
+        .Some(idx) => cur_path[0..idx + 1].clone(),
+        .None => "/".clone(),
+    }
+    let path = prefix
+    path.push(loc)
+    Option.Some(WsRedirectTarget {
+        host: cur_host.clone(),
+        port: cur_port,
+        path,
+        secure: cur_secure,
+    })
+}
+
+priv fn WebSocketTransport.accept_response(mut w: WebSocketTransport, text: str) -> bool {
+    let status = ws_status_code(text)
+    if status != 101 {
+        return false
+    }
+    let first = std.text.split(text, "\r\n")[0]
+    if !(first.starts_with("HTTP/1.1 101") || first.starts_with("HTTP/1.0 101")) {
+        return false
+    }
+    let accept = ws_header_value(text, "sec-websocket-accept")
+    match accept {
+        .Some(value) => {
+            if value != w.handshake_expected {
+                return false
+            }
+        }
+        .None => return false,
+    }
+    w.selected_subprotocol = ""
+    w.deflate_enabled = false
+    if w.offer_deflate {
+        match ws_header_value(text, "sec-websocket-extensions") {
+            .Some(extensions) => {
+                if std.text.lower(extensions).contains("permessage-deflate") {
+                    w.deflate_enabled = true
+                }
+            }
+            .None => {}
+        }
+    }
+    match ws_header_value(text, "sec-websocket-protocol") {
+        .Some(raw) => {
+            let picked = ws_first_token(raw)
+            if picked.is_empty() || w.subprotocols.len() == 0 {
+                return false
+            }
+            let matched = false
+            for p in w.subprotocols.view_of() {
+                if p == picked {
+                    matched = true
+                }
+            }
+            if !matched {
+                return false
+            }
+            w.selected_subprotocol = picked
+        }
+        .None => {}
+    }
+    true
 }
 
 priv fn seed_from_nonce(nonce: [u8]) -> u64 {
@@ -187,6 +533,7 @@ pub fn WebSocketTransport.connect_start(
     port: u16,
     path: str,
 ) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+    w.redirects_followed = 0
     w.connect_start_internal(host, port, path, false)
 }
 
@@ -200,6 +547,7 @@ pub fn WebSocketTransport.connect_start_tls(
     port: u16,
     path: str,
 ) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+    w.redirects_followed = 0
     w.connect_start_internal(host, port, path, true)
 }
 
@@ -235,6 +583,10 @@ priv fn WebSocketTransport.connect_start_internal(
         p.push(path)
         p
     }
+    w.current_host = host.clone()
+    w.current_port = port
+    w.current_path = safe_path.clone()
+
     let request = std.bytes.Bytes.new()
     request.push_str("GET ")
     request.push_str(safe_path)
@@ -244,7 +596,28 @@ priv fn WebSocketTransport.connect_start_internal(
     request.push_u64(port.to_u64())
     request.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
     request.push_str(key)
-    request.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    request.push_str("\r\nSec-WebSocket-Version: 13")
+    if w.subprotocols.len() > 0 {
+        request.push_str("\r\nSec-WebSocket-Protocol: ")
+        for i in 0..w.subprotocols.len() {
+            if i > 0 {
+                request.push_str(", ")
+            }
+            request.push_str(w.subprotocols[i])
+        }
+    }
+    if w.offer_deflate {
+        request.push_str("\r\nSec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover")
+    }
+    if !w.cookie.is_empty() {
+        request.push_str("\r\nCookie: ")
+        request.push_str(w.cookie)
+    }
+    for line in w.extra_headers.view_of() {
+        request.push_str("\r\n")
+        request.push_str(line)
+    }
+    request.push_str("\r\n\r\n")
 
     let dial_error = w.tls.tcp.connect(host, port)
     if dial_error is .Some(code) {
@@ -256,6 +629,8 @@ priv fn WebSocketTransport.connect_start_internal(
     w.message.clear()
     w.pending_request.clear()
     w.message_active = false
+    w.message_compressed = false
+    w.deflate_enabled = false
     w.peer_closed = false
     w.open = false
     w.secure = secure
@@ -305,24 +680,30 @@ priv fn WebSocketTransport.connect_start_internal(
     Option.None
 }
 
-/// Reads and validates the HTTP 101 handshake response, preserving any bytes that
-/// arrived after the header as the start of the WebSocket frame stream.
+/// Drives the handshake (TLS completion + request flush when needed), reads the
+/// HTTP response and validates the 101 Upgrade. 301/302/303/307/308 responses with
+/// a Location header are followed up to `max_redirects`, preserving scheme
+/// (ws/wss), host, port, path resolution and all configured headers/cookies/
+/// subprotocols/TLS settings. Any bytes after the 101 header remain in `raw_in` as
+/// the start of the WebSocket frame stream.
 pub fn WebSocketTransport.finish_connect(
     mut w: WebSocketTransport,
-) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Poll } {
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
     if w.open {
         return Option.None
     }
     if !w.handshake_pending {
         return Option.Some(.NotConnected)
     }
-    if w.secure {
-        let tls_error = w.tls.complete_handshake(WS_TLS_HANDSHAKE_TIMEOUT_NS)
-        if tls_error is .Some(code) {
-            w.handshake_pending = false
-            w.pending_request.clear()
-            w.tls.dispose()
-            return Option.Some(code)
+    loop {
+        if w.secure {
+            let tls_error = w.tls.complete_handshake(WS_TLS_HANDSHAKE_TIMEOUT_NS)
+            if tls_error is .Some(code) {
+                w.handshake_pending = false
+                w.pending_request.clear()
+                w.tls.dispose()
+                return Option.Some(code)
+            }
         }
         if w.pending_request.len() > 0 {
             let send_error = w.tls.send(w.pending_request.view_of())
@@ -333,7 +714,7 @@ pub fn WebSocketTransport.finish_connect(
                 return Option.Some(code)
             }
             while w.tls.pending_write_len() > 0 {
-                if !w.tls.wait_writable(WS_HANDSHAKE_TIMEOUT_NS) {
+                if !w.tls.wait_writable(WS_TLS_HANDSHAKE_TIMEOUT_NS) {
                     w.handshake_pending = false
                     w.tls.dispose()
                     return Option.Some(.SocketError)
@@ -346,62 +727,94 @@ pub fn WebSocketTransport.finish_connect(
                 }
             }
         }
-    }
-    let header_end = loop {
-        match find_header_end(w.raw_in.view_of()) {
-            .Some(end) => break end,
-            .None => {}
-        }
-        if w.raw_in.len() > 32768 {
-            w.handshake_pending = false
-            w.tls.dispose()
-            return Option.Some(.SocketError)
-        }
-        if !w.tls.wait_readable(WS_HANDSHAKE_TIMEOUT_NS) {
-            w.handshake_pending = false
-            w.tls.dispose()
-            return Option.Some(.SocketError)
-        }
-        let scratch = Vec.zeroed_u8(4096)
-        let rr = w.tls.read(mut scratch)
-        match rr {
-            .Data(n) => {
-                if n > 0 {
-                    w.raw_in.push_bytes(scratch[0..n])
+        let header_end = loop {
+            match find_header_end(w.raw_in.view_of()) {
+                .Some(end) => break end,
+                .None => {}
+            }
+            if w.raw_in.len() > 32768 {
+                w.handshake_pending = false
+                w.tls.dispose()
+                return Option.Some(.SocketError)
+            }
+            if !w.tls.wait_readable(WS_HANDSHAKE_TIMEOUT_NS) {
+                w.handshake_pending = false
+                w.tls.dispose()
+                return Option.Some(.SocketError)
+            }
+            let scratch = Vec.zeroed_u8(4096)
+            let rr = w.tls.read(mut scratch)
+            match rr {
+                .Data(n) => {
+                    if n > 0 {
+                        w.raw_in.push_bytes(scratch[0..n])
+                    }
+                }
+                .Empty => {}
+                .Disconnected => {
+                    w.handshake_pending = false
+                    w.tls.dispose()
+                    return Option.Some(.ConnectionReset)
+                }
+                .Error(code) => {
+                    w.handshake_pending = false
+                    w.tls.dispose()
+                    return Option.Some(code)
                 }
             }
-            .Empty => {}
-            .Disconnected => {
+        }
+        let header_bytes = w.raw_in.view_of()[0..header_end]
+        let header_text = try {
+            std.text.from_utf8_slice(header_bytes)?
+        } catch {
+            std.Malformed { .. } => {
                 w.handshake_pending = false
                 w.tls.dispose()
-                return Option.Some(.ConnectionReset)
-            }
-            .Error(code) => {
-                w.handshake_pending = false
-                w.tls.dispose()
-                return Option.Some(code)
+                return Option.Some(.SocketError)
             }
         }
-    }
-    let header_bytes = w.raw_in.view_of()[0..header_end]
-    let header_text = try {
-        std.text.from_utf8_slice(header_bytes)?
-    } catch {
-        std.Malformed { .. } => {
+        w.raw_in.consume(header_end)
+        let status = ws_status_code(header_text)
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            if w.redirects_followed >= w.max_redirects {
+                w.handshake_pending = false
+                w.tls.dispose()
+                return Option.Some(.SocketError)
+            }
+            let location = ws_header_value(header_text, "location")
+            let target: Option<WsRedirectTarget> = match location {
+                .Some(loc) => ws_parse_redirect(loc, w.current_host, w.current_port, w.current_path, w.secure),
+                .None => Option.None,
+            }
+            let redirect = match target {
+                .Some(t) => t,
+                .None => {
+                    w.handshake_pending = false
+                    w.tls.dispose()
+                    return Option.Some(.SocketError)
+                }
+            }
+            w.redirects_followed += 1
+            w.handshake_pending = false
+            w.open = false
+            w.pending_request.clear()
+            w.tls.dispose()
+            let redir_error = w.connect_start_internal(redirect.host, redirect.port, redirect.path, redirect.secure)
+            if redir_error is .Some(code) {
+                w.handshake_pending = false
+                return Option.Some(code)
+            }
+            continue
+        }
+        if !w.accept_response(header_text) {
             w.handshake_pending = false
             w.tls.dispose()
             return Option.Some(.SocketError)
         }
-    }
-    w.raw_in.consume(header_end)
-    if !validate_handshake(header_text, w.handshake_expected) {
         w.handshake_pending = false
-        w.tls.dispose()
-        return Option.Some(.SocketError)
+        w.open = true
+        return Option.None
     }
-    w.handshake_pending = false
-    w.open = true
-    Option.None
 }
 
 /// Combined handshake: `connect_start` followed by `finish_connect`. The caller drives
@@ -433,15 +846,24 @@ pub fn WebSocketTransport.connect_tls(
     w.finish_connect()
 }
 
+priv fn WebSocketTransport.send_frame_rsv(
+    mut w: WebSocketTransport,
+    opcode: u8,
+    payload: [u8],
+    rsv1: bool,
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net } {
+    w.mask_state = std.rand.splitmix_mix(w.mask_state.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    let mask: u32 = (w.mask_state & 0xFFFF_FFFF).to_u32()
+    let frame = encode_websocket_frame_flags(payload, opcode, mask, rsv1)
+    w.tls.send(frame.view_of())
+}
+
 priv fn WebSocketTransport.send_frame(
     mut w: WebSocketTransport,
     opcode: u8,
     payload: [u8],
 ) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net } {
-    w.mask_state = std.rand.splitmix_mix(w.mask_state.wrapping_add(0x9E37_79B9_7F4A_7C15))
-    let mask: u32 = (w.mask_state & 0xFFFF_FFFF).to_u32()
-    let frame = encode_websocket_frame(payload, opcode, mask)
-    w.tls.send(frame.view_of())
+    w.send_frame_rsv(opcode, payload, false)
 }
 
 /// Sends a binary WebSocket message (masked client frame).
@@ -452,6 +874,10 @@ pub fn WebSocketTransport.send(
     if !w.open {
         return Option.Some(.NotConnected)
     }
+    if w.deflate_enabled && !data.is_empty() {
+        let compressed = std.compress.deflate.deflate(data)
+        return w.send_frame_rsv(2, compressed.view_of(), true)
+    }
     w.send_frame(2, data)
 }
 
@@ -459,6 +885,22 @@ pub fn WebSocketTransport.flush_writes(
     mut w: WebSocketTransport,
 ) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net } {
     w.tls.flush_writes()
+}
+
+priv fn ws_decompress_message(payload: [u8]) -> Option<Vec<u8>> {
+    if payload.is_empty() {
+        return Option.Some(Vec.new())
+    }
+    let framed = Vec.with_capacity(payload.len() + 4)
+    framed.push_bytes(payload)
+    framed.push_bytes(b"\x00\x00\xFF\xFF")
+    let out = try {
+        std.compress.deflate.inflate_raw(framed.view_of(), WS_MAX_MESSAGE_SIZE)?
+    } catch { _ => return Option.None }
+    if out.len() > WS_MAX_MESSAGE_SIZE {
+        return Option.None
+    }
+    Option.Some(out)
 }
 
 priv fn WebSocketTransport.process_frames(
@@ -471,7 +913,14 @@ priv fn WebSocketTransport.process_frames(
         let b0 = w.raw_in.byte(0)
         let b1 = w.raw_in.byte(1)
         let fin = (b0 & 0x80) != 0
+        let rsv1 = (b0 & 0x40) != 0
+        if (b0 & 0x30) != 0 {
+            return Option.Some(.SocketError)
+        }
         let opcode = b0 & 0x0F
+        if opcode >= 8 && rsv1 {
+            return Option.Some(.SocketError)
+        }
         let masked = (b1 & 0x80) != 0
         let len7 = b1 & 0x7F
         let header: u64 = 2
@@ -520,12 +969,24 @@ priv fn WebSocketTransport.process_frames(
 
         if opcode == 0 {
             // Continuation frame: finish the in-progress binary message.
+            if rsv1 {
+                return Option.Some(.SocketError)
+            }
             if w.message_active {
                 w.message.push_bytes(payload.view_of())
                 if fin {
-                    w.plain_in.push_bytes(w.message.view_of())
+                    if w.message_compressed {
+                        let inflated = ws_decompress_message(w.message.view_of())
+                        match inflated {
+                            .Some(out) => w.plain_in.push_bytes(out.view_of()),
+                            .None => return Option.Some(.SocketError),
+                        }
+                    } else {
+                        w.plain_in.push_bytes(w.message.view_of())
+                    }
                     w.message.clear()
                     w.message_active = false
+                    w.message_compressed = false
                 }
             }
         } else if opcode == 1 {
@@ -533,14 +994,27 @@ priv fn WebSocketTransport.process_frames(
             if fin {
                 w.message.clear()
                 w.message_active = false
+                w.message_compressed = false
             }
         } else if opcode == 2 {
+            if rsv1 && !w.deflate_enabled {
+                return Option.Some(.SocketError)
+            }
             if fin {
-                w.plain_in.push_bytes(payload.view_of())
+                if rsv1 {
+                    let inflated = ws_decompress_message(payload.view_of())
+                    match inflated {
+                        .Some(out) => w.plain_in.push_bytes(out.view_of()),
+                        .None => return Option.Some(.SocketError),
+                    }
+                } else {
+                    w.plain_in.push_bytes(payload.view_of())
+                }
             } else {
                 w.message.clear()
                 w.message.push_bytes(payload.view_of())
                 w.message_active = true
+                w.message_compressed = rsv1
             }
         } else if opcode == 8 {
             // Close: echo the close frame, then report EOF/disconnect to the caller.
@@ -651,6 +1125,8 @@ pub fn WebSocketTransport.dispose(mut w: WebSocketTransport) needs { NativeNet, 
     w.open = false
     w.handshake_pending = false
     w.secure = false
+    w.deflate_enabled = false
+    w.message_compressed = false
     w.pending_request.clear()
     w.tls.dispose()
 }

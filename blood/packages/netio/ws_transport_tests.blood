@@ -4,6 +4,7 @@ namespace classicuo.netio
 
 priv struct WsTestFrame {
     pub fin: bool
+    pub rsv1: bool
     pub opcode: u8
     pub payload: Vec<u8>
 }
@@ -75,15 +76,44 @@ priv fn ws_test_send_accept(
     std.sys.Net.send(fd, resp.view_of())?
 }
 
+priv fn ws_test_send_accept_extra(
+    fd: std.os.Fd,
+    key: str,
+    extra_headers: str,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let material = std.bytes.Bytes.new()
+    material.push_str(key)
+    material.push_str(WS_GUID)
+    let accept = std.enc.base64_str(std.crypto.sha1(material.view_of()), std.enc.Base64.Standard)
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    resp.push_str(accept)
+    resp.push_str("\r\n")
+    resp.push_str(extra_headers)
+    resp.push_str("\r\n")
+    std.sys.Net.send(fd, resp.view_of())?
+}
+
 priv fn ws_test_send_frame(
     fd: std.os.Fd,
     fin: bool,
     opcode: u8,
     payload: [u8],
 ) needs { std.sys.Net } fails { std.sys.IoError } {
+    ws_test_send_frame_flags(fd, fin, false, opcode, payload)?
+}
+
+priv fn ws_test_send_frame_flags(
+    fd: std.os.Fd,
+    fin: bool,
+    rsv1: bool,
+    opcode: u8,
+    payload: [u8],
+) needs { std.sys.Net } fails { std.sys.IoError } {
     let out: Vec<u8> = []
     let fin_bit: u8 = if fin { 0x80 } else { 0 }
-    out.push(fin_bit | (opcode & 0x0F))
+    let rsv1_bit: u8 = if rsv1 { 0x40 } else { 0 }
+    out.push(fin_bit | rsv1_bit | (opcode & 0x0F))
     let len = payload.len()
     if len <= 125 {
         out.push(len.to_u8())
@@ -114,6 +144,7 @@ priv fn ws_test_read_frame(
     let b0 = head[0]
     let b1 = head[1]
     let fin = (b0 & 0x80) != 0
+    let rsv1 = (b0 & 0x40) != 0
     let opcode = b0 & 0x0F
     let masked = (b1 & 0x80) != 0
     let len7 = b1 & 0x7F
@@ -135,7 +166,7 @@ priv fn ws_test_read_frame(
             payload[i] = payload[i] ^ mask_key[i % 4]
         }
     }
-    WsTestFrame { fin, opcode, payload }
+    WsTestFrame { fin, rsv1, opcode, payload }
 }
 
 test "websocket frame encoding matches rfc6455 masked example" {
@@ -208,7 +239,19 @@ test "websocket transport reassembles fragments answers ping ignores text and cl
         ws_test_send_frame(peer, true, 0, b"llo")?
         assert ws.wait_readable(1_000_000_000)
         let buf = Vec.zeroed_u8(16)
-        let rr = ws.read(mut buf)
+        // Frames arrive over a stream: a non-blocking read may observe the text
+        // frame before the fragmented binary frames if TCP splits them, so retry
+        // while the socket reports readiness.
+        let rr: classicuo.network.SocketRead = loop {
+            let attempt = ws.read(mut buf)
+            if attempt is .Empty {
+                if !ws.wait_readable(1_000_000_000) {
+                    break .Empty
+                }
+                continue
+            }
+            break attempt
+        }
         assert rr is .Data(n) && n == 5
         assert buf[0] == 'h' && buf[4] == 'o'
 
@@ -469,5 +512,219 @@ test "wss net client connects through HttpClient-style endpoint and exchanges pi
         assert std.bytes.eq(decoded, ping)
         ws.dispose()
         NativeNet.uo_net_test_tls_server_stop(server)
+    }
+}
+
+test "websocket handshake sends custom headers cookie and subprotocols and validates selection" {
+    provide { NativeNet, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WebSocketTransport.new()
+        defer ws.dispose()
+        ws.add_header("Origin", "https://example.test")
+        ws.add_header("X-Test", "yes")
+        ws.set_cookie("sid=abc; theme=dark")
+        ws.set_subprotocols(["chat", "superchat"])
+        assert ws.requested_subprotocols().len() == 2
+        assert ws.connect_start("127.0.0.1", server.port(), "/uo") is .None
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = ws_test_read_request(peer)?
+        assert ws_test_header_value(request, "origin") == "https://example.test"
+        assert ws_test_header_value(request, "x-test") == "yes"
+        assert ws_test_header_value(request, "cookie") == "sid=abc; theme=dark"
+        assert ws_test_header_value(request, "sec-websocket-protocol") == "chat, superchat"
+        ws_test_send_accept_extra(
+            peer,
+            ws_test_header_value(request, "sec-websocket-key"),
+            "Sec-WebSocket-Protocol: superchat\r\n",
+        )?
+        assert ws.finish_connect() is .None
+        assert ws.is_open()
+        assert ws.selected_subprotocol() == "superchat"
+
+        // Server selecting a subprotocol that was not offered is rejected.
+        let server2 = LoopbackServer.start()?
+        defer server2.stop()
+        let ws2 = WebSocketTransport.new()
+        defer ws2.dispose()
+        ws2.set_subprotocols(["chat"])
+        assert ws2.connect_start("127.0.0.1", server2.port(), "/") is .None
+        let peer2 = server2.accept()?
+        defer std.sys.Net.close_quiet(move peer2)
+        let request2 = ws_test_read_request(peer2)?
+        ws_test_send_accept_extra(
+            peer2,
+            ws_test_header_value(request2, "sec-websocket-key"),
+            "Sec-WebSocket-Protocol: unexpected\r\n",
+        )?
+        assert ws2.finish_connect() is .Some(.SocketError)
+        assert !ws2.is_open()
+    }
+}
+
+test "websocket handshake follows 301/302/303/307/308 redirects up to the configured limit" {
+    provide { NativeNet, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = NativeNet.uo_net_test_plain_server_start(1)
+        assert server != 0
+        let port = NativeNet.uo_net_test_plain_server_port(server).to_u16()
+        let ws = WebSocketTransport.new()
+        assert ws.connect_start("127.0.0.1", port, "/start") is .None
+        assert ws.finish_connect() is .None
+        assert ws.is_open()
+        assert ws.redirects_followed() == 1
+        assert ws.send(b"REDIR") is .None
+        assert ws.wait_readable(1_000_000_000u64)
+        let buf = Vec.zeroed_u8(16)
+        let rr = ws.read(mut buf)
+        assert rr is .Data(n) && n == 5
+        assert buf[0] == 'R' && buf[4] == 'R'
+        ws.dispose()
+        NativeNet.uo_net_test_plain_server_stop(server)
+
+        // Redirects disabled: the 302 response fails the handshake.
+        let server2 = NativeNet.uo_net_test_plain_server_start(1)
+        assert server2 != 0
+        let port2 = NativeNet.uo_net_test_plain_server_port(server2).to_u16()
+        let ws2 = WebSocketTransport.new()
+        ws2.set_max_redirects(0)
+        assert ws2.connect_start("127.0.0.1", port2, "/start") is .None
+        assert ws2.finish_connect() is .Some(.SocketError)
+        assert !ws2.is_open() && ws2.redirects_followed() == 0
+        ws2.dispose()
+        NativeNet.uo_net_test_plain_server_stop(server2)
+
+        // Always-redirecting server: stops after max_redirects.
+        let server3 = NativeNet.uo_net_test_plain_server_start(8)
+        assert server3 != 0
+        let port3 = NativeNet.uo_net_test_plain_server_port(server3).to_u16()
+        let ws3 = WebSocketTransport.new()
+        ws3.set_max_redirects(2)
+        assert ws3.connect_start("127.0.0.1", port3, "/start") is .None
+        assert ws3.finish_connect() is .Some(.SocketError)
+        assert ws3.redirects_followed() == 2
+        ws3.dispose()
+        NativeNet.uo_net_test_plain_server_stop(server3)
+    }
+}
+
+test "websocket transport tunnels through authenticated HTTP CONNECT proxy" {
+    provide { NativeNet, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let target = LoopbackServer.start()?
+        defer target.stop()
+        let proxy = NativeNet.uo_net_test_proxy_start(1)
+        assert proxy != 0
+        let proxy_port = NativeNet.uo_net_test_proxy_port(proxy).to_u16()
+        let ws = WebSocketTransport.new()
+        ws.set_proxy(ProxyConfig.with_auth("127.0.0.1", proxy_port, "user", "pass"))
+        assert ws.connect_start("127.0.0.1", target.port(), "/uo") is .None
+        let peer = target.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = ws_test_read_request(peer)?
+        assert request.starts_with("GET /uo HTTP/1.1\r\n")
+        ws_test_send_accept(peer, ws_test_header_value(request, "sec-websocket-key"))?
+        assert ws.finish_connect() is .None
+        assert ws.is_open()
+        assert ws.send(b"PROXY") is .None
+        let frame = ws_test_read_frame(peer)?
+        assert frame.fin && frame.opcode == 2
+        assert std.bytes.eq(frame.payload, b"PROXY")
+        ws_test_send_frame(peer, true, 2, b"OK")?
+        assert ws.wait_readable(1_000_000_000u64)
+        let buf = Vec.zeroed_u8(8)
+        let rr = ws.read(mut buf)
+        assert rr is .Data(n) && n == 2 && buf[0] == 'O' && buf[1] == 'K'
+        ws.dispose()
+        NativeNet.uo_net_test_proxy_stop(proxy)
+
+        // Missing credentials are rejected with 407 during CONNECT.
+        let target2 = LoopbackServer.start()?
+        defer target2.stop()
+        let proxy2 = NativeNet.uo_net_test_proxy_start(1)
+        assert proxy2 != 0
+        let proxy_port2 = NativeNet.uo_net_test_proxy_port(proxy2).to_u16()
+        let ws2 = WebSocketTransport.new()
+        ws2.set_proxy(ProxyConfig.new("127.0.0.1", proxy_port2))
+        assert ws2.connect_start("127.0.0.1", target2.port(), "/uo") is .Some(.SocketError)
+        ws2.dispose()
+        NativeNet.uo_net_test_proxy_stop(proxy2)
+    }
+}
+
+test "wss transport tunnels TLS through HTTP CONNECT proxy" {
+    provide { NativeNet, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        assert native_tls_available()
+        let ca = ws_test_tls_ca_der()
+        let server = NativeNet.uo_net_test_tls_server_start()
+        assert server != 0
+        let tls_port = NativeNet.uo_net_test_tls_server_port(server).to_u16()
+        let proxy = NativeNet.uo_net_test_proxy_start(0)
+        assert proxy != 0
+        let proxy_port = NativeNet.uo_net_test_proxy_port(proxy).to_u16()
+        let ws = WebSocketTransport.new()
+        ws.set_tls_ca_der(ca.view_of())
+        ws.set_proxy(ProxyConfig.new("127.0.0.1", proxy_port))
+        assert ws.connect_start_tls("127.0.0.1", tls_port, "/uo") is .None
+        assert ws.finish_connect() is .None
+        assert ws.is_open() && ws.is_tls()
+        assert ws.send(b"WSSPROXY") is .None
+        assert ws.wait_readable(2_000_000_000u64)
+        let buf = Vec.zeroed_u8(16)
+        let rr = ws.read(mut buf)
+        assert rr is .Data(n) && n == 8
+        assert buf[0] == 'W' && buf[7] == 'Y'
+        ws.dispose()
+        NativeNet.uo_net_test_proxy_stop(proxy)
+        NativeNet.uo_net_test_tls_server_stop(server)
+    }
+}
+
+test "websocket permessage-deflate negotiates compresses and decompresses" {
+    provide { NativeNet, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WebSocketTransport.new()
+        defer ws.dispose()
+        ws.enable_permessage_deflate()
+        assert ws.permessage_deflate_offered() && !ws.permessage_deflate_negotiated()
+        assert ws.connect_start("127.0.0.1", server.port(), "/uo") is .None
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = ws_test_read_request(peer)?
+        let ext = ws_test_header_value(request, "sec-websocket-extensions")
+        assert ext.contains("permessage-deflate")
+        assert ext.contains("client_no_context_takeover")
+        assert ext.contains("server_no_context_takeover")
+        ws_test_send_accept_extra(
+            peer,
+            ws_test_header_value(request, "sec-websocket-key"),
+            "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n",
+        )?
+        assert ws.finish_connect() is .None
+        assert ws.is_open() && ws.permessage_deflate_negotiated()
+
+        let message = b"deflate deflate deflate deflate deflate deflate deflate"
+        assert ws.send(message) is .None
+        let frame = ws_test_read_frame(peer)?
+        assert frame.fin && frame.rsv1 && frame.opcode == 2
+        assert !std.bytes.eq(frame.payload, message)
+        let framed = Vec.with_capacity(frame.payload.len() + 4)
+        framed.push_bytes(frame.payload.view_of())
+        framed.push_bytes(b"\x00\x00\xFF\xFF")
+        let inflated = try {
+            std.compress.deflate.inflate_raw(framed.view_of(), WS_MAX_MESSAGE_SIZE)?
+        } catch { _ => Vec.new() }
+        assert std.bytes.eq(inflated, message)
+
+        let reply = b"server compressed reply server compressed reply"
+        let compressed = std.compress.deflate.deflate(reply)
+        ws_test_send_frame_flags(peer, true, true, 2, compressed.view_of())?
+        assert ws.wait_readable(1_000_000_000u64)
+        let buf = Vec.zeroed_u8(128)
+        let rr = ws.read(mut buf)
+        assert rr is .Data(n) && n == reply.len()
+        for i in 0..reply.len() {
+            assert buf[i] == reply[i]
+        }
     }
 }

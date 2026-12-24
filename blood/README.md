@@ -36,7 +36,7 @@ blood lint          # finish gate
 | `packages/asset_set` | full UO data loading | Unified `UODataSet.load` for all ported asset decoders with verdata/art.def/override/loose-file handling and diagnostics |
 | `packages/audio_engine` | audio playback backend | PCM/WAV decode+encode, mixer/voices/fades/streaming, AudioDevice adapters, WAV file backend, macOS CoreAudio AudioQueue backend |
 | `packages/mp3` | `external/MP3Sharp` | Bit-exact MPEG-1/2/2.5 Layer III decoder, seekable PCM stream, `MusicStream`/file adapter, reference-fixture tests |
-| `packages/netio` | real socket transport | Non-blocking TCP and RFC6455 WebSocket clients, NetClient/Socket driver integration, loopback tests |
+| `packages/netio` | real socket transport | Non-blocking TCP, RFC6455 WebSocket and wss:// TLS clients (native SecureTransport/OpenSSL shims), ICMP echo + TCP-fallback server ping probes, HTTP CONNECT proxy, redirect/subprotocol/cookie/header and permessage-deflate handshake support, NetClient/Socket driver integration, loopback tests |
 | `packages/session` | end-to-end client session | Unified dispatch for all 5 packet handler parts, UIManager/UODataSet hooks, login/character/container/party/chat/target/house/trade flows, UI tree snapshots/input/gump responses, frame tick, outgoing bytes/render commands |
 | `packages/app` | runnable integration | CLI app: `--self-check`, `--render-demo`/`--world-demo`, `--window`, `--live --connect`, and `--interactive` rendered login/character-selection/character-creation/in-game gump UI |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |

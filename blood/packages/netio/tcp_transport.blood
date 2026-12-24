@@ -47,6 +47,7 @@ pub struct TcpTransport {
     priv local: Option<u32>
     priv local_port: u16
     priv peer_port: u16
+    priv proxy: Option<ProxyConfig>
 }
 
 pub fn TcpTransport.new() -> TcpTransport {
@@ -57,7 +58,26 @@ pub fn TcpTransport.new() -> TcpTransport {
         local: Option.None,
         local_port: 0,
         peer_port: 0,
+        proxy: Option.None,
     }
+}
+
+/// Routes future connects through an HTTP CONNECT proxy (ws/wss/tcp tunnels).
+pub fn TcpTransport.set_proxy(mut t: TcpTransport, proxy: ProxyConfig) {
+    t.proxy = Option.Some(ProxyConfig {
+        host: proxy.host.clone(),
+        port: proxy.port,
+        username: proxy.username.clone(),
+        password: proxy.password.clone(),
+    })
+}
+
+pub fn TcpTransport.clear_proxy(mut t: TcpTransport) {
+    t.proxy = Option.None
+}
+
+pub fn TcpTransport.has_proxy(t: TcpTransport) -> bool {
+    t.proxy is .Some(_)
 }
 
 pub fn TcpTransport.is_connected(t: TcpTransport) -> bool {
@@ -135,6 +155,119 @@ priv fn TcpTransport.close_socket(mut t: TcpTransport) needs { std.sys.Net } {
     t.connected = false
 }
 
+priv fn tcp_find_header_end(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    if n < 4 {
+        return Option.None
+    }
+    let last = n - 3
+    for i in 0..last {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+            return Option.Some(i + 4)
+        }
+    }
+    Option.None
+}
+
+priv fn proxy_status_is_success(text: str) -> bool {
+    let lines = std.text.split(text, "\r\n")
+    if lines.is_empty() {
+        return false
+    }
+    let parts = std.text.split(lines[0], " ")
+    if parts.len() < 2 {
+        return false
+    }
+    if !(lines[0].starts_with("HTTP/1.1 ") || lines[0].starts_with("HTTP/1.0 ")) {
+        return false
+    }
+    let code = try {
+        std.num.parse_u64(parts[1])?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    code >= 200 && code < 300
+}
+
+priv fn proxy_tunnel_handshake(
+    fd_raw: i32,
+    target_host: str,
+    target_port: u16,
+    proxy: ProxyConfig,
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+    let target = ""
+    if target_host.contains(":") && !target_host.starts_with("[") {
+        target.push("[")
+        target.push(target_host)
+        target.push("]")
+    } else {
+        target.push(target_host)
+    }
+    target.push(":")
+    target.push_u64(target_port.to_u64())
+
+    let request = std.bytes.Bytes.new()
+    request.push_str("CONNECT ")
+    request.push_str(target)
+    request.push_str(" HTTP/1.1\r\nHost: ")
+    request.push_str(target)
+    request.push_str("\r\nProxy-Connection: keep-alive\r\n")
+    if proxy.has_auth() {
+        let creds = proxy.username.clone()
+        creds.push(":")
+        creds.push(proxy.password)
+        let creds_bytes = std.bytes.of_str(creds)
+        let encoded = std.enc.base64_str(creds_bytes.view_of(), std.enc.Base64.Standard)
+        request.push_str("Proxy-Authorization: Basic ")
+        request.push_str(encoded)
+        request.push_str("\r\n")
+    }
+    request.push_str("\r\n")
+
+    let f = std.os.from_raw(fd_raw)
+    let sent: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(f, request.view_of())?
+        Result.Ok(())
+    } catch { err => Result.Err(err) }
+    let _ = std.os.into_raw(move f)
+    match sent {
+        .Ok(_) => {}
+        .Err(err) => return Option.Some(map_io_error(err)),
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let header_end: Option<u64> = Option.None
+    loop {
+        let f2 = std.os.from_raw(fd_raw)
+        let got: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(f2, mut buf, 4096)?)
+        } catch { err => Result.Err(err) }
+        let _ = std.os.into_raw(move f2)
+        match got {
+            .Ok(0) => return Option.Some(.ConnectionReset),
+            .Ok(_) => {}
+            .Err(err) => return Option.Some(map_io_error(err)),
+        }
+        match tcp_find_header_end(buf.view_of()) {
+            .Some(end) => {
+                header_end = Option.Some(end)
+                break
+            }
+            .None => {}
+        }
+        if buf.len() > 32768 {
+            return Option.Some(.SocketError)
+        }
+    }
+    let end = header_end ?? 0
+    let text = std.text.from_utf8_lossy(buf.view_of()[0..end])
+    if !proxy_status_is_success(text) {
+        return Option.Some(.SocketError)
+    }
+    Option.None
+}
+
 /// Dials `host:port`, switches the socket to non-blocking and resets the outbox.
 /// Returns `.None` on success or the mapped `SocketErrorCode` on failure.
 pub fn TcpTransport.connect(
@@ -150,7 +283,15 @@ pub fn TcpTransport.connect(
     t.local_port = 0
     t.peer_port = port
 
-    let resolved = resolve_host(host, port)
+    let dial_host: str = match t.proxy {
+        .Some(proxy) => proxy.host.clone(),
+        .None => host.clone(),
+    }
+    let dial_port: u16 = match t.proxy {
+        .Some(proxy) => proxy.port,
+        .None => port,
+    }
+    let resolved = resolve_host(dial_host, dial_port)
     let addr = match resolved {
         .Some(a) => a,
         .None => return Option.Some(.SocketError),
@@ -162,6 +303,17 @@ pub fn TcpTransport.connect(
     let .Some(fd) = fd_opt else { return Option.Some(.SocketError) }
 
     let raw = std.os.into_raw(move fd)
+    match t.proxy {
+        .Some(proxy) => {
+            let tunnel_error = proxy_tunnel_handshake(raw, host, port, proxy)
+            if tunnel_error is .Some(code) {
+                let f = std.os.from_raw(raw)
+                std.sys.Net.close_quiet(move f)
+                return Option.Some(code)
+            }
+        }
+        .None => {}
+    }
     let probe = std.os.from_raw(raw)
     let nonblock: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(probe, true)?

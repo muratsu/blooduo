@@ -759,7 +759,7 @@ int64_t uo_net_tls_handshake(uint64_t handle) {
         return -1;
     }
 #elif defined(UO_NET_OPENSSL)
-    int r = SSL_connect(h->ssl);
+    int r = h->is_server ? SSL_accept(h->ssl) : SSL_connect(h->ssl);
     if (r == 1) {
         h->handshake_done = 1;
         return 0;
