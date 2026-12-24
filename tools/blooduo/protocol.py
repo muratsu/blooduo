@@ -1,12 +1,13 @@
-"""Persistent JSONL and MCP stdio adapters. No network listener."""
+"""Persistent JSONL and MCP stdio adapters. Also used by the private Unix socket."""
 
 import base64
 import json
 import sys
+import time
 from pathlib import Path
 
 from client import Client, Error, atomic
-from commands import ACTIONS, READS, execute
+from commands import ACTIONS, READS, batch_steps, execute
 
 # Restrict agent requests to the attached instance. Paths and credentials
 # are supplied by the user at launch, never by a tool argument.
@@ -41,8 +42,19 @@ PROPERTIES = {
     "timeout": {"type": "number", "minimum": 0, "maximum": 120},
     "count": {"type": "integer", "minimum": 1, "maximum": 6000},
     "layer": {"enum": ["full", "world", "ui"]},
+    "scale": {"type": "number", "exclusiveMinimum": 0, "maximum": 4},
+    "region": {
+        "type": "array",
+        "items": {"type": "integer"},
+        "minItems": 4,
+        "maxItems": 4,
+    },
+    "if_changed": {"type": "string"},
     "annotate": {"type": "boolean"},
     "full": {"type": "boolean"},
+    "actionable": {"type": "boolean"},
+    "revision": {"type": "string"},
+    "generation": {"type": "integer", "minimum": 0},
     "gone": {"type": "boolean"},
     "name": {"type": "string"},
     "x": {"type": "integer"},
@@ -82,20 +94,94 @@ def allowed(method, p, depth=0):
     ):
         raise Error("UNSUPPORTED_REQUEST")
     if method == "batch":
-        if depth or len(p["steps"]) > 100:
+        if depth:
             raise Error("INVALID_BATCH")
-        for step in p["steps"]:
+        for step in batch_steps(p):
             allowed(step["method"], step.get("params", {}), depth + 1)
+    if "after" in p:
+        after = p["after"]
+        if (
+            not isinstance(after, dict)
+            or after.keys() - {"wait", "image"}
+            or not isinstance(after.get("image", False), bool)
+            or method == "stop"
+        ):
+            raise Error("INVALID_AFTER")
+        if "wait" in after:
+            wait = after["wait"]
+            if not isinstance(wait, dict) or not wait.keys() & {
+                "screen",
+                "target",
+                "path",
+                "event",
+            }:
+                raise Error("INVALID_AFTER")
+            timeout = wait.get("timeout", 5)
+            if not isinstance(timeout, (int, float)) or not 0 <= timeout <= 120:
+                raise Error("INVALID_AFTER")
 
 
 def call(session, method, params):
-    allowed(method, params)
     from tape import dispatch
 
-    with Client(session) as client:
+    try:
+        allowed(method, params)
+        client = Client(session)
+    except Error as error:
+        error.data.update(phase="validate", applied=False)
+        raise
+    with client:
+        phase = "observe" if method in READS else "execute"
+        applied = False
         try:
             result = dispatch(client, method, params)
-        except Error as err:
+            if method == "capabilities":
+                result["methods"] = METHODS
+                result["offline_only"] = [
+                    m for m in result["offline_only"] if m in METHODS
+                ]
+            if "after" in params:
+                applied = (
+                    method in ACTIONS
+                    or method == "fixture"
+                    or (
+                        method == "batch"
+                        and any(
+                            step["method"] in ACTIONS + ["fixture"]
+                            for step in params["steps"]
+                        )
+                    )
+                )
+                after = params["after"]
+                if "wait" in after:
+                    phase = "wait"
+                    execute(client, "wait", after["wait"])
+                phase = "observe"
+                result = execute(
+                    client, "observe" if after.get("image") else "snapshot", {}
+                )
+            return result
+        except Exception as exc:
+            err = (
+                exc
+                if isinstance(exc, Error)
+                else Error("REQUEST_FAILED", kind=type(exc).__name__)
+            )
+            if phase == "execute" and err.data["code"] in {
+                "NOT_FOUND",
+                "STALE_REF",
+                "AMBIGUOUS",
+                "NOT_ACTIONABLE",
+                "BLOCKED",
+            }:
+                phase = "resolve"
+            elif phase == "execute" and method in ACTIONS + ["batch", "fixture"]:
+                applied = "unknown"
+            err.data.setdefault("phase", phase)
+            if phase == "wait" or applied is True:
+                err.data["applied"] = applied
+            else:
+                err.data.setdefault("applied", applied)
             if err.data["code"] in {
                 "NOT_ACTIONABLE",
                 "BLOCKED",
@@ -115,15 +201,7 @@ def call(session, method, params):
                     err.data["evidence"] = str(client.path / "failure.json")
                 except Exception as unavailable:
                     err.data["capture_error"] = type(unavailable).__name__
-            raise
-        if "after" in params:
-            after = params["after"]
-            if "wait" in after:
-                execute(client, "wait", after["wait"])
-            result = execute(
-                client, "observe" if after.get("image") else "snapshot", {}
-            )
-        return result
+            raise err
 
 
 def rpc(session, req):
@@ -181,8 +259,42 @@ def rpc(session, req):
     return {"content": content}
 
 
-def serve(session, mcp):
-    stream = sys.stdin.buffer
+def follow_events(session, req, send):
+    """A bounded stream releases the client lock between polls."""
+    params = req["params"]
+    timeout = params.get("timeout", 5)
+    since = params.get("since", 0)
+    if (
+        type(since) is not int
+        or since < 0
+        or not isinstance(timeout, (int, float))
+        or not 0 <= timeout <= 120
+    ):
+        raise Error("INVALID_REQUEST")
+    end = time.monotonic() + timeout
+    generation = params.get("generation")
+    while True:
+        query = {"since": since}
+        if generation is not None:
+            query["generation"] = generation
+        result = call(session, "events", query)
+        generation = result["generation"]
+        for event in result["events"]:
+            send({"v": 1, "id": req["id"], "generation": generation, "event": event})
+        since = result["cursor"]
+        if result["events"] or time.monotonic() >= end:
+            return {**result, "events": []}
+        time.sleep(0.05)
+
+
+def serve(session, mcp, stream=None, output=None):
+    stream = stream or sys.stdin.buffer
+    output = output or sys.stdout.buffer
+
+    def send(data):
+        output.write((json.dumps(data, ensure_ascii=True) + "\n").encode())
+        output.flush()
+
     while line := stream.readline(300001):
         reply = {"jsonrpc": "2.0"} if mcp else {"v": 1}
         reply["id"] = None
@@ -195,6 +307,9 @@ def serve(session, mcp):
             if not isinstance(req, dict):
                 raise Error("INVALID_REQUEST")
             reply["id"] = req.get("id")
+            # Initialization and tool discovery work before a game is launched.
+            if session is None and (not mcp or req.get("method") == "tools/call"):
+                session = Client().id
             if mcp:
                 if "id" not in req:
                     continue
@@ -202,7 +317,15 @@ def serve(session, mcp):
             else:
                 if req.get("v", 1) != 1 or "id" not in req:
                     raise Error("INVALID_REQUEST")
-                reply["result"] = call(session, req["method"], req.get("params", {}))
+                if (
+                    req["method"] == "events"
+                    and req.get("params", {}).get("follow") is True
+                ):
+                    reply["result"] = follow_events(session, req, send)
+                else:
+                    reply["result"] = call(
+                        session, req["method"], req.get("params", {})
+                    )
                 reply["ok"] = True
         except Exception as exc:
             data = (
@@ -213,5 +336,7 @@ def serve(session, mcp):
             if mcp:
                 reply["error"] = {"code": -32602, "message": data["code"], "data": data}
             else:
+                data.setdefault("phase", "validate")
+                data.setdefault("applied", False)
                 reply.update(ok=False, error=data)
-        print(json.dumps(reply, ensure_ascii=False), flush=True)
+        send(reply)

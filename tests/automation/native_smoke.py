@@ -23,6 +23,7 @@ def main(data_dir):
                 print(result, flush=True)
                 assert result["backend"] == "metal"
                 assert result["size"] == (640, 480)
+            assert execute(client, "capabilities", {})["backend"] == "metal"
             print(execute(client, "perf", {}))
         finally:
             client.request("stop", tree=False)

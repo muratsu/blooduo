@@ -49,16 +49,41 @@ def load(path):
 
 
 def sessions():
-    for path in sorted(private(HOME).glob("*/session.json")):
+    for directory in sorted(private(HOME).iterdir()):
+        if not re.fullmatch("[a-f0-9]{10}", directory.name) or directory.is_symlink():
+            continue
+        path = directory / "session.json"
         try:
+            if not directory.is_dir() or path.is_symlink() or not path.is_file():
+                continue
+            private(directory)
             info = load(path)
-            try:
-                os.kill(info["pid"], 0)
-            except PermissionError:
-                pass
-            if not (path.parent / "closed").exists():
+            if not isinstance(info, dict) or info.get("session") != directory.name:
+                continue
+            pid = info.get("pid")
+            if (
+                type(pid) is not int
+                or pid <= 0
+                or any(
+                    type(info.get(k)) is not bool
+                    for k in ("window", "read_only", "offline")
+                )
+            ):
+                continue
+            closed = (directory / "closed").exists()
+            if not closed:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    closed = True
+                except PermissionError:
+                    continue
+            if closed:
+                # Session IDs are single-use. Preserve logs, images and recordings.
+                path.unlink(missing_ok=True)
+            else:
                 yield info
-        except (FileNotFoundError, ProcessLookupError):
+        except (OSError, ValueError, OverflowError, Error):
             continue
 
 
@@ -289,10 +314,14 @@ def enrich(obs, session):
         )
         if actionable and role in ("textbox", "password"):
             actions.extend(["fill", "clear", "focus"])
+        if actionable and role == "checkbox":
+            actions.append("uncheck")
         if actionable and role == "slider":
             actions.append("set")
         if actionable and role in ("checkbox", "radio"):
             actions.append("check")
+        if obs["read_only"]:
+            actions = []
         if obs["screen"] == "in-game":
             source = (
                 "packets/server_gump.blood"
@@ -484,18 +513,30 @@ class Client:
 
 
 def select(obs, selector, multiple=False):
-    if isinstance(selector, str):
-        matches = [
-            n
-            for n in obs["nodes"]
-            if selector in (n["ref"], n["key"], n["name"]) and n["visible"]
-        ]
-    else:
-        matches = [
-            n
-            for n in obs["nodes"]
-            if n["visible"] and all(n.get(k) == v for k, v in selector.items())
-        ]
+    nodes = {n["id"]: n for n in obs["nodes"]}
+
+    def matches_node(node, query):
+        if isinstance(query, str):
+            return bool(query) and query in (node["ref"], node["key"], node["name"])
+        if not isinstance(query, dict) or not query:
+            raise Error("INVALID_SELECTOR")
+        for key, value in query.items():
+            if key == "ancestor":
+                if isinstance(value, dict) and "ancestor" in value:
+                    raise Error("INVALID_SELECTOR")
+                parent = nodes.get(node["parent"])
+                while parent is not None and not matches_node(parent, value):
+                    parent = nodes.get(parent["parent"])
+                if parent is None:
+                    return False
+            elif key == "text":
+                if not value or value not in (node.get("value"), node["name"]):
+                    return False
+            elif key not in node or node[key] != value:
+                return False
+        return True
+
+    matches = [n for n in nodes.values() if n["visible"] and matches_node(n, selector)]
     if multiple:
         return matches
     if len(matches) != 1:

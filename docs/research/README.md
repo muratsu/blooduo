@@ -1,6 +1,6 @@
 # BloodUO client automation research
 
-**Partially implemented.** Start with the [working CLI and tests](../../tools/blooduo/README.md). These design documents describe the full target. The current runtime uses a private file mailbox via `--debug-server DIR` managed by the launcher. No server modifications are required.
+**Partially implemented.** Start with the [working CLI and tests](../../tools/blooduo/README.md). These design documents describe the full target. The launcher manages a private game mailbox via `--debug-server DIR`. The optional `listen` bridge exposes JSON Lines over a private Unix socket. No server modifications are required.
 
 The goal is to let a person or coding agent inspect and operate a running client without desktop automation. A test should be able to open a gump, find a button by name, click it through normal input handling and inspect the result in one request. When that fails, the result should explain what received the click and show the relevant pixels.
 

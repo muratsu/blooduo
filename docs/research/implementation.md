@@ -7,16 +7,16 @@ Unchecked items include partial implementations and features still awaiting test
 ## Phase 1 — Runtime and transport
 
 - [x] 1. Add an opt-in embedded debug server to both interactive loops.
-- [ ] 2. Provide local IPC with a private socket or authenticated loopback transport.
-- [ ] 3. Define versioned JSON Lines requests, responses and events.
+- [x] 2. Provide local IPC with a private socket or authenticated loopback transport.
+- [x] 3. Define versioned JSON Lines requests, responses and events.
 - [x] 4. Provide a CLI that attaches repeatedly to a long-lived game session.
-- [ ] 5. Discover running instances and remove obsolete discovery entries safely.
+- [x] 5. Discover running instances and remove obsolete discovery entries safely.
 - [x] 6. Select clients explicitly and isolate simultaneous runs and artifacts.
-- [ ] 7. Drain a bounded command queue on the game thread at a defined point in each tick.
-- [ ] 8. Correlate requests, return structured errors and distinguish execution from observation failures.
-- [ ] 9. Report supported commands, modes, backends, protocol versions and limits.
-- [ ] 10. Execute ordered batches with per-step results and stop-on-error behavior.
-- [ ] 11. Disable the server by default and avoid extra frame copies or tree traversal when disabled.
+- [x] 7. Drain a bounded command queue on the game thread at a defined point in each tick.
+- [x] 8. Correlate requests, return structured errors and distinguish execution from observation failures.
+- [x] 9. Report supported commands, modes, backends, protocol versions and limits.
+- [x] 10. Execute ordered batches with per-step results and stop-on-error behavior.
+- [x] 11. Disable the server by default and avoid extra frame copies or tree traversal when disabled.
 - [ ] 12. Redact credentials before serialization, logging, recording or exporting artifacts.
 
 ## Phase 2 — Semantic accessibility
@@ -29,13 +29,13 @@ Unchecked items include partial implementations and features still awaiting test
 - [ ] 18. Report effective visibility, enablement, focus, hover, selection, checked state and safe values.
 - [ ] 19. Expose local, screen and clipped bounds, scaling and an actionable point.
 - [ ] 20. Preserve parentage, owning gump, pages, layers and stacking order.
-- [ ] 21. List supported actions and their parameters per node.
+- [x] 21. List supported actions and their parameters per node.
 - [ ] 22. Explain actionability using the same checks as input dispatch.
 - [ ] 23. Identify blockers including modals, overlapping siblings and clipping ancestors.
-- [ ] 24. Resolve selectors by reference, key, role, name, text, graphic, kind and ancestor.
-- [ ] 25. Provide a compact view of actionable nodes with enough context to distinguish them.
-- [ ] 26. Offer a full tree including decorative, hidden and inactive-page nodes on request.
-- [ ] 27. Return additions, changes and removals since a snapshot revision.
+- [x] 24. Resolve selectors by reference, key, role, name, text, graphic, kind and ancestor.
+- [x] 25. Provide a compact view of actionable nodes with enough context to distinguish them.
+- [x] 26. Offer a full tree including decorative, hidden and inactive-page nodes on request.
+- [x] 27. Return additions, changes and removals since a snapshot revision.
 - [ ] 28. Link controls to package, file and constructor or server layout origin.
 - [ ] 29. Audit every control kind and fixture for missing names, unsupported actions and unreachable nodes.
 - [ ] 30. Reject stale references after disposal, replacement, slot reuse or scene changes.
@@ -69,18 +69,18 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 52. Encode complete headless software frames as PNG.
 - [x] 53. Capture the Metal world and matching UI overlay with correct presentation transforms.
 - [x] 54. Crop a capture to the visible bounds of an element or gump.
-- [ ] 55. Crop to a validated rectangle in viewport pixels.
+- [x] 55. Crop to a validated rectangle in viewport pixels.
 - [x] 56. Export UI alone with optional transparency.
 - [x] 57. Export the world before UI composition.
 - [x] 58. Annotate a copy with element references and bounds from the same observation.
 - [ ] 59. Include or omit game cursor, drag and targeting indicators where available.
-- [ ] 60. Scale captures and return original dimensions and coordinate transforms.
-- [ ] 61. Offer bounded raw pixel output with format, stride and dimensions for local comparisons.
-- [ ] 62. Fingerprint frames so callers can skip unchanged images.
+- [x] 60. Scale captures and return original dimensions and coordinate transforms.
+- [x] 61. Offer bounded raw pixel output with format, stride and dimensions for local comparisons.
+- [x] 62. Fingerprint frames so callers can skip unchanged images.
 - [ ] 63. Cache identical capture variants within a frame and invalidate on relevant changes.
 - [x] 64. Return pixels, tree and state stamped with one coherent observation ID.
-- [ ] 65. Compare two captures and report changed pixels, regions and a difference image.
-- [ ] 66. Mask sensitive regions before cropping, scaling, caching or publishing pixels.
+- [x] 65. Compare two captures and report changed pixels, regions and a difference image.
+- [x] 66. Mask sensitive regions before cropping, scaling, caching or publishing pixels.
 
 ## Phase 5 — Session and world
 
@@ -183,21 +183,21 @@ Unchecked items include partial implementations and features still awaiting test
 
 ## Phase 11 — Agent integration
 
-- [ ] 148. Implement an MCP adapter over the same runtime protocol as the CLI.
+- [x] 148. Implement an MCP adapter over the same runtime protocol as the CLI.
 - [ ] 149. Provide a repository agent skill with discovery, inspection, action and recovery examples.
 - [ ] 150. Offer compact observations, selected fields and explicit truncation markers.
-- [ ] 151. Combine action, bounded wait and resulting observation in a single request.
+- [x] 151. Combine action, bounded wait and resulting observation in a single request.
 - [ ] 152. Publish machine-readable parameter, result and error schemas.
 - [ ] 153. Suggest a useful next command on failure without silently retrying side effects.
 - [ ] 154. Return nearby selector matches and scoped alternatives for ambiguity.
-- [ ] 155. Attach relevant evidence automatically to failed agent requests.
+- [x] 155. Attach relevant evidence automatically to failed agent requests.
 - [ ] 156. Link diagnostics to the responsible source or dynamic server control.
 - [ ] 157. Enforce read-only inspection permissions in the runtime, including nested batches.
 
 ## Phase 12 — Iteration speed
 
 - [ ] 158. Save launch profiles for data path, version, viewport, endpoint and mode.
-- [ ] 159. Resolve credentials through a protected local source without putting values in arguments or tracked files.
+- [x] 159. Resolve credentials through a protected local source without putting values in arguments or tracked files.
 - [ ] 160. Reuse immutable assets across offline scenarios with data-version checks.
 - [x] 161. Reset mutable simulation state without restarting the process.
 - [ ] 162. Watch relevant source and fixture changes and rerun selected tests.

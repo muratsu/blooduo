@@ -3,13 +3,28 @@
 import hashlib
 import math
 import os
+import re
 import time
 from pathlib import Path
 
-from client import Error, atomic, load, select
+from client import Error, atomic, digest, load, select
 from fixtures import fixture, gump
 
-POINTER = ["click", "rightclick", "dblclick", "hover", "focus", "fill", "clear", "check", "uncheck", "scroll", "mousedown", "mouseup", "activate"]
+POINTER = [
+    "click",
+    "rightclick",
+    "dblclick",
+    "hover",
+    "focus",
+    "fill",
+    "clear",
+    "check",
+    "uncheck",
+    "scroll",
+    "mousedown",
+    "mouseup",
+    "activate",
+]
 KEYS = {
     "enter": 13,
     "return": 13,
@@ -26,11 +41,43 @@ KEYS = {
     "arrowup": 0x40000052,
 }
 MODS = {"ctrl": 64, "alt": 256, "shift": 1, "cmd": 1024}
-ACTIONS = (
-    POINTER
-    + ["type", "keydown", "keyup", "press", "drag", "reset", "release", "resize", "set", "pause", "resume", "step", "advance", "stop"]
-)
-READS = ["status", "snapshot", "inspect", "why", "find", "pick", "state", "inventory", "world", "perf", "screenshot", "observe", "audit", "diff", "wait", "expect", "events", "logs", "pixel"]
+ACTIONS = POINTER + [
+    "type",
+    "keydown",
+    "keyup",
+    "press",
+    "drag",
+    "reset",
+    "release",
+    "resize",
+    "set",
+    "pause",
+    "resume",
+    "step",
+    "advance",
+    "stop",
+]
+READS = [
+    "status",
+    "snapshot",
+    "inspect",
+    "why",
+    "find",
+    "pick",
+    "state",
+    "inventory",
+    "world",
+    "perf",
+    "screenshot",
+    "observe",
+    "audit",
+    "diff",
+    "wait",
+    "expect",
+    "events",
+    "logs",
+    "pixel",
+]
 COMMANDS = (
     READS
     + ACTIONS
@@ -66,10 +113,47 @@ def small(obs):
     }
 
 
-def snapshot(obs, full=False):
+def remember_ui(client, obs):
+    # Keep only fingerprints of node metadata. Diff results use current values.
+    path = client.path / ("ui-" + obs["revision"] + ".json")
+    if path.exists():
+        path.touch()
+        return
+    atomic(path, {n["ref"]: digest(n) for n in obs["nodes"]})
+    for old in sorted(
+        client.path.glob("ui-*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True
+    )[16:]:
+        old.unlink()
+
+
+def ui_diff(client, obs, revision):
+    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{16}", revision):
+        raise Error("INVALID_REVISION")
+    path = client.path / ("ui-" + revision + ".json")
+    if not path.exists():
+        raise Error("EXPIRED_REVISION", hint="Take a new snapshot")
+    old = load(path)
+    current = {n["ref"]: n for n in obs["nodes"]}
+    remember_ui(client, obs)
+    return {
+        "from": revision,
+        "revision": obs["revision"],
+        "added": [n for ref, n in current.items() if ref not in old],
+        "changed": [
+            n for ref, n in current.items() if ref in old and digest(n) != old[ref]
+        ],
+        "removed": sorted(old.keys() - current.keys()),
+    }
+
+
+def snapshot(obs, full=False, actionable=False):
+    if actionable and full:
+        raise Error("CONFLICTING_OPTIONS")
     if full:
         return obs
     keys = ["ref", "key", "role", "name", "value", "checked", "focused", "actionable"]
+    if actionable:
+        keys.extend(["owner", "actions", "px", "py"])
     rows = [
         {
             k: n[k]
@@ -77,13 +161,18 @@ def snapshot(obs, full=False):
             if k in n
             and (
                 n[k]
-                or k == "actionable"
+                or k in ("actionable", "owner", "px", "py")
                 or k == "checked"
                 and n["role"] in ("checkbox", "radio")
             )
         }
         for n in obs["nodes"]
-        if n["visible"] and (n["key"] or n["role"] not in ("image", "group"))
+        if n["visible"]
+        and (
+            bool(n["actions"])
+            if actionable
+            else n["key"] or n["role"] not in ("image", "group")
+        )
     ]
     return {**small(obs), "revision": obs["revision"], "nodes": rows}
 
@@ -240,12 +329,21 @@ def capture(c, p):
                 stroke_width=2,
                 stroke_fill="black",
             )
+    origin = (0, 0)
+    viewport = image.size
     box = p.get("region")
     if "target" in p:
         n = select(o, p["target"])
         box = [n[k] for k in ("x", "y", "w", "h")]
-    if box:
+    if box is not None:
+        if (
+            not isinstance(box, (tuple, list))
+            or len(box) != 4
+            or any(type(v) is not int for v in box)
+        ):
+            raise Error("INVALID_CROP")
         x, y, w, h = box
+        origin = (max(0, x), max(0, y))
         if (
             w <= 0
             or h <= 0
@@ -258,26 +356,41 @@ def capture(c, p):
         image = image.crop(
             (max(0, x), max(0, y), min(image.width, x + w), min(image.height, y + h))
         )
+    source_size = image.size
     scale = p.get("scale", 1)
     if not 0 < scale <= 4:
         raise Error("INVALID_SCALE")
     if scale != 1:
-        image = image.resize(tuple(max(1, round(v * scale)) for v in image.size))
+        size = tuple(max(1, round(v * scale)) for v in image.size)
+        if size[0] * size[1] > 4096 * 4096:
+            raise Error("PIXEL_LIMIT")
+        image = image.resize(size)
     path = Path(
         p.get("output") or c.path / ("capture.rgba" if p.get("raw") else "capture.png")
     )
     pixels = image.tobytes()
-    if p.get("raw"):
-        path.write_bytes(pixels)
-    else:
-        image.save(path, format="PNG", compress_level=1)
+    checksum = hashlib.sha256(pixels).hexdigest()
     info = {
-        "image": str(path.absolute()),
         "size": image.size,
+        "viewport": viewport,
+        "origin": origin,
+        "scale": (image.width / source_size[0], image.height / source_size[1]),
         "backend": o["backend"],
         "layer": layer,
-        "sha256": hashlib.sha256(pixels).hexdigest(),
+        "sha256": checksum,
+        "format": "RGBA8" if p.get("raw") else "PNG",
+        "unchanged": p.get("if_changed") == checksum,
     }
+    if p.get("raw"):
+        info["stride"] = image.width * 4
+    if not info["unchanged"]:
+        if p.get("raw"):
+            path.write_bytes(pixels)
+        else:
+            image.save(path, format="PNG", compress_level=1)
+        info["image"] = str(path.absolute())
+    if p.get("observe"):
+        remember_ui(c, o)
     return (
         {**snapshot(o, p.get("full", False)), **info}
         if p.get("observe")
@@ -304,6 +417,24 @@ def compare(first, second, destination):
         }
 
 
+def batch_steps(p):
+    steps = p.get("steps")
+    if (
+        not isinstance(steps, list)
+        or not 1 <= len(steps) <= 100
+        or any(
+            not isinstance(s, dict)
+            or s.get("method") not in COMMANDS
+            or s["method"] == "batch"
+            or not isinstance(s.get("params", {}), dict)
+            or "after" in s.get("params", {})
+            for s in steps
+        )
+    ):
+        raise Error("INVALID_BATCH")
+    return steps
+
+
 def execute(c, op, p):
     if op not in COMMANDS:
         raise Error("UNKNOWN_METHOD", methods=COMMANDS)
@@ -311,12 +442,24 @@ def execute(c, op, p):
         return {
             "version": 1,
             "methods": COMMANDS,
+            "backend": c.request(tree=False)["backend"],
+            "mode": "window" if c.info["window"] else "headless",
+            "connection": "offline" if c.info["offline"] else "live",
+            "protocols": {"jsonl": 1, "mcp": "2025-06-18"},
+            "request_bytes": 300000,
+            "event_limit": 512,
+            "wait_seconds": 120,
+            "viewport_range": [64, 4096],
+            "capture_pixel_limit": 4096 * 4096,
+            "in_flight": 1,
             "session": c.info,
             "step_limit": 6000,
             "batch_limit": 100,
             "layers": ["full", "ui", "world"],
             "offline_only": [
                 "fixture",
+                "reset",
+                "resize",
                 "preview",
                 "step",
                 "pause",
@@ -325,18 +468,19 @@ def execute(c, op, p):
             ],
         }
     if op == "batch":
-        steps = p["steps"]
-        if not 1 <= len(steps) <= 100 or any(
-            s["method"] not in COMMANDS or s["method"] == "batch" for s in steps
-        ):
-            raise Error("INVALID_BATCH")
+        steps = batch_steps(p)
         results = []
         for step in steps:
             try:
                 results.append(execute(c, step["method"], step.get("params", {})))
-            except Error as e:
+            except (Error, KeyError, TypeError, ValueError, IndexError, OSError) as e:
+                cause = (
+                    e.data
+                    if isinstance(e, Error)
+                    else {"code": "STEP_ERROR", "kind": type(e).__name__}
+                )
                 raise Error(
-                    "STEP_FAILED", index=len(results), completed=results, cause=e.data
+                    "STEP_FAILED", index=len(results), completed=results, cause=cause
                 ) from e
         return results
     if op == "fixture":
@@ -410,8 +554,15 @@ def execute(c, op, p):
     if op == "events":
         since = p.get("since", 0)
         obs = c.request(events=True, tree=False, since=since)
+        if (
+            p.get("generation", obs["generation"]) != obs["generation"]
+            or since > obs["event_count"]
+        ):
+            raise Error("STALE_CURSOR", generation=obs["generation"])
         events = obs["events"]
         return {
+            "v": 1,
+            "generation": obs["generation"],
             "cursor": obs["event_count"],
             "dropped": max(0, obs["event_count"] - 512 - since),
             "events": events[-min(512, max(1, p.get("last", 512))) :],
@@ -442,7 +593,8 @@ def execute(c, op, p):
         entities=op in ("inventory", "world", "diff"),
     )
     if op == "snapshot":
-        return snapshot(o, p.get("full", False))
+        remember_ui(c, o)
+        return snapshot(o, p.get("full", False), p.get("actionable", False))
     if op == "status":
         return small(o)
     if op == "state":
@@ -511,6 +663,8 @@ def execute(c, op, p):
             and (not n["name"] or n.get("name_fallback") or not n["actionable"])
         ]
     if op == "diff":
+        if "revision" in p:
+            return ui_diff(c, o, p["revision"])
         path = c.path / "previous.json"
         old = load(path) if path.exists() else {}
         current = {n["ref"]: n for n in o["nodes"] if n["visible"]}
@@ -522,4 +676,22 @@ def execute(c, op, p):
             },
             "removed": sorted(old.keys() - current.keys()),
         }
-    return select(o, p["target"], op == "find")
+    if op == "find":
+        return select(o, p["target"], True)
+    node = select(o, p["target"])
+    specs = {
+        "fill": {"text": {"type": "string", "required": True, "max_bytes": 4096}},
+        "set": {
+            "value": {"type": "integer", "required": True, "minimum": 0, "maximum": 100}
+        },
+        "scroll": {
+            "button": {"enum": ["up", "down"], "default": "down"},
+            "count": {"type": "integer", "minimum": 1, "maximum": 100, "default": 1},
+        },
+        "mousedown": {"button": {"enum": ["left", "right"], "default": "left"}},
+        "mouseup": {"button": {"enum": ["left", "right"], "default": "left"}},
+    }
+    return {
+        **node,
+        "parameters": {action: specs.get(action, {}) for action in node["actions"]},
+    }

@@ -73,3 +73,90 @@ checkpoints and replay reconstruct supported inputs and check fingerprints.
 They do not save the entire VM or guarantee identical animation timing.
 Some graphics have fallback names. See the [research checklist](../../docs/research/implementation.md)
 for remaining coverage, diagnostics and performance goals.
+
+## Find controls and compare snapshots
+
+```sh
+uo=tools/blooduo/blooduo
+$uo launch
+$uo snapshot --full
+$uo fixture gump
+$uo snapshot --actionable
+$uo find --ancestor gump.7.34 --role textbox
+$uo inspect gump.7.34.textbox.22
+$uo fill gump.7.34.textbox.22 needle
+$uo find --text-match needle
+$uo stop
+```
+
+A target can be a ref, key, name or an object of exact matches. For example,
+`{"ancestor":{"role":"window"},"role":"textbox","text":"needle"}` checks
+the field value or name and walks parents up to the root. Use `graphic`,
+`kind`, `name`, `ref` or `key` to narrow a match. The CLI accepts a ref,
+key or name with `--ancestor`. Inspect returns the action names and their
+parameter requirements, excluding the target itself. Read-only sessions
+advertise no writable node actions.
+
+Use `snapshot --actionable` for reachable controls with owner IDs and
+hit points. Use `snapshot --full` for the entire undisposed tree, including
+hidden controls. Pass a previous snapshot or observe revision to
+`diff --revision REVISION` in the same session for added and changed nodes
+and removed refs. The client retains fingerprints for 16 recent UI revisions.
+After EXPIRED_REVISION, take a fresh snapshot. Plain `diff` still compares
+visible nodes, player and world against the previous plain diff.
+
+## Local agent transport
+
+Run `tools/blooduo/blooduo --session ID listen` in the foreground. The
+first stdout line contains the Unix socket path. The socket has mode 0600
+inside a temporary 0700 directory. Stop the bridge with Ctrl-C or SIGTERM.
+Closing the bridge leaves the game running. It accepts up to eight connections
+with a 30-second idle read timeout. The bridge and `jsonl` use the same
+request format. Both attach to one instance. Session discovery removes only
+closed or dead manifests and preserves artifacts.
+
+One client holds the mailbox lock through a request, including its follow-up.
+The game admits one command at the input boundary after window events and
+before simulation. A multi-tick step holds that slot through its final tick.
+Use `capabilities` for the active renderer, execution mode, supported methods,
+protocol versions and limits. Example JSON Lines for an offline session follow.
+
+```jsonl
+{"v":1,"id":1,"method":"capabilities"}
+{"v":1,"id":2,"method":"batch","params":{"steps":[{"method":"step"},{"method":"status"}]}}
+{"v":1,"id":3,"method":"events","params":{"follow":true,"since":0,"timeout":1}}
+```
+
+Responses echo the request ID and include `ok` with either `result` or
+`error`. A failed batch reports the zero-based failing index, completed
+results and cause. Remaining steps are skipped. Put `after` on the whole
+request. Errors include a phase and applied state. If a wait or observation
+fails after a successful action, `applied: true` means inspect the current
+state before acting again. An unknown outcome also requires inspection.
+
+An events request with follow enabled waits for one available group or the
+timeout, releasing the lock between polls. Each event line has v, id,
+generation and event fields. The final response includes cursor, generation
+and dropped count. Send the returned cursor as `since` with its generation
+on the next request. On STALE_CURSOR, refresh the snapshot and restart at
+zero. The game retains up to 512 events per generation.
+
+Run `python3 tests/automation/test_transport.py` on a host that permits
+Unix sockets to exercise discovery, routing, batch errors and event streaming.
+
+## Capture changes efficiently
+
+Use `screenshot --region X Y W H --scale 0.5` to clip a viewport rectangle
+and downsample. The result includes the original viewport, clipped origin,
+output size and effective per-axis scale. Convert an output point to viewport
+coordinates by dividing each coordinate by its scale and adding the origin.
+The local `--raw` option writes top-down RGBA8 with stride in bytes.
+Output is limited to 16,777,216 pixels. Login regions are masked in the
+runtime before crops, scaling or raw export.
+
+Pass the previous pixel digest via `--if-changed SHA256` (JSON `if_changed`)
+for the same capture settings. Identical pixels return `unchanged: true`
+and metadata without writing an image. Sampling and hashing still run.
+Use `compare a.png b.png --output delta.png` for a changed-pixel count,
+bounding rectangle and difference image. Selector failures and timeouts
+on the agent interface include a path to local evidence when available.

@@ -60,6 +60,64 @@ class Playtest(unittest.TestCase):
                 )
             self.assertEqual(compare(path, path, Path(tmp) / "diff.png")["changed"], 0)
 
+    def test_credential_artifacts(self):
+        from unittest.mock import patch
+
+        c = self.c
+        secrets = {
+            "BLOODUO_USERNAME": "privateuser24",
+            "BLOODUO_PASSWORD": "secretpass24",
+        }
+        with patch.dict("os.environ", secrets):
+            execute(c, "credentials", {})
+        result = execute(c, "observe", {"full": True})
+        with Image.open(result["image"]) as image:
+            for key in ("login.username", "login.password"):
+                field = select(result, key)
+                self.assertEqual(
+                    image.getpixel((field["px"], field["py"])), (0, 0, 0, 255)
+                )
+        for secret in secrets.values():
+            self.assertNotIn(secret, json.dumps(result))
+            for path in c.path.iterdir():
+                if path.is_file() and path.suffix in (".json", ".log", ".req", ".tmp"):
+                    self.assertNotIn(secret.encode(), path.read_bytes(), path.name)
+
+    def test_scoped_selectors_and_revisions(self):
+        c = self.c
+        before = execute(c, "snapshot", {"full": True})
+        fixture(c, "gump")
+        compact = execute(c, "snapshot", {"actionable": True})
+        self.assertTrue(all(n["actions"] and "owner" in n for n in compact["nodes"]))
+        diff = execute(c, "diff", {"revision": before["revision"]})
+        self.assertIn("gump.7.34", [n["key"] for n in diff["added"]])
+        self.assertIn(select(before, "login.submit")["ref"], diff["removed"])
+        field = execute(
+            c, "inspect", {"target": {"role": "textbox", "ancestor": "gump.7.34"}}
+        )
+        self.assertTrue(field["parameters"]["fill"]["text"]["required"])
+        self.assertEqual(
+            execute(c, "find", {"target": {"ancestor": "other.window"}}), []
+        )
+        execute(c, "fill", {"target": field["ref"], "text": "needle"})
+        updated = execute(
+            c, "inspect", {"target": {"text": "needle", "ancestor": {"role": "window"}}}
+        )
+        self.assertEqual(updated["ref"], field["ref"])
+        changes = execute(c, "diff", {"revision": compact["revision"]})
+        self.assertIn(field["ref"], [n["ref"] for n in changes["changed"]])
+        self.assertEqual(
+            execute(c, "diff", {"revision": changes["revision"]})["changed"], []
+        )
+        with self.assertRaisesRegex(Error, "INVALID_REVISION"):
+            execute(c, "diff", {"revision": "../invalid"})
+        with self.assertRaisesRegex(Error, "EXPIRED_REVISION"):
+            execute(c, "diff", {"revision": "0" * 16})
+        cursor = execute(c, "events", {})
+        c.request("reset")
+        with self.assertRaisesRegex(Error, "STALE_CURSOR"):
+            execute(c, "events", {"since": 0, "generation": cursor["generation"]})
+
     def test_screen_refs_and_held_clock(self):
         c = self.c
         o = c.request()
@@ -188,6 +246,32 @@ class Playtest(unittest.TestCase):
             hashes.add(res["sha256"])
         self.assertEqual(len(hashes), 3)
         self.assertEqual(len(execute(c, "pixel", {"x": 5, "y": 5})["rgba"]), 4)
+
+    def test_conditional_raw_and_clipped_transform(self):
+        c = self.c
+        options = {"region": [-10, 60, 130, 80], "scale": 0.5, "raw": True}
+        first = execute(c, "screenshot", options)
+        self.assertEqual(first["origin"], (0, 60))
+        self.assertEqual(first["viewport"], (640, 480))
+        self.assertEqual(first["scale"], (0.5, 0.5))
+        self.assertEqual(first["format"], "RGBA8")
+        self.assertEqual(first["stride"], 240)
+        self.assertEqual(Path(first["image"]).stat().st_size, 240 * 40)
+        repeat = execute(c, "screenshot", {**options, "if_changed": first["sha256"]})
+        self.assertTrue(repeat["unchanged"])
+        self.assertNotIn("image", repeat)
+        with self.assertRaisesRegex(Error, "INVALID_CROP"):
+            execute(c, "screenshot", {"region": [800, 0, 12, 12]})
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, diff = [Path(tmp) / f"{k}.png" for k in ("a", "b", "diff")]
+            image = Image.new("RGBA", (2, 2))
+            image.save(a)
+            image.putpixel((0, 1), (0, 0, 0, 255))
+            image.save(b)
+            result = compare(a, b, diff)
+            self.assertEqual(result["changed"], 1)
+            self.assertEqual(result["bounds"], (0, 1, 1, 2))
+            self.assertTrue(diff.exists())
 
     def test_world_and_diagnostics(self):
         c = self.c
