@@ -9,6 +9,13 @@
 
 namespace classicuo.session
 
+pub struct SessionJournalLogRecord {
+    pub time_ms: i64
+    pub serial: Option<u32>
+    pub name: str
+    pub text: str
+}
+
 pub struct SessionProfileStorage {
     pub configured: bool = false
     pub executable_path: str = "."
@@ -24,10 +31,15 @@ pub struct SessionProfileStorage {
     pub last_character_dirty: bool = false
     pub settings_dirty: bool = false
     pub gumps_pending_restore: bool = false
+    pub journal_writer: classicuo.game.JournalLogWriter
+    pub journal_pending: Vec<SessionJournalLogRecord>
 }
 
 pub fn SessionProfileStorage.new() -> SessionProfileStorage {
-    SessionProfileStorage {}
+    SessionProfileStorage {
+        journal_writer: classicuo.game.JournalLogWriter.new(),
+        journal_pending: Vec.new(),
+    }
 }
 
 /// Computes the profile root exactly like `ProfileManager.new(...).root_path()` and
@@ -270,10 +282,12 @@ pub fn Session.load_profile_assets(mut s: Session) -> bool needs { std.sys.Fs } 
     mut_ok || loaded_gumps
 }
 
-/// Persists the current profile JSON + globalprofile.json and gumps.xml.
+/// Persists the current profile JSON + globalprofile.json and gumps.xml, flushing any
+/// pending journal log lines through the profile's journal writer first.
 pub fn Session.save_profile(mut s: Session) -> bool needs { std.sys.Fs } {
     let file = s.profile_storage.profile_file.clone()
     if file.is_empty() {
+        let _ = Session.flush_journal_log(mut s)
         return false
     }
     let manager = classicuo.configuration.ProfileManager.new(
@@ -312,6 +326,7 @@ pub fn Session.save_profile(mut s: Session) -> bool needs { std.sys.Fs } {
         s.profile_storage.profile_dirty = false
         s.profile_storage.gumps_dirty = false
     }
+    let _journal_ok = Session.flush_journal_log(mut s)
     ok
 }
 
@@ -567,6 +582,7 @@ pub fn Session.flush_profile_persistence(
     if s.profile_storage.settings_dirty {
         mut_ok = Session.save_settings(mut s, custom_settings_filepath) && mut_ok
     }
+    let _ = Session.flush_journal_log(mut s)
     mut_ok
 }
 
@@ -592,7 +608,99 @@ pub fn Session.save_all_profile_state(
         mut_ok = Session.save_last_characters(mut s) && mut_ok
     }
     mut_ok = Session.save_settings(mut s, custom_settings_filepath) && mut_ok
+    let _ = Session.flush_journal_log(mut s)
+    Session.close_journal_log_writer(mut s)
     mut_ok
+}
+
+/// Appends queued journal lines to `<profile>/journal/<yyyy_MM_dd_HH_mm_ss>_journal.txt`.
+/// The first flush opens (and rotates) the file; later flushes append. Honours
+/// `save_journal_to_file`, `max_journal_files`, `journal_file_with_serial` and the
+/// C# line format. A no-op when logging is disabled and no writer is open.
+pub fn Session.flush_journal_log(mut s: Session) -> bool needs { std.sys.Fs } {
+    let save_enabled = s.profile.save_journal_to_file
+    let writer = s.profile_storage.journal_writer
+    let pending_count = s.profile_storage.journal_pending.len()
+    if !writer.is_open && pending_count == 0 {
+        return true
+    }
+    if !writer.is_open && !save_enabled {
+        s.profile_storage.journal_pending.clear()
+        return true
+    }
+
+    let mut_writer = writer.clone()
+    if !mut_writer.is_open {
+        let directory = classicuo.game.journal_log_directory(Session.profile_directory(s))
+        let file_stamp = classicuo.game.journal_format_file_timestamp(s.now_ms)
+        let global = s.extras.global_profile
+        mut_writer = classicuo.game.open_journal_log_writer(
+            directory,
+            file_stamp,
+            global.max_journal_files,
+        )
+    }
+    if !mut_writer.is_open || mut_writer.has_exception || mut_writer.path.is_empty() {
+        s.profile_storage.journal_writer = mut_writer
+        s.profile_storage.journal_pending.clear()
+        return false
+    }
+
+    let save_serial = s.extras.global_profile.journal_file_with_serial
+    let pending = s.profile_storage.journal_pending.clone()
+    let ok = for record in pending {
+        let line_stamp = classicuo.game.journal_format_timestamp(record.time_ms)
+        if !classicuo.game.journal_log_writer_append(
+            mut mut_writer,
+            line_stamp,
+            record.serial,
+            record.name,
+            record.text,
+            save_serial,
+        ) {
+            break false
+        }
+    } else {
+        true
+    }
+    s.profile_storage.journal_pending.clear()
+    if !save_enabled {
+        classicuo.game.journal_log_writer_close(mut mut_writer)
+    }
+    s.profile_storage.journal_writer = mut_writer
+    ok
+}
+
+/// Closes the active journal log writer (C# `CloseWriter`), leaving queued entries for a
+/// subsequent flush to reopen a new timestamped file.
+pub fn Session.close_journal_log_writer(mut s: Session) {
+    let writer = s.profile_storage.journal_writer
+    classicuo.game.journal_log_writer_close(mut writer)
+    s.profile_storage.journal_writer = writer
+}
+
+pub fn Session.journal_log_path(s: Session) -> str {
+    s.profile_storage.journal_writer.path.clone()
+}
+
+pub fn Session.journal_log_pending_count(s: Session) -> u64 {
+    s.profile_storage.journal_pending.len()
+}
+
+pub fn Session.queue_journal_log(
+    mut s: Session,
+    serial: Option<u32>,
+    name: str,
+    text: str,
+) {
+    if s.profile.save_journal_to_file || s.profile_storage.journal_writer.is_open {
+        s.profile_storage.journal_pending.push(SessionJournalLogRecord {
+            time_ms: s.now_ms,
+            serial,
+            name: name.clone(),
+            text: text.clone(),
+        })
+    }
 }
 
 pub fn Session.unload_profile(mut s: Session) {

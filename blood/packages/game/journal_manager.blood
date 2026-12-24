@@ -96,6 +96,22 @@ pub fn JournalManager.add(
     entry
 }
 
+/// `string.IsNullOrWhiteSpace` parity: Blood `str.trim()` only strips ASCII whitespace,
+/// while C# also treats Latin-1/Unicode spaces as blank names.
+pub fn journal_name_is_blank(name: str) -> bool {
+    for c in name.chars() {
+        let whitespace = (c >= 0x09 && c <= 0x0D)
+            || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200A)
+            || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F
+            || c == 0x3000
+        if !whitespace {
+            return false
+        }
+    }
+    true
+}
+
 /// Formats the journal file line; `timestamp` replaces `DateTime.Now:G`.
 pub fn format_log_line(
     timestamp: str,
@@ -115,7 +131,7 @@ pub fn format_log_line(
     } else {
         ""
     }
-    if name.trim().is_empty() {
+    if journal_name_is_blank(name) {
         "[${timestamp}]  ${serial_text}${text}"
     } else {
         "[${timestamp}]  ${serial_text}${name}: ${text}"
@@ -140,4 +156,234 @@ pub fn JournalManager.latest(m: JournalManager) -> Option<JournalEntry> {
 /// Mirrors `CloseWriter`; the headless journal keeps no file handle, so entries remain.
 pub fn JournalManager.clear(mut m: JournalManager) {
     let _ = m
+}
+
+/// Profile-relative journal log directory (Blood keeps logs inside the profile
+/// alongside macros.xml/gumps.xml instead of the shared executable Data folder).
+pub const JOURNAL_LOG_DIRECTORY: str = "journal"
+pub const JOURNAL_LOG_FILE_SUFFIX: str = "_journal.txt"
+
+pub fn journal_log_directory(profile_directory: str) -> str {
+    if profile_directory.is_empty() {
+        ""
+    } else {
+        std.path.join(profile_directory, JOURNAL_LOG_DIRECTORY)
+    }
+}
+
+/// The C# `Path.Combine(CUOEnviroment.ExecutablePath, "Data", "Client", "JournalLogs")`
+/// location, retained for callers that use the executable-relative layout.
+pub fn journal_log_directory_for_executable(executable_path: str) -> str {
+    let data = std.path.join(executable_path, "Data")
+    let client = std.path.join(data, "Client")
+    std.path.join(client, "JournalLogs")
+}
+
+/// `<timestamp>_journal.txt`, matching the C# `yyyy_MM_dd_HH_mm_ss_journal.txt` pattern.
+pub fn journal_log_file_name(timestamp: str) -> str {
+    "${timestamp}${JOURNAL_LOG_FILE_SUFFIX}"
+}
+
+/// Existing `*_journal.txt` files under `directory`, newest first (reverse ordinal sort
+/// of names, matching `Array.Sort` + `Array.Reverse`). A missing directory yields none.
+pub fn journal_log_files_descending(directory: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    if directory.is_empty() {
+        return out
+    }
+    let exists = try {
+        std.sys.Fs.exists(directory)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return out
+    }
+    let entries = try {
+        std.sys.Fs.list(directory)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(JOURNAL_LOG_FILE_SUFFIX) {
+            out.push(entry.name.clone())
+        }
+    }
+    out.sort()
+    out.reverse()
+    out
+}
+
+/// Mirrors the C# rotation loop: with `max_files >= 0`, keeps the newest `max_files`
+/// existing logs and deletes the rest (before the new log is created). Returns how many
+/// old files were removed.
+pub fn rotate_journal_logs(directory: str, max_files: i64) -> u64 needs { std.sys.Fs } {
+    if max_files < 0 || directory.is_empty() {
+        return 0
+    }
+    let files = journal_log_files_descending(directory)
+    let keep = max_files.to_u64()
+    let removed: u64 = 0
+    if keep < files.len() {
+        for i in keep..files.len() {
+            let path = std.path.join(directory, files[i].clone())
+            let ok = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                removed += 1
+            }
+        }
+    }
+    removed
+}
+
+/// Held journal file writer state. Blood reopens the file in append mode per line
+/// (mirroring `LogFile`) instead of keeping an AutoFlush `StreamWriter`; `has_exception`
+/// mirrors `_writerHasException` so a failed create is not retried.
+pub struct JournalLogWriter {
+    pub directory: str
+    pub path: str
+    pub is_open: bool
+    pub has_exception: bool
+}
+
+pub fn JournalLogWriter.new() -> JournalLogWriter {
+    JournalLogWriter {
+        directory: "",
+        path: "",
+        is_open: false,
+        has_exception: false,
+    }
+}
+
+/// `CreateWriter`: rotates old logs, creates the timestamped file (truncating a collision,
+/// like `FileMode.Create`) and returns the writer state. IO failures are captured in
+/// `has_exception` rather than propagated, matching the C# try/catch.
+pub fn open_journal_log_writer(
+    directory: str,
+    filename_timestamp: str,
+    max_files: i64,
+) -> JournalLogWriter needs { std.sys.Fs } {
+    let writer = JournalLogWriter {
+        directory: directory.clone(),
+        path: "",
+        is_open: false,
+        has_exception: false,
+    }
+    if directory.is_empty() {
+        writer.has_exception = true
+        return writer
+    }
+    let opened = try {
+        std.sys.Fs.make_dir_all(directory)?
+        let _ = rotate_journal_logs(directory, max_files)
+        let path = std.path.join(directory, journal_log_file_name(filename_timestamp))
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        std.sys.Fs.close_quiet(move fd)
+        writer.directory = directory.clone()
+        writer.path = path
+        writer.is_open = true
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !opened {
+        writer.has_exception = true
+    }
+    writer
+}
+
+/// Writes one journal line followed by a newline in append mode. Returns false when the
+/// writer is not active, failed previously, or the write fails.
+pub fn journal_log_writer_write_line(mut w: JournalLogWriter, line: str) -> bool needs { std.sys.Fs } {
+    if !w.is_open || w.has_exception || w.path.is_empty() {
+        return false
+    }
+    let ok = try {
+        let fd = std.sys.Fs.open(w.path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+        std.sys.Fs.write_all(fd, "\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        w.has_exception = true
+    }
+    ok
+}
+
+/// Formats and appends one entry using the C# `Add` output rules.
+pub fn journal_log_writer_append(
+    mut w: JournalLogWriter,
+    timestamp: str,
+    serial: Option<u32>,
+    name: str,
+    text: str,
+    save_serial: bool,
+) -> bool needs { std.sys.Fs } {
+    let line = format_log_line(timestamp, serial, name, text, save_serial)
+    journal_log_writer_write_line(mut w, line)
+}
+
+/// `CloseWriter`: flushes/closes the active file handle; entries and `has_exception`
+/// remain, and a future open creates a new timestamped file.
+pub fn journal_log_writer_close(mut w: JournalLogWriter) {
+    w.is_open = false
+    w.path = ""
+}
+
+priv fn journal_push_2(mut out: str, value: i64) {
+    if value < 10 {
+        out.push_ascii('0')
+    }
+    std.text.push_i64(mut out, value)
+}
+
+/// Formats milliseconds since the Unix epoch as `YYYY-MM-DD HH:MM:SS` (the deterministic
+/// stand-in for C# `DateTime.Now:G` in log lines).
+pub fn journal_format_timestamp(unix_ms: i64) -> str {
+    let ms = if unix_ms < 0 { 0 } else { unix_ms }
+    let total_secs = ms.to_u64() / 1000u64
+    let days = total_secs / 86400u64
+    let secs = total_secs % 86400u64
+    let hour = (secs / 3600u64).to_i64()
+    let minute = ((secs % 3600u64) / 60u64).to_i64()
+    let second = (secs % 60u64).to_i64()
+
+    let z = days.to_i64() + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let year0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month0 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month0 <= 2 { year0 + 1 } else { year0 }
+
+    let out = ""
+    std.text.push_i64(mut out, year)
+    out.push_ascii('-')
+    journal_push_2(mut out, month0)
+    out.push_ascii('-')
+    journal_push_2(mut out, day)
+    out.push_ascii(' ')
+    journal_push_2(mut out, hour)
+    out.push_ascii(':')
+    journal_push_2(mut out, minute)
+    out.push_ascii(':')
+    journal_push_2(mut out, second)
+    out
+}
+
+/// Formats milliseconds since the Unix epoch as `YYYY_MM_DD_HH_MM_SS` for file names.
+pub fn journal_format_file_timestamp(unix_ms: i64) -> str {
+    let civil = journal_format_timestamp(unix_ms)
+    civil.replace("-", "_").replace(":", "_").replace(" ", "_")
 }

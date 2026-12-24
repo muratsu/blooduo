@@ -1,0 +1,104 @@
+// Session wiring tests for journal file logging and alternate journal tab menus.
+
+namespace classicuo.session
+
+priv fn jt_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn jt_talk_packet(text: str) -> Vec<u8> {
+    let talk: Vec<u8> = []
+    talk.push_u32_be(0xFFFF_FFFF)
+    talk.push_u16_be(0)
+    talk.push_byte(1)
+    talk.push_u16_be(0x0044)
+    talk.push_u16_be(3)
+    jt_pad_ascii(mut talk, "SYSTEM", 30)
+    talk.push_str(text)
+    talk
+}
+
+test "session journal log flushes on save appends rotates and closes on exit" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert s.load_profiles("/game", "/profiles", "Shard", "alice", "Hero")
+        let _ = s.drain_events()
+        let _ = s.tick(1000.0f32)
+        let _ = s.drain_events()
+
+        assert ses_inject(mut s, 0x1C, jt_talk_packet("Log line")) == 1
+        assert s.journal.len() == 1
+        assert s.journal_log_pending_count() == 1
+        let entry = s.journal.latest() ?? classicuo.game.JournalEntry {
+            font: 0, hue: 0, is_unicode: true, name: "", text: "", text_type: .System, time: 0, message_type: .Regular,
+        }
+        assert s.profile.save_journal_to_file
+        assert s.flush_profile_persistence(.None)
+        assert s.journal_log_pending_count() == 0
+        let path = s.journal_log_path()
+        assert path == "/profiles/alice/Shard/Hero/journal/1970_01_01_00_00_01_journal.txt"
+        let expected1 = classicuo.game.format_log_line(
+            "1970-01-01 00:00:01",
+            .None,
+            entry.name.clone(),
+            entry.text.clone(),
+            false,
+        )
+        assert std.sys.Fs.read_text(path)? == "${expected1}\n"
+
+        // Later lines append to the same open file, honoring serial formatting.
+        s.extras.global_profile.journal_file_with_serial = true
+        let _ = s.tick(1000.0f32)
+        let _ = s.drain_events()
+        s.queue_journal_log(.Some(0x12AB), "Ålice", "こんにちは")
+        assert s.journal_log_pending_count() == 1
+        assert s.save_profile()
+        let content = std.sys.Fs.read_text(path)?
+        assert content.ends_with("[1970-01-01 00:00:02]  <0x000012AB> Ålice: こんにちは\n")
+        assert content.starts_with("${expected1}\n")
+
+        // save_all_profile_state (exit path) flushes and closes the writer.
+        assert s.save_all_profile_state(.None)
+        assert s.journal_log_path() == ""
+        s.profile.save_journal_to_file = false
+        s.queue_journal_log(.None, "A", "dropped")
+        assert s.journal_log_pending_count() == 0
+
+        // Rotation honours global max_journal_files via the profile writer.
+        let s2 = Session.new(classicuo.configuration.Settings.new())
+        assert s2.load_profiles("/game", "/profiles2", "Shard", "bob", "Mage")
+        let dir = "/profiles2/bob/Shard/Mage/journal"
+        std.sys.Fs.make_dir_all(dir)?
+        for stamp in ["2019_01_01_00_00_00", "2020_01_01_00_00_00", "2021_01_01_00_00_00"] {
+            std.sys.write_text("${dir}/${stamp}_journal.txt", "old\n")?
+        }
+        s2.extras.global_profile.max_journal_files = 1
+        assert ses_inject(mut s2, 0x1C, jt_talk_packet("Rotate me")) == 1
+        assert s2.save_profile()
+        assert std.sys.Fs.exists("${dir}/2021_01_01_00_00_00_journal.txt")?
+        assert !std.sys.Fs.exists("${dir}/2019_01_01_00_00_00_journal.txt")?
+        assert !std.sys.Fs.exists("${dir}/2020_01_01_00_00_00_journal.txt")?
+        assert s2.journal_log_path() == "${dir}/1970_01_01_00_00_00_journal.txt"
+        assert std.sys.Fs.read_text(s2.journal_log_path())?.contains("Rotate me")
+
+        // Disabled from the start: no queue and no journal directory created.
+        let s3 = Session.new(classicuo.configuration.Settings.new())
+        assert s3.load_profiles("/game", "/profiles3", "Shard", "carol", "Rogue")
+        s3.profile.save_journal_to_file = false
+        assert ses_inject(mut s3, 0x1C, jt_talk_packet("Ignored")) == 1
+        assert s3.journal_log_pending_count() == 0
+        assert s3.flush_profile_persistence(.None)
+        assert s3.journal_log_path() == ""
+        assert !std.sys.Fs.exists("/profiles3/carol/Shard/Rogue/journal")?
+    }
+}

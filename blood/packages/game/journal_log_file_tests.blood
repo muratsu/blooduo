@@ -1,0 +1,104 @@
+// Tests for deterministic journal timestamps and profile journal-log files.
+
+namespace classicuo.game
+
+priv fn jlf_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = Vec.new()
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        out.push(entry.name.clone())
+    }
+    out.sort()
+    out
+}
+
+test "journal timestamp formatting matches civil dates and file names" {
+    assert journal_format_timestamp(0) == "1970-01-01 00:00:00"
+    assert journal_format_file_timestamp(0) == "1970_01_01_00_00_00"
+    // 2026-01-02 03:04:05 UTC = 1767323045000 ms
+    assert journal_format_timestamp(1_767_323_045_000) == "2026-01-02 03:04:05"
+    assert journal_format_file_timestamp(1_767_323_045_000) == "2026_01_02_03_04_05"
+    assert journal_log_file_name("2026_01_02_03_04_05") == "2026_01_02_03_04_05_journal.txt"
+    assert journal_log_directory("/profiles/Hero") == "/profiles/Hero/journal"
+    assert journal_log_directory("") == ""
+    assert journal_log_directory_for_executable("/game") == "/game/Data/Client/JournalLogs"
+}
+
+test "journal log line whitespace and unicode preservation" {
+    assert format_log_line("t", .None, "\u{3000}", "x", false) == "[t]  x"
+    assert format_log_line("t", .None, "\u{00A0}", "x", false) == "[t]  x"
+    assert format_log_line("t", .Some(0xABCD), "Åna", "こんにちは", true)
+        == "[t]  <0x0000ABCD> Åna: こんにちは"
+}
+
+test "journal log writer creates rotates appends and formats lines" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/profiles/Hero/journal")?
+        for stamp in ["2020_01_01_00_00_00", "2021_01_01_00_00_00", "2022_01_01_00_00_00", "2023_01_01_00_00_00", "2024_01_01_00_00_00"] {
+            std.sys.write_text("/profiles/Hero/journal/${stamp}_journal.txt", "old\n")?
+        }
+        // Unrelated files are ignored by rotation.
+        std.sys.write_text("/profiles/Hero/journal/notes.txt", "keep\n")?
+
+        let writer = open_journal_log_writer(
+            "/profiles/Hero/journal",
+            "2026_01_02_03_04_05",
+            2,
+        )
+        assert writer.is_open && !writer.has_exception
+        assert writer.path == "/profiles/Hero/journal/2026_01_02_03_04_05_journal.txt"
+        // Keeps the newest two old logs, deletes the rest, and adds the new file.
+        let names = jlf_list_names("/profiles/Hero/journal")?
+        assert names.len() == 4
+        assert names.contains("notes.txt")
+        assert names.contains("2023_01_01_00_00_00_journal.txt")
+        assert names.contains("2024_01_01_00_00_00_journal.txt")
+        assert names.contains("2026_01_02_03_04_05_journal.txt")
+        assert !names.contains("2020_01_01_00_00_00_journal.txt")
+        assert !names.contains("2021_01_01_00_00_00_journal.txt")
+        assert !names.contains("2022_01_01_00_00_00_journal.txt")
+
+        let w = writer
+        assert journal_log_writer_append(mut w, "2026-01-02 03:04:05", .Some(0x12AB), "Alice", "Hi", true)
+        assert journal_log_writer_append(mut w, "2026-01-02 03:04:06", .None, "   ", "System text", true)
+        assert journal_log_writer_append(mut w, "2026-01-02 03:04:07", .Some(0x12AB), "Åna", "こんにちは", false)
+        assert std.sys.Fs.read_text(w.path)?
+            == "[2026-01-02 03:04:05]  <0x000012AB> Alice: Hi\n[2026-01-02 03:04:06]  System text\n[2026-01-02 03:04:07]  Åna: こんにちは\n"
+
+        journal_log_writer_close(mut w)
+        assert !w.is_open && w.path == ""
+        assert !journal_log_writer_write_line(mut w, "after close")
+
+        // Reopening with the same timestamp truncates like FileMode.Create.
+        let w2 = open_journal_log_writer("/profiles/Hero/journal", "2026_01_02_03_04_05", -1)
+        assert w2.is_open
+        assert std.sys.Fs.read_text(w2.path)? == ""
+        let w2m = w2
+        assert journal_log_writer_append(mut w2m, "t", .None, "", "fresh", false)
+        assert std.sys.Fs.read_text(w2m.path)? == "[t]  fresh\n"
+
+        // max_files = -1 skips rotation and never creates a log in an empty directory name.
+        let empty = open_journal_log_writer("", "x", -1)
+        assert !empty.is_open && empty.has_exception
+    }
+}
+
+test "journal log rotation helper keeps newest logs and honors unlimited" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/logs")?
+        for stamp in ["b", "a", "c"] {
+            std.sys.write_text("/logs/${stamp}_journal.txt", "x")?
+        }
+        std.sys.write_text("/logs/other.txt", "x")?
+        let desc = journal_log_files_descending("/logs")
+        assert desc.len() == 3
+        assert desc[0] == "c_journal.txt" && desc[1] == "b_journal.txt" && desc[2] == "a_journal.txt"
+        assert rotate_journal_logs("/logs", 1) == 2
+        let left = jlf_list_names("/logs")?
+        assert left.len() == 2
+        assert left.contains("c_journal.txt") && left.contains("other.txt")
+        assert rotate_journal_logs("/logs", -1) == 0
+        assert rotate_journal_logs("/missing", 1) == 0
+        assert journal_log_files_descending("/missing").len() == 0
+    }
+}
