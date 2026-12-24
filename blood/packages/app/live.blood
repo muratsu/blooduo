@@ -52,6 +52,8 @@ priv struct App8LiveRuntime {
     fps: i64
     timeout_ns: u64
     record_path: Option<str>
+    host: str
+    port: u16
     connected: bool
     peer_closed: bool
     should_close: bool
@@ -323,6 +325,8 @@ priv fn app8_live_start(
         fps: settings.fps,
         timeout_ns: timeout_secs * 1_000_000_000u64,
         record_path: record.clone(),
+        host: host.clone(),
+        port,
         connected,
         peer_closed: false,
         should_close: !connected,
@@ -411,7 +415,58 @@ priv fn app8_live_advance_login(mut rt: App8LiveRuntime) {
     }
 }
 
-priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys.Poll } {
+pub fn app9_ipv4_string(ip_u32: u32) -> str {
+    let out = ""
+    out.push_u64((ip_u32 & 0xFFu32).to_u64())
+    out.push(".")
+    out.push_u64(((ip_u32 >> 8u32) & 0xFFu32).to_u64())
+    out.push(".")
+    out.push_u64(((ip_u32 >> 16u32) & 0xFFu32).to_u64())
+    out.push(".")
+    out.push_u64(((ip_u32 >> 24u32) & 0xFFu32).to_u64())
+    out
+}
+
+priv fn app9_live_reconnect(
+    mut rt: App8LiveRuntime,
+    ip_u32: u32,
+    relay_port: u16,
+    seed: u32,
+    ignore_relay: bool,
+) -> bool needs { std.sys.Net, std.sys.Dns } {
+    let target_host = if ignore_relay || ip_u32 == 0u32 {
+        rt.host.clone()
+    } else {
+        app9_ipv4_string(ip_u32)
+    }
+    let target_port = if ignore_relay || ip_u32 == 0u32 { rt.port } else { relay_port }
+    let next_net = classicuo.netio.TcpNetClient.new()
+    let _ = next_net.load(rt.version, rt.encryption)
+    let connected = try {
+        let _ = next_net.connect(target_host, target_port)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !connected {
+        return false
+    }
+    rt.net.dispose()
+    rt.net = next_net
+    rt.host = target_host.clone()
+    rt.port = target_port
+    rt.connected = true
+    rt.peer_closed = false
+    rt.should_close = false
+    if !(rt.encryption is .None) {
+        rt.net.initialize_encryption(false, seed)
+    }
+    rt.net.enable_compression()
+    rt.compression_enabled = true
+    true
+}
+
+priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
     if !rt.connected {
         return
     }
@@ -424,6 +479,7 @@ priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys
     }
     let events = rt.session.drain_events()
     rt.session_events += events.len()
+    let relay_info: Option<(u32, u16, u32, bool)> = .None
     for ev in events {
         match ev {
             .Sound { sound } => {
@@ -439,21 +495,27 @@ priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys
                     let _ = rt.audio.play_music_looped(index, looped)
                 }
             }
+            .RelayConnect { ip_u32, port, seed, ignore_relay } => {
+                relay_info = .Some((ip_u32, port, seed, ignore_relay))
+            }
             _ => {}
         }
+    }
+    if relay_info is .Some(info) {
+        let _ = app9_live_reconnect(mut rt, info.0, info.1, info.2, info.3)
     }
     app8_live_advance_login(mut rt)
     let outgoing = rt.session.drain_outgoing()
     for packet in outgoing {
         let is_raw_seed = app9_transport_outgoing_is_raw_seed(packet)
         if is_raw_seed && rt.seed_packets_sent > 0u64 && !rt.compression_enabled {
-            // Relay seed: switch to the game stream cipher + Huffman compression.
+            // Relay seed fallback when the game host could not be re-dialed.
             if !(rt.encryption is .None) {
                 let seed = app9_read_u32_be(packet.bytes.view_of())
                 rt.net.initialize_encryption(false, seed)
-                rt.net.enable_compression()
-                rt.compression_enabled = true
             }
+            rt.net.enable_compression()
+            rt.compression_enabled = true
         }
         let skip_encryption = is_raw_seed
         if rt.net.send(packet.bytes.view_of(), skip_encryption) {
@@ -770,7 +832,7 @@ priv fn app8_live_render_frame(mut rt: App8LiveRuntime) -> Option<classicuo.grap
 }
 
 priv fn app8_live_frame_safe(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
     let result: Option<classicuo.graphics.SoftwareFrame> = try {
         app8_live_frame(mut rt)?
     } catch {
@@ -796,7 +858,7 @@ priv fn app8_live_frame_safe(mut rt: App8LiveRuntime) -> Option<classicuo.graphi
 }
 
 priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
-    needs { std.sys.Net, std.sys.Poll } fails { classicuo.graphics.GraphicsError } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll } fails { classicuo.graphics.GraphicsError } {
     if rt.render_failed {
         return .None
     }
