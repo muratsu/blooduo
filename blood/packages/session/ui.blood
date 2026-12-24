@@ -1001,18 +1001,34 @@ priv fn ui10_paperdoll_button(mut s: Session, gump: u64, button_id: i32) {
         },
         classicuo.gumps.PaperDollButtonAction.OpenSkills => {
             let _ = s.request_action(.RequestSkills { serial: state.local_serial.to_u64() })
+            let _ = ses_skills_open_gump(mut s, 100, 100)
         },
         classicuo.gumps.PaperDollButtonAction.OpenGuildGump => {
             let _ = s.request_action(.GuildMenu)
         },
-        classicuo.gumps.PaperDollButtonAction.OpenStatus { serial, .. } => {
+        classicuo.gumps.PaperDollButtonAction.OpenStatus { serial, x, y, .. } => {
             let _ = s.request_action(.RequestStatus { serial: serial.to_u64() })
+            if state.is_player {
+                let _ = ses_status_open_gump(mut s, x, y)
+            }
         },
         classicuo.gumps.PaperDollButtonAction.RequestQuitGame => {
+            let len = s.net.packet_length(0xD1).to_i64()
+            let bytes = classicuo.network.build_logout_notification(len)
+            ses_queue_packet(mut s, 0xD1, bytes)
             s.events.push(SessionEvent.Log { message: "logout_requested" })
         },
-        classicuo.gumps.PaperDollButtonAction.OpenSettings => {},
-        classicuo.gumps.PaperDollButtonAction.ToggleWarMode => {},
+        classicuo.gumps.PaperDollButtonAction.OpenSettings => {
+            s.events.push(SessionEvent.Log { message: "open_settings" })
+        },
+        classicuo.gumps.PaperDollButtonAction.ToggleWarMode => {
+            let war = state.is_war_mode
+            if s.state.world.player() is .Some(p) {
+                p.in_war_mode = war
+                let _ = s.state.world.mobiles.insert(p.serial, p)
+                s.ctx2.world = s.state.world.clone()
+            }
+        },
         classicuo.gumps.PaperDollButtonAction.ReactToItemHold => {},
         classicuo.gumps.PaperDollButtonAction.None => {},
     }
@@ -1279,8 +1295,39 @@ priv fn ui10_handle_events(
                 && s.p5.ui.controls[ev.target].gump_type == .PaperDoll
             {
                 ui10_paperdoll_button(mut s, ev.target, button)
+            } else if ev.target < s.p5.ui.controls.len()
+                && s.p5.ui.controls[ev.target].kind == .Gump
+                && s.p5.ui.controls[ev.target].gump_type == .SkillMenu
+            {
+                let _ = ses_skills_handle_button(mut s, ev.source, button)
+            } else if ev.target < s.p5.ui.controls.len()
+                && s.p5.ui.controls[ev.target].kind == .Gump
+                && s.p5.ui.controls[ev.target].gump_type == .StatusGump
+            {
+                let _ = ses_status_handle_button(mut s, ev.source, button)
+            } else if ev.target < s.p5.ui.controls.len()
+                && s.p5.ui.controls[ev.target].kind == .Gump
+                && s.p5.ui.controls[ev.target].gump_type == .Journal
+            {
+                ses_journal_sync_filters(mut s)
+            } else if ev.target < s.p5.ui.controls.len()
+                && s.p5.ui.controls[ev.target].kind == .Gump
+                && s.p5.ui.controls[ev.target].gump_type == .HealthBar
+            {
+                s.events.push(SessionEvent.Log { message: "health_bar_click" })
             } else {
                 ui10_handle_gump_click(mut s, ev.target, button, cache.view_of())
+            }
+        } else if ev.kind == .MouseUp {
+            if ui10_parent_gump(s.p5.ui, ev.target) is .Some(gump) {
+                if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+                    let kind = s.p5.ui.controls[gump].gump_type
+                    if kind == .SkillMenu {
+                        let _ = ses_skills_handle_mouse_up(mut s, ev.target, ev.button)
+                    } else if kind == .StatusGump {
+                        let _ = ses_status_handle_mouse_up(mut s, ev.target, ev.x, ev.y, ev.button)
+                    }
+                }
             }
         } else if ev.kind == .KeyDown
             || ev.kind == .TextInput
@@ -1435,11 +1482,12 @@ priv fn ses_world_left_click(mut s: Session, x: i32, y: i32) {
                 target_type: t.targeting_type,
             })
         } else {
+            let graphic: u16 = if t.targeting_state is .Object { 1u16 } else { 0u16 }
             let _ = s.request_action(.TargetPosition {
                 x: hit.x.to_u16(),
                 y: hit.y.to_u16(),
                 z: hit.z,
-                graphic: 0u16,
+                graphic,
                 cursor_id: t.target_cursor_id,
                 target_type: t.targeting_type,
             })
@@ -1721,6 +1769,7 @@ priv fn ui10_route_mouse_down(
             }
         }
     }
+    s.ui10_last_mouse_down_ui = s.p5.ui.hit_test(x, y) is .Some(_) || s.ui10_fallback_press is .Some(_)
     if button == .Left && s.ui10_fallback_press is .None {
         let picked = if s.p5.ui.capture is .Some(_) {
             s.p5.ui.capture
@@ -1818,10 +1867,17 @@ priv fn ui10_route_mouse_double_click(
         let handled = s.p5.ui.mouse_double_click(x, y, button)
         let cache = Vec.new<Ui10GumpReplyData>()
         ui10_flush_events_with_cache(mut s, cache)
+        s.ui10_last_mouse_down_ui = false
         return handled
     }
     if button != .Left {
         return false
+    }
+    if s.ui10_last_mouse_down_ui {
+        // The first click closed a server gump; do not leak the second click to
+        // the world entity behind it.
+        s.ui10_last_mouse_down_ui = false
+        return true
     }
     let .Some(hit) = s.world_hit_test(x, y) else { return false }
     if s.state.world.target.is_targeting {
@@ -1931,6 +1987,10 @@ priv fn ui10_find_click_fallback(s: Session, x: i32, y: i32) -> Option<u64> {
             }
             let c = s.p5.ui.controls[cid]
             if !c.is_visible || !c.is_enabled {
+                continue
+            }
+            let active_page = s.p5.ui.controls[gid].active_page
+            if c.page != 0 && c.page != active_page {
                 continue
             }
             let kind = c.kind
