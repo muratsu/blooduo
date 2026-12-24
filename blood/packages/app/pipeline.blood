@@ -53,6 +53,18 @@ priv struct App5RenderReport {
     world_entities: u64
     ui_controls: u64
     png_bytes: u64
+    plugin_attached: bool
+    plugin_initialized: bool
+    plugin_closed: bool
+    plugin_configured: u64
+    plugin_loaded: u64
+    plugin_missing: u64
+    plugin_ticks: u64
+    plugin_hotkeys: u64
+    plugin_mouse: u64
+    plugin_focus_gained: u64
+    plugin_focus_lost: u64
+    plugin_syncs: u64
 }
 
 priv struct App5Pipeline {
@@ -81,6 +93,7 @@ priv struct App5Pipeline {
     encryption: u8
     draws: u64
     should_close: bool
+    plugins: classicuo.session.SessionPluginBridge
 }
 
 priv fn app5_mods_to_input(ui_mods: u32) -> u32 {
@@ -322,6 +335,7 @@ priv fn app5_pipeline_new(
         encryption: settings.encryption,
         draws: 0,
         should_close: false,
+        plugins: classicuo.session.SessionPluginBridge.new(),
     }
 }
 
@@ -345,7 +359,12 @@ priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
             p.events += 1
             return
         }
-        .Focus { .. } => {
+        .Focus { focused } => {
+            if focused {
+                p.plugins.on_focus_gained()
+            } else {
+                p.plugins.on_focus_lost()
+            }
             p.events += 1
             return
         }
@@ -360,6 +379,9 @@ priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
             p.mouse.position = classicuo.input.Point.new(x, y)
             p.mouse.mouse_in_window = true
             p.mouse.button_press(button)
+            if button != .Left && button != .Right {
+                p.plugins.process_mouse(button.code().to_i32(), 0)
+            }
             let _ = classicuo.scenes.Scene.on_mouse_down(p.main_scene.scene, button)
             classicuo.ui.Ui.mouse_move(mut p.ui, x, y)
             classicuo.ui.Ui.mouse_down(mut p.ui, x, y, button)
@@ -381,23 +403,30 @@ priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
             } else {
                 classicuo.input.MouseEventType.WheelScrollDown
             }
+            p.plugins.process_mouse(0, if up { 1 } else { -1 })
             classicuo.ui.Ui.mouse_wheel(mut p.ui, p.mouse.position.x, p.mouse.position.y, wheel)
             let _ = classicuo.scenes.Scene.on_mouse_wheel(p.main_scene.scene, up)
             p.events += 1
             p.mouse_events += 1
         }
         .KeyDown { key, mods } => {
-            let normalized = classicuo.input.KeyboardState.on_key_down(
-                mut p.keyboard,
-                classicuo.input.KeyEvent.new(key, mods),
-            )
-            classicuo.ui.Ui.key_down(mut p.ui, normalized.key, normalized.key_mod)
-            classicuo.scenes.Scene.on_key_down(
-                p.main_scene.scene,
-                classicuo.input.KeyEvent.new(normalized.key, normalized.key_mod),
-            )
-            p.events += 1
-            p.key_events += 1
+            let allowed = true
+            if p.world.in_game() {
+                allowed = p.plugins.process_hotkeys(key.to_i32(), mods.to_i32(), true)
+            }
+            if allowed {
+                let normalized = classicuo.input.KeyboardState.on_key_down(
+                    mut p.keyboard,
+                    classicuo.input.KeyEvent.new(key, mods),
+                )
+                classicuo.ui.Ui.key_down(mut p.ui, normalized.key, normalized.key_mod)
+                classicuo.scenes.Scene.on_key_down(
+                    p.main_scene.scene,
+                    classicuo.input.KeyEvent.new(normalized.key, normalized.key_mod),
+                )
+                p.events += 1
+                p.key_events += 1
+            }
         }
         .KeyUp { key, mods } => {
             let normalized = classicuo.input.KeyboardState.on_key_up(
@@ -409,6 +438,9 @@ priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
                 p.main_scene.scene,
                 classicuo.input.KeyEvent.new(normalized.key, normalized.key_mod),
             )
+            if p.world.in_game() {
+                let _ = p.plugins.process_hotkeys(0, 0, false)
+            }
             p.events += 1
             p.key_events += 1
         }
@@ -902,6 +934,7 @@ priv struct App5StepOutput {
 priv fn app5_pipeline_step(mut p: App5Pipeline) -> App5StepOutput fails { classicuo.graphics.GraphicsError } {
     p.frame += 1u64
     p.packets += app5_synthetic_packet_tick(p.version, p.frame)
+    p.plugins.tick()
 
     let tick = 1000i64 + p.frame.to_i64() * 50i64
     let _ = p.world.update(tick)
@@ -952,6 +985,7 @@ priv fn app5_pipeline_step(mut p: App5Pipeline) -> App5StepOutput fails { classi
 }
 
 priv fn app5_pipeline_shutdown(mut p: App5Pipeline) {
+    p.plugins.on_closing()
     p.main_scene.unload()
     p.controller.shutdown()
     let _ = p.world.clear()
@@ -959,15 +993,11 @@ priv fn app5_pipeline_shutdown(mut p: App5Pipeline) {
     classicuo.ui.Ui.dispose(mut p.ui, gid)
 }
 
-priv fn app5_render_demo_frames(
-    version: u32,
-    language: str,
-    settings: classicuo.configuration.Settings,
-    profile: classicuo.configuration.Profile,
+priv fn app5_render_demo_frames_impl(
+    mut pipeline: App5Pipeline,
     frames: u64,
 ) -> (classicuo.graphics.SoftwareFrame, App5RenderReport) fails { classicuo.graphics.GraphicsError } {
     let count = if frames == 0u64 { 1u64 } else { frames }
-    let pipeline = app5_pipeline_new(version, language, settings, profile)
     let pending = 0u64
     let total_draws = 0u64
     let total_quads = 0u64
@@ -985,6 +1015,7 @@ priv fn app5_render_demo_frames(
         last_frame = step.frame
         pending += 1u64
     }
+    let plugins = pipeline.plugins.report()
     let report = App5RenderReport {
         frames: count,
         width: last_frame.width,
@@ -1001,9 +1032,47 @@ priv fn app5_render_demo_frames(
         world_entities: pipeline.world.mobiles.len() + pipeline.world.items.len(),
         ui_controls: pipeline.ui.controls.len(),
         png_bytes: 0u64,
+        plugin_attached: plugins.attached,
+        plugin_initialized: plugins.initialized,
+        plugin_closed: false,
+        plugin_configured: plugins.configured,
+        plugin_loaded: plugins.loaded,
+        plugin_missing: plugins.missing,
+        plugin_ticks: plugins.ticks,
+        plugin_hotkeys: plugins.hotkeys,
+        plugin_mouse: plugins.mouse_events,
+        plugin_focus_gained: plugins.focus_gained,
+        plugin_focus_lost: plugins.focus_lost,
+        plugin_syncs: plugins.plugin_syncs,
     }
     app5_pipeline_shutdown(mut pipeline)
+    report.plugin_closed = true
     (last_frame, report)
+}
+
+priv fn app5_render_demo_frames(
+    version: u32,
+    language: str,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    frames: u64,
+) -> (classicuo.graphics.SoftwareFrame, App5RenderReport) fails { classicuo.graphics.GraphicsError } {
+    let pipeline = app5_pipeline_new(version, language, settings, profile)
+    app5_render_demo_frames_impl(mut pipeline, frames)?
+}
+
+priv fn app5_render_demo_frames_with_plugins(
+    version: u32,
+    language: str,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    frames: u64,
+) -> (classicuo.graphics.SoftwareFrame, App5RenderReport)
+    needs { std.sys.Fs }
+    fails { classicuo.graphics.GraphicsError } {
+    let pipeline = app5_pipeline_new(version, language, settings, profile)
+    pipeline.plugins.initialize(settings, ".")
+    app5_render_demo_frames_impl(mut pipeline, frames)?
 }
 
 priv fn app5_output_path(options: AppOptions) -> str {
@@ -1031,7 +1100,10 @@ priv fn app5_report_line(report: App5RenderReport) -> str {
     line.push("draws=${report.draws}, quads=${report.quads}, triangles=${report.triangles}, ")
     line.push("commands=${report.commands}, hash=${report.hash}, packets=${report.packets}, ")
     line.push("scene_ticks=${report.scene_ticks}, world_ticks=${report.world_ticks}, ")
-    line.push("entities=${report.world_entities}, ui_controls=${report.ui_controls}")
+    line.push("entities=${report.world_entities}, ui_controls=${report.ui_controls}, ")
+    line.push("plugins=${report.plugin_loaded}/${report.plugin_configured}, ")
+    line.push("plugin_ticks=${report.plugin_ticks}, plugin_missing=${report.plugin_missing}, ")
+    line.push("plugin_closed=${report.plugin_closed}")
     line
 }
 
@@ -1047,7 +1119,13 @@ priv fn app5_run_headless_png(
     }
     let path = app5_output_path(options)
     let rendered: Result<(classicuo.graphics.SoftwareFrame, App5RenderReport), classicuo.graphics.GraphicsError> = try {
-        let (frame, report) = app5_render_demo_frames(version, language, settings, profile, options.frames)?
+        let (frame, report) = app5_render_demo_frames_with_plugins(
+            version,
+            language,
+            settings,
+            profile,
+            options.frames,
+        )?
         .Ok((frame, report))
     } catch {
         _ => .Err(classicuo.graphics.GraphicsError.InvalidCommand),
@@ -1088,6 +1166,7 @@ priv fn app5_run_window(
         return app9_run_window_world(options, move set, version, language, profile)
     }
     let pipeline = app5_pipeline_new(version, language, settings, profile)
+    pipeline.plugins.initialize(settings, ".")
     let desc = classicuo.graphics.WindowDesc {
         title: "classicuo.app",
         width: pipeline.width,
@@ -1153,6 +1232,7 @@ priv fn app5_run_window(
         }
         i += 1u64
     }
+    let plugins = pipeline.plugins.report()
     let report = App5RenderReport {
         frames: presented,
         width: last_frame.width,
@@ -1169,9 +1249,22 @@ priv fn app5_run_window(
         world_entities: pipeline.world.mobiles.len() + pipeline.world.items.len(),
         ui_controls: pipeline.ui.controls.len(),
         png_bytes: 0u64,
+        plugin_attached: plugins.attached,
+        plugin_initialized: plugins.initialized,
+        plugin_closed: false,
+        plugin_configured: plugins.configured,
+        plugin_loaded: plugins.loaded,
+        plugin_missing: plugins.missing,
+        plugin_ticks: plugins.ticks,
+        plugin_hotkeys: plugins.hotkeys,
+        plugin_mouse: plugins.mouse_events,
+        plugin_focus_gained: plugins.focus_gained,
+        plugin_focus_lost: plugins.focus_lost,
+        plugin_syncs: plugins.plugin_syncs,
     }
     win.close()
     app5_pipeline_shutdown(mut pipeline)
+    report.plugin_closed = true
     let line = app5_report_line(report)
     let _ = write_line(line)
     let window_line = "window: presented=${presented} frames, mapped_events=${mapped_events}, closed=true"

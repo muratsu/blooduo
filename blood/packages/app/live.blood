@@ -170,6 +170,32 @@ priv struct App8LiveReport {
     command_count: u64
     debug_enabled: bool
     classicuo_command: u16
+    plugins_configured: u64
+    plugins_loaded: u64
+    plugins_missing: u64
+    plugin_ticks: u64
+    plugin_packets_in: u64
+    plugin_packets_in_dropped: u64
+    plugin_packets_in_rewritten: u64
+    plugin_packets_out: u64
+    plugin_packets_out_dropped: u64
+    plugin_packets_out_rewritten: u64
+    plugin_syncs: u64
+    plugin_skill_syncs: u64
+    plugin_spell_syncs: u64
+    plugin_skill_bytes: u64
+    plugin_spell_bytes: u64
+    plugin_syncs_dropped: u64
+    plugin_syncs_rewritten: u64
+    plugin_hotkeys: u64
+    plugin_hotkeys_denied: u64
+    plugin_mouse: u64
+    plugin_player_positions: u64
+    plugin_focus_gained: u64
+    plugin_focus_lost: u64
+    plugin_connected: u64
+    plugin_disconnected: u64
+    plugins_closed: bool
 }
 
 /// Parses `HOST:PORT` (IPv6 literals may be bracketed as `[addr]:port`).
@@ -448,6 +474,7 @@ priv fn app11_live_start_core(
     if profile_file is .Some(_) {
         let _ = session.load_profile_assets()
     }
+    session.initialize_plugins(".")
     session.resize(w.to_i32(), h.to_i32())
     if connected && auto_connect {
         let _ = session.connect(settings.username, settings.password)
@@ -766,6 +793,21 @@ priv fn app9_consume_session_events(
                 pending_sound = .None
                 relay_info = .Some((ip_u32, port, seed, ignore_relay))
             },
+            .Connected { .. } => {
+                app9_flush_pending_sound(mut rt, pending_sound)
+                pending_sound = .None
+                rt.session.plugin_connected()
+            },
+            .Disconnected => {
+                app9_flush_pending_sound(mut rt, pending_sound)
+                pending_sound = .None
+                rt.session.plugin_disconnected()
+            },
+            .PluginPacket { kind, .. } => {
+                app9_flush_pending_sound(mut rt, pending_sound)
+                pending_sound = .None
+                let _ = rt.session.consume_plugin_packet(kind)
+            },
             _ => {
                 app9_flush_pending_sound(mut rt, pending_sound)
                 pending_sound = .None
@@ -884,7 +926,12 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             rt.height = if height == 0u32 { 1u32 } else { height }
             rt.events_applied += 1
         }
-        .Focus { .. } => {
+        .Focus { focused } => {
+            if focused {
+                rt.session.plugin_focus_gained()
+            } else {
+                rt.session.plugin_focus_lost()
+            }
             rt.events_applied += 1
         }
         .MouseMove { x, y } => {
@@ -892,6 +939,9 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             rt.events_applied += 1
         }
         .MouseDown { x, y, button } => {
+            if button != .Left && button != .Right {
+                rt.session.plugin_process_mouse(button.code().to_i32(), 0)
+            }
             let _ = rt.session.request_action(.Input(.MouseDown { x, y, button }))
             let _ = classicuo.scenes.Scene.on_mouse_down(rt.main_scene.scene, button)
             let _ = classicuo.scenes.Scene.on_mouse_down(rt.game_scene.scene, button)
@@ -909,6 +959,7 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             } else {
                 classicuo.input.MouseEventType.WheelScrollDown
             }
+            rt.session.plugin_process_mouse(0, if up { 1 } else { -1 })
             let _ = rt.session.request_action(.Input(.MouseWheel {
                 x: 0,
                 y: 0,
@@ -919,15 +970,25 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             rt.events_applied += 1
         }
         .KeyDown { key, mods } => {
-            let _ = rt.session.request_action(.Input(.KeyDown { key, mods }))
-            let ke = classicuo.input.KeyEvent.new(key, mods)
-            classicuo.scenes.Scene.on_key_down(rt.main_scene.scene, ke)
-            classicuo.scenes.Scene.on_key_down(rt.game_scene.scene, ke)
+            let allowed = true
             if rt.session.snapshot().in_game {
-                if app9_direction_for_key(key) is .Some(direction) {
-                    let _ = rt.session.request_action(.Walk { direction, run: false })
-                    rt.last_key_walk_scalar = app9_walk_scalar_normalized(key)
-                    rt.last_key_walk_tick = rt.tick_count
+                allowed = rt.session.plugin_process_hotkeys(
+                    key.to_i32(),
+                    mods.to_i32(),
+                    true,
+                )
+            }
+            if allowed {
+                let _ = rt.session.request_action(.Input(.KeyDown { key, mods }))
+                let ke = classicuo.input.KeyEvent.new(key, mods)
+                classicuo.scenes.Scene.on_key_down(rt.main_scene.scene, ke)
+                classicuo.scenes.Scene.on_key_down(rt.game_scene.scene, ke)
+                if rt.session.snapshot().in_game {
+                    if app9_direction_for_key(key) is .Some(direction) {
+                        let _ = rt.session.request_action(.Walk { direction, run: false })
+                        rt.last_key_walk_scalar = app9_walk_scalar_normalized(key)
+                        rt.last_key_walk_tick = rt.tick_count
+                    }
                 }
             }
             rt.events_applied += 1
@@ -937,6 +998,9 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             let ke = classicuo.input.KeyEvent.new(key, mods)
             classicuo.scenes.Scene.on_key_up(rt.main_scene.scene, ke)
             classicuo.scenes.Scene.on_key_up(rt.game_scene.scene, ke)
+            if rt.session.snapshot().in_game {
+                let _ = rt.session.plugin_process_hotkeys(0, 0, false)
+            }
             rt.events_applied += 1
         }
         .Text { scalar } => {
@@ -1250,6 +1314,7 @@ priv fn app8_live_prepare(mut rt: App8LiveRuntime)
             rt.should_close = true
         }
     }
+    rt.session.plugin_tick()
     rt.tick_count += 1
     let fps = if rt.fps < 1 { 1 } else { rt.fps }
     let dt = 1000.0f32 / fps.to_f32()
@@ -1507,6 +1572,7 @@ priv fn app8_live_gpu_window_frame(
 
 priv fn app8_live_shutdown(mut rt: App8LiveRuntime)
     needs { std.sys.Net, classicuo.audio_engine.NativeCoreAudio } {
+    rt.session.plugin_closing()
     rt.audio.stop_all()
     rt.audio.close_device()
     rt.main_scene.unload()
@@ -1543,6 +1609,7 @@ priv fn app8_live_finish(mut rt: App8LiveRuntime) -> App8FinishResult
 
 priv fn app8_live_report(rt: App8LiveRuntime, finished: App8FinishResult) -> App8LiveReport {
     let snap = rt.session.snapshot()
+    let plugins = rt.session.plugin_bridge_report()
     let stats = rt.render.renderer.software_stats()
     let hash = 0u64
     let last = rt.last_frame.clone()
@@ -1669,6 +1736,32 @@ priv fn app8_live_report(rt: App8LiveRuntime, finished: App8FinishResult) -> App
         command_count: snap.command_count,
         debug_enabled: snap.debug_enabled,
         classicuo_command: snap.last_classicuo_command,
+        plugins_configured: plugins.configured,
+        plugins_loaded: plugins.loaded,
+        plugins_missing: plugins.missing,
+        plugin_ticks: plugins.ticks,
+        plugin_packets_in: plugins.packets_in,
+        plugin_packets_in_dropped: plugins.packets_in_dropped,
+        plugin_packets_in_rewritten: plugins.packets_in_rewritten,
+        plugin_packets_out: plugins.packets_out,
+        plugin_packets_out_dropped: plugins.packets_out_dropped,
+        plugin_packets_out_rewritten: plugins.packets_out_rewritten,
+        plugin_syncs: plugins.plugin_syncs,
+        plugin_skill_syncs: plugins.skill_syncs,
+        plugin_spell_syncs: plugins.spell_syncs,
+        plugin_skill_bytes: plugins.skill_bytes,
+        plugin_spell_bytes: plugins.spell_bytes,
+        plugin_syncs_dropped: plugins.syncs_dropped,
+        plugin_syncs_rewritten: plugins.syncs_rewritten,
+        plugin_hotkeys: plugins.hotkeys,
+        plugin_hotkeys_denied: plugins.hotkeys_denied,
+        plugin_mouse: plugins.mouse_events,
+        plugin_player_positions: plugins.player_positions,
+        plugin_focus_gained: plugins.focus_gained,
+        plugin_focus_lost: plugins.focus_lost,
+        plugin_connected: plugins.connected,
+        plugin_disconnected: plugins.disconnected,
+        plugins_closed: plugins.closing,
     }
 }
 
@@ -1713,7 +1806,13 @@ priv fn app8_print_live_report(report: App8LiveReport, finished: App8FinishResul
     line.push("journal_entries=${report.journal_entries}, journal_standard=${report.journal_standard_open}, journal_alternate=${report.journal_alternate_open}, ")
     line.push("journal_font=${report.journal_latest_font}, journal_unicode=${report.journal_latest_unicode}, journal_type=${report.journal_latest_type}, journal_time=${report.journal_latest_time}, ")
     line.push("clipboard_chars=${report.clipboard_chars}, auto_walk=${report.auto_walk}, auto_walk_x=${report.auto_walk_x}, auto_walk_y=${report.auto_walk_y}, auto_walk_distance=${report.auto_walk_distance}, ")
-    line.push("following=${report.following}, following_target=${report.following_target}")
+    line.push("following=${report.following}, following_target=${report.following_target}, ")
+    line.push("plugins=${report.plugins_loaded}/${report.plugins_configured}, plugins_missing=${report.plugins_missing}, ")
+    line.push("plugin_ticks=${report.plugin_ticks}, plugin_packets_in=${report.plugin_packets_in}, ")
+    line.push("plugin_packets_out=${report.plugin_packets_out}, plugin_syncs=${report.plugin_syncs}, ")
+    line.push("plugin_skills=${report.plugin_skill_syncs}, plugin_spells=${report.plugin_spell_syncs}, ")
+    line.push("plugin_hotkeys=${report.plugin_hotkeys}, plugin_mouse=${report.plugin_mouse}, ")
+    line.push("plugin_closed=${report.plugins_closed}")
     let _ = write_line(line)
     if !finished.write_error.is_empty() {
         let _ = write_line("error: ${finished.write_error}")
