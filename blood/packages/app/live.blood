@@ -83,6 +83,7 @@ priv struct App8LiveRuntime {
     session_events: u64
     events_applied: u64
     login_actions: u64
+    interactive: Option<App11Interactive>
     last_frame: Option<classicuo.graphics.SoftwareFrame>
 }
 
@@ -295,6 +296,37 @@ priv fn app8_live_start(
     classicuo.network.NetClientError,
     classicuo.graphics.GraphicsError,
 } {
+    app11_live_start_core(
+        version,
+        protocol,
+        settings,
+        profile,
+        host,
+        port,
+        width,
+        height,
+        timeout_secs,
+        record,
+        true,
+    )?
+}
+
+priv fn app11_live_start_core(
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+    width: u32,
+    height: u32,
+    timeout_secs: u64,
+    record: Option<str>,
+    auto_connect: bool,
+) -> App8LiveRuntime needs { std.sys.Net, std.sys.Dns, std.sys.Fs } fails {
+    classicuo.network.NetClientError,
+    classicuo.graphics.GraphicsError,
+} {
     let w = if width == 0u32 { 1u32 } else { width }
     let h = if height == 0u32 { 1u32 } else { height }
     let net = classicuo.netio.TcpNetClient.new()
@@ -307,7 +339,7 @@ priv fn app8_live_start(
     }
     let session = classicuo.session.Session.with_version(settings, version)
     session.set_profile(profile)
-    if connected {
+    if connected && auto_connect {
         let _ = session.connect(settings.username, settings.password)
     }
     let core = app8_render_core_new(w, h)?
@@ -363,6 +395,7 @@ priv fn app8_live_start(
         session_events: 0,
         events_applied: 0,
         login_actions: 0,
+        interactive: .None,
         last_frame: .None,
     }
 }
@@ -537,7 +570,9 @@ priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys
     if relay_info is .Some(info) {
         let _ = app9_live_reconnect(mut rt, info.0, info.1, info.2, info.3)
     }
-    app8_live_advance_login(mut rt)
+    if rt.interactive is .None {
+        app8_live_advance_login(mut rt)
+    }
     let outgoing = rt.session.drain_outgoing()
     for packet in outgoing {
         let is_raw_seed = app9_transport_outgoing_is_raw_seed(packet)
@@ -584,6 +619,10 @@ priv fn app9_direction_for_key(key: u32) -> Option<classicuo.game.Direction> {
 }
 
 priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
+    if rt.interactive is .Some(_) {
+        app11_interactive_apply_event(mut rt, ev)
+        return
+    }
     match ev {
         .None => {}
         .Quit | .Close => {
@@ -924,10 +963,22 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
     rt.tick_count += 1
     let fps = if rt.fps < 1 { 1 } else { rt.fps }
     let dt = 1000.0f32 / fps.to_f32()
+    if rt.interactive is .Some(_) {
+        app11_interactive_pre_tick(mut rt)
+    }
     let _ = rt.session.tick(dt)
+    if rt.interactive is .Some(_) {
+        app11_interactive_post_tick(mut rt)
+    }
     let _ = rt.audio.process_frames(512u64)
     let maybe = app8_live_render_frame(mut rt)?
-    if maybe is .Some(frame) {
+    if maybe is .Some(base) {
+        let frame = if rt.interactive is .Some(_) {
+            let overlaid = app11_interactive_overlay(mut rt, base)?
+            overlaid
+        } else {
+            base
+        }
         rt.frames_rendered += 1
         rt.last_frame = .Some(frame.clone())
         return .Some(frame)
@@ -1290,7 +1341,13 @@ priv fn app8_run_live(
 } {
     let (host, port) = app8_connect_target(options, config.settings)
     let dataset = app8_load_dataset(config.settings)
-    let mode = if app5_should_open_window(options) { "window" } else { "headless" }
+    let mode = if options.interactive {
+        if app5_should_open_window(options) { "interactive-window" } else { "interactive-headless" }
+    } else if app5_should_open_window(options) {
+        "window"
+    } else {
+        "headless"
+    }
     let _ = write_line("$APP_NAME $APP_VERSION (live-$mode)")
     let _ = write_line("client version: $sanitized (packed=$version, protocol=$protocol)")
     let settings_line = "settings: loaded=${config.settings_loaded}, server=$host:$port, "
@@ -1309,7 +1366,14 @@ priv fn app8_run_live(
     transport_line.push("compression=on-after-relay, protocol=$protocol, protocol_zero=${app9_protocol_is_zero(version)}")
     let _ = write_line(transport_line)
     app8_print_dataset(dataset)
-    let code = if app5_should_open_window(options) {
+    if options.interactive {
+        let _ = write_line("interactive: login/character/gump UI enabled (submit login form to connect session)")
+    }
+    let code = if options.interactive && app5_should_open_window(options) {
+        app11_live_run_window(options, version, protocol, config.settings, config.profile, host, port)
+    } else if options.interactive {
+        app11_live_run_headless(options, version, protocol, config.settings, config.profile, host, port)
+    } else if app5_should_open_window(options) {
         app8_live_run_window(options, version, protocol, config.settings, config.profile, host, port)
     } else {
         app8_live_run_headless(options, version, protocol, config.settings, config.profile, host, port)

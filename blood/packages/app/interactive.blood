@@ -1,0 +1,1029 @@
+// Interactive live runtime for classicuo.app.
+//
+// `--interactive` dials the TCP socket but waits for the login form before calling
+// `Session.connect`. Each frame renders the background scene/world and overlays either
+// `classicuo.login_ui.LoginUi.ui` (login/server/character/creation) or a clone of the
+// session UI tree (in-game gumps/containers) through `classicuo.ui_renderer`.
+// Window input is routed to LoginUi handlers or Session Input requests; login state,
+// server lists, characters, cities, features and popups are synced from the Session.
+
+namespace classicuo.app
+
+priv const APP11_CRYPTER_KEY: str = "classicuo"
+priv const APP11_DOUBLE_CLICK_MS: u64 = 350u64
+priv const APP11_DOUBLE_CLICK_SLOP: i32 = 4
+
+priv struct App11Interactive {
+    pub login: classicuo.login_ui.LoginUi
+    pub ui_dataset: Option<classicuo.asset_set.UODataSet>
+    pub servers_synced: bool
+    pub characters_synced: bool
+    pub cities_synced: bool
+    pub servers_sig: u64
+    pub characters_sig: u64
+    pub cities_sig: u64
+    pub features_synced: bool
+    pub features_flags: u32
+    pub features_max_chars: u32
+    pub features_tooltips: bool
+    pub features_popup: bool
+    pub features_paperdoll: bool
+    pub locked_flags: u32
+    pub last_popup_message: str
+    pub last_popup_shown: bool
+    pub quit_requested: bool
+    pub open_credits_requested: bool
+    pub save_account: bool
+    pub auto_login: bool
+    pub login_music: bool
+    pub music_volume: i32
+    pub actions_applied: u64
+    pub mouse_x: i32
+    pub mouse_y: i32
+    pub last_down_time: u64
+    pub last_down_x: i32
+    pub last_down_y: i32
+    pub last_down_button: classicuo.input.MouseButtonType
+    pub suppress_mouse_up: bool
+    pub render_frames: u64
+    pub last_ui_in_game: bool
+    pub last_ui_controls: u64
+    pub last_stats: classicuo.ui_renderer.UiDrawStats
+}
+
+@overflow(wrap)
+priv fn app11_hash_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 0x0000_0100_0000_01b3u64
+}
+
+priv fn app11_hash_str(h: u64, text: str) -> u64 {
+    let acc = h
+    for c in text.chars() {
+        acc = app11_hash_u64(acc, c.to_u64())
+    }
+    acc
+}
+
+priv fn app11_hash_bool(h: u64, value: bool) -> u64 {
+    if value {
+        app11_hash_u64(h, 1u64)
+    } else {
+        app11_hash_u64(h, 0u64)
+    }
+}
+
+priv fn app11_settings_for_login(
+    settings: classicuo.configuration.Settings,
+) -> classicuo.configuration.Settings {
+    let copy = settings.clone()
+    if !copy.password.is_empty()
+        && !copy.password.starts_with("1-")
+        && !copy.password.starts_with("1+")
+    {
+        copy.password = classicuo.utility.encrypt(copy.password, APP11_CRYPTER_KEY)
+    }
+    copy
+}
+
+priv fn app11_try_load_ui_dataset(
+    settings: classicuo.configuration.Settings,
+) -> Option<classicuo.asset_set.UODataSet> needs { std.sys.Fs } {
+    let data_dir = settings.ultima_online_directory.trim()
+    if data_dir.is_empty() || !fs_is_dir(data_dir) {
+        return .None
+    }
+    let opts = classicuo.asset_set.AssetSetOptions.from_settings(settings)
+    let set = classicuo.asset_set.UODataSet.load(opts)
+    if set.gumps_loaded() {
+        .Some(set)
+    } else {
+        .None
+    }
+}
+
+priv fn app11_interactive_new(
+    settings: classicuo.configuration.Settings,
+    version: u32,
+    width: u32,
+    height: u32,
+    move ui_dataset: Option<classicuo.asset_set.UODataSet>,
+) -> App11Interactive {
+    let login_settings = app11_settings_for_login(settings)
+    let ui = classicuo.ui.Ui.new(width.to_i32(), height.to_i32())
+    let login = classicuo.login_ui.LoginUi.with_ui(
+        move ui,
+        login_settings,
+        version,
+        APP_VERSION,
+        APP11_CRYPTER_KEY,
+    )
+    let save_account = login.save_account
+    let auto_login = login.auto_login
+    let login_music = login.login_music
+    let music_volume = login.music_volume
+    App11Interactive {
+        login,
+        ui_dataset,
+        servers_synced: false,
+        characters_synced: false,
+        cities_synced: false,
+        servers_sig: 0,
+        characters_sig: 0,
+        cities_sig: 0,
+        features_synced: false,
+        features_flags: 0,
+        features_max_chars: 0,
+        features_tooltips: false,
+        features_popup: false,
+        features_paperdoll: false,
+        locked_flags: 0,
+        last_popup_message: "",
+        last_popup_shown: false,
+        quit_requested: false,
+        open_credits_requested: false,
+        save_account,
+        auto_login,
+        login_music,
+        music_volume,
+        actions_applied: 0,
+        mouse_x: 0,
+        mouse_y: 0,
+        last_down_time: 0,
+        last_down_x: 0,
+        last_down_y: 0,
+        last_down_button: .None,
+        suppress_mouse_up: false,
+        render_frames: 0,
+        last_ui_in_game: false,
+        last_ui_controls: 0,
+        last_stats: classicuo.ui_renderer.UiDrawStats {},
+    }
+}
+
+/// Interactive live startup: connects the TCP socket and session transport but does
+/// not call `Session.connect` until the login form emits `Connect`.
+priv fn app11_live_start(
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+    width: u32,
+    height: u32,
+    timeout_secs: u64,
+    record: Option<str>,
+) -> App8LiveRuntime needs { std.sys.Net, std.sys.Dns, std.sys.Fs } fails {
+    classicuo.network.NetClientError,
+    classicuo.graphics.GraphicsError,
+} {
+    let rt = app11_live_start_core(
+        version,
+        protocol,
+        settings,
+        profile,
+        host,
+        port,
+        width,
+        height,
+        timeout_secs,
+        record,
+        false,
+    )?
+    let dataset: Option<classicuo.asset_set.UODataSet> = if rt.world is .Some(_) {
+        .None
+    } else {
+        app11_try_load_ui_dataset(settings)
+    }
+    rt.interactive = .Some(app11_interactive_new(
+        settings,
+        version,
+        rt.width,
+        rt.height,
+        move dataset,
+    ))
+    rt
+}
+
+priv fn app11_live_start_safe(
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+    width: u32,
+    height: u32,
+    timeout_secs: u64,
+    record: Option<str>,
+) -> Result<App8LiveRuntime, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs } {
+    let result: Result<App8LiveRuntime, str> = try {
+        .Ok(app11_live_start(
+            version,
+            protocol,
+            settings,
+            profile,
+            host,
+            port,
+            width,
+            height,
+            timeout_secs,
+            record,
+        )?)
+    } catch {
+        classicuo.network.NetClientError.EmptyAddress => .Err("empty server address"),
+        classicuo.network.NetClientError.InvalidUri => .Err("invalid server endpoint"),
+        classicuo.graphics.GraphicsError.ZeroSize
+        | classicuo.graphics.GraphicsError.InvalidPixels
+        | classicuo.graphics.GraphicsError.TextureExists
+        | classicuo.graphics.GraphicsError.InvalidTexture
+        | classicuo.graphics.GraphicsError.TextureMissing
+        | classicuo.graphics.GraphicsError.RenderTargetExists
+        | classicuo.graphics.GraphicsError.InvalidRenderTarget
+        | classicuo.graphics.GraphicsError.RenderTargetMissing
+        | classicuo.graphics.GraphicsError.NoActiveFrame
+        | classicuo.graphics.GraphicsError.FrameActive
+        | classicuo.graphics.GraphicsError.FrameNotEnded
+        | classicuo.graphics.GraphicsError.NoCompletedFrame
+        | classicuo.graphics.GraphicsError.ScissorUnderflow
+        | classicuo.graphics.GraphicsError.InvalidCommand => .Err("interactive renderer initialization failed"),
+    }
+    result
+}
+
+// ── Login/session data sync ─────────────────────────────────────────────────
+
+priv fn app11_build_servers(
+    s: classicuo.session.Session,
+) -> (Vec<classicuo.gumps.ServerListEntry>, u64) {
+    let entries = Vec.new<classicuo.gumps.ServerListEntry>()
+    let infos = s.servers()
+    let mut_h = app11_hash_u64(0xcbf2_9ce4_8422_2325u64, infos.len())
+    for info in infos {
+        let status: classicuo.gumps.PingStatus = if info.ping_status_success {
+            .Success
+        } else {
+            .Unknown(0)
+        }
+        entries.push(classicuo.gumps.ServerListEntry {
+            index: info.index,
+            name: info.name.clone(),
+            percent_full: info.percent_full,
+            timezone: info.timezone,
+            address: info.address,
+            ping: info.ping,
+            packet_loss: info.packet_loss,
+            ping_status: status,
+        })
+        mut_h = app11_hash_u64(mut_h, info.index.to_u64())
+        mut_h = app11_hash_str(mut_h, info.name)
+        mut_h = app11_hash_u64(mut_h, info.percent_full.to_u64())
+        mut_h = app11_hash_u64(mut_h, info.timezone.to_u64())
+        mut_h = app11_hash_u64(mut_h, info.address.to_u64())
+        mut_h = app11_hash_u64(mut_h, info.ping.to_u64())
+        mut_h = app11_hash_u64(mut_h, info.packet_loss.to_u64())
+        mut_h = app11_hash_bool(mut_h, info.ping_status_success)
+    }
+    (entries, mut_h)
+}
+
+priv fn app11_build_characters(
+    s: classicuo.session.Session,
+) -> (Vec<str>, u64) {
+    let names = Vec.new<str>()
+    let infos = s.characters()
+    let mut_h = app11_hash_u64(0xcbf2_9ce4_8422_2325u64, infos.len())
+    for info in infos {
+        names.push(info.name.clone())
+        mut_h = app11_hash_str(mut_h, info.name)
+    }
+    (names, mut_h)
+}
+
+priv fn app11_build_cities(
+    s: classicuo.session.Session,
+) -> (Vec<classicuo.gumps.CityInfo>, u64) {
+    let entries = Vec.new<classicuo.gumps.CityInfo>()
+    let infos = s.cities()
+    let mut_h = app11_hash_u64(0xcbf2_9ce4_8422_2325u64, infos.len())
+    for info in infos {
+        entries.push(classicuo.gumps.CityInfo {
+            index: info.index,
+            city: info.city.clone(),
+            building: info.building.clone(),
+            description: info.description.clone(),
+            x: info.x,
+            y: info.y,
+            z: info.z,
+            map: info.map,
+            is_new_city: info.is_new_city,
+        })
+        mut_h = app11_hash_u64(mut_h, info.index.to_u64())
+        mut_h = app11_hash_str(mut_h, info.city)
+        mut_h = app11_hash_str(mut_h, info.building)
+        mut_h = app11_hash_str(mut_h, info.description)
+        mut_h = app11_hash_u64(mut_h, info.x.to_u64())
+        mut_h = app11_hash_u64(mut_h, info.y.to_u64())
+        mut_h = app11_hash_u64(mut_h, info.z.to_u64())
+        mut_h = app11_hash_u64(mut_h, info.map.to_u64())
+        mut_h = app11_hash_bool(mut_h, info.is_new_city)
+    }
+    (entries, mut_h)
+}
+
+priv fn app11_sync_login_state(
+    mut state: App11Interactive,
+    s: classicuo.session.Session,
+) {
+    let info = s.login_info()
+    if info.login_step == .PopUpMessage && !info.popup_message.is_empty() {
+        if !state.last_popup_shown
+            || state.last_popup_message != info.popup_message
+        {
+            state.login.show_popup(info.popup_message.clone())
+            state.login.popup_auto = true
+            state.last_popup_message = info.popup_message.clone()
+            state.last_popup_shown = true
+        }
+    } else if info.login_step != .PopUpMessage {
+        state.last_popup_message = ""
+        state.last_popup_shown = false
+    }
+
+    let (servers, servers_sig) = app11_build_servers(s)
+    if !state.servers_synced || state.servers_sig != servers_sig {
+        state.login.set_servers(servers)
+        state.servers_sig = servers_sig
+        state.servers_synced = true
+    }
+
+    let (characters, characters_sig) = app11_build_characters(s)
+    if !state.characters_synced || state.characters_sig != characters_sig {
+        state.login.set_characters(characters)
+        state.characters_sig = characters_sig
+        state.characters_synced = true
+    }
+
+    let (cities, cities_sig) = app11_build_cities(s)
+    if !state.cities_synced || state.cities_sig != cities_sig {
+        state.login.set_cities(cities)
+        state.cities_sig = cities_sig
+        state.cities_synced = true
+    }
+
+    let feats = s.features()
+    let locked = classicuo.game.LockedFeatures.new()
+    locked.set_flags(s.locked_features())
+    let locked_flags = locked.flags
+    let features_changed = !state.features_synced
+        || state.features_flags != feats.flags
+        || state.features_max_chars != feats.max_chars
+        || state.features_tooltips != feats.tooltips_enabled
+        || state.features_popup != feats.popup_enabled
+        || state.features_paperdoll != feats.paperdoll_books
+        || state.locked_flags != locked_flags
+    if features_changed {
+        state.login.set_features(feats, locked)
+        state.features_flags = feats.flags
+        state.features_max_chars = feats.max_chars
+        state.features_tooltips = feats.tooltips_enabled
+        state.features_popup = feats.popup_enabled
+        state.features_paperdoll = feats.paperdoll_books
+        state.locked_flags = locked_flags
+        state.features_synced = true
+    }
+
+    state.login.sync_session(s)
+}
+
+// ── Login action application ────────────────────────────────────────────────
+
+priv fn app11_login_action_is_session(action: classicuo.login_ui.LoginUiAction) -> bool {
+    match action {
+        .Connect { .. }
+        | .SelectServer(_)
+        | .SelectCharacter(_)
+        | .DeleteCharacter(_)
+        | .StartCharacterCreation
+        | .CreateCharacter { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn app11_apply_login_actions(
+    mut state: App11Interactive,
+    mut rt: App8LiveRuntime,
+) {
+    let actions = std.mem.take(mut state.login.actions)
+    for action in move actions {
+        if app11_login_action_is_session(action) {
+            let ok = state.login.apply_action(mut rt.session, action)
+            if ok {
+                state.actions_applied += 1
+            }
+        } else {
+            match action {
+                .Back => {
+                    if rt.session.login_step_back() {
+                        state.actions_applied += 1
+                    }
+                    state.login.sync_session(rt.session)
+                },
+                .Quit => {
+                    state.quit_requested = true
+                    rt.should_close = true
+                    state.actions_applied += 1
+                },
+                .OpenCredits => {
+                    state.open_credits_requested = true
+                    state.login.show_popup("ClassicUO Blood port")
+                    state.actions_applied += 1
+                },
+                .SaveSettings { save_account, auto_login } => {
+                    state.save_account = save_account
+                    state.auto_login = auto_login
+                    state.login.save_account = save_account
+                    state.login.auto_login = auto_login
+                    state.actions_applied += 1
+                },
+                .MusicUpdated { enabled, volume } => {
+                    state.login_music = enabled
+                    state.music_volume = volume
+                    rt.audio.music_enabled = enabled
+                    rt.audio.music_volume = app9_volume_fraction(volume.to_i64())
+                    state.actions_applied += 1
+                },
+                .DismissPopup => {
+                    if rt.session.login_step() == .PopUpMessage {
+                        let _ = rt.session.login_step_back()
+                    }
+                    state.last_popup_shown = false
+                    state.last_popup_message = ""
+                    state.login.sync_session(rt.session)
+                    state.actions_applied += 1
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn app11_interactive_pre_tick(mut rt: App8LiveRuntime) {
+    let state_opt = std.mem.take(mut rt.interactive)
+    match move state_opt {
+        .None => {
+            rt.interactive = .None
+        },
+        .Some(state) => {
+            app11_sync_login_state(mut state, rt.session)
+            let now = rt.tick_count * 16u64
+            classicuo.login_ui.LoginUi.update(mut state.login, now)
+            app11_apply_login_actions(mut state, mut rt)
+            app11_sync_login_state(mut state, rt.session)
+            if state.quit_requested {
+                rt.should_close = true
+            }
+            rt.interactive = .Some(state)
+        },
+    }
+}
+
+priv fn app11_interactive_post_tick(mut rt: App8LiveRuntime) {
+    let state_opt = std.mem.take(mut rt.interactive)
+    match move state_opt {
+        .None => {
+            rt.interactive = .None
+        },
+        .Some(state) => {
+            app11_sync_login_state(mut state, rt.session)
+            rt.interactive = .Some(state)
+        },
+    }
+}
+
+// ── Input routing ───────────────────────────────────────────────────────────
+
+priv fn app11_apply_resize(
+    mut state: App11Interactive,
+    mut rt: App8LiveRuntime,
+    width: u32,
+    height: u32,
+) {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    rt.width = w
+    rt.height = h
+    rt.session.resize(w.to_i32(), h.to_i32())
+    state.login.ui.client_width = w.to_i32()
+    state.login.ui.client_height = h.to_i32()
+    let root = state.login.ui.root
+    if root < state.login.ui.controls.len() {
+        state.login.ui.controls[root].width = w.to_i32()
+        state.login.ui.controls[root].height = h.to_i32()
+    }
+}
+
+priv fn app11_is_double_click(
+    state: App11Interactive,
+    now: u64,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if button != .Left || state.last_down_button != .Left || state.last_down_time == 0u64 {
+        return false
+    }
+    if now < state.last_down_time || now - state.last_down_time > APP11_DOUBLE_CLICK_MS {
+        return false
+    }
+    let dx = if x >= state.last_down_x { x - state.last_down_x } else { state.last_down_x - x }
+    let dy = if y >= state.last_down_y { y - state.last_down_y } else { state.last_down_y - y }
+    dx <= APP11_DOUBLE_CLICK_SLOP && dy <= APP11_DOUBLE_CLICK_SLOP
+}
+
+priv fn app11_record_down(
+    mut state: App11Interactive,
+    now: u64,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) {
+    state.last_down_time = now
+    state.last_down_x = x
+    state.last_down_y = y
+    state.last_down_button = button
+}
+
+priv fn app11_apply_login_event(
+    mut state: App11Interactive,
+    mut rt: App8LiveRuntime,
+    ev: App5InputEvent,
+) {
+    match ev {
+        .None => {},
+        .Quit | .Close => {
+            rt.should_close = true
+            rt.events_applied += 1
+        },
+        .Resize { width, height } => {
+            app11_apply_resize(mut state, mut rt, width, height)
+            rt.events_applied += 1
+        },
+        .Focus { .. } => {
+            rt.events_applied += 1
+        },
+        .MouseMove { x, y } => {
+            state.mouse_x = x
+            state.mouse_y = y
+            let _ = state.login.handle_mouse_move(x, y)
+            rt.events_applied += 1
+        },
+        .MouseDown { x, y, button } => {
+            state.mouse_x = x
+            state.mouse_y = y
+            let now = rt.tick_count * 16u64
+            if app11_is_double_click(state, now, x, y, button) {
+                state.last_down_time = 0u64
+                state.suppress_mouse_up = true
+                let _ = state.login.handle_mouse_double_click(x, y, button)
+            } else {
+                app11_record_down(mut state, now, x, y, button)
+                state.suppress_mouse_up = false
+                let _ = state.login.handle_mouse_down(x, y, button)
+            }
+            rt.events_applied += 1
+        },
+        .MouseUp { x, y, button } => {
+            state.mouse_x = x
+            state.mouse_y = y
+            if state.suppress_mouse_up {
+                state.suppress_mouse_up = false
+            } else {
+                let _ = state.login.handle_mouse_up(x, y, button)
+            }
+            rt.events_applied += 1
+        },
+        .MouseWheel { up, .. } => {
+            let delta = if up {
+                classicuo.input.MouseEventType.WheelScrollUp
+            } else {
+                classicuo.input.MouseEventType.WheelScrollDown
+            }
+            let _ = state.login.handle_mouse_wheel(state.mouse_x, state.mouse_y, delta)
+            rt.events_applied += 1
+        },
+        .KeyDown { key, mods } => {
+            let _ = state.login.key_down(key, mods)
+            rt.events_applied += 1
+        },
+        .KeyUp { key, mods } => {
+            let _ = state.login.key_up(key, mods)
+            rt.events_applied += 1
+        },
+        .Text { scalar } => {
+            let _ = state.login.text_input(scalar)
+            rt.events_applied += 1
+        },
+    }
+}
+
+priv fn app11_session_text_focused(s: classicuo.session.Session) -> bool {
+    let snap = s.ui_snapshot()
+    let focused = snap.focused
+    if focused is .Some(fid) {
+        for i in 0..snap.controls.len() {
+            if snap.controls[i].id == fid {
+                return !snap.controls[i].is_disposed
+                    && (snap.controls[i].has_text_box
+                        || snap.controls[i].is_editable
+                        || snap.controls[i].accept_keyboard_input)
+            }
+        }
+    }
+    false
+}
+
+priv fn app11_apply_game_event(
+    mut state: App11Interactive,
+    mut rt: App8LiveRuntime,
+    ev: App5InputEvent,
+) {
+    match ev {
+        .None => {},
+        .Quit | .Close => {
+            rt.should_close = true
+            rt.events_applied += 1
+        },
+        .Resize { width, height } => {
+            app11_apply_resize(mut state, mut rt, width, height)
+            rt.events_applied += 1
+        },
+        .Focus { .. } => {
+            rt.events_applied += 1
+        },
+        .MouseMove { x, y } => {
+            state.mouse_x = x
+            state.mouse_y = y
+            let _ = rt.session.request_action(.Input(.MouseMove { x, y }))
+            rt.events_applied += 1
+        },
+        .MouseDown { x, y, button } => {
+            state.mouse_x = x
+            state.mouse_y = y
+            let now = rt.tick_count * 16u64
+            if app11_is_double_click(state, now, x, y, button) {
+                state.last_down_time = 0u64
+                state.suppress_mouse_up = true
+                let _ = rt.session.request_action(.Input(.MouseDoubleClick { x, y, button }))
+            } else {
+                app11_record_down(mut state, now, x, y, button)
+                state.suppress_mouse_up = false
+                let _ = rt.session.request_action(.Input(.MouseDown { x, y, button }))
+            }
+            rt.events_applied += 1
+        },
+        .MouseUp { x, y, button } => {
+            state.mouse_x = x
+            state.mouse_y = y
+            if state.suppress_mouse_up {
+                state.suppress_mouse_up = false
+            } else {
+                let _ = rt.session.request_action(.Input(.MouseUp { x, y, button }))
+            }
+            rt.events_applied += 1
+        },
+        .MouseWheel { up, .. } => {
+            let delta = if up {
+                classicuo.input.MouseEventType.WheelScrollUp
+            } else {
+                classicuo.input.MouseEventType.WheelScrollDown
+            }
+            let _ = rt.session.request_action(.Input(.MouseWheel {
+                x: state.mouse_x,
+                y: state.mouse_y,
+                delta,
+            }))
+            rt.events_applied += 1
+        },
+        .KeyDown { key, mods } => {
+            let text_focused = app11_session_text_focused(rt.session)
+            let _ = rt.session.request_action(.Input(.KeyDown { key, mods }))
+            if !text_focused && rt.session.snapshot().in_game {
+                if app9_direction_for_key(key) is .Some(direction) {
+                    let _ = rt.session.request_action(.Walk { direction, run: false })
+                }
+            }
+            rt.events_applied += 1
+        },
+        .KeyUp { key, mods } => {
+            let _ = rt.session.request_action(.Input(.KeyUp { key, mods }))
+            rt.events_applied += 1
+        },
+        .Text { scalar } => {
+            let _ = rt.session.request_action(.Input(.TextInput { code_point: scalar }))
+            rt.events_applied += 1
+        },
+    }
+}
+
+priv fn app11_interactive_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
+    let state_opt = std.mem.take(mut rt.interactive)
+    match move state_opt {
+        .None => {
+            rt.interactive = .None
+        },
+        .Some(state) => {
+            let snap = rt.session.snapshot()
+            let in_game = snap.in_game || snap.phase == .InGame
+            if in_game {
+                app11_apply_game_event(mut state, mut rt, ev)
+            } else {
+                app11_apply_login_event(mut state, mut rt, ev)
+            }
+            rt.interactive = .Some(state)
+        },
+    }
+}
+
+/// Test/helper entry point: routes an explicit double-click event to the active UI.
+priv fn app11_interactive_mouse_double_click(
+    mut rt: App8LiveRuntime,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) {
+    let state_opt = std.mem.take(mut rt.interactive)
+    match move state_opt {
+        .None => {
+            rt.interactive = .None
+        },
+        .Some(state) => {
+            let snap = rt.session.snapshot()
+            let in_game = snap.in_game || snap.phase == .InGame
+            if in_game {
+                let _ = rt.session.request_action(.Input(.MouseDoubleClick { x, y, button }))
+            } else {
+                state.mouse_x = x
+                state.mouse_y = y
+                let _ = state.login.handle_mouse_double_click(x, y, button)
+            }
+            rt.events_applied += 1
+            rt.interactive = .Some(state)
+        },
+    }
+}
+
+// ── Rendering overlay ───────────────────────────────────────────────────────
+
+priv fn app11_draw_tree_over<P: classicuo.ui_renderer.UiTextureProvider>(
+    base: classicuo.graphics.SoftwareFrame,
+    tree: classicuo.ui.Ui,
+    provider: P,
+) -> (classicuo.graphics.SoftwareFrame, classicuo.ui_renderer.UiDrawStats)
+    fails { classicuo.graphics.GraphicsError } {
+    let opts = classicuo.ui_renderer.UiDrawOptions { draw_base_backgrounds: false }
+    classicuo.ui_renderer.draw_ui_over_frame(base, tree, provider, .None, opts)?
+}
+
+priv fn app11_interactive_overlay(
+    mut rt: App8LiveRuntime,
+    base: classicuo.graphics.SoftwareFrame,
+) -> classicuo.graphics.SoftwareFrame fails { classicuo.graphics.GraphicsError } {
+    let state_opt = std.mem.take(mut rt.interactive)
+    match move state_opt {
+        .None => {
+            rt.interactive = .None
+            base
+        },
+        .Some(state) => {
+            let snap = rt.session.snapshot()
+            let in_game = snap.in_game || snap.phase == .InGame
+            let outcome: Result<
+                (classicuo.graphics.SoftwareFrame, classicuo.ui_renderer.UiDrawStats),
+                classicuo.graphics.GraphicsError,
+            > = try {
+                if in_game {
+                    let tree = rt.session.ui_tree()
+                    if rt.world is .Some(stage) {
+                        .Ok(app11_draw_tree_over(base, tree, stage.dataset)?)
+                    } else if state.ui_dataset is .Some(set) {
+                        .Ok(app11_draw_tree_over(base, tree, set)?)
+                    } else {
+                        .Ok(app11_draw_tree_over(
+                            base,
+                            tree,
+                            classicuo.ui_renderer.UiNoTextures.new(),
+                        )?)
+                    }
+                } else {
+                    if rt.world is .Some(stage) {
+                        .Ok(app11_draw_tree_over(base, state.login.ui, stage.dataset)?)
+                    } else if state.ui_dataset is .Some(set) {
+                        .Ok(app11_draw_tree_over(base, state.login.ui, set)?)
+                    } else {
+                        .Ok(app11_draw_tree_over(
+                            base,
+                            state.login.ui,
+                            classicuo.ui_renderer.UiNoTextures.new(),
+                        )?)
+                    }
+                }
+            } catch {
+                err => .Err(err),
+            }
+            match move outcome {
+                .Ok(pair) => {
+                    state.last_stats = pair.1.clone()
+                    state.render_frames += 1
+                    state.last_ui_in_game = in_game
+                    state.last_ui_controls = if in_game {
+                        rt.session.snapshot().ui_controls
+                    } else {
+                        state.login.ui.controls.len()
+                    }
+                    let frame = pair.0
+                    rt.interactive = .Some(state)
+                    frame
+                },
+                .Err(err) => {
+                    rt.interactive = .Some(state)
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+// ── Interactive live run loops ──────────────────────────────────────────────
+
+priv fn app11_live_run_headless(
+    options: AppOptions,
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let started = app11_live_start_safe(
+        version,
+        protocol,
+        settings,
+        profile,
+        host,
+        port,
+        options.width,
+        options.height,
+        options.timeout_secs,
+        options.record,
+    )
+    let rt = match started {
+        .Err(message) => {
+            let _ = write_line("error: $message")
+            return 1
+        },
+        .Ok(runtime) => runtime,
+    }
+    if !rt.connected {
+        let _ = write_line("error: could not connect to $host:$port")
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        app8_print_live_report(report, finished)
+        return 1
+    }
+    let interval = app8_live_interval_ns(rt.fps)
+    let start_ns = std.sys.Clock.now()
+    let frame_idx: u64 = 0
+    while !rt.should_close && !rt.render_failed {
+        if options.frames_set && frame_idx >= options.frames {
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= start_ns && now - start_ns >= rt.timeout_ns {
+            rt.timed_out = true
+            break
+        }
+        let frame_start = std.sys.Clock.now()
+        let _ = app8_live_frame_safe(mut rt)
+        if rt.render_failed {
+            break
+        }
+        frame_idx += 1
+        app8_live_pace(frame_start, interval)
+    }
+    let finished = app8_live_finish(mut rt)
+    let report = app8_live_report(rt, finished)
+    app8_print_live_report(report, finished)
+    if report.render_failed || !finished.write_error.is_empty() {
+        return 1
+    }
+    0
+}
+
+priv fn app11_live_run_window(
+    options: AppOptions,
+    version: u32,
+    protocol: u32,
+    settings: classicuo.configuration.Settings,
+    profile: classicuo.configuration.Profile,
+    host: str,
+    port: u16,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    ui.WindowHost,
+} {
+    let started = app11_live_start_safe(
+        version,
+        protocol,
+        settings,
+        profile,
+        host,
+        port,
+        options.width,
+        options.height,
+        options.timeout_secs,
+        options.record,
+    )
+    let rt = match started {
+        .Err(message) => {
+            let _ = write_line("error: $message")
+            return 1
+        },
+        .Ok(runtime) => runtime,
+    }
+    if !rt.connected {
+        let _ = write_line("error: could not connect to $host:$port")
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        app8_print_live_report(report, finished)
+        return 1
+    }
+    let win = classicuo.graphics.UiWindowBackend.open(classicuo.graphics.WindowDesc {
+        title: "classicuo.app interactive",
+        width: rt.width,
+        height: rt.height,
+    })
+    if !win.is_open() {
+        let _ = write_line("window: unavailable, falling back to headless interactive loop")
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        app8_print_live_report(report, finished)
+        return app11_live_run_headless(options, version, protocol, settings, profile, host, port)
+    }
+    let interval = app8_live_interval_ns(rt.fps)
+    let start_ns = std.sys.Clock.now()
+    let frame_idx: u64 = 0
+    let presented: u64 = 0
+    let polled_events: u64 = 0
+    while !rt.should_close && !rt.render_failed {
+        if options.frames_set && frame_idx >= options.frames {
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= start_ns && now - start_ns >= rt.timeout_ns {
+            rt.timed_out = true
+            break
+        }
+        let frame_start = std.sys.Clock.now()
+        let events: Vec<classicuo.graphics.WindowEvent> = Vec.new()
+        let _ = win.poll_events(0u64, mut events)
+        for raw in events {
+            polled_events += 1
+            let mapped = app5_map_window_event(raw)
+            app8_live_apply_event(mut rt, mapped)
+        }
+        if !rt.should_close {
+            if app8_live_frame_safe(mut rt) is .Some(frame) {
+                if win.present_frame(frame) {
+                    presented += 1
+                } else {
+                    rt.render_failed = true
+                }
+            }
+            frame_idx += 1
+            app8_live_pace(frame_start, interval)
+        }
+    }
+    win.close()
+    let finished = app8_live_finish(mut rt)
+    let report = app8_live_report(rt, finished)
+    app8_print_live_report(report, finished)
+    let _ = write_line("window: presented=$presented frames, mapped_events=$polled_events, closed=true")
+    if report.render_failed || !finished.write_error.is_empty() {
+        return 1
+    }
+    0
+}

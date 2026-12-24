@@ -38,7 +38,7 @@ blood lint          # finish gate
 | `packages/mp3` | `external/MP3Sharp` | Bit-exact MPEG-1/2/2.5 Layer III decoder, seekable PCM stream, `MusicStream`/file adapter, reference-fixture tests |
 | `packages/netio` | real socket transport | Non-blocking TCP and RFC6455 WebSocket clients, NetClient/Socket driver integration, loopback tests |
 | `packages/session` | end-to-end client session | Unified dispatch for all 5 packet handler parts, UIManager/UODataSet hooks, login/character/container/party/chat/target/house/trade flows, UI tree snapshots/input/gump responses, frame tick, outgoing bytes/render commands |
-| `packages/app` | runnable integration | CLI app: `--self-check`, `--render-demo`/`--world-demo`, `--window`, `--live --connect HOST:PORT` with real TCP + UO encryption/Huffman session, UODataSet + `uo_renderer` scene rendering, and audio engine adapter |
+| `packages/app` | runnable integration | CLI app: `--self-check`, `--render-demo`/`--world-demo`, `--window`, `--live --connect`, and `--interactive` rendered login/character-selection/character-creation/in-game gump UI |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
 | `packages/login_ui` | login/server/character/creation screens | Interactive `classicuo.ui` control-tree login flow: account/password, server list, character selection/delete, character creation, popup dialog, session action dispatch |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |

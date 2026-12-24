@@ -20,6 +20,11 @@ either the deterministic synthetic Gpu pipeline or `classicuo.uo_renderer.UorWor
 - `--no-encryption` — force the plaintext transport path (including legacy protocol-0 versions).
 - `--live`, `--connect HOST:PORT`, `--timeout SEC`, `--record PATH` — live TCP session, paced
   frame loop, PNG recording, graceful shutdown.
+- `--interactive` — live client with the interactive login/server/character/creation and
+  in-game server-gump UI (implies `--live`; use `--width 640 --height 480` or larger for the
+  fixed 640x480 login gumps). The TCP socket connects immediately but `Session.connect` waits
+  for the login form submit; auto-login and `--create-character` fast paths remain for
+  non-interactive `--live`.
 - `--profile PATH`, `--settings PATH`, `--username`, `--password`, `--ip`, `--port`, `--fps`.
 
 ## Runtime wiring
@@ -58,9 +63,34 @@ keeps the plaintext compatibility path (no compression switch). Loopback tests c
 plaintext legacy protocol 0, full encrypted Twofish-MD5 login/relay/character/game
 flow, and audio event delivery.
 
+### Interactive UI (`interactive.blood`)
+
+`--interactive` wraps the live runtime in `classicuo.login_ui.LoginUi`: the login,
+server-selection, character-selection and three-page character-creation screens share one
+`classicuo.ui.Ui` tree, synced every frame from `Session.login_info()`, `servers()`,
+`characters()`/`character_names()`, `cities()`, features and popup messages. Window mouse
+move/down/up/double-click/wheel/key/text events are hit-tested by `LoginUi` handlers and
+drained `LoginUiAction`s are applied through `LoginUi.apply_action`/`Session.request_action`
+(Connect, SelectServer, SelectCharacter, DeleteCharacter, StartCharacterCreation,
+CreateCharacter, Back, Quit, popup dismissal, settings/audio hooks). Resizes update both the
+login UI canvas and `Session.resize`.
+
+Each frame renders the existing synthetic or `UorWorldRenderer` world/scene frame first, then
+overlays the active tree through `classicuo.ui_renderer` (`draw_ui_over_frame`), using a
+loaded `UODataSet` as the gump/art texture provider when available and deterministic fallback
+textures otherwise. Once the session enters game, the overlay switches to a cloned session UI
+tree (`Session.ui_tree()`) containing server gumps/containers; mouse/key/text input is routed
+to `Session.request_action(.Input(...))`, gump button clicks send `0xB1` responses and dispose
+the gump, and arrow/WASD keys still send walk requests when no text field has focus. The
+recorded PNG and native window presentation use the final composited frame.
+
 ## Tests
 
 `blood test packages/app` covers CLI/config/asset inspection/self-check, synthetic
 render-demo determinism, audio memory backend/WAV/profile/no-op behavior, live audio
 events, world renderer synthetic dataset/PNG/live wiring, transport selection,
-plaintext protocol-0 login, and encrypted Twofish loopback handshake.
+plaintext protocol-0 login, encrypted Twofish loopback handshake, and the interactive UI:
+login/server/character/creation snapshots and PNGs, UODataSet texture-provider overlay,
+loopback form-driven login/relay/character creation/enter-world/gump overlay + `0xB1`
+response + dispose, text-field walk suppression, WASD walking, popup dismissal and PNG
+recording, plus bounded headless interactive runs.

@@ -1,0 +1,1077 @@
+// Tests for the interactive login/character/gump UI live client:
+// CLI flags, rendered login/server/character/creation snapshots and PNGs,
+// mouse/key/text routing, session sync, loopback login/creation/relay/game flow,
+// in-game server gump overlay + 0xB1 response/dispose, popup dismissal and WASD walk.
+
+namespace classicuo.app
+
+priv fn app11_test_png_size(bytes: [u8]) -> (u32, u32) {
+    let width = (bytes[16u64].to_u32() << 24u32)
+        | (bytes[17u64].to_u32() << 16u32)
+        | (bytes[18u64].to_u32() << 8u32)
+        | bytes[19u64].to_u32()
+    let height = (bytes[20u64].to_u32() << 24u32)
+        | (bytes[21u64].to_u32() << 16u32)
+        | (bytes[22u64].to_u32() << 8u32)
+        | bytes[23u64].to_u32()
+    (width, height)
+}
+
+priv fn app11_test_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn app11_test_pad_name(mut out: Vec<u8>, name: str) {
+    app11_test_pad_ascii(mut out, name, 30)
+    for _ in 0..30 {
+        out.push_byte(0)
+    }
+}
+
+priv fn app11_test_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn app11_test_send_compressed(peer: std.os.Fd, plain: [u8]) -> ()
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let compressed = classicuo.network.Huffman.compress(plain)
+    classicuo.netio.loopback_write_all(peer, compressed.view_of())?
+}
+
+priv fn app11_test_read_packet(peer: std.os.Fd, version: u32) -> Vec<u8>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let table = classicuo.network.PacketsTable.new(version)
+    let out: Vec<u8> = []
+    let first = classicuo.netio.loopback_read_exact(peer, 1u64)?
+    if first.len() == 0u64 {
+        return out
+    }
+    let id = first[0u64]
+    out.push(id)
+    let len = table.get_packet_length(id.to_u64())
+    if len < 0 {
+        let header = classicuo.netio.loopback_read_exact(peer, 2u64)?
+        if header.len() < 2u64 {
+            return out
+        }
+        out.push(header[0u64])
+        out.push(header[1u64])
+        let total = (header[0u64].to_u64() << 8u64) | header[1u64].to_u64()
+        if total > 3u64 {
+            let rest = classicuo.netio.loopback_read_exact(peer, total - 3u64)?
+            out.push_bytes(rest.view_of())
+        }
+    } else {
+        let n = len.to_u64()
+        if n > 1u64 {
+            let rest = classicuo.netio.loopback_read_exact(peer, n - 1u64)?
+            out.push_bytes(rest.view_of())
+        }
+    }
+    out
+}
+
+priv fn app11_test_point_for(ui: classicuo.ui.Ui, target: u64) -> (i32, i32) {
+    let cx = ui.screen_x(target) + ui.controls[target].width / 2
+    let cy = ui.screen_y(target) + ui.controls[target].height / 2
+    if ui.hit_test(cx, cy) == .Some(target) {
+        return (cx, cy)
+    }
+    let x = 0
+    while x < ui.client_width {
+        let y = 0
+        while y < ui.client_height {
+            if ui.hit_test(x, y) == .Some(target) {
+                return (x, y)
+            }
+            y += 2
+        }
+        x += 2
+    }
+    (cx, cy)
+}
+
+priv fn app11_test_click(mut rt: App8LiveRuntime, x: i32, y: i32) {
+    app8_live_apply_event(mut rt, App5InputEvent.MouseMove { x, y })
+    app8_live_apply_event(mut rt, App5InputEvent.MouseDown { x, y, button: .Left })
+    app8_live_apply_event(mut rt, App5InputEvent.MouseUp { x, y, button: .Left })
+}
+
+priv fn app11_test_type(mut rt: App8LiveRuntime, text: str) {
+    for c in text.chars() {
+        app8_live_apply_event(mut rt, App5InputEvent.Text { scalar: c })
+    }
+}
+
+priv fn app11_test_login_point(rt: App8LiveRuntime, target: u64) -> (i32, i32) {
+    if rt.interactive is .Some(state) {
+        return app11_test_point_for(state.login.ui, target)
+    }
+    (0, 0)
+}
+
+priv fn app11_test_login_click_control(mut rt: App8LiveRuntime, target: u64) {
+    let p = app11_test_login_point(rt, target)
+    app11_test_click(mut rt, p.0, p.1)
+}
+
+priv fn app11_test_frame(mut rt: App8LiveRuntime) -> classicuo.graphics.SoftwareFrame
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll }
+    fails { classicuo.graphics.GraphicsError } {
+    let maybe = app8_live_frame(mut rt)?
+    match maybe {
+        .Some(frame) => frame,
+        .None => fail classicuo.graphics.GraphicsError.NoCompletedFrame,
+    }
+}
+
+priv fn app11_test_changed_pixels(
+    frame: classicuo.graphics.SoftwareFrame,
+    base: [u8; 4],
+    step: u32,
+) -> u64 {
+    let count = 0u64
+    let y = 0u32
+    while y < frame.height {
+        let x = 0u32
+        while x < frame.width {
+            if frame.pixel(x, y) is .Some(p) {
+                if p[0] != base[0] || p[1] != base[1] || p[2] != base[2] {
+                    count += 1
+                }
+            }
+            x += step
+        }
+        y += step
+    }
+    count
+}
+
+priv fn app11_test_render_ui(ui: classicuo.ui.Ui) -> (
+    classicuo.graphics.SoftwareFrame,
+    classicuo.ui_renderer.UiDrawStats,
+) fails { classicuo.graphics.GraphicsError } {
+    let base = classicuo.graphics.SoftwareFrame.new(640u32, 480u32, [0u8, 64u8, 0u8, 255u8])
+    app11_draw_tree_over(base, ui, classicuo.ui_renderer.UiNoTextures.new())?
+}
+
+priv fn app11_test_check_frame(
+    frame: classicuo.graphics.SoftwareFrame,
+    stats: classicuo.ui_renderer.UiDrawStats,
+) -> bool {
+    let changed = app11_test_changed_pixels(frame, [0u8, 64u8, 0u8, 255u8], 5u32)
+    frame.width == 640u32
+        && frame.height == 480u32
+        && stats.gumps_drawn >= 1u64
+        && stats.buttons_drawn >= 1u64
+        && stats.labels_drawn >= 1u64
+        && stats.texts_drawn >= 1u64
+        && stats.draw_calls > 0u64
+        && changed > 500u64
+}
+
+priv fn app11_test_check_png(frame: classicuo.graphics.SoftwareFrame) -> bool {
+    let png = classicuo.graphics.encode_png(frame)
+    if png.len() <= 24u64 {
+        return false
+    }
+    if png[0u64] != 137u8 || png[1u64] != 80u8 || png[2u64] != 78u8 || png[3u64] != 71u8 {
+        return false
+    }
+    let size = app11_test_png_size(png.view_of())
+    size.0 == frame.width && size.1 == frame.height
+}
+
+priv fn app11_test_has_select_server(m: classicuo.login_ui.LoginUi, index: u8) -> bool {
+    for a in m.actions {
+        if a is .SelectServer(i) {
+            if i == index {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn app11_test_has_select_character(m: classicuo.login_ui.LoginUi, index: u32) -> bool {
+    for a in m.actions {
+        if a is .SelectCharacter(i) {
+            if i == index {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn app11_test_has_start_creation(m: classicuo.login_ui.LoginUi) -> bool {
+    for a in m.actions {
+        if a is .StartCharacterCreation {
+            return true
+        }
+    }
+    false
+}
+
+priv fn app11_test_has_create_character(
+    m: classicuo.login_ui.LoginUi,
+    name: str,
+    city: i32,
+    profession: u8,
+) -> bool {
+    for a in m.actions {
+        if a is .CreateCharacter { name: n, city_index, profession: p } {
+            if n == name && city_index == city && p == profession {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn app11_test_char_control(rt: App8LiveRuntime, slot: u32) -> u64 {
+    if rt.interactive is .Some(state) {
+        for i in 0..state.login.character_model.entries.len() {
+            if state.login.character_model.entries[i].index == slot {
+                return state.login.character_model.entries[i].control
+            }
+        }
+    }
+    0
+}
+
+priv fn app11_test_gump_packet(
+    version: u32,
+    sender: u32,
+    gump_id: u32,
+    x: i32,
+    y: i32,
+    layout: str,
+    lines: [str],
+) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(sender)
+    body.push_u32_be(gump_id)
+    body.push_u32_be(x.to_u32())
+    body.push_u32_be(y.to_u32())
+    body.push_u16_be(layout.len().to_u16())
+    body.push_str(layout)
+    body.push_u16_be(lines.len().to_u16())
+    for line in lines {
+        let units = std.utf16.utf8_to_utf16(line)
+        body.push_u16_be(units.len().to_u16())
+        for u in units {
+            body.push_u16_be(u)
+        }
+    }
+    app11_test_packet(version, 0xB0, body)
+}
+
+priv fn app11_test_find_control(
+    snap: classicuo.session.UiSnapshot,
+    kind: classicuo.ui.ControlKind,
+) -> u64 {
+    for i in 0..snap.controls.len() {
+        if snap.controls[i].kind == kind && !snap.controls[i].is_disposed {
+            return snap.controls[i].id
+        }
+    }
+    0
+}
+
+test "interactive CLI flag parses with existing live and render flags and help mentions it" {
+    let opts = try {
+        parse_args([
+            "--interactive",
+            "--headless",
+            "--connect",
+            "127.0.0.1:2593",
+            "--width",
+            "640",
+            "--height",
+            "480",
+            "--record",
+            "/interactive.png",
+            "--frames",
+            "5",
+            "--data-dir",
+            "/uo",
+            "--username",
+            "alice",
+            "--password",
+            "secret",
+            "--client-version",
+            "7.0.60.0",
+            "--create-character",
+            "Hero",
+            "--city-index",
+            "1",
+            "--profession",
+            "2",
+            "--timeout",
+            "9",
+            "--no-encryption",
+        ])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert opts.interactive
+    assert opts.live
+    assert opts.headless
+    assert !opts.window
+    assert opts.connect is .Some(endpoint) && endpoint == "127.0.0.1:2593"
+    assert opts.width == 640u32 && opts.height == 480u32
+    assert opts.record is .Some(path) && path == "/interactive.png"
+    assert opts.frames == 5u64 && opts.frames_set
+    assert opts.data_dir == "/uo"
+    assert opts.username == "alice" && opts.password == "secret"
+    assert opts.client_version == "7.0.60.0"
+    assert opts.create_character == "Hero"
+    assert opts.create_city == 1 && opts.create_profession == 2u8
+    assert opts.timeout_secs == 9u64
+    assert opts.no_encryption
+    let help = help_text()
+    assert help.contains("--interactive")
+}
+
+test "interactive live login screen renders controls text pixels and png" {
+    let settings = classicuo.configuration.Settings.new()
+    settings.client_version = "7.0.60.0"
+    settings.language = "ENU"
+    settings.username = "alice"
+    settings.password = "secret"
+    let version = classicuo.utility.CV_706000
+    let state = app11_interactive_new(settings, version, 640u32, 480u32, .None)
+    assert state.login.account == "alice"
+    assert state.login.password == "secret"
+    assert state.login.screen == .Login
+    assert state.login.ui.controls[state.login.login_model.account_field].label.text == "alice"
+    assert state.login.ui.controls[state.login.login_model.password_field].label.text == "***"
+    assert state.login.ui.controls[state.login.login_model.gump].is_visible
+
+    let (frame, stats) = app11_test_render_ui(state.login.ui)?
+    assert app11_test_check_frame(frame, stats)
+    assert stats.entries_drawn >= 2u64
+    assert app11_test_check_png(frame)
+}
+
+test "interactive server selection character selection and creation screens render and click" {
+    let settings = classicuo.configuration.Settings.new()
+    settings.client_version = "7.0.60.0"
+    settings.language = "ENU"
+    let version = classicuo.utility.CV_706000
+    let state = app11_interactive_new(settings, version, 640u32, 480u32, .None)
+
+    // Server selection.
+    let servers = Vec.new<classicuo.gumps.ServerListEntry>()
+    servers.push(classicuo.gumps.ServerListEntry.new(3, "Atlantic", 50, 1, 0x0102_0304))
+    servers.push(classicuo.gumps.ServerListEntry.new(9, "Pacific", 10, 2, 0x0506_0708))
+    state.login.set_servers(servers)
+    state.login.show_screen(.ServerSelection)
+    assert state.login.server_model.entries.len() == 2
+    assert state.login.ui.controls[state.login.server_model.entries[0].name_label].label.text == " Atlantic"
+    let (server_frame, server_stats) = app11_test_render_ui(state.login.ui)?
+    assert app11_test_check_frame(server_frame, server_stats)
+    assert app11_test_check_png(server_frame)
+    let server_pt = app11_test_point_for(state.login.ui, state.login.server_model.entries[0].control)
+    let _ = state.login.handle_mouse_move(server_pt.0, server_pt.1)
+    let _ = state.login.handle_mouse_down(server_pt.0, server_pt.1, .Left)
+    let _ = state.login.handle_mouse_up(server_pt.0, server_pt.1, .Left)
+    assert app11_test_has_select_server(state.login, 3u8)
+    state.login.clear_actions()
+
+    // Character selection.
+    let characters: Vec<str> = ["Hero", "", "Mage"]
+    state.login.set_characters(characters)
+    state.login.show_screen(.CharacterSelection)
+    assert state.login.character_model.entries.len() == 2
+    assert state.login.character_model.can_create_char
+    let (char_frame, char_stats) = app11_test_render_ui(state.login.ui)?
+    assert app11_test_check_frame(char_frame, char_stats)
+    assert app11_test_check_png(char_frame)
+    let char_pt = app11_test_point_for(state.login.ui, state.login.character_model.entries[1u64].control)
+    let _ = state.login.handle_mouse_move(char_pt.0, char_pt.1)
+    let _ = state.login.handle_mouse_double_click(char_pt.0, char_pt.1, .Left)
+    assert state.login.selected_character == 2u32
+    assert app11_test_has_select_character(state.login, 2u32)
+    state.login.clear_actions()
+
+    // Start character creation via the New button, then render each page and click through.
+    let new_btn = state.login.character_model.new_button ?? 0u64
+    assert new_btn != 0u64
+    let new_pt = app11_test_point_for(state.login.ui, new_btn)
+    let _ = state.login.handle_mouse_move(new_pt.0, new_pt.1)
+    let _ = state.login.handle_mouse_down(new_pt.0, new_pt.1, .Left)
+    let _ = state.login.handle_mouse_up(new_pt.0, new_pt.1, .Left)
+    assert app11_test_has_start_creation(state.login)
+    assert state.login.screen == .CharacterCreation
+    assert state.login.creation_step is .Name
+    state.login.clear_actions()
+
+    let (name_frame, name_stats) = app11_test_render_ui(state.login.ui)?
+    assert app11_test_check_frame(name_frame, name_stats)
+    assert app11_test_check_png(name_frame)
+    for c in "Newbie".chars() {
+        let _ = state.login.text_input(c)
+    }
+    assert state.login.character_name == "Newbie"
+    assert state.login.ui.controls[state.login.creation.name_field].label.text == "Newbie"
+    let next_pt = app11_test_point_for(state.login.ui, state.login.creation.name_next)
+    let _ = state.login.handle_mouse_move(next_pt.0, next_pt.1)
+    let _ = state.login.handle_mouse_down(next_pt.0, next_pt.1, .Left)
+    let _ = state.login.handle_mouse_up(next_pt.0, next_pt.1, .Left)
+    assert state.login.creation_step is .Profession
+
+    let (prof_frame, prof_stats) = app11_test_render_ui(state.login.ui)?
+    assert app11_test_check_frame(prof_frame, prof_stats)
+    let prof_pt = app11_test_point_for(state.login.ui, state.login.creation.profession_entries[0u64])
+    let _ = state.login.handle_mouse_move(prof_pt.0, prof_pt.1)
+    let _ = state.login.handle_mouse_down(prof_pt.0, prof_pt.1, .Left)
+    let _ = state.login.handle_mouse_up(prof_pt.0, prof_pt.1, .Left)
+    assert state.login.creation_step is .City
+
+    let (city_frame, city_stats) = app11_test_render_ui(state.login.ui)?
+    assert app11_test_check_frame(city_frame, city_stats)
+    assert app11_test_check_png(city_frame)
+    let city_pt = app11_test_point_for(state.login.ui, state.login.creation.city_entries[1u64])
+    let _ = state.login.handle_mouse_move(city_pt.0, city_pt.1)
+    let _ = state.login.handle_mouse_down(city_pt.0, city_pt.1, .Left)
+    let _ = state.login.handle_mouse_up(city_pt.0, city_pt.1, .Left)
+    assert state.login.selected_city_index == 1
+    let expected_city = state.login.city_index
+    let create_pt = app11_test_point_for(state.login.ui, state.login.creation.city_create)
+    let _ = state.login.handle_mouse_move(create_pt.0, create_pt.1)
+    let _ = state.login.handle_mouse_down(create_pt.0, create_pt.1, .Left)
+    let _ = state.login.handle_mouse_up(create_pt.0, create_pt.1, .Left)
+    assert app11_test_has_create_character(state.login, "Newbie", expected_city, 0u8)
+}
+
+test "interactive ui overlay uses UODataSet gump texture provider when data is loaded" {
+    provide { std.sys.MemFs } {
+        let body: Vec<u8> = []
+        for r in 0..4u64 {
+            body.push_u32_le((4u64 + r).to_u32())
+        }
+        for _ in 0..4u64 {
+            body.push_u16_le(0x7C1F)
+            body.push_u16_le(4)
+        }
+        let idx = Vec.zeroed_u8(6u64 * 12u64)
+        let base = 5u64 * 12u64
+        idx.put_u32_le(base, 0)
+        idx.put_u32_le(base + 4u64, body.len().to_u32())
+        idx.put_u32_le(base + 8u64, (4u32 << 16) | 4u32)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.version = classicuo.utility.CV_6000
+        opts.maps_layouts = "64,32"
+        opts.add_preload("gumpart.mul", body)
+        opts.add_preload("gumpidx.mul", idx)
+        let set = classicuo.asset_set.UODataSet.load(opts)
+        assert set.gumps_loaded()
+        let ui = classicuo.ui.Ui.new(64, 64)
+        let _gp = ui.new_gump_pic(ui.root, 8, 8, 12, 12, 5, 0)
+        let base_frame = classicuo.graphics.SoftwareFrame.new(64u32, 64u32, [0u8, 64u8, 0u8, 255u8])
+        let (frame, stats) = app11_draw_tree_over(base_frame, ui, set)?
+        if frame.pixel(9u32, 9u32) is .Some(px) {
+            assert px == [255u8, 0u8, 255u8, 255u8]
+        } else {
+            assert false
+        }
+        assert stats.real_textures >= 1u64
+        assert stats.sprites_drawn >= 1u64
+    }
+}
+
+test "interactive loopback flow drives login creation game gump response walk and png record" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "ali"
+        settings.password = "sec"
+        settings.client_version = "7.0.60"
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+
+        let rt = app11_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            640u32,
+            480u32,
+            5u64,
+            .Some("/interactive_record.png"),
+        )?
+        assert rt.connected
+        assert rt.interactive is .Some(_)
+        assert rt.session.snapshot().phase == .Disconnected
+        assert !rt.session.snapshot().connected
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        // Frame 1: login UI rendered, socket connected, no auto login packets sent.
+        let f1 = app11_test_frame(mut rt)?
+        let login_hash = app5_pixel_hash(f1)
+        assert login_hash != 0u64
+        assert rt.bytes_out == 0u64 && rt.packets_out == 0u64
+        assert rt.session.snapshot().phase == .Disconnected
+        if rt.interactive is .Some(state) {
+            assert state.last_ui_in_game == false
+            assert app11_test_check_frame(f1, state.last_stats)
+        } else {
+            assert false
+        }
+
+        // Type into account/password fields and submit the form with the next-arrow button.
+        let account_ctrl = if rt.interactive is .Some(state) {
+            state.login.login_model.account_field
+        } else {
+            0u64
+        }
+        app11_test_login_click_control(mut rt, account_ctrl)
+        app11_test_type(mut rt, "ce")
+        // Tab focus_next moves to the password field; append "ret".
+        app8_live_apply_event(mut rt, App5InputEvent.KeyDown {
+            key: classicuo.input.KEY_TAB,
+            mods: 0u32,
+        })
+        app8_live_apply_event(mut rt, App5InputEvent.KeyUp {
+            key: classicuo.input.KEY_TAB,
+            mods: 0u32,
+        })
+        app11_test_type(mut rt, "ret")
+        let next_arrow = if rt.interactive is .Some(state) {
+            state.login.login_model.next_arrow
+        } else {
+            0u64
+        }
+        app11_test_login_click_control(mut rt, next_arrow)
+        let _ = app11_test_frame(mut rt)?
+        // Frame 3 flushes the queued seed + first login packets.
+        let _ = app11_test_frame(mut rt)?
+        assert rt.session.snapshot().phase == .Login
+        assert rt.session.snapshot().connected
+        assert rt.session.snapshot().login_step == .VerifyingAccount
+        assert rt.packets_out >= 2u64
+        let p_ef = app11_test_read_packet(peer, version)?
+        let p_80 = app11_test_read_packet(peer, version)?
+        assert p_ef.len() >= 1u64 && p_ef[0u64] == 0xEFu8
+        assert p_80.len() >= 4u64 && p_80[0u64] == 0x80u8
+        assert p_80[1u64] == 'a'
+
+        // Server list -> server selection screen rendered and clickable.
+        let list: Vec<u8> = []
+        list.push_byte(0)
+        list.push_u16_be(1)
+        list.push_u16_be(3)
+        app11_test_pad_ascii(mut list, "Atlantic", 32u64)
+        list.push_byte(50)
+        list.push_byte(1)
+        list.push_u32_be(0x0102_0304)
+        let list_packet = app11_test_packet(version, 0xA8, list)
+        classicuo.netio.loopback_write_all(peer, list_packet.view_of())?
+        let f_server = app11_test_frame(mut rt)?
+        let server_hash = app5_pixel_hash(f_server)
+        assert server_hash != login_hash
+        assert rt.session.snapshot().login_step == .ServerSelection
+        if rt.interactive is .Some(state) {
+            assert state.login.screen == .ServerSelection
+            assert state.login.server_model.entries.len() == 1
+            assert app11_test_check_frame(f_server, state.last_stats)
+        } else {
+            assert false
+        }
+        let server_ctrl = if rt.interactive is .Some(state) {
+            state.login.server_model.entries[0u64].control
+        } else {
+            0u64
+        }
+        app11_test_login_click_control(mut rt, server_ctrl)
+        let _ = app11_test_frame(mut rt)?
+        // Flush 0xA0 select-server packet.
+        let _ = app11_test_frame(mut rt)?
+        let p_a0 = app11_test_read_packet(peer, version)?
+        assert p_a0.len() >= 3u64 && p_a0[0u64] == 0xA0u8
+        assert p_a0[2u64] == 3u8
+
+        // Relay packet reconnects to the relay endpoint and sends seed + second login.
+        let relay: Vec<u8> = []
+        relay.push_u32_le(0x0100_007F)
+        relay.push_u16_be(server.port())
+        relay.push_u32_be(0xDEAD_BEEF)
+        let relay_packet = app11_test_packet(version, 0x8C, relay)
+        classicuo.netio.loopback_write_all(peer, relay_packet.view_of())?
+        let _ = app11_test_frame(mut rt)?
+        assert rt.compression_enabled
+        let relay_peer = server.accept()?
+        defer std.sys.Net.close_quiet(move relay_peer)
+        let relay_seed = classicuo.netio.loopback_read_exact(relay_peer, 4u64)?
+        assert relay_seed.len() == 4u64
+        assert relay_seed[0u64] == 0xDEu8 && relay_seed[1u64] == 0xADu8
+        assert relay_seed[2u64] == 0xBEu8 && relay_seed[3u64] == 0xEFu8
+        let p_91 = app11_test_read_packet(relay_peer, version)?
+        assert p_91.len() >= 1u64 && p_91[0u64] == 0x91u8
+
+        // Character list + one city -> character selection screen rendered.
+        let chars: Vec<u8> = []
+        chars.push_byte(2)
+        app11_test_pad_name(mut chars, "Hero")
+        app11_test_pad_name(mut chars, "")
+        chars.push_byte(1)
+        chars.push_byte(1)
+        app11_test_pad_ascii(mut chars, "Britain", 31u64)
+        app11_test_pad_ascii(mut chars, "Castle", 31u64)
+        chars.push_u32_be(0x0000_0000)
+        let chars_packet = app11_test_packet(version, 0xA9, chars)
+        app11_test_send_compressed(relay_peer, chars_packet.view_of())?
+        let f_chars = app11_test_frame(mut rt)?
+        assert rt.session.snapshot().login_step == .CharacterSelection
+        if rt.interactive is .Some(state) {
+            assert state.login.screen == .CharacterSelection
+            assert state.login.character_model.entries.len() == 1
+            assert state.login.character_model.can_create_char
+            assert state.login.cities.len() == 1
+            assert app11_test_check_frame(f_chars, state.last_stats)
+        } else {
+            assert false
+        }
+
+        // Click New -> creation name page; type name; next -> profession -> city -> create.
+        let new_btn = if rt.interactive is .Some(state) {
+            state.login.character_model.new_button ?? 0u64
+        } else {
+            0u64
+        }
+        assert new_btn != 0u64
+        app11_test_login_click_control(mut rt, new_btn)
+        let f_create_name = app11_test_frame(mut rt)?
+        if rt.interactive is .Some(state) {
+            assert state.login.screen == .CharacterCreation
+            assert state.login.creation_step is .Name
+            assert app11_test_check_frame(f_create_name, state.last_stats)
+        } else {
+            assert false
+        }
+        app11_test_type(mut rt, "Newbie")
+        let name_next = if rt.interactive is .Some(state) {
+            state.login.creation.name_next
+        } else {
+            0u64
+        }
+        app11_test_login_click_control(mut rt, name_next)
+        let f_prof = app11_test_frame(mut rt)?
+        if rt.interactive is .Some(state) {
+            assert state.login.creation_step is .Profession
+            assert app11_test_check_frame(f_prof, state.last_stats)
+        } else {
+            assert false
+        }
+        let prof_entry = if rt.interactive is .Some(state) {
+            state.login.creation.profession_entries[0u64]
+        } else {
+            0u64
+        }
+        app11_test_login_click_control(mut rt, prof_entry)
+        let f_city = app11_test_frame(mut rt)?
+        if rt.interactive is .Some(state) {
+            assert state.login.creation_step is .City
+            assert app11_test_check_frame(f_city, state.last_stats)
+        } else {
+            assert false
+        }
+        let city_entry = if rt.interactive is .Some(state) {
+            state.login.creation.city_entries[0u64]
+        } else {
+            0u64
+        }
+        app11_test_login_click_control(mut rt, city_entry)
+        let city_create = if rt.interactive is .Some(state) {
+            state.login.creation.city_create
+        } else {
+            0u64
+        }
+        app11_test_login_click_control(mut rt, city_create)
+        let _ = app11_test_frame(mut rt)?
+        // Flush character create packet (modern 0xF8 for 7.0.60, legacy 0x00).
+        let _ = app11_test_frame(mut rt)?
+        let p_create = app11_test_read_packet(relay_peer, version)?
+        assert p_create.len() >= 1u64
+        assert p_create[0u64] == 0xF8u8 || p_create[0u64] == 0x00u8
+        assert rt.session.snapshot().login_step == .CharacterCreationDone
+
+        // Server sends updated two-character list; double-click Newbie to enter world.
+        let update: Vec<u8> = []
+        update.push_byte(2)
+        app11_test_pad_name(mut update, "Hero")
+        app11_test_pad_name(mut update, "Newbie")
+        let update_packet = app11_test_packet(version, 0x86, update)
+        app11_test_send_compressed(relay_peer, update_packet.view_of())?
+        let f_char2 = app11_test_frame(mut rt)?
+        if rt.interactive is .Some(state) {
+            assert state.login.screen == .CharacterSelection
+            assert state.login.character_model.entries.len() == 2
+            assert app11_test_check_frame(f_char2, state.last_stats)
+        } else {
+            assert false
+        }
+        let newbie_ctrl = app11_test_char_control(rt, 1u32)
+        assert newbie_ctrl != 0u64
+        let newbie_pt = app11_test_login_point(rt, newbie_ctrl)
+        app11_interactive_mouse_double_click(mut rt, newbie_pt.0, newbie_pt.1, .Left)
+        let _ = app11_test_frame(mut rt)?
+        // Flush select-character packet 0x5D.
+        let _ = app11_test_frame(mut rt)?
+        let p_5d = app11_test_read_packet(relay_peer, version)?
+        assert p_5d.len() >= 1u64 && p_5d[0u64] == 0x5Du8
+
+        // Enter world + login complete -> in-game session UI overlay active.
+        let enter: Vec<u8> = []
+        enter.push_u32_be(0x1122_3344)
+        enter.push_u32_be(0)
+        enter.push_u16_be(0x0190)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(0)
+        enter.push_byte(0)
+        let enter_packet = app11_test_packet(version, 0x1B, enter)
+        let complete_packet = app11_test_packet(version, 0x55, Vec.new())
+        let enter_chunk: Vec<u8> = []
+        enter_chunk.push_bytes(enter_packet)
+        enter_chunk.push_bytes(complete_packet)
+        app11_test_send_compressed(relay_peer, enter_chunk.view_of())?
+        let f_game = app11_test_frame(mut rt)?
+        let game_hash = app5_pixel_hash(f_game)
+        let snap = rt.session.snapshot()
+        assert snap.in_game && snap.phase == .InGame && snap.scene == .Game
+        if snap.player_serial is .Some(ps) {
+            assert ps == 0x1122_3344u64
+        } else {
+            assert false
+        }
+        if rt.interactive is .Some(state) {
+            assert state.last_ui_in_game
+            assert state.last_ui_controls >= 1u64
+        } else {
+            assert false
+        }
+        // EnterWorld + LoginComplete queue a fixed set of client bootstrap packets.
+        let enter_expected: [u8; 10] = [
+            0xBFu8, 0xBFu8, 0xBDu8, 0x09u8, 0x34u8,
+            0x34u8, 0xB5u8, 0x34u8, 0xBFu8, 0xC8u8,
+        ]
+        for i in 0..10u64 {
+            let extra = app11_test_read_packet(relay_peer, version)?
+            assert extra.len() >= 1u64 && extra[0u64] == enter_expected[i]
+        }
+
+        // In-game server gump overlay renders through the session UI tree.
+        let layout = "resizepic 0 0 0x0D60 300 200\nbutton 10 20 0x0FA5 0x0FA6 1 0 7\ncheckbox 10 60 0x00D2 0x00D3 1 21\ntextentry 10 90 200 20 0x0444 22 1\n"
+        let gump_packet = app11_test_gump_packet(
+            version,
+            0x22,
+            7,
+            120,
+            140,
+            layout,
+            ["", "Hello"],
+        )
+        app11_test_send_compressed(relay_peer, gump_packet.view_of())?
+        let f_gump = app11_test_frame(mut rt)?
+        let gump_hash = app5_pixel_hash(f_gump)
+        assert gump_hash != game_hash
+        assert rt.session.snapshot().gumps == 1u64
+        let ui_snap = rt.session.ui_snapshot()
+        let gump_id = ui_snap.gumps[0u64]
+        let button_id = app11_test_find_control(ui_snap, .Button)
+        assert button_id != 0u64
+        if rt.interactive is .Some(state) {
+            assert state.last_ui_in_game
+            assert state.last_stats.gumps_drawn >= 1u64
+            assert state.last_stats.panels_drawn >= 1u64
+            assert state.last_stats.checkboxes_drawn >= 1u64
+            assert state.last_stats.labels_drawn >= 1u64
+            assert state.last_stats.texts_drawn >= 1u64
+            assert state.last_stats.draw_calls > 0u64
+        } else {
+            assert false
+        }
+        // Focusing the gump text field routes W to the text box instead of walking.
+        let field_id = 0u64
+        for i in 0..ui_snap.controls.len() {
+            if ui_snap.controls[i].has_text_box && !ui_snap.controls[i].is_disposed {
+                field_id = ui_snap.controls[i].id
+                break
+            }
+        }
+        assert field_id != 0u64
+        let (field_x, field_y): (i32, i32) = match rt.session.ui_control(field_id) {
+            .Some(f) => (f.screen_x, f.screen_y),
+            .None => (0i32, 0i32),
+        }
+        app11_test_click(mut rt, field_x + 4, field_y + 4)
+        let _ = app11_test_frame(mut rt)?
+        assert app11_session_text_focused(rt.session)
+        app8_live_apply_event(mut rt, App5InputEvent.KeyDown {
+            key: classicuo.input.KEY_W,
+            mods: 0u32,
+        })
+        app8_live_apply_event(mut rt, App5InputEvent.KeyUp {
+            key: classicuo.input.KEY_W,
+            mods: 0u32,
+        })
+        let _ = app11_test_frame(mut rt)?
+        let focused_out = rt.session.drain_outgoing()
+        let walked_while_typing = false
+        for packet in focused_out {
+            if packet.id == 0x02u8 {
+                walked_while_typing = true
+            }
+        }
+        assert !walked_while_typing
+        assert rt.session.snapshot().walker_steps == 0i32
+
+        let (btn_x, btn_y): (i32, i32) = match rt.session.ui_control(button_id) {
+            .Some(b) => (b.screen_x, b.screen_y),
+            .None => (0i32, 0i32),
+        }
+        assert btn_x > 100 && btn_y > 100
+        app11_test_click(mut rt, btn_x + 2, btn_y + 2)
+        // Tick processes input and queues 0xB1, then next frame flushes it.
+        let _ = app11_test_frame(mut rt)?
+        assert rt.session.snapshot().gumps == 0u64
+        if rt.session.ui_control(gump_id) is .Some(disposed) {
+            assert disposed.is_disposed
+        } else {
+            assert false
+        }
+        let _ = app11_test_frame(mut rt)?
+        let p_b1: Vec<u8> = []
+        let skipped = 0u64
+        while p_b1.is_empty() && skipped < 8u64 {
+            let candidate = app11_test_read_packet(relay_peer, version)?
+            if candidate.len() > 0u64 && candidate[0u64] == 0xB1u8 {
+                p_b1 = candidate
+            } else {
+                skipped += 1
+            }
+        }
+        assert p_b1.len() >= 17u64 && p_b1[0u64] == 0xB1u8
+        let reader = classicuo.io.StackDataReader.new(p_b1.view_of())
+        assert reader.read_u8() == 0xB1u8
+        let _len = reader.read_u16_be()
+        let local_serial = reader.read_u32_be()
+        let server_serial = reader.read_u32_be()
+        let button_code = reader.read_u32_be()
+        assert local_serial == 0x22u32
+        assert server_serial == 7u32
+        assert button_code == 7u32
+
+        // Arrow/WASD walking still works in-game when no text field is focused.
+        app8_live_apply_event(mut rt, App5InputEvent.KeyDown {
+            key: classicuo.input.KEY_W,
+            mods: 0u32,
+        })
+        app8_live_apply_event(mut rt, App5InputEvent.KeyUp {
+            key: classicuo.input.KEY_W,
+            mods: 0u32,
+        })
+        let _ = app11_test_frame(mut rt)?
+        let _ = app11_test_frame(mut rt)?
+        let p_walk: Vec<u8> = []
+        let walk_skipped = 0u64
+        while p_walk.is_empty() && walk_skipped < 8u64 {
+            let candidate = app11_test_read_packet(relay_peer, version)?
+            if candidate.len() > 0u64 && candidate[0u64] == 0x02u8 {
+                p_walk = candidate
+            } else {
+                walk_skipped += 1
+            }
+        }
+        assert p_walk.len() >= 1u64 && p_walk[0u64] == 0x02u8
+        assert rt.session.snapshot().walker_steps >= 1i32
+
+        // Record PNG uses the final overlaid frame and shuts down cleanly.
+        let finished = app8_live_finish(mut rt)
+        assert finished.recorded
+        assert finished.png_bytes > 1000u64
+        assert finished.write_error.is_empty()
+        let png = std.sys.Fs.read("/interactive_record.png")?
+        assert png.len() == finished.png_bytes
+        let size = app11_test_png_size(png.view_of())
+        assert size.0 == 640u32 && size.1 == 480u32
+        assert png[0u64] == 137u8 && png[1u64] == 80u8
+    }
+}
+
+test "interactive headless run loop finishes bounded frames writes png and closes" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.client_version = "7.0.60"
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let options = default_options()
+        options.interactive = true
+        options.live = true
+        options.headless = true
+        options.width = 640u32
+        options.height = 480u32
+        options.frames = 2u64
+        options.frames_set = true
+        options.timeout_secs = 5u64
+        options.record = .Some("/interactive_run.png")
+        let code = app11_live_run_headless(
+            options,
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+        )
+        assert code == 0u8
+        let png = std.sys.Fs.read("/interactive_run.png")?
+        assert png.len() > 1000u64
+        assert png[0u64] == 137u8 && png[1u64] == 80u8
+        let size = app11_test_png_size(png.view_of())
+        assert size.0 == 640u32 && size.1 == 480u32
+        let peer = server.accept()?
+        std.sys.Net.close_quiet(move peer)
+    }
+}
+
+test "interactive popup message shows and dismisses back to login" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.client_version = "7.0.60"
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app11_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            640u32,
+            480u32,
+            5u64,
+            .None,
+        )?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let _ = app11_test_frame(mut rt)?
+        let next_arrow = if rt.interactive is .Some(state) {
+            state.login.login_model.next_arrow
+        } else {
+            0u64
+        }
+        assert next_arrow != 0u64
+        app11_test_login_click_control(mut rt, next_arrow)
+        let _ = app11_test_frame(mut rt)?
+        let _ = app11_test_frame(mut rt)?
+        let _ = app11_test_read_packet(peer, version)?
+        let _ = app11_test_read_packet(peer, version)?
+
+        // Server rejection 0x82 code 0 -> "Incorrect password" popup.
+        let error_body: Vec<u8> = [0x00u8]
+        let error_packet = app11_test_packet(version, 0x82, error_body)
+        classicuo.netio.loopback_write_all(peer, error_packet.view_of())?
+        let f_popup = app11_test_frame(mut rt)?
+        assert rt.session.snapshot().login_step == .PopUpMessage
+        if rt.interactive is .Some(state) {
+            assert state.login.popup_visible
+            assert !state.login.popup_message.is_empty()
+            assert state.login.ui.controls[state.login.popup_model.gump].is_visible
+            assert state.last_stats.gumps_drawn >= 2u64
+            assert state.last_stats.texts_drawn >= 1u64
+            assert app11_test_check_png(f_popup)
+        } else {
+            assert false
+        }
+        let ok_btn = if rt.interactive is .Some(state) {
+            state.login.popup_model.button_controls[0u64]
+        } else {
+            0u64
+        }
+        app11_test_login_click_control(mut rt, ok_btn)
+        let f_back = app11_test_frame(mut rt)?
+        assert rt.session.snapshot().login_step == .Main
+        assert !rt.session.snapshot().connected
+        if rt.interactive is .Some(state) {
+            assert !state.login.popup_visible
+            assert state.login.screen == .Login
+            assert state.login.ui.controls[state.login.login_model.gump].is_visible
+            assert state.last_stats.gumps_drawn >= 1u64
+        } else {
+            assert false
+        }
+        let _ = f_back
+        let finished = app8_live_finish(mut rt)
+        assert !finished.recorded
+    }
+}
