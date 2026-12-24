@@ -184,6 +184,9 @@ pub fn HtmlControl.new(
     } else if measured_text_height < 0 {
         mut_s.text_height = 0
     }
+    if !text.is_empty() {
+        HtmlControl.parse_links(mut mut_s)
+    }
     u6_html_internal_build(mut ui, mut mut_s, text, hue)
     mut_s
 }
@@ -237,6 +240,284 @@ pub fn HtmlControl.from_parts(
 pub fn HtmlControl.set_text(mut ui: Ui, mut s: HtmlControl, text: str) {
     let _ = ui
     s.text = text.clone()
+    s.text_height = u6_html_estimate_height(text)
+    HtmlControl.parse_links(mut s)
+}
+
+priv fn u6_html_lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32u32 } else { c }
+}
+
+priv fn u6_html_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if u6_html_lower(a.byte(i).to_u32()) != u6_html_lower(b.byte(i).to_u32()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts `href="..."` (or unquoted/single-quoted) from an `<a ...>` tag body.
+priv fn u6_html_extract_href(tag: str) -> Option<str> {
+    let n = tag.len()
+    if n < 4 { return .None }
+    let at: u64 = 0
+    while at + 4u64 <= n {
+        let h = u6_html_lower(tag.byte(at).to_u32())
+        let r = u6_html_lower(tag.byte(at + 1u64).to_u32())
+        let e = u6_html_lower(tag.byte(at + 2u64).to_u32())
+        let f = u6_html_lower(tag.byte(at + 3u64).to_u32())
+        if h == 'h' && r == 'r' && e == 'e' && f == 'f' {
+            let prev_ok = at == 0
+                || tag.byte(at - 1u64) == ' '
+                || tag.byte(at - 1u64) == '\t'
+                || tag.byte(at - 1u64) == '\n'
+            let j = at + 4u64
+            if prev_ok && j < n {
+                let c_after = tag.byte(j)
+                if c_after == '=' || c_after == ' ' || c_after == '\t' {
+                    let k: u64 = j
+                    while k < n && (tag.byte(k) == ' ' || tag.byte(k) == '\t') {
+                        k += 1
+                    }
+                    if k < n && tag.byte(k) == '=' {
+                        k += 1
+                        while k < n && (tag.byte(k) == ' ' || tag.byte(k) == '\t') {
+                            k += 1
+                        }
+                        if k < n {
+                            let quote = tag.byte(k)
+                            let start: u64 = if quote == '"' || quote == '\'' {
+                                k + 1u64
+                            } else {
+                                k
+                            }
+                            let mut_end = start
+                            if quote == '"' || quote == '\'' {
+                                while mut_end < n && tag.byte(mut_end) != quote {
+                                    mut_end += 1
+                                }
+                            } else {
+                                while mut_end < n
+                                    && tag.byte(mut_end) != ' '
+                                    && tag.byte(mut_end) != '\t'
+                                    && tag.byte(mut_end) != '\n'
+                                {
+                                    mut_end += 1
+                                }
+                            }
+                            if mut_end > start {
+                                let url = tag[start..mut_end].clone()
+                                return .Some(url)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn u6_html_push_link(
+    mut s: HtmlControl,
+    url: str,
+    start_line: i32,
+    start_col: i32,
+    end_line: i32,
+    end_col: i32,
+) {
+    if url.is_empty() {
+        return
+    }
+    let x = start_col * 8
+    let y = start_line * 18
+    let mut_w = (end_col - start_col) * 8
+    let mut_h: i32 = 18
+    if end_line != start_line {
+        mut_w = 0
+        let l = start_line
+        while l <= end_line {
+            let cols = if l == start_line { -start_col } else if l == end_line { end_col } else { 0 }
+            if cols * 8 > mut_w { mut_w = cols * 8 }
+            l += 1
+        }
+        if mut_w <= 0 { mut_w = 8 }
+        mut_h = (end_line - start_line + 1) * 18
+    } else if mut_w <= 0 {
+        mut_w = 8
+    }
+    s.links.push(HtmlLink { url: url.clone(), bounds: classicuo.renderer.Rect.new(x, y, mut_w, mut_h) })
+}
+
+/// Rebuilds link bounds from `<a href="...">` tags in the stored HTML text.
+/// Headless layout uses fixed 8x18 cells and strips tags from visible columns.
+pub fn HtmlControl.parse_links(mut s: HtmlControl) {
+    s.links.clear()
+    if s.text.is_empty() {
+        return
+    }
+    let chars: Vec<u32> = []
+    for c: u32 in s.text.chars() {
+        chars.push(c)
+    }
+    let n = chars.len()
+    let i: u64 = 0
+    let line: i32 = 0
+    let col: i32 = 0
+    let active = false
+    let active_url = ""
+    let start_line: i32 = 0
+    let start_col: i32 = 0
+    while i < n {
+        let c = chars[i]
+        if c == '<' {
+            let j = i + 1u64
+            while j < n && chars[j] != '>' {
+                j += 1
+            }
+            let closing = j > i + 1u64 && chars[i + 1u64] == '/'
+            let raw = ""
+            let k = if closing { i + 2u64 } else { i + 1u64 }
+            while k < j {
+                if chars[k] >= 32u32 && chars[k] <= 126u32 {
+                    raw.push_scalar(chars[k])
+                }
+                k += 1u64
+            }
+            let trimmed = raw.trim()
+            if closing {
+                if active && !trimmed.is_empty() && u6_html_lower(trimmed.byte(0).to_u32()) == 'a' {
+                    u6_html_push_link(mut s, active_url.clone(), start_line, start_col, line, col)
+                    active = false
+                    active_url = ""
+                }
+            } else if !trimmed.is_empty()
+                && u6_html_lower(trimmed.byte(0).to_u32()) == 'a'
+                && (trimmed.len() == 1 || trimmed.byte(1) == ' ' || trimmed.byte(1) == '\t' || trimmed.byte(1) == '\n')
+            {
+                if active {
+                    u6_html_push_link(mut s, active_url.clone(), start_line, start_col, line, col)
+                }
+                if u6_html_extract_href(trimmed) is .Some(url) {
+                    active = true
+                    active_url = url
+                    start_line = line
+                    start_col = col
+                } else {
+                    active = false
+                    active_url = ""
+                }
+            }
+            i = if j < n { j + 1u64 } else { n }
+            continue
+        }
+        if c == '&' {
+            let j = i + 1u64
+            while j < n && chars[j] != ';' && j < i + 8u64 {
+                j += 1u64
+            }
+            if j < n && chars[j] == ';' {
+                i = j + 1u64
+            } else {
+                i += 1u64
+            }
+            col += 1
+            continue
+        }
+        if c == '\n' {
+            line += 1
+            col = 0
+        } else if c != '\r' {
+            col += 1
+        }
+        i += 1u64
+    }
+    if active {
+        u6_html_push_link(mut s, active_url.clone(), start_line, start_col, line, col)
+    }
+}
+
+/// Builds a headless `HtmlControl` over an already-created server gump control
+/// tree (DataBox + label + scrollbar) without creating duplicate UI controls.
+pub fn HtmlControl.attach_existing(
+    mut ui: Ui,
+    control: u64,
+    scrollbar: u64,
+    background: Option<u64>,
+    options: HtmlControlOptions,
+    text: str,
+    hue: i32,
+    font: u8,
+    align: TextAlign,
+    measured_text_width: i32,
+    measured_text_height: i32,
+) -> HtmlControl {
+    let state = HtmlControl {
+        control,
+        background,
+        scrollbar,
+        has_scrollbar: options.has_scrollbar,
+        has_background: options.has_background,
+        use_flag_scrollbar: options.use_flag_scrollbar,
+        text: "",
+        hue: 0,
+        is_html: false,
+        font,
+        unicode: options.is_unicode,
+        align,
+        max_width: 0,
+        html_color: 0,
+        has_background_color: false,
+        scroll_x: 0,
+        scroll_y: ui.controls[scrollbar].scroll.value,
+        text_width: measured_text_width,
+        text_height: if measured_text_height >= 0 { measured_text_height } else { 0 },
+        links: Vec.new(),
+        visited_links: Vec.new(),
+    }
+    let mut_s = state
+    if !text.is_empty() {
+        mut_s.is_html = options.is_html
+        mut_s.align = align
+        mut_s.font = font
+        mut_s.unicode = options.is_unicode
+        let w = ui.controls[control].width
+        mut_s.max_width = w - (if options.has_scrollbar { 16 } else { 0 }) - (if options.has_background { 8 } else { 0 })
+        mut_s.text = text.clone()
+        if measured_text_width < 0 {
+            mut_s.text_width = mut_s.max_width
+        }
+        if options.is_html {
+            let html_color: u32 = 0xFFFF_FFFF
+            let color: u16 = 0
+            if hue > 0 {
+                if hue == 0x00FFFFFF || hue == 0xFFFF || hue == 0xFF {
+                    html_color = 0xFFFF_FFFE
+                } else {
+                    html_color = (classicuo.utility.color16_to_32(hue.to_u16()) << 8) | 0xFF
+                }
+            } else if !mut_s.has_background {
+                color = 0xFFFF
+                if !mut_s.has_scrollbar {
+                    html_color = 0x0101_01FF
+                }
+            } else {
+                mut_s.max_width -= 9
+                html_color = 0x0101_01FF
+            }
+            mut_s.html_color = html_color
+            mut_s.hue = color.to_i32()
+        } else {
+            mut_s.hue = hue
+        }
+        mut_s.has_background_color = !mut_s.has_background
+        HtmlControl.parse_links(mut mut_s)
+    }
+    ui.controls[control].want_update_size = false
+    mut_s
 }
 
 pub fn HtmlControl.add_link(mut s: HtmlControl, url: str, bounds: classicuo.renderer.Rect) {
