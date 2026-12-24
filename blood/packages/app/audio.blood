@@ -126,6 +126,25 @@ pub fn resolve_audio_backend(
     .Memory
 }
 
+/// Windowed/interactive default: explicit env/settings still win, otherwise
+/// macOS prefers native CoreAudio while headless/tests keep the memory default.
+pub fn resolve_audio_backend_windowed(
+    settings: classicuo.configuration.Settings,
+) -> AudioBackendMode needs { std.sys.Env } {
+    let mode = resolve_audio_backend(settings)
+    if app9_audio_env_mode().is_none()
+        && settings.audio_backend.trim().is_empty()
+        && std.os.target() is .MacOs {
+        return .Auto
+    }
+    mode
+}
+
+pub const APP9_AUDIO_LIVE_RETENTION_BYTES: u64 = 262144
+pub const APP9_AUDIO_LIVE_PREFILL_FRAMES: u64 = 512
+pub const APP9_AUDIO_MAX_CATCHUP_NS: u64 = 500_000_000
+pub const APP9_AUDIO_DETERMINISTIC_FRAMES: u64 = 512
+
 /// Real audio adapter over `classicuo.audio_engine.Mixer` with a deterministic
 /// memory backend by default and optional guarded CoreAudio output.
 pub struct AudioEngineAdapter {
@@ -152,6 +171,7 @@ pub struct AudioEngineAdapter {
     pub login_music_volume: f32
     pub backend_requested: str
     pub backend_fallback: bool
+    priv fallback_reason_text: str
     priv mixer: classicuo.audio_engine.Mixer
     priv memory_backend: classicuo.audio_engine.MemoryAudioBackend
     priv native_backend: Option<classicuo.audio_engine.CoreAudioBackend>
@@ -159,6 +179,11 @@ pub struct AudioEngineAdapter {
     priv backend_underruns: u64
     priv dropped_bytes: u64
     priv chunks_processed: u64
+    priv live_last_ns: Option<u64>
+    priv live_scaled_rem: u64
+    priv live_prefill_credit: u64
+    priv live_frames_produced_value: u64
+    priv live_dropped_frames_value: u64
     priv clips: Map<u64, classicuo.audio_engine.ClipId>
     priv music_voice: Option<classicuo.audio_engine.VoiceId>
     priv music_pump: Option<classicuo.audio_engine.UOMusicPump>
@@ -237,6 +262,7 @@ priv fn app9_audio_build_adapter(
     backend_name: str,
     backend_requested: str,
     backend_fallback: bool,
+    fallback_reason: str,
 ) -> AudioEngineAdapter {
     let available = if native_backend is .Some(_) {
         true
@@ -267,6 +293,7 @@ priv fn app9_audio_build_adapter(
         login_music_volume: 1.0f32,
         backend_requested: backend_requested.clone(),
         backend_fallback,
+        fallback_reason_text: fallback_reason.clone(),
         mixer,
         memory_backend,
         native_backend,
@@ -274,6 +301,11 @@ priv fn app9_audio_build_adapter(
         backend_underruns: 0,
         dropped_bytes: 0,
         chunks_processed: 0,
+        live_last_ns: .None,
+        live_scaled_rem: 0,
+        live_prefill_credit: 0,
+        live_frames_produced_value: 0,
+        live_dropped_frames_value: 0,
         clips: Map.new(),
         music_voice: .None,
         music_pump: .None,
@@ -293,27 +325,31 @@ pub fn AudioEngineAdapter.new() -> AudioEngineAdapter {
     let mixer = classicuo.audio_engine.Mixer.new(format)
     let memory = classicuo.audio_engine.MemoryAudioBackend.new()
     let _opened = memory.open_format(format)
-    app9_audio_build_adapter(move mixer, move memory, .None, "memory", "memory", false)
+    app9_audio_build_adapter(move mixer, move memory, .None, "memory", "memory", false, "")
 }
 
 /// Creates an adapter for the requested backend. CoreAudio opens through the
-/// guarded shim; `.Unavailable`/`.Failed` falls back to the memory backend.
+/// guarded shim; `.Unavailable`/`.Failed` falls back to a bounded memory
+/// backend and records the fallback reason. Memory here is ring-bounded for
+/// live fallback; use `AudioEngineAdapter.new()` or `WavFileBackend` for full
+/// deterministic capture/exports.
 pub fn AudioEngineAdapter.new_with_mode(
     mode: AudioBackendMode,
 ) -> AudioEngineAdapter needs { classicuo.audio_engine.NativeCoreAudio } {
     let format = classicuo.audio_engine.PcmFormat.cd()
     let mixer = classicuo.audio_engine.Mixer.new(format)
-    let memory = classicuo.audio_engine.MemoryAudioBackend.new()
+    let memory = classicuo.audio_engine.MemoryAudioBackend.bounded(APP9_AUDIO_LIVE_RETENTION_BYTES)
     let _opened = memory.open_format(format)
     let requested = mode.name()
     if mode is .Memory {
-        return app9_audio_build_adapter(move mixer, move memory, .None, "memory", requested, false)
+        return app9_audio_build_adapter(move mixer, move memory, .None, "memory", requested, false, "")
     }
     let try_native = if mode is .Auto {
         classicuo.audio_engine.native_platform_supported()
     } else {
         true
     }
+    let fallback_reason = ""
     if try_native {
         let backend = classicuo.audio_engine.CoreAudioBackend.new()
         if backend.open_native(format) {
@@ -324,10 +360,22 @@ pub fn AudioEngineAdapter.new_with_mode(
                 classicuo.audio_engine.native_backend_name(),
                 requested,
                 false,
+                "",
             )
         }
+        fallback_reason = "native open failed (error=${classicuo.audio_engine.native_last_error()})"
+    } else {
+        fallback_reason = "native platform unsupported"
     }
-    app9_audio_build_adapter(move mixer, move memory, .None, "memory", requested, true)
+    app9_audio_build_adapter(
+        move mixer,
+        move memory,
+        .None,
+        "memory",
+        requested,
+        true,
+        fallback_reason,
+    )
 }
 
 /// Attaches loaded UO sound/music metadata. Sound samples decode lazily and
@@ -371,8 +419,45 @@ pub fn AudioEngineAdapter.fell_back_to_memory(a: AudioEngineAdapter) -> bool {
     a.backend_fallback
 }
 
+pub fn AudioEngineAdapter.fallback_reason(a: AudioEngineAdapter) -> str {
+    a.fallback_reason_text.clone()
+}
+
 pub fn AudioEngineAdapter.native_active(a: AudioEngineAdapter) -> bool {
     a.native_backend is .Some(_)
+}
+
+/// Switches to the bounded memory fallback and records why native output stopped.
+pub fn AudioEngineAdapter.activate_memory_fallback(
+    mut a: AudioEngineAdapter,
+    reason: str,
+) needs { classicuo.audio_engine.NativeCoreAudio } {
+    if a.native_backend is .Some(_) {
+        let maybe = std.mem.take(mut a.native_backend)
+        match move maybe {
+            .Some(backend) => {
+                let device = backend
+                device.close_native()
+            },
+            .None => {},
+        }
+        a.native_backend = .None
+    }
+    app9_audio_record_fallback(mut a, reason)
+}
+
+priv fn app9_audio_record_fallback(mut a: AudioEngineAdapter, reason: str) {
+    if !(a.memory_backend.backend_status() is .Ready) {
+        let format = a.mixer.format()
+        let _ = a.memory_backend.open_format(format)
+    }
+    a.backend_fallback = true
+    a.fallback_reason_text = reason.clone()
+    a.backend_name_value = "memory"
+}
+
+priv fn app9_audio_native_failure_reason(error: i64, status: i64) -> str {
+    "native output failed (error=$error, status=$status)"
 }
 
 pub fn AudioEngineAdapter.backend_status(
@@ -394,6 +479,65 @@ pub fn AudioEngineAdapter.dropped_bytes(a: AudioEngineAdapter) -> u64 {
 
 pub fn AudioEngineAdapter.chunks_processed(a: AudioEngineAdapter) -> u64 {
     a.chunks_processed
+}
+
+pub fn AudioEngineAdapter.live_frames_produced(a: AudioEngineAdapter) -> u64 {
+    a.live_frames_produced_value
+}
+
+pub fn AudioEngineAdapter.live_dropped_frames(a: AudioEngineAdapter) -> u64 {
+    a.live_dropped_frames_value
+}
+
+/// Current queued (native ring) or retained (memory ring) PCM bytes.
+pub fn AudioEngineAdapter.buffered_bytes(a: AudioEngineAdapter) -> u64 {
+    if a.native_backend is .Some(backend) {
+        return classicuo.audio_engine.CoreAudioBackend.queued_bytes(backend)
+    }
+    a.memory_backend.retained_bytes()
+}
+
+pub fn AudioEngineAdapter.buffered_capacity_bytes(a: AudioEngineAdapter) -> u64 {
+    if a.native_backend is .Some(backend) {
+        let cap = classicuo.audio_engine.CoreAudioBackend.ring_capacity_bytes(backend)
+        if cap > 0u64 {
+            return cap
+        }
+    }
+    a.memory_backend.retention_limit()
+}
+
+pub fn AudioEngineAdapter.retained_bytes(a: AudioEngineAdapter) -> u64 {
+    a.memory_backend.retained_bytes()
+}
+
+pub fn AudioEngineAdapter.memory_dropped_bytes(a: AudioEngineAdapter) -> u64 {
+    a.memory_backend.dropped_bytes()
+}
+
+pub fn AudioEngineAdapter.rejected_bytes(a: AudioEngineAdapter) -> u64 {
+    if a.native_backend is .Some(backend) {
+        return classicuo.audio_engine.CoreAudioBackend.rejected_bytes(backend)
+    }
+    a.memory_backend.rejected_bytes()
+}
+
+pub fn AudioEngineAdapter.callback_underruns(a: AudioEngineAdapter) -> u64 {
+    if a.native_backend is .Some(backend) {
+        return classicuo.audio_engine.CoreAudioBackend.callback_underruns(backend)
+    }
+    0u64
+}
+
+pub fn AudioEngineAdapter.callback_underrun_frames(a: AudioEngineAdapter) -> u64 {
+    if a.native_backend is .Some(backend) {
+        return classicuo.audio_engine.CoreAudioBackend.callback_underrun_frames(backend)
+    }
+    0u64
+}
+
+pub fn AudioEngineAdapter.set_live_retention_limit(mut a: AudioEngineAdapter, bytes: u64) {
+    a.memory_backend.set_retention_limit(bytes)
 }
 
 pub fn AudioEngineAdapter.active_voices(a: AudioEngineAdapter) -> u64 {
@@ -1083,12 +1227,7 @@ pub fn AudioEngineAdapter.clip_count(a: AudioEngineAdapter) -> u64 {
 // Output pumping
 // ---------------------------------------------------------------------------
 
-/// Pumps `frames` frames of mixed PCM16 LE into the deterministic memory sink.
-/// Always deterministic/headless; live native output uses `process_frames_native`.
-pub fn AudioEngineAdapter.process_frames(mut a: AudioEngineAdapter, frames: u64) -> u64 {
-    if !a.available {
-        return 0u64
-    }
+priv fn app9_audio_mix_write_memory(mut a: AudioEngineAdapter, frames: u64) -> u64 {
     app9_audio_pump_music_stream(mut a, frames)
     let pcm = a.mixer.mix_frames(frames)
     app9_audio_prune_music_voice(mut a)
@@ -1099,6 +1238,15 @@ pub fn AudioEngineAdapter.process_frames(mut a: AudioEngineAdapter, frames: u64)
         a.dropped_bytes += pcm.len() - accepted
     }
     accepted
+}
+
+/// Pumps `frames` frames of mixed PCM16 LE into the deterministic memory sink.
+/// Always deterministic/headless; live output uses `process_live_audio`.
+pub fn AudioEngineAdapter.process_frames(mut a: AudioEngineAdapter, frames: u64) -> u64 {
+    if !a.available {
+        return 0u64
+    }
+    app9_audio_mix_write_memory(mut a, frames)
 }
 
 /// Pumps frames into the active backend: guarded CoreAudio when selected/ready,
@@ -1113,19 +1261,50 @@ pub fn AudioEngineAdapter.process_frames_native(
     if a.native_backend is .None {
         return a.process_frames(frames)
     }
+    if a.native_backend is .Some(backend) {
+        if !(classicuo.audio_engine.CoreAudioBackend.backend_status(backend) is .Ready)
+            || classicuo.audio_engine.CoreAudioBackend.native_failed(backend) {
+            let status = classicuo.audio_engine.CoreAudioBackend.status_code(backend)
+            let reason = app9_audio_native_failure_reason(
+                classicuo.audio_engine.CoreAudioBackend.native_error_code(backend),
+                status,
+            )
+            a.activate_memory_fallback(reason)
+            return a.process_frames(frames)
+        }
+    }
     app9_audio_pump_music_stream(mut a, frames)
     let pcm = a.mixer.mix_frames(frames)
     app9_audio_prune_music_voice(mut a)
     let maybe = std.mem.take(mut a.native_backend)
     match move maybe {
         .Some(backend) => {
-            let accepted = backend.write_native(pcm)
+            let device = backend
+            let accepted = device.write_native(pcm)
             a.chunks_processed += 1
             if accepted < pcm.len() {
                 a.backend_underruns += 1
                 a.dropped_bytes += pcm.len() - accepted
             }
-            a.native_backend = .Some(backend)
+            let failed = device.native_failed()
+                || (classicuo.audio_engine.CoreAudioBackend.backend_status(device) is .Failed)
+                || (accepted == 0u64 && pcm.len() > 0u64)
+            if failed {
+                let reason = app9_audio_native_failure_reason(
+                    device.native_error_code(),
+                    classicuo.audio_engine.CoreAudioBackend.status_code(device),
+                )
+                device.close_native()
+                a.native_backend = .None
+                app9_audio_record_fallback(mut a, reason)
+                let mem_accepted = a.memory_backend.write_pcm(pcm)
+                if mem_accepted < pcm.len() {
+                    a.backend_underruns += 1
+                    a.dropped_bytes += pcm.len() - mem_accepted
+                }
+                return mem_accepted
+            }
+            a.native_backend = .Some(device)
             accepted
         },
         .None => {
@@ -1133,6 +1312,161 @@ pub fn AudioEngineAdapter.process_frames_native(
             0u64
         },
     }
+}
+
+/// Converts elapsed monotonic nanoseconds into the number of sample frames the
+/// live mixer should produce at the configured sample rate. Fractional frame
+/// remainders carry across calls, long gaps are capped (bounded catch-up), and
+/// the first call primes a small prefill buffer.
+priv fn app9_audio_live_frames(mut a: AudioEngineAdapter, now_ns: u64) -> u64 {
+    let format = a.mixer.format()
+    let rate = format.sample_rate.to_u64()
+    if rate == 0u64 {
+        return 0u64
+    }
+    let last = match a.live_last_ns {
+        .Some(value) => value,
+        .None => {
+            a.live_last_ns = .Some(now_ns)
+            a.live_prefill_credit = APP9_AUDIO_LIVE_PREFILL_FRAMES
+            return APP9_AUDIO_LIVE_PREFILL_FRAMES
+        },
+    }
+    if now_ns == last {
+        // Fixed deterministic test clock: keep per-frame pumping deterministic.
+        if now_ns == 0u64 {
+            return APP9_AUDIO_DETERMINISTIC_FRAMES
+        }
+        return 0u64
+    }
+    if now_ns < last {
+        a.live_last_ns = .Some(now_ns)
+        return 0u64
+    }
+    let delta = now_ns - last
+    a.live_last_ns = .Some(now_ns)
+    let capped = delta
+    if capped > APP9_AUDIO_MAX_CATCHUP_NS {
+        let skipped = delta - APP9_AUDIO_MAX_CATCHUP_NS
+        let skipped_frames = (skipped / 1_000_000_000u64) * rate
+            + ((skipped % 1_000_000_000u64) * rate) / 1_000_000_000u64
+        a.live_dropped_frames_value += skipped_frames
+        a.dropped_bytes += skipped_frames * format.frame_bytes()
+        capped = APP9_AUDIO_MAX_CATCHUP_NS
+    }
+    let scaled = capped * rate + a.live_scaled_rem
+    let mut_frames = scaled / 1_000_000_000u64
+    a.live_scaled_rem = scaled % 1_000_000_000u64
+    // The first-call prefill is an advance against later elapsed production so
+    // a full second still yields exactly one second of frames.
+    if a.live_prefill_credit > 0u64 {
+        if mut_frames <= a.live_prefill_credit {
+            a.live_prefill_credit -= mut_frames
+            mut_frames = 0u64
+        } else {
+            mut_frames -= a.live_prefill_credit
+            a.live_prefill_credit = 0u64
+        }
+    }
+    mut_frames
+}
+
+/// Live output pump driven by monotonic elapsed time rather than render FPS.
+/// Produces the configured 44,100 Hz frame rate independent of frame cadence,
+/// caps work at ring free space / bounded catch-up, and falls back to bounded
+/// memory (reporting the reason) if the native device fails.
+pub fn AudioEngineAdapter.process_live_audio(
+    mut a: AudioEngineAdapter,
+    now_ns: u64,
+) -> u64 needs { classicuo.audio_engine.NativeCoreAudio } {
+    if !a.available {
+        return 0u64
+    }
+    if a.memory_backend.retention_limit() == 0u64 {
+        a.memory_backend.set_retention_limit(APP9_AUDIO_LIVE_RETENTION_BYTES)
+    }
+    let requested = app9_audio_live_frames(mut a, now_ns)
+    if requested == 0u64 {
+        return 0u64
+    }
+    if a.native_backend is .Some(_) {
+        let maybe = std.mem.take(mut a.native_backend)
+        match move maybe {
+            .Some(backend) => {
+                let device = backend
+                device.refresh_native_metrics()
+                let ready = (classicuo.audio_engine.CoreAudioBackend.backend_status(device) is .Ready)
+                    && !device.native_failed()
+                if !ready {
+                    let reason = app9_audio_native_failure_reason(
+                        device.native_error_code(),
+                        classicuo.audio_engine.CoreAudioBackend.status_code(device),
+                    )
+                    device.close_native()
+                    a.native_backend = .None
+                    app9_audio_record_fallback(mut a, reason)
+                    let accepted = app9_audio_mix_write_memory(mut a, requested)
+                    a.live_frames_produced_value += requested
+                    return accepted
+                }
+                let frame_bytes = a.mixer.format().frame_bytes()
+                let free_bytes = device.free_bytes()
+                let free_frames = if frame_bytes > 0u64 {
+                    free_bytes / frame_bytes
+                } else {
+                    0u64
+                }
+                let frames = requested
+                if free_frames < frames {
+                    let dropped = frames - free_frames
+                    a.live_dropped_frames_value += dropped
+                    a.dropped_bytes += dropped * frame_bytes
+                    frames = free_frames
+                }
+                if frames == 0u64 {
+                    a.native_backend = .Some(device)
+                    return 0u64
+                }
+                app9_audio_pump_music_stream(mut a, frames)
+                let pcm = a.mixer.mix_frames(frames)
+                app9_audio_prune_music_voice(mut a)
+                let accepted = device.write_native(pcm)
+                a.chunks_processed += 1
+                if accepted < pcm.len() {
+                    a.backend_underruns += 1
+                    a.dropped_bytes += pcm.len() - accepted
+                }
+                let failed = device.native_failed()
+                    || (classicuo.audio_engine.CoreAudioBackend.backend_status(device) is .Failed)
+                    || (accepted == 0u64 && pcm.len() > 0u64)
+                if failed {
+                    let reason = app9_audio_native_failure_reason(
+                        device.native_error_code(),
+                        classicuo.audio_engine.CoreAudioBackend.status_code(device),
+                    )
+                    device.close_native()
+                    a.native_backend = .None
+                    app9_audio_record_fallback(mut a, reason)
+                    let mem_accepted = a.memory_backend.write_pcm(pcm)
+                    if mem_accepted < pcm.len() {
+                        a.backend_underruns += 1
+                        a.dropped_bytes += pcm.len() - mem_accepted
+                    }
+                    a.live_frames_produced_value += frames
+                    return mem_accepted
+                }
+                a.native_backend = .Some(device)
+                a.live_frames_produced_value += frames
+                return accepted
+            },
+            .None => {
+                a.native_backend = .None
+            },
+        }
+    }
+    let accepted = app9_audio_mix_write_memory(mut a, requested)
+    a.live_frames_produced_value += requested
+    accepted
 }
 
 /// Flushes/closes the active native device (if any); memory sink closes cleanly.

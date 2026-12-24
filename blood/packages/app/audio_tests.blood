@@ -132,6 +132,164 @@ test "audio engine adapter applies profile mute and volume and degrades graceful
     assert unavailable.stop_calls == 1u64
 }
 
+test "windowed audio backend defaults native on macOS and respects overrides" {
+    provide { std.sys.Env.Test } {
+        let settings = classicuo.configuration.Settings.new()
+        assert resolve_audio_backend(settings) is .Memory
+        let windowed = resolve_audio_backend_windowed(settings)
+        if std.os.target() is .MacOs {
+            assert windowed is .Auto
+        } else {
+            assert windowed is .Memory
+        }
+        settings.audio_backend = "memory"
+        assert resolve_audio_backend_windowed(settings) is .Memory
+        settings.audio_backend = ""
+        std.sys.Env.Test.set("CLASSICUO_AUDIO_BACKEND", "memory")
+        assert resolve_audio_backend_windowed(settings) is .Memory
+        std.sys.Env.Test.set("CLASSICUO_AUDIO_BACKEND", "coreaudio")
+        assert resolve_audio_backend_windowed(settings) is .CoreAudio
+    }
+}
+
+test "live audio pump produces 44100 frames per second at 30 60 120 fps" {
+    provide { classicuo.audio_engine.NativeCoreAudio } {
+        let rates: [u64; 3] = [30u64, 60u64, 120u64]
+        for fps in rates {
+            let audio = AudioEngineAdapter.new_with_mode(.Memory)
+            assert audio.backend_name() == "memory"
+            audio.apply_audio_settings(classicuo.game.AudioSettings.default())
+            assert audio.play_music_looped(7, true)
+            // Prime the prefill at t=0, then measure one exact second of timeline.
+            let before_frames = audio.live_frames_produced()
+            let total_bytes = audio.process_live_audio(0u64)
+            let tick = 0u64
+            while tick < fps {
+                tick += 1
+                let now_ns = (tick * 1_000_000_000u64) / fps
+                total_bytes += audio.process_live_audio(now_ns)
+            }
+            let produced = audio.live_frames_produced() - before_frames
+            assert produced >= 44098u64 && produced <= 44102u64
+            assert total_bytes == produced * 4u64
+            assert audio.live_dropped_frames() == 0u64
+            assert audio.backend_underruns() == 0u64
+            assert audio.rejected_bytes() == 0u64
+            assert audio.callback_underruns() == 0u64
+            assert audio.callback_underrun_frames() == 0u64
+            assert audio.active_voices() == 1u64
+            assert audio.retained_bytes() <= APP9_AUDIO_LIVE_RETENTION_BYTES
+            assert audio.memory_dropped_bytes() == 0u64
+            assert audio.fallback_reason().is_empty()
+        }
+    }
+}
+
+test "live audio memory fallback stays bounded across continuous playback" {
+    provide { classicuo.audio_engine.NativeCoreAudio } {
+        let audio = AudioEngineAdapter.new_with_mode(.Memory)
+        audio.set_live_retention_limit(32768u64)
+        audio.apply_audio_settings(classicuo.game.AudioSettings.default())
+        assert audio.play_music_looped(7, true)
+        let _warm = audio.process_live_audio(0u64)
+        // Ten simulated seconds at 60 FPS (~1.76 MiB produced) must stay bounded.
+        let tick = 0u64
+        while tick < 600u64 {
+            tick += 1
+            let now_ns = (tick * 1_000_000_000u64) / 60u64
+            let _ = audio.process_live_audio(now_ns)
+            assert audio.retained_bytes() <= 32768u64
+        }
+        assert audio.memory_dropped_bytes() > 0u64
+        assert audio.backend_underruns() == 0u64
+        assert audio.rejected_bytes() == 0u64
+        assert audio.active_voices() == 1u64
+        assert audio.buffered_bytes() == audio.retained_bytes()
+        assert audio.buffered_capacity_bytes() == 32768u64
+    }
+}
+
+test "live audio normal playback keeps underruns rejected and callback underruns zero" {
+    provide { classicuo.audio_engine.NativeCoreAudio } {
+        let audio = AudioEngineAdapter.new_with_mode(.CoreAudio)
+        audio.apply_audio_settings(classicuo.game.AudioSettings.default())
+        assert audio.play_music_looped(7, true)
+        let total_bytes = audio.process_live_audio(0u64)
+        let tick = 0u64
+        while tick < 60u64 {
+            tick += 1
+            let now_ns = (tick * 1_000_000_000u64) / 60u64
+            total_bytes += audio.process_live_audio(now_ns)
+        }
+        assert total_bytes == 44100u64 * 4u64
+        assert audio.backend_underruns() == 0u64
+        assert audio.rejected_bytes() == 0u64
+        assert audio.callback_underruns() == 0u64
+        assert audio.callback_underrun_frames() == 0u64
+        assert audio.live_dropped_frames() == 0u64
+        assert audio.active_voices() == 1u64
+        assert audio.fallback_reason().is_empty() || audio.fell_back_to_memory()
+        assert audio.buffered_bytes() <= audio.buffered_capacity_bytes()
+        if audio.native_active() {
+            assert audio.backend_name() == classicuo.audio_engine.native_backend_name()
+        }
+        audio.close_device()
+        assert audio.backend_status() is .Closed
+    }
+}
+
+test "live audio falls back to bounded memory when native output fails" {
+    provide { classicuo.audio_engine.NativeCoreAudio } {
+        let audio = AudioEngineAdapter.new_with_mode(.CoreAudio)
+        if audio.native_active() {
+            audio.apply_audio_settings(classicuo.game.AudioSettings.default())
+            assert audio.play_music_looped(7, true)
+            let warm = audio.process_live_audio(0u64)
+            assert warm == APP9_AUDIO_LIVE_PREFILL_FRAMES * 4u64
+            assert audio.backend_underruns() == 0u64
+            assert audio.rejected_bytes() == 0u64
+            assert audio.callback_underruns() == 0u64
+            assert audio.callback_underrun_frames() == 0u64
+            assert audio.buffered_bytes() <= audio.buffered_capacity_bytes()
+            // Simulate device loss; the next live pump must report fallback and
+            // route samples into bounded memory.
+            audio.close_device()
+            assert audio.play_music_looped(7, true)
+            let before = audio.live_frames_produced()
+            let accepted = audio.process_live_audio(16_666_667u64)
+            assert accepted > 0u64
+            assert audio.backend_name() == "memory"
+            assert audio.fell_back_to_memory()
+            assert !audio.native_active()
+            assert !audio.fallback_reason().is_empty()
+            assert audio.live_frames_produced() > before
+        } else {
+            assert audio.fell_back_to_memory()
+            assert !audio.fallback_reason().is_empty()
+            assert audio.backend_name() == "memory"
+            audio.apply_audio_settings(classicuo.game.AudioSettings.default())
+            assert audio.play_music_looped(7, true)
+            assert audio.process_live_audio(0u64) > 0u64
+        }
+        // Repeated fallback writes remain bounded and keep zero write failures.
+        audio.set_live_retention_limit(16384u64)
+        let before_dropped = audio.memory_dropped_bytes()
+        let base = 16_666_667u64
+        let tick = 0u64
+        while tick < 600u64 {
+            tick += 1
+            let now_ns = base + (tick * 1_000_000_000u64) / 60u64
+            let _ = audio.process_live_audio(now_ns)
+        }
+        assert audio.retained_bytes() <= 16384u64
+        assert audio.memory_dropped_bytes() > before_dropped
+        assert audio.backend_underruns() == 0u64
+        assert audio.rejected_bytes() == 0u64
+        assert audio.callback_underruns() == 0u64
+        audio.close_device()
+    }
+}
+
 priv fn app8_audio_test_send_compressed(peer: std.os.Fd, plain: [u8]) -> ()
     needs { std.sys.Net } fails { std.sys.IoError } {
     let compressed = classicuo.network.Huffman.compress(plain)
@@ -276,6 +434,12 @@ test "live runtime plays session sound and music events through audio adapter" {
         let finished = app8_live_finish(mut rt)
         let report = app8_live_report(rt, finished)
         assert report.audio_calls >= 1u64
+        assert !report.audio_fallback
+        assert report.audio_fallback_reason.is_empty()
+        assert report.audio_buffered_bytes > 0u64
+        assert report.audio_underruns == 0u64
+        assert report.audio_callback_underruns == 0u64
+        assert report.audio_rejected_bytes == 0u64
         assert !report.render_failed
     }
 }
