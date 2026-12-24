@@ -1,0 +1,271 @@
+// Deterministic tests for per-tick Mobile.Update/ProcessAnimation wiring:
+// server step interpolation, frame progression, idle timer, war mode and
+// local player step completion.
+
+namespace classicuo.session
+
+priv fn mtt_animation_index(
+    t: classicuo.renderer.AnimationGroupsType,
+    flags: u32,
+    frames: u8,
+) -> classicuo.renderer.IndexAnimation {
+    let idx = classicuo.renderer.IndexAnimation.new(0, 0, flags, t)
+    for _ in 0..80u64 {
+        let group = classicuo.renderer.AnimationGroup.new()
+        for d in 0..5u64 {
+            let dir = group.directions[d]
+            dir.frame_count = frames
+            group.directions[d] = dir
+        }
+        idx.groups.push(group)
+    }
+    idx
+}
+
+priv fn mtt_mobile_packet(
+    serial: u32,
+    graphic: u16,
+    x: u16,
+    y: u16,
+    direction: u8,
+) -> Vec<u8> {
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(serial)
+    body.push_u16_be(graphic)
+    body.push_u16_be(x)
+    body.push_u16_be(y)
+    body.push_byte(0)
+    body.push_byte(direction)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_u32_be(0)
+    body
+}
+
+test "mobile_tick server mobile movement interpolates steps and advances frames" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    s.animations.set_index(
+        0x0190,
+        move mtt_animation_index(
+            .Human,
+            classicuo.renderer.ANIMATION_FLAG_FOUND,
+            4,
+        ),
+    )
+    let serial: u32 = 0x33
+    let serial64 = serial.to_u64()
+    assert ses_inject(mut s, 0x78, mtt_mobile_packet(serial, 0x0190, 1000, 1000, 2)) == 1
+    if s.p5.mobile_extras.get_cloned(serial64) is .Some(extra) {
+        assert extra.steps.is_empty()
+    } else {
+        assert false
+    }
+    let _ = s.drain_events()
+
+    // Existing mobile moves East (direction 2) running (0x80): enqueue one step.
+    assert ses_inject(mut s, 0x78, mtt_mobile_packet(serial, 0x0190, 1001, 1000, 0x82)) == 1
+    if s.p5.mobile_extras.get_cloned(serial64) is .Some(extra) {
+        assert extra.steps.len() == 1
+        assert extra.steps[0].x == 1001 && extra.steps[0].y == 1000
+        assert extra.steps[0].run
+    } else {
+        assert false
+    }
+    let _ = s.drain_events()
+
+    // Tick 16ms: state is initialized at the current tick, no frame advance yet.
+    let _ = s.tick(16.0f32)
+    if s.state.world.get_mobile(serial64) is .Some(mob) {
+        assert mob.x == 1000 && mob.y == 1000
+    } else {
+        assert false
+    }
+    if s.mobile_state(serial64) is .Some(st) {
+        assert st.steps.len() == 1
+        assert st.base.anim_index == 0
+        assert st.base.last_animation_change_time == 16
+        assert st.base.last_step_time == 16
+    } else {
+        assert false
+    }
+    // Footstep sound fires on the first moving tick (human, default enabled).
+    let ev0 = s.drain_events()
+    let saw_step_sound = false
+    for ev in ev0 {
+        if ev is .SoundPosition { sound, x, y, .. } {
+            if sound == 0x012B && x == 1001 && y == 1000 {
+                saw_step_sound = true
+            }
+        }
+    }
+    assert saw_step_sound
+
+    // Tick +100ms: delay 100 < run maxDelay 200 -> interpolated offsets visible,
+    // walking/run action group maps to frame 1 with an 80ms non-server delay.
+    let _ = s.tick(100.0f32)
+    if s.mobile_state(serial64) is .Some(st) {
+        assert st.steps.len() == 1
+        assert st.base.anim_index == 1
+        assert st.base.last_animation_change_time == 196
+        assert st.base.base.offset_x == 11.0
+        assert st.base.base.offset_y == 11.0
+    } else {
+        assert false
+    }
+    assert s.render_offset(serial64).x == 11i8 && s.render_offset(serial64).y == 11i8
+
+    // Tick +100ms: delay reaches 200, step completes and writes world position.
+    let _ = s.tick(100.0f32)
+    if s.state.world.get_mobile(serial64) is .Some(mob) {
+        assert mob.x == 1001 && mob.y == 1000
+        assert mob.direction is .East
+    } else {
+        assert false
+    }
+    if s.mobile_state(serial64) is .Some(st) {
+        assert st.steps.is_empty()
+        assert st.is_running
+        assert st.base.base.offset_x == 0.0 && st.base.base.offset_y == 0.0
+        // Step completion enters the walking delay with an empty queue, so the
+        // frame does not advance on the completion tick.
+        assert st.base.anim_index == 1
+        assert st.base.last_animation_change_time == 196
+    } else {
+        assert false
+    }
+    assert s.render_offset(serial64).x == 0i8 && s.render_offset(serial64).y == 0i8
+    if s.p5.mobile_extras.get_cloned(serial64) is .Some(extra) {
+        assert extra.steps.is_empty()
+        assert extra.is_running
+    } else {
+        assert false
+    }
+}
+
+test "mobile_tick idle animation triggers and war mode blocks it" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    s.animations.set_index(
+        0x0190,
+        move mtt_animation_index(
+            .Human,
+            classicuo.renderer.ANIMATION_FLAG_FOUND,
+            4,
+        ),
+    )
+    let ps = s.state.world.player_serial ?? 0u64
+
+    let _ = s.tick(16.0f32)
+    if s.mobile_state(ps) is .Some(st) {
+        assert st.last_animation_idle_delay() == 30000
+        assert st.animation_group() == 0xFF
+        assert st.base.base.graphic == 0x0190
+    } else {
+        assert false
+    }
+
+    // Tick past the 30s idle timer: People Fidget1 (group 5), interval 1,
+    // forward repeat-less server animation, idle timer refilled.
+    let _ = s.tick(30001.0f32)
+    if s.mobile_state(ps) is .Some(st) {
+        assert st.last_animation_idle_delay() == 60017
+        assert st.animation_group() == 5
+        assert st.base.anim_index == 1
+        assert st.base.last_animation_change_time == 30257
+        assert st.animation_interval() == 1
+        assert st.animation_repeat_mode() == 1
+        assert st.animation_repeat_mode_count() == 1
+        assert st.animation_forward() && !st.animation_repeat()
+        assert st.animation_from_server
+    } else {
+        assert false
+    }
+
+    // Server war mode (0x72) syncs into the mobile state flags.
+    assert ses_inject(mut s, 0x72, [1]) == 1
+    let _ = s.tick(16.0f32)
+    if s.mobile_state(ps) is .Some(st) {
+        assert st.in_war_mode()
+    } else {
+        assert false
+    }
+    if s.state.world.player() is .Some(p) {
+        assert p.in_war_mode
+    } else {
+        assert false
+    }
+
+    // Another idle interval refills the timer but leaves the animation untouched
+    // while in war mode.
+    let _ = s.tick(30000.0f32)
+    if s.mobile_state(ps) is .Some(st) {
+        assert st.animation_group() == 5
+        assert st.animation_interval() == 1
+        assert st.last_animation_idle_delay() == 90033
+    } else {
+        assert false
+    }
+}
+
+test "mobile_tick player local walk interpolates completes and clears offsets" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    s.animations.set_index(
+        0x0190,
+        move mtt_animation_index(
+            .Human,
+            classicuo.renderer.ANIMATION_FLAG_FOUND,
+            4,
+        ),
+    )
+    let ps = s.state.world.player_serial ?? 0u64
+
+    // 0x97 MovePlayer East running queues the local step.
+    assert ses_inject(mut s, 0x97, [0x82]) == 1
+    let _ = s.drain_events()
+    let _ = s.tick(100.0f32)
+    if s.mobile_state(ps) is .Some(st) {
+        assert st.steps.len() == 1
+        assert st.base.base.x == 1000 && st.base.base.y == 1000
+        assert st.base.base.offset_x == 11.0 && st.base.base.offset_y == 11.0
+        assert st.base.anim_index == 1
+        assert st.base.last_animation_change_time == 180
+    } else {
+        assert false
+    }
+    assert s.render_offset(ps).x == 11i8 && s.render_offset(ps).y == 11i8
+    if s.state.world.player() is .Some(p) {
+        assert p.x == 1000 && p.y == 1000
+    } else {
+        assert false
+    }
+
+    let _ = s.tick(600.0f32)
+    if s.mobile_state(ps) is .Some(st) {
+        assert st.steps.is_empty()
+        assert st.base.base.x == 1001 && st.base.base.y == 1000
+        assert st.base.base.offset_x == 0.0 && st.base.base.offset_y == 0.0
+        // Step completion sets LastStepTime=now inside the walking delay with
+        // no queued steps, so ProcessAnimation returns before advancing.
+        assert st.base.anim_index == 1
+        assert st.base.last_animation_change_time == 180
+    } else {
+        assert false
+    }
+    if s.state.world.player() is .Some(p) {
+        assert p.x == 1001 && p.y == 1000 && p.direction is .East
+    } else {
+        assert false
+    }
+    assert s.state.world.range_x == 1001 && s.state.world.range_y == 1000
+    assert s.render_offset(ps).x == 0i8 && s.render_offset(ps).y == 0i8
+}
