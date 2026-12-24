@@ -1,0 +1,1835 @@
+// Dialog, prompt, popup/menu, color picker and context menu wiring for `Session`.
+//
+// The ported gump/control state lives in `classicuo.gumps` / `classicuo.ui`; this
+// module keeps the per-session bindings, routes UI events into the ported handlers
+// and emits the matching outgoing packets.
+
+namespace classicuo.session
+
+pub const DIALOG_CONTEXT_CLOSE: i32 = 1
+pub const DIALOG_CONTEXT_USE_ITEM: i32 = 2
+pub const DIALOG_CONTEXT_STATUS: i32 = 3
+pub const DIALOG_CONTEXT_POPUP: i32 = 4
+
+pub struct SessionColorPickerState {
+    pub picker: classicuo.gumps.ColorPickerGump
+    pub serial: u32
+    pub awaiting_target: bool
+}
+
+pub struct SessionContextMenuState {
+    pub control: classicuo.ui.ContextMenuControl
+    pub menu: classicuo.ui.ContextMenuShowMenu
+    pub source_gump: u64
+    pub target_control: u64
+    pub target_serial: u32
+}
+
+pub struct SessionDialogs {
+    pub text_entries: Map<u64, classicuo.gumps.TextEntryDialogGump>
+    pub menus: Map<u64, classicuo.gumps.MenuGumpState>
+    pub gray_menus: Map<u64, classicuo.gumps.GrayMenuGumpState>
+    pub color_pickers: Map<u64, SessionColorPickerState>
+    pub popup_menu: Option<classicuo.gumps.PopupMenuGump>
+    pub context_menu: Option<SessionContextMenuState>
+    pub context_entries: Map<u64, Vec<classicuo.ui.ContextMenuItemEntry>>
+    pub message_boxes: Map<u64, classicuo.gumps.MessageBoxGumpState>
+    pub entry_dialogs: Map<u64, classicuo.gumps.EntryDialogState>
+    pub last_message_box_result: Option<bool>
+    pub last_entry_dialog_text: Option<str>
+}
+
+pub fn SessionDialogs.new() -> SessionDialogs {
+    SessionDialogs {
+        text_entries: Map.new(),
+        menus: Map.new(),
+        gray_menus: Map.new(),
+        color_pickers: Map.new(),
+        popup_menu: .None,
+        context_menu: .None,
+        context_entries: Map.new(),
+        message_boxes: Map.new(),
+        entry_dialogs: Map.new(),
+        last_message_box_result: .None,
+        last_entry_dialog_text: .None,
+    }
+}
+
+// ── Shared helpers ────────────────────────────────────────────────────────────
+
+priv fn ses_dialogs_prep_menu_art(mut s: Session, packet: [u8]) {
+    if packet.len() < 10 {
+        return
+    }
+    let p = classicuo.io.StackDataReader.new(packet)
+    p.seek(1)
+    let _serial = p.read_u32_be()
+    let _id = p.read_u16_be()
+    let name_len = p.read_u8().to_i64()
+    if p.remaining() < name_len + 3 {
+        return
+    }
+    let _name = p.read_ascii(name_len, false)
+    let count = p.read_u8().to_u64()
+    let menu_id = p.read_u16_be()
+    p.seek(p.position() - 2)
+    if menu_id == 0 {
+        return
+    }
+    for _ in 0..count {
+        if p.remaining() < 5 {
+            return
+        }
+        let graphic = p.read_u16_be()
+        let _hue = p.read_u16_be()
+        let item_len = p.read_u8().to_i64()
+        if p.remaining() < item_len {
+            return
+        }
+        let _item_name = p.read_ascii(item_len, false)
+        if s.ctx2.art_sizes.get_cloned(graphic) is .None {
+            if s.art_size(graphic, false) is .Some(sz) {
+                if sz.0 > 0 && sz.1 > 0 {
+                    let _ = s.ctx2.art_sizes.insert(graphic, classicuo.packets.PacketSize {
+                        width: sz.0.to_u32(),
+                        height: sz.1.to_u32(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn ses_dialogs_prep_color_picker_size(mut s: Session) {
+    if s.ctx2.gump_sizes.get_cloned(0x0906) is .Some(_) {
+        return
+    }
+    if s.dataset is .Some(ds) {
+        if ds.gump(0x0906) is .Some(info) {
+            if info.width() > 0 && info.height() > 0 {
+                let _ = s.ctx2.gump_sizes.insert(0x0906, classicuo.packets.PacketSize {
+                    width: info.width().to_u32(),
+                    height: info.height().to_u32(),
+                })
+            }
+        }
+    }
+}
+
+
+priv fn du_gump_size(s: Session, id: u16, fallback_w: i32, fallback_h: i32) -> (i32, i32) {
+    if s.ctx2.gump_sizes.get_cloned(id) is .Some(sz) {
+        if sz.width > 0 && sz.height > 0 {
+            return (sz.width.to_i32(), sz.height.to_i32())
+        }
+    }
+    if s.dataset is .Some(ds) {
+        if ds.gump(id.to_u64()) is .Some(info) {
+            if info.width() > 0 && info.height() > 0 {
+                return (info.width().to_i32(), info.height().to_i32())
+            }
+        }
+    }
+    (fallback_w, fallback_h)
+}
+
+priv fn du_art_size(s: Session, graphic: u16) -> (i32, i32) {
+    if s.art_size(graphic, false) is .Some(sz) {
+        if sz.0 > 0 && sz.1 > 0 {
+            return sz
+        }
+    }
+    (44, 44)
+}
+
+priv fn du_gump_of_target(ui: classicuo.ui.Ui, target: u64) -> Option<u64> {
+    let cur = target
+    while cur < ui.controls.len() {
+        if ui.controls[cur].kind == .Gump {
+            return .Some(cur)
+        }
+        let .Some(parent) = ui.controls[cur].parent else { return .None }
+        if parent == ui.root {
+            return .None
+        }
+        cur = parent
+    }
+    .None
+}
+
+priv fn du_target_belongs_to_gump(ui: classicuo.ui.Ui, target: u64, gump: u64) -> bool {
+    if target == gump {
+        return true
+    }
+    let cur = target
+    while cur < ui.controls.len() {
+        if ui.controls[cur].parent is .Some(p) {
+            if p == gump {
+                return true
+            }
+            cur = p
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+// ── Server prompt state ───────────────────────────────────────────────────────
+
+pub fn Session.prompt_active(s: Session) -> bool {
+    s.ctx2.prompt.prompt_data.prompt != .None
+}
+
+pub fn Session.prompt_data(s: Session) -> classicuo.game.PromptData {
+    s.ctx2.prompt.prompt_data
+}
+
+pub fn Session.answer_prompt(mut s: Session, text: str) -> bool {
+    ses_dialogs_answer_prompt(mut s, text)
+}
+
+pub fn Session.cancel_prompt(mut s: Session) -> bool {
+    ses_dialogs_answer_prompt(mut s, "")
+}
+
+priv fn ses_dialogs_prompt_active(s: Session) -> bool {
+    s.ctx2.prompt.prompt_data.prompt != .None
+}
+
+priv fn ses_dialogs_set_prompt(
+    mut s: Session,
+    prompt: classicuo.game.ConsolePrompt,
+    data: u64,
+) {
+    s.ctx2.prompt.prompt_data = classicuo.game.PromptData.new(prompt, data)
+    s.events.push(SessionEvent.Prompt { prompt, data })
+}
+
+priv fn ses_dialogs_answer_prompt(mut s: Session, text: str) -> bool {
+    let pd = s.ctx2.prompt.prompt_data
+    if pd.prompt == .None {
+        return false
+    }
+    let cancel = text.len() < 1
+    match pd.prompt {
+        .Ascii => {
+            let len = s.net.packet_length(0x9A).to_i64()
+            let bytes = classicuo.network.build_ascii_prompt_response(
+                len,
+                pd.data,
+                text,
+                cancel,
+            )
+            ses_queue_packet(mut s, 0x9A, bytes)
+        },
+        .Unicode => {
+            let len = s.net.packet_length(0xC2).to_i64()
+            let lang = ses_language(s)
+            let bytes = classicuo.network.build_unicode_prompt_response(
+                len,
+                pd.data,
+                text,
+                lang,
+                cancel,
+            )
+            ses_queue_packet(mut s, 0xC2, bytes)
+        },
+        .None => {
+            return false
+        },
+    }
+    s.ctx2.prompt.prompt_data = classicuo.game.PromptData.new(.None, 0)
+    s.events.push(SessionEvent.Prompt { prompt: .None, data: 0 })
+    true
+}
+
+// ── Text entry dialog (0xAB / 0xAC) ──────────────────────────────────────────
+
+priv fn ses_dialogs_open_text_entry(
+    mut s: Session,
+    serial: u64,
+    x: i32,
+    y: i32,
+    variant: u8,
+    max_length: u32,
+    text: str,
+    description: str,
+    button_id: u8,
+    parent_id: u8,
+    can_close_with_right_click: bool,
+) -> u64 {
+    let (width, height) = du_gump_size(s, 0x0474, 310, 220)
+    let state = classicuo.gumps.TextEntryDialogGump.new(
+        mut s.p5.ui,
+        serial.to_u32(),
+        x,
+        y,
+        variant,
+        max_length.to_i32(),
+        text,
+        description,
+        button_id,
+        parent_id,
+        width,
+        height,
+    )
+    let id = state.id
+    s.p5.ui.controls[id].can_close_with_right_click = can_close_with_right_click
+    s.p5.ui.controls[id].manual_button_click = true
+    let box_id = state.text_box_control
+    s.p5.ui.controls[box_id].manual_button_click = true
+    let _ = s.ui10_text_boxes.insert(box_id, state.text_box.clone())
+    let _ = s.dialogs.text_entries.insert(id, state)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: .None,
+        local_serial: serial.to_u32(),
+        server_serial: 0,
+    })
+    id
+}
+
+pub fn Session.text_entry_dialog(s: Session) -> Option<classicuo.gumps.TextEntryDialogGump> {
+    let keys = s.dialogs.text_entries.keys_view().to_vec()
+    for key in keys {
+        if s.dialogs.text_entries.get_cloned(key) is .Some(state) {
+            if key < s.p5.ui.controls.len() && !s.p5.ui.controls[key].is_disposed {
+                return .Some(state)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ses_dialogs_send_text_entry(
+    mut s: Session,
+    response: classicuo.gumps.TextEntryResponse,
+) {
+    let len = s.net.packet_length(0xAC).to_i64()
+    let bytes = classicuo.gumps.text_entry_response_packet(response, len)
+    ses_queue_packet(mut s, 0xAC, bytes)
+}
+
+priv fn ses_dialogs_text_entry_button(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    let .Some(base) = s.dialogs.text_entries.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    let box_id = state.text_box_control
+    let response = classicuo.gumps.TextEntryDialogGump.on_button_click(
+        mut s.p5.ui,
+        mut state,
+        button,
+    )
+    if response is .Some(resp) {
+        ses_dialogs_send_text_entry(mut s, resp)
+        let _ = s.dialogs.text_entries.remove(gump)
+        let _ = s.ui10_text_boxes.remove(box_id)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+    } else {
+        let _ = s.dialogs.text_entries.insert(gump, state)
+    }
+    true
+}
+
+priv fn ses_dialogs_text_entry_closed(mut s: Session, gump: u64) -> bool {
+    let .Some(base) = s.dialogs.text_entries.get_cloned(gump) else {
+        return false
+    }
+    if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+        return false
+    }
+    let state = base
+    let serial = if gump < s.p5.ui.controls.len() {
+        s.p5.ui.controls[gump].local_serial
+    } else {
+        0u32
+    }
+    let response = classicuo.gumps.TextEntryResponse {
+        serial,
+        parent_id: state.parent_id,
+        button_id: state.button_id,
+        text: state.text_box.text(),
+        ok: false,
+    }
+    ses_dialogs_send_text_entry(mut s, response)
+    let _ = s.dialogs.text_entries.remove(gump)
+    let _ = s.ui10_text_boxes.remove(state.text_box_control)
+    s.events.push(SessionEvent.GumpDisposed { gump })
+    true
+}
+
+priv fn ses_dialogs_text_entry_key(
+    mut s: Session,
+    gump: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(base) = s.dialogs.text_entries.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    if ev.target != state.text_box_control {
+        return false
+    }
+    let box_id = state.text_box_control
+    if ev.kind == .FocusEnter {
+        classicuo.textedit.StbTextBox.on_focus_enter(mut state.text_box)
+    } else if ev.kind == .FocusLost {
+        classicuo.textedit.StbTextBox.on_focus_lost(mut state.text_box)
+    } else if ev.kind == .TextInput {
+        if ev.code >= 0 {
+            let input = ""
+            input.push_scalar(ev.code.to_u32())
+            let _ = classicuo.gumps.TextEntryDialogGump.on_text_input(mut state, input)
+        }
+    } else if ev.kind == .KeyDown {
+        if ev.key == classicuo.input.KEY_RETURN
+            || ev.key == classicuo.input.KEY_KP_ENTER
+        {
+            let _ = s.dialogs.text_entries.insert(gump, state)
+            return ses_dialogs_text_entry_button(mut s, gump, 0)
+        }
+        if ev.key == classicuo.input.KEY_ESCAPE {
+            let _ = s.dialogs.text_entries.insert(gump, state)
+            return ses_dialogs_text_entry_button(mut s, gump, 1)
+        }
+        if ui10_key_to_text_box_key(ev.key) is .Some(key) {
+            let mods = classicuo.textedit.KeyModifiers {
+                ctrl: (ev.mods & classicuo.input.MOD_CTRL) != 0,
+                shift: (ev.mods & classicuo.input.MOD_SHIFT) != 0,
+            }
+            let _ = classicuo.textedit.StbTextBox.on_key_down(
+                mut state.text_box,
+                key,
+                mods,
+                "",
+            )
+        }
+    }
+    let text = state.text_box.text()
+    let w = s.p5.ui.controls[box_id].width
+    let h = s.p5.ui.controls[box_id].height
+    s.p5.ui.set_label_text(box_id, text, w, h)
+    let _ = s.ui10_text_boxes.insert(box_id, state.text_box.clone())
+    let _ = s.dialogs.text_entries.insert(gump, state)
+    true
+}
+
+// ── Popup menu (GamePopup / ShowPopupMenu) ───────────────────────────────────
+
+priv fn du_popup_label_metrics(s: Session, cliloc: i32) -> classicuo.gumps.PopupLabelMetrics {
+    let text = s.cliloc_text(cliloc)
+    let lines: i32 = 1
+    let max_line: i32 = 0
+    let current: i32 = 0
+    for b in std.bytes.of_str(text) {
+        if b == '\n' {
+            if current > max_line {
+                max_line = current
+            }
+            current = 0
+            lines += 1
+        } else {
+            current += 1
+        }
+    }
+    if current > max_line {
+        max_line = current
+    }
+    let width = max_line * 8
+    let height = lines * 15
+    classicuo.gumps.PopupLabelMetrics.new(text, width, height)
+}
+
+priv fn ses_dialogs_show_popup_menu(
+    mut s: Session,
+    serial: u32,
+    items: Vec<classicuo.game.PopupMenuItem>,
+    x: i32,
+    y: i32,
+) {
+    if s.dialogs.popup_menu is .Some(old_base) {
+        let old = old_base.clone()
+        if old.id < s.p5.ui.controls.len() && !s.p5.ui.controls[old.id].is_disposed {
+            s.p5.ui.dispose(old.id)
+        }
+        s.events.push(SessionEvent.GumpDisposed { gump: old.id })
+        s.dialogs.popup_menu = .None
+    }
+    let metrics = Vec.new<classicuo.gumps.PopupLabelMetrics>()
+    for i in 0..items.len() {
+        metrics.push(du_popup_label_metrics(s, items[i].cliloc))
+    }
+    let data_items = items.clone()
+    let data = classicuo.game.PopupMenuData.new(serial, move data_items)
+    let popup = classicuo.gumps.PopupMenuGump.new(mut s.p5.ui, data, metrics)
+    if popup.empty {
+        return
+    }
+    s.p5.ui.controls[popup.id].x = x
+    s.p5.ui.controls[popup.id].y = y
+    s.p5.ui.controls[popup.id].manual_button_click = true
+    let gump = popup.id
+    s.dialogs.popup_menu = .Some(popup)
+    s.events.push(SessionEvent.GumpOpened {
+        gump,
+        gump_type: .None,
+        local_serial: 0,
+        server_serial: 0,
+    })
+}
+
+pub fn Session.popup_menu(s: Session) -> Option<classicuo.gumps.PopupMenuGump> {
+    s.dialogs.popup_menu.clone()
+}
+
+pub fn Session.popup_menu_active(s: Session) -> bool {
+    s.dialogs.popup_menu is .Some(_)
+}
+
+priv fn ses_dialogs_popup_hover(
+    mut s: Session,
+    target: u64,
+) -> bool {
+    let .Some(base) = s.dialogs.popup_menu.clone() else {
+        return false
+    }
+    let popup = base
+    if popup.id >= s.p5.ui.controls.len() || s.p5.ui.controls[popup.id].is_disposed {
+        return false
+    }
+    if !du_target_belongs_to_gump(s.p5.ui, target, popup.id) {
+        return false
+    }
+    if classicuo.gumps.PopupMenuGump.on_hover(mut s.p5.ui, mut popup, target) {
+        s.dialogs.popup_menu = .Some(popup)
+        return true
+    }
+    false
+}
+
+priv fn ses_dialogs_popup_mouse_up(
+    mut s: Session,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    let .Some(base) = s.dialogs.popup_menu.clone() else {
+        return false
+    }
+    let popup = base
+    if !du_target_belongs_to_gump(s.p5.ui, target, popup.id) {
+        return false
+    }
+    if popup.id >= s.p5.ui.controls.len() || s.p5.ui.controls[popup.id].is_disposed {
+        s.dialogs.popup_menu = .None
+        s.events.push(SessionEvent.GumpDisposed { gump: popup.id })
+        return true
+    }
+    if button != .Left {
+        return true
+    }
+    for i in 0..popup.hitboxes.len() {
+        if popup.hitboxes[i] == target {
+            let tag = s.p5.ui.controls[target].tag
+            if tag >= 0 {
+                popup.selected_item = tag.to_u16()
+            }
+            break
+        }
+    }
+    let selection = classicuo.gumps.PopupMenuGump.on_mouse_up(
+        mut s.p5.ui,
+        mut popup,
+        button,
+    )
+    s.dialogs.popup_menu = .None
+    s.events.push(SessionEvent.GumpDisposed { gump: popup.id })
+    if selection is .Some(sel) {
+        let _ = s.request_action(.PopupMenuSelection {
+            serial: sel.serial.to_u64(),
+            index: sel.selected_item,
+        })
+    }
+    true
+}
+
+priv fn ses_dialogs_mouse_down_outside_popup(
+    mut s: Session,
+    x: i32,
+    y: i32,
+) {
+    let .Some(base) = s.dialogs.popup_menu.clone() else {
+        return
+    }
+    let popup = base
+    if popup.id >= s.p5.ui.controls.len() || s.p5.ui.controls[popup.id].is_disposed {
+        s.dialogs.popup_menu = .None
+        return
+    }
+    let bounds = s.p5.ui.screen_bounds(popup.id)
+    if x >= bounds.x && x < bounds.x + bounds.width
+        && y >= bounds.y && y < bounds.y + bounds.height
+    {
+        return
+    }
+    s.p5.ui.dispose(popup.id)
+    s.dialogs.popup_menu = .None
+    s.events.push(SessionEvent.GumpDisposed { gump: popup.id })
+}
+
+// ── Server menu gumps (0x7C / 0x7D) ──────────────────────────────────────────
+
+priv fn ses_dialogs_open_menu(
+    mut s: Session,
+    serial: u64,
+    server_id: u16,
+    name: str,
+    x: i32,
+    y: i32,
+    items: Vec<classicuo.packets.PacketMenuItem>,
+) -> u64 {
+    let state = classicuo.gumps.menu_gump_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        serial.to_u32(),
+        server_id.to_u32(),
+        name,
+    )
+    let id = state.id
+    s.p5.ui.controls[id].x = x
+    s.p5.ui.controls[id].y = y
+    for i in 0..items.len() {
+        let item = items[i]
+        let (art_w, art_h) = du_art_size(s, item.graphic)
+        let _ = classicuo.gumps.menu_add_item(
+            mut s.p5.ui,
+            mut state,
+            item.graphic,
+            item.hue,
+            item.name,
+            item.x,
+            item.y,
+            item.index,
+            art_w,
+            art_h,
+        )
+    }
+    let _ = s.dialogs.menus.insert(id, state)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: .None,
+        local_serial: serial.to_u32(),
+        server_serial: server_id.to_u32(),
+    })
+    id
+}
+
+pub fn Session.menu_state(s: Session, gump: u64) -> Option<classicuo.gumps.MenuGumpState> {
+    s.dialogs.menus.get_cloned(gump)
+}
+
+priv fn ses_dialogs_menu_double_click(
+    mut s: Session,
+    gump: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(base) = s.dialogs.menus.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    let response = classicuo.gumps.menu_on_item_double_click(
+        mut s.p5.ui,
+        mut state,
+        ev.target,
+        ev.button,
+    )
+    if response is .Some(resp) {
+        let len = s.net.packet_length(0x7D).to_i64()
+        let bytes = classicuo.gumps.menu_response_packet(resp, len)
+        ses_queue_packet(mut s, 0x7D, bytes)
+        let _ = s.dialogs.menus.remove(gump)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+    } else {
+        let _ = s.dialogs.menus.insert(gump, state)
+    }
+    true
+}
+
+priv fn ses_dialogs_menu_button(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    let .Some(base) = s.dialogs.menus.get_cloned(gump) else {
+        return false
+    }
+    if button != 0 {
+        let _ = s.dialogs.menus.insert(gump, base)
+        return true
+    }
+    let state = base
+    if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+        s.p5.ui.dispose(gump)
+    }
+    let resp = classicuo.gumps.menu_close_with_right_click(mut s.p5.ui, state)
+    let len = s.net.packet_length(0x7D).to_i64()
+    let bytes = classicuo.gumps.menu_response_packet(resp, len)
+    ses_queue_packet(mut s, 0x7D, bytes)
+    let _ = s.dialogs.menus.remove(gump)
+    s.events.push(SessionEvent.GumpDisposed { gump })
+    true
+}
+
+priv fn ses_dialogs_open_gray_menu(
+    mut s: Session,
+    serial: u64,
+    server_id: u16,
+    name: str,
+    x: i32,
+    y: i32,
+    height: i32,
+    items: Vec<classicuo.packets.PacketGrayMenuItem>,
+    button_y: i32,
+) -> u64 {
+    let state = classicuo.gumps.gray_menu_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        serial.to_u32(),
+        server_id.to_u32(),
+        name,
+    )
+    let id = state.id
+    s.p5.ui.controls[id].x = x
+    s.p5.ui.controls[id].y = y
+    classicuo.gumps.gray_menu_set_height(mut s.p5.ui, mut state, height)
+    for i in 0..items.len() {
+        let item = items[i]
+        let _ = classicuo.gumps.gray_menu_add_item(
+            mut s.p5.ui,
+            mut state,
+            item.name,
+            item.y,
+        )
+    }
+    let cancel = s.p5.ui.new_button(id, 70, button_y, 40, 25, 0, .Activate, 0)
+    s.p5.ui.set_button_graphics(cancel, 0x1450, 0x1451, 0x1450, 40, 25)
+    let ok = s.p5.ui.new_button(id, 200, button_y, 40, 25, 1, .Activate, 0)
+    s.p5.ui.set_button_graphics(ok, 0x13B2, 0x13B3, 0x13B2, 40, 25)
+    s.p5.ui.controls[id].manual_button_click = true
+    let _ = s.dialogs.gray_menus.insert(id, state)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: .None,
+        local_serial: serial.to_u32(),
+        server_serial: server_id.to_u32(),
+    })
+    id
+}
+
+pub fn Session.gray_menu_state(
+    s: Session,
+    gump: u64,
+) -> Option<classicuo.gumps.GrayMenuGumpState> {
+    s.dialogs.gray_menus.get_cloned(gump)
+}
+
+priv fn ses_dialogs_gray_menu_button(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    let .Some(base) = s.dialogs.gray_menus.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    let response = classicuo.gumps.gray_menu_on_button_click(
+        mut s.p5.ui,
+        mut state,
+        button,
+    )
+    if response is .Some(resp) {
+        let len = s.net.packet_length(0x7D).to_i64()
+        let bytes = classicuo.gumps.gray_menu_response_packet(resp, len)
+        ses_queue_packet(mut s, 0x7D, bytes)
+        let _ = s.dialogs.gray_menus.remove(gump)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+    } else if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+        let _ = s.dialogs.gray_menus.insert(gump, state)
+    } else {
+        let _ = s.dialogs.gray_menus.remove(gump)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+    }
+    true
+}
+
+// ── Color picker gump (0x95) ─────────────────────────────────────────────────
+
+priv fn ses_dialogs_open_color_picker(
+    mut s: Session,
+    serial: u64,
+    graphic: u16,
+    x: i32,
+    y: i32,
+) -> u64 {
+    let serial32 = serial.to_u32()
+    let keys = s.dialogs.color_pickers.keys_view().to_vec()
+    for key in keys {
+        if s.dialogs.color_pickers.get_cloned(key) is .Some(existing) {
+            if existing.serial == serial32 {
+                if existing.picker.graphic == graphic
+                    && key < s.p5.ui.controls.len()
+                    && !s.p5.ui.controls[key].is_disposed
+                {
+                    s.p5.ui.bring_on_top(key)
+                    return key
+                }
+                if key < s.p5.ui.controls.len() && !s.p5.ui.controls[key].is_disposed {
+                    s.p5.ui.dispose(key)
+                }
+                let _ = s.dialogs.color_pickers.remove(key)
+                s.events.push(SessionEvent.GumpDisposed { gump: key })
+                break
+            }
+        }
+    }
+    let (width, height) = du_gump_size(s, 0x0906, 250, 180)
+    let picker = classicuo.gumps.ColorPickerGump.new(
+        mut s.p5.ui,
+        serial32,
+        graphic,
+        x,
+        y,
+        width,
+        height,
+    )
+    let id = picker.id
+    s.p5.ui.controls[id].manual_button_click = true
+    s.p5.ui.controls[picker.box_control].manual_button_click = true
+    s.p5.ui.controls[picker.slider_control].manual_button_click = true
+    let state = SessionColorPickerState {
+        picker,
+        serial: serial32,
+        awaiting_target: false,
+    }
+    let _ = s.dialogs.color_pickers.insert(id, state)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: .None,
+        local_serial: serial32,
+        server_serial: 0,
+    })
+    id
+}
+
+pub fn Session.color_picker_state(
+    s: Session,
+    serial: u32,
+) -> Option<classicuo.gumps.ColorPickerGump> {
+    let keys = s.dialogs.color_pickers.keys_view().to_vec()
+    for key in keys {
+        if s.dialogs.color_pickers.get_cloned(key) is .Some(state) {
+            if state.serial == serial {
+                return .Some(state.picker)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ses_dialogs_dispose_color_picker(mut s: Session, serial: u64) {
+    let serial32 = serial.to_u32()
+    let keys = s.dialogs.color_pickers.keys_view().to_vec()
+    for key in keys {
+        if s.dialogs.color_pickers.get_cloned(key) is .Some(state) {
+            if state.serial == serial32 {
+                if key < s.p5.ui.controls.len() && !s.p5.ui.controls[key].is_disposed {
+                    s.p5.ui.dispose(key)
+                }
+                let _ = s.dialogs.color_pickers.remove(key)
+                s.events.push(SessionEvent.GumpDisposed { gump: key })
+            }
+        }
+    }
+}
+
+priv fn ses_dialogs_color_picker_button(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    let .Some(base) = s.dialogs.color_pickers.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    let picker = state.picker
+    let action = classicuo.gumps.ColorPickerGump.on_button_click(
+        mut s.p5.ui,
+        mut picker,
+        button,
+    )
+    state.picker = picker
+    match action {
+        .BeginTargeting => {
+            let cancel = classicuo.gumps.color_picker_begin_targeting(
+                mut s.state.world.target,
+            )
+            s.target = s.state.world.target
+            if cancel is .Some(c) {
+                let len = s.net.packet_length(0x6C).to_i64()
+                let bytes = classicuo.network.build_target_cancel(
+                    len,
+                    classicuo.game.TargetType.code(c.target_type),
+                    c.cursor_id,
+                    classicuo.game.CursorTarget.code(c.state).to_u8(),
+                )
+                ses_queue_packet(mut s, 0x6C, bytes)
+            }
+            state.awaiting_target = true
+            let _ = s.dialogs.color_pickers.insert(gump, state)
+            s.events.push(SessionEvent.TargetCursor {
+                state: s.state.world.target.targeting_state,
+                cursor_id: s.state.world.target.target_cursor_id,
+                target_type: s.state.world.target.targeting_type,
+            })
+        },
+        .Ok { serial, graphic, hue, send_dye } => {
+            let _ = graphic
+            if send_dye {
+                let len = s.net.packet_length(0x95).to_i64()
+                let bytes = classicuo.network.build_dye_data_response(
+                    len,
+                    serial,
+                    hue,
+                )
+                ses_queue_packet(mut s, 0x95, bytes)
+            }
+            let _ = s.dialogs.color_pickers.remove(gump)
+            s.events.push(SessionEvent.GumpDisposed { gump })
+        },
+        .None => {
+            let _ = s.dialogs.color_pickers.insert(gump, state)
+        },
+    }
+    true
+}
+
+priv fn ses_dialogs_color_picker_mouse_up(
+    mut s: Session,
+    gump: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(base) = s.dialogs.color_pickers.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    if gump < s.p5.ui.controls.len() && s.p5.ui.controls[gump].is_disposed {
+        let _ = s.dialogs.color_pickers.remove(gump);
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        return true
+    }
+    let picker = state.picker
+    let handled = false
+    if ev.target == picker.box_control {
+        let _ = classicuo.gumps.ColorPickerGump.box_mouse_up(
+            mut s.p5.ui,
+            mut picker,
+            ev.x,
+            ev.y,
+            ev.button,
+        )
+        handled = true
+    } else if ev.target == picker.slider_control {
+        let _ = classicuo.gumps.GumpSlider.mouse_up(
+            mut picker.slider,
+            ev.x,
+            ev.button == .Left,
+        )
+        let _ = classicuo.gumps.ColorPickerGump.set_slider(
+            mut s.p5.ui,
+            mut picker,
+            picker.slider.value,
+        )
+        handled = true
+    }
+    state.picker = picker
+    let _ = s.dialogs.color_pickers.insert(gump, state)
+    handled
+}
+
+priv fn ses_dialogs_handle_target_entity(mut s: Session, serial: u64) -> bool {
+    if s.state.world.target.targeting_state != .CallbackTarget {
+        return false
+    }
+    let keys = s.dialogs.color_pickers.keys_view().to_vec()
+    for key in keys {
+        if s.dialogs.color_pickers.get_cloned(key) is .Some(base) {
+            if !base.awaiting_target {
+                continue
+            }
+            let state = base
+            let hue: u16 = if s.state.world.mobiles.get_view(serial) is .Some(m) {
+                m.hue
+            } else if s.state.world.items.get_view(serial) is .Some(it) {
+                it.hue
+            } else {
+                return false
+            }
+            let picker = state.picker
+            let _ = classicuo.gumps.ColorPickerGump.on_entity_targeted(
+                mut s.p5.ui,
+                mut picker,
+                hue,
+            )
+            state.picker = picker
+            state.awaiting_target = false
+            let _ = s.dialogs.color_pickers.insert(key, state)
+            let _ = s.state.world.target.target_entity(serial, false, 0, 0, 0, 0)
+            s.target = s.state.world.target
+            return true
+        }
+    }
+    false
+}
+
+// ── Context menus / popup requests ───────────────────────────────────────────
+
+pub fn Session.set_context_menu_entries(
+    mut s: Session,
+    target: u64,
+    entries: Vec<classicuo.ui.ContextMenuItemEntry>,
+) {
+    let stored = entries.clone()
+    let _ = s.dialogs.context_entries.insert(target, move stored)
+}
+
+pub fn Session.show_context_menu(
+    mut s: Session,
+    entries: Vec<classicuo.ui.ContextMenuItemEntry>,
+    x: i32,
+    y: i32,
+) -> Option<u64> {
+    ses_dialogs_show_context_menu(
+        mut s,
+        entries,
+        s.p5.ui.root,
+        0,
+        x,
+        y,
+        0,
+    )
+}
+
+pub fn Session.context_menu_gump(s: Session) -> Option<u64> {
+    if s.dialogs.context_menu is .Some(cm) {
+        return .Some(cm.menu.gump)
+    }
+    .None
+}
+
+priv fn ses_dialogs_dispose_context_menu(mut s: Session) {
+    if s.dialogs.context_menu is .Some(base) {
+        let cm = base.clone()
+        let gump = cm.menu.gump
+        let control = cm.control
+        classicuo.ui.ContextMenuControl.dispose(mut s.p5.ui, mut control)
+        if gump < s.p5.ui.controls.len() && !s.p5.ui.controls[gump].is_disposed {
+            s.p5.ui.dispose(gump)
+        }
+        s.dialogs.context_menu = .None
+    }
+}
+
+priv fn ses_dialogs_show_context_menu(
+    mut s: Session,
+    entries: Vec<classicuo.ui.ContextMenuItemEntry>,
+    source_gump: u64,
+    target_control: u64,
+    x: i32,
+    y: i32,
+    target_serial: u32,
+) -> Option<u64> {
+    ses_dialogs_dispose_context_menu(mut s)
+    if entries.is_empty() {
+        return .None
+    }
+    let control = classicuo.ui.ContextMenuControl.new(source_gump)
+    for i in 0..entries.len() {
+        classicuo.ui.ContextMenuControl.add_entry(mut control, entries[i])
+    }
+    s.p5.ui.mouse_position = classicuo.renderer.Point.new(x, y)
+    let menu_opt = classicuo.ui.ContextMenuControl.show(mut s.p5.ui, mut control)
+    if menu_opt is .Some(menu) {
+        let gump = menu.gump
+        s.p5.ui.controls[gump].manual_button_click = true
+        s.dialogs.context_menu = .Some(SessionContextMenuState {
+            control,
+            menu,
+            source_gump,
+            target_control,
+            target_serial,
+        })
+        s.events.push(SessionEvent.GumpOpened {
+            gump,
+            gump_type: .None,
+            local_serial: 0,
+            server_serial: 0,
+        })
+        return .Some(gump)
+    }
+    .None
+}
+
+priv fn du_context_entries_for_target(
+    s: Session,
+    target: u64,
+    source_gump: u64,
+) -> Vec<classicuo.ui.ContextMenuItemEntry> {
+    if s.dialogs.context_entries.get_cloned(target) is .Some(entries) {
+        return entries
+    }
+    if source_gump != 0 && s.dialogs.context_entries.get_cloned(source_gump) is .Some(entries) {
+        return entries
+    }
+    let target_serial = 0u32
+    if target < s.p5.ui.controls.len() {
+        target_serial = s.p5.ui.controls[target].local_serial
+        if target_serial == 0 && source_gump < s.p5.ui.controls.len() {
+            target_serial = s.p5.ui.controls[source_gump].server_serial
+        }
+    }
+    let entries = Vec.new<classicuo.ui.ContextMenuItemEntry>()
+    let gump_type: classicuo.ui.GumpType = if source_gump < s.p5.ui.controls.len()
+        && s.p5.ui.controls[source_gump].kind == .Gump
+    {
+        s.p5.ui.controls[source_gump].gump_type
+    } else {
+        .None
+    }
+    let has_target = target_serial != 0
+    if gump_type == .PaperDoll {
+        if has_target {
+            entries.push(classicuo.ui.ContextMenuItemEntry.new(
+                "Status",
+                DIALOG_CONTEXT_STATUS,
+            ))
+            entries.push(classicuo.ui.ContextMenuItemEntry.new(
+                "Context Menu",
+                DIALOG_CONTEXT_POPUP,
+            ))
+        }
+        entries.push(classicuo.ui.ContextMenuItemEntry.new(
+            "Close",
+            DIALOG_CONTEXT_CLOSE,
+        ))
+        return entries
+    }
+    if gump_type == .Container {
+        if has_target {
+            entries.push(classicuo.ui.ContextMenuItemEntry.new(
+                "Use Item",
+                DIALOG_CONTEXT_USE_ITEM,
+            ))
+            entries.push(classicuo.ui.ContextMenuItemEntry.new(
+                "Context Menu",
+                DIALOG_CONTEXT_POPUP,
+            ))
+        }
+        entries.push(classicuo.ui.ContextMenuItemEntry.new(
+            "Close",
+            DIALOG_CONTEXT_CLOSE,
+        ))
+        return entries
+    }
+    if has_target {
+        entries.push(classicuo.ui.ContextMenuItemEntry.new(
+            "Use",
+            DIALOG_CONTEXT_USE_ITEM,
+        ))
+        entries.push(classicuo.ui.ContextMenuItemEntry.new(
+            "Context Menu",
+            DIALOG_CONTEXT_POPUP,
+        ))
+    }
+    entries.push(classicuo.ui.ContextMenuItemEntry.new(
+        "Close",
+        DIALOG_CONTEXT_CLOSE,
+    ))
+    entries
+}
+
+priv fn du_context_target_serial(s: Session, target: u64, source_gump: u64) -> u32 {
+    if target < s.p5.ui.controls.len() {
+        let serial = s.p5.ui.controls[target].local_serial
+        if serial != 0 {
+            return serial
+        }
+    }
+    if source_gump < s.p5.ui.controls.len() {
+        return s.p5.ui.controls[source_gump].server_serial
+    }
+    0u32
+}
+
+priv fn ses_dialogs_on_context_requested(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if s.dialogs.context_menu is .Some(cm) {
+        if du_target_belongs_to_gump(s.p5.ui, ev.target, cm.menu.gump) {
+            return true
+        }
+    }
+    if ev.target >= s.p5.ui.controls.len() || s.p5.ui.controls[ev.target].is_disposed {
+        return false
+    }
+    let source_gump = du_gump_of_target(s.p5.ui, ev.target) ?? s.p5.ui.root
+    let x = s.p5.ui.screen_x(ev.target) + ev.x
+    let y = s.p5.ui.screen_y(ev.target) + ev.y
+    let entries = du_context_entries_for_target(s, ev.target, source_gump)
+    let target_serial = du_context_target_serial(s, ev.target, source_gump)
+    let _ = ses_dialogs_show_context_menu(
+        mut s,
+        entries,
+        source_gump,
+        ev.target,
+        x,
+        y,
+        target_serial,
+    )
+    true
+}
+
+priv fn du_context_contains(menu: classicuo.ui.ContextMenuShowMenu, target: u64) -> bool {
+    for i in 0..menu.entries.len() {
+        if menu.entries[i].control == target || menu.entries[i].label == target {
+            return true
+        }
+    }
+    for i in 0..menu.sub_menus.len() {
+        if du_context_contains(menu.sub_menus[i], target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn du_context_click_menu(
+    mut ui: classicuo.ui.Ui,
+    mut menu: classicuo.ui.ContextMenuShowMenu,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> (classicuo.ui.ContextMenuShowMenu, Option<i32>) {
+    for i in 0..menu.entries.len() {
+        if menu.entries[i].control == target || menu.entries[i].label == target {
+            let clicked = menu.clone()
+            let action = classicuo.ui.ContextMenuShowMenu.item_mouse_up(
+                mut ui,
+                mut clicked,
+                i,
+                button,
+            )
+            return (clicked, action)
+        }
+    }
+    for i in 0..menu.sub_menus.len() {
+        let sub = menu.sub_menus[i].clone()
+        if du_context_contains(sub, target) {
+            let (new_sub, action) = du_context_click_menu(mut ui, mut sub, target, button)
+            menu.sub_menus[i] = new_sub
+            return (menu.clone(), action)
+        }
+    }
+    (menu.clone(), .None)
+}
+
+priv fn ses_dialogs_context_action(
+    mut s: Session,
+    action: i32,
+    source_gump: u64,
+    target_serial: u32,
+) {
+    if action == DIALOG_CONTEXT_CLOSE {
+        if source_gump != 0
+            && source_gump < s.p5.ui.controls.len()
+            && s.p5.ui.controls[source_gump].kind == .Gump
+        {
+            if !s.p5.ui.controls[source_gump].is_disposed {
+                s.p5.ui.dispose(source_gump)
+            }
+            let _ = s.dialogs.menus.remove(source_gump)
+            let _ = s.dialogs.gray_menus.remove(source_gump)
+            s.events.push(SessionEvent.GumpDisposed { gump: source_gump })
+        }
+    } else if action == DIALOG_CONTEXT_USE_ITEM && target_serial != 0 {
+        let _ = s.request_action(.DoubleClick { serial: target_serial.to_u64() })
+    } else if action == DIALOG_CONTEXT_STATUS && target_serial != 0 {
+        let _ = s.request_action(.RequestStatus { serial: target_serial.to_u64() })
+    } else if action == DIALOG_CONTEXT_POPUP && target_serial != 0 {
+        let _ = s.request_action(.RequestPopupMenu { serial: target_serial.to_u64() })
+    }
+}
+
+priv fn ses_dialogs_context_mouse_up(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(base) = s.dialogs.context_menu.clone() else {
+        return false
+    }
+    let cm = base.clone()
+    if ev.button != .Left {
+        if du_target_belongs_to_gump(s.p5.ui, ev.target, cm.menu.gump) {
+            return true
+        }
+        return false
+    }
+    if cm.menu.gump >= s.p5.ui.controls.len() || s.p5.ui.controls[cm.menu.gump].is_disposed {
+        let gump = cm.menu.gump
+        s.dialogs.context_menu = .None
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        return true
+    }
+    let target_gump = du_gump_of_target(s.p5.ui, ev.target)
+    if target_gump is .None && !du_target_belongs_to_gump(s.p5.ui, ev.target, cm.menu.gump) {
+        return false
+    }
+    let menu = cm.menu
+    if !du_context_contains(menu, ev.target) {
+        if du_target_belongs_to_gump(s.p5.ui, ev.target, menu.gump) {
+            return true
+        }
+        return false
+    }
+    let (new_menu, action_opt) = du_context_click_menu(
+        mut s.p5.ui,
+        mut menu,
+        ev.target,
+        ev.button,
+    )
+    cm.menu = new_menu
+    let menu_gump = cm.menu.gump
+    s.dialogs.context_menu = .None
+    s.events.push(SessionEvent.GumpDisposed { gump: menu_gump })
+    if action_opt is .Some(action) {
+        if action >= 0 {
+            ses_dialogs_context_action(
+                mut s,
+                action,
+                cm.source_gump,
+                cm.target_serial,
+            )
+        }
+    }
+    true
+}
+
+priv fn ses_dialogs_context_hover(mut s: Session) -> bool {
+    let .Some(base) = s.dialogs.context_menu.clone() else {
+        return false
+    }
+    if base.menu.gump >= s.p5.ui.controls.len()
+        || s.p5.ui.controls[base.menu.gump].is_disposed
+    {
+        return false
+    }
+    let cm = base
+    let menu = cm.menu
+    let _ = classicuo.ui.ContextMenuShowMenu.update(mut s.p5.ui, mut menu)
+    cm.menu = menu
+    s.dialogs.context_menu = .Some(cm)
+    true
+}
+
+priv fn ses_dialogs_entity_context(
+    mut s: Session,
+    target: u64,
+    x: i32,
+    y: i32,
+) -> bool {
+    let _ = x
+    let _ = y
+    if target >= s.p5.ui.controls.len() || s.p5.ui.controls[target].is_disposed {
+        return false
+    }
+    let gump = du_gump_of_target(s.p5.ui, target)
+    let .Some(gid) = gump else { return false }
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].kind != .Gump {
+        return false
+    }
+    let kind = s.p5.ui.controls[gid].gump_type
+    if kind != .PaperDoll && kind != .Container {
+        return false
+    }
+    let serial = s.p5.ui.controls[target].local_serial
+    if serial == 0 {
+        return false
+    }
+    let _ = s.request_action(.RequestPopupMenu { serial: serial.to_u64() })
+    true
+}
+
+priv fn ses_dialogs_world_context(mut s: Session, x: i32, y: i32) -> bool {
+    let .Some(hit) = s.world_hit_test(x, y) else { return false }
+    if hit.serial == 0 {
+        return false
+    }
+    let _ = s.request_action(.RequestPopupMenu { serial: hit.serial })
+    true
+}
+
+// ── Client-side message box / entry dialog ───────────────────────────────────
+
+pub fn Session.show_message_box(
+    mut s: Session,
+    message: str,
+    has_background: bool,
+    menu_type: classicuo.gumps.MessageButtonType,
+) -> u64 {
+    let state = classicuo.gumps.message_box_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        s.p5.ui.client_width,
+        s.p5.ui.client_height,
+        300,
+        150,
+        message,
+        has_background,
+        menu_type,
+    )
+    let id = state.id
+    s.p5.ui.controls[id].manual_button_click = true
+    let _ = s.dialogs.message_boxes.insert(id, state)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: .None,
+        local_serial: 0,
+        server_serial: 0,
+    })
+    id
+}
+
+pub fn Session.last_message_box_result(s: Session) -> Option<bool> {
+    s.dialogs.last_message_box_result
+}
+
+pub fn Session.show_entry_dialog(
+    mut s: Session,
+    message: str,
+    initial_value: str,
+) -> u64 {
+    let state = classicuo.gumps.entry_dialog_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        s.p5.ui.client_width,
+        s.p5.ui.client_height,
+        250,
+        160,
+        message,
+        initial_value,
+    )
+    let id = state.id
+    let box_id = state.input_box
+    s.p5.ui.controls[id].manual_button_click = true
+    s.p5.ui.controls[box_id].accept_keyboard_input = true
+    s.p5.ui.controls[box_id].is_editable = true
+    s.p5.ui.controls[box_id].handles_keyboard_focus = true
+    let _ = s.ui10_text_boxes.insert(box_id, state.input.clone())
+    s.p5.ui.set_keyboard_focus(box_id)
+    let _ = s.dialogs.entry_dialogs.insert(id, state)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: .None,
+        local_serial: 0,
+        server_serial: 0,
+    })
+    id
+}
+
+pub fn Session.last_entry_dialog_text(s: Session) -> Option<str> {
+    s.dialogs.last_entry_dialog_text.clone()
+}
+
+priv fn ses_dialogs_message_box_button(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    let .Some(base) = s.dialogs.message_boxes.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    let result = classicuo.gumps.message_box_on_button_click(
+        mut s.p5.ui,
+        mut state,
+        button,
+    )
+    if result is .Some(ok) {
+        s.dialogs.last_message_box_result = .Some(ok)
+        let _ = s.dialogs.message_boxes.remove(gump)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+    } else {
+        let _ = s.dialogs.message_boxes.insert(gump, state)
+    }
+    true
+}
+
+priv fn ses_dialogs_entry_dialog_button(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    let .Some(base) = s.dialogs.entry_dialogs.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    let box_id = state.input_box
+    let text = classicuo.gumps.entry_dialog_on_button_click(
+        mut s.p5.ui,
+        mut state,
+        button,
+    )
+    if text is .Some(value) {
+        s.dialogs.last_entry_dialog_text = .Some(value)
+        let _ = s.dialogs.entry_dialogs.remove(gump)
+        let _ = s.ui10_text_boxes.remove(box_id)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+    } else {
+        let _ = s.dialogs.entry_dialogs.insert(gump, state)
+    }
+    true
+}
+
+priv fn ses_dialogs_entry_dialog_key(
+    mut s: Session,
+    gump: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(base) = s.dialogs.entry_dialogs.get_cloned(gump) else {
+        return false
+    }
+    let state = base
+    if ev.target != state.input_box {
+        return false
+    }
+    if ev.kind == .KeyDown
+        && (ev.key == classicuo.input.KEY_RETURN
+            || ev.key == classicuo.input.KEY_KP_ENTER)
+    {
+        let _ = s.dialogs.entry_dialogs.insert(gump, state)
+        return ses_dialogs_entry_dialog_button(mut s, gump, 0)
+    }
+    if ev.kind == .TextInput && ev.code >= 0 {
+        let input = ""
+        input.push_scalar(ev.code.to_u32())
+        let _ = classicuo.gumps.entry_dialog_on_text_input(mut s.p5.ui, mut state, input)
+    } else if ev.kind == .KeyDown {
+        if ui10_key_to_text_box_key(ev.key) is .Some(key) {
+            let mods = classicuo.textedit.KeyModifiers {
+                ctrl: (ev.mods & classicuo.input.MOD_CTRL) != 0,
+                shift: (ev.mods & classicuo.input.MOD_SHIFT) != 0,
+            }
+            let _ = classicuo.textedit.StbTextBox.on_key_down(
+                mut state.input,
+                key,
+                mods,
+                "",
+            )
+        }
+    }
+    let text = classicuo.textedit.StbTextBox.text(state.input)
+    let box_id = state.input_box
+    let w = s.p5.ui.controls[box_id].width
+    let h = s.p5.ui.controls[box_id].height
+    s.p5.ui.set_label_text(box_id, text, w, h)
+    let _ = s.ui10_text_boxes.insert(box_id, state.input.clone())
+    let _ = s.dialogs.entry_dialogs.insert(gump, state)
+    true
+}
+
+// ── UI event dispatch ────────────────────────────────────────────────────────
+
+priv fn ses_dialogs_handle_button_click(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let target = ev.target
+    let button = ev.code.to_i32()
+    if s.dialogs.text_entries.contains(target) {
+        return ses_dialogs_text_entry_button(mut s, target, button)
+    }
+    if s.dialogs.gray_menus.contains(target) {
+        return ses_dialogs_gray_menu_button(mut s, target, button)
+    }
+    if s.dialogs.color_pickers.contains(target) {
+        return ses_dialogs_color_picker_button(mut s, target, button)
+    }
+    if s.dialogs.menus.contains(target) {
+        return ses_dialogs_menu_button(mut s, target, button)
+    }
+    if s.dialogs.message_boxes.contains(target) {
+        return ses_dialogs_message_box_button(mut s, target, button)
+    }
+    if s.dialogs.entry_dialogs.contains(target) {
+        return ses_dialogs_entry_dialog_button(mut s, target, button)
+    }
+    false
+}
+
+priv fn ses_dialogs_handle_mouse_double_click(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if ev.target >= s.p5.ui.controls.len() || s.p5.ui.controls[ev.target].is_disposed {
+        return false
+    }
+    let .Some(gump) = du_gump_of_target(s.p5.ui, ev.target) else { return false }
+    if s.dialogs.menus.contains(gump) {
+        return ses_dialogs_menu_double_click(mut s, gump, ev)
+    }
+    false
+}
+
+priv fn ses_dialogs_handle_mouse_up(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if ev.target >= s.p5.ui.controls.len() {
+        return false
+    }
+    let gump_opt = du_gump_of_target(s.p5.ui, ev.target)
+    let .Some(gump) = gump_opt else { return false }
+    if s.dialogs.text_entries.contains(gump) {
+        if ev.button == .Right {
+            return ses_dialogs_text_entry_closed(mut s, gump)
+        }
+        return false
+    }
+    if s.dialogs.popup_menu is .Some(_) {
+        if s.dialogs.popup_menu.clone() is .Some(popup) {
+            if popup.id == gump {
+                return ses_dialogs_popup_mouse_up(mut s, ev.target, ev.button)
+            }
+        }
+    }
+    if s.dialogs.color_pickers.contains(gump) {
+        if gump < s.p5.ui.controls.len() && s.p5.ui.controls[gump].is_disposed {
+            return ses_dialogs_color_picker_mouse_up(mut s, gump, ev)
+        }
+        return ses_dialogs_color_picker_mouse_up(mut s, gump, ev)
+    }
+    if s.dialogs.context_menu is .Some(_) {
+        if ses_dialogs_context_mouse_up(mut s, ev) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_dialogs_handle_mouse_down(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(base) = s.dialogs.popup_menu.clone() else {
+        return false
+    }
+    let popup = base
+    if popup.id >= s.p5.ui.controls.len() || s.p5.ui.controls[popup.id].is_disposed {
+        s.dialogs.popup_menu = .None
+        return false
+    }
+    let gx = if ev.target < s.p5.ui.controls.len() {
+        s.p5.ui.screen_x(ev.target) + ev.x
+    } else {
+        ev.x
+    }
+    let gy = if ev.target < s.p5.ui.controls.len() {
+        s.p5.ui.screen_y(ev.target) + ev.y
+    } else {
+        ev.y
+    }
+    let bounds = s.p5.ui.screen_bounds(popup.id)
+    if gx >= bounds.x && gx < bounds.x + bounds.width
+        && gy >= bounds.y && gy < bounds.y + bounds.height
+    {
+        return false
+    }
+    s.p5.ui.dispose(popup.id)
+    s.dialogs.popup_menu = .None
+    s.events.push(SessionEvent.GumpDisposed { gump: popup.id })
+    false
+}
+
+priv fn ses_dialogs_handle_mouse_over(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if ses_dialogs_popup_hover(mut s, ev.target) {
+        return true
+    }
+    if s.dialogs.context_menu is .Some(_) {
+        let _ = ses_dialogs_context_hover(mut s)
+    }
+    false
+}
+
+priv fn ses_dialogs_handle_key_event(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if ev.target >= s.p5.ui.controls.len() {
+        return false
+    }
+    let gump_opt = du_gump_of_target(s.p5.ui, ev.target)
+    let .Some(gump) = gump_opt else { return false }
+    if s.dialogs.text_entries.contains(gump) {
+        return ses_dialogs_text_entry_key(mut s, gump, ev)
+    }
+    if s.dialogs.entry_dialogs.contains(gump) {
+        return ses_dialogs_entry_dialog_key(mut s, gump, ev)
+    }
+    if s.dialogs.message_boxes.contains(gump)
+        && (ev.kind == .KeyDown || ev.kind == .KeyUp)
+    {
+        let .Some(base) = s.dialogs.message_boxes.get_cloned(gump) else {
+            return false
+        }
+        let state = base
+        let result = classicuo.gumps.message_box_on_key_up(
+            mut s.p5.ui,
+            mut state,
+            ev.key,
+            ev.mods,
+        )
+        if result is .Some(ok) {
+            s.dialogs.last_message_box_result = .Some(ok)
+            let _ = s.dialogs.message_boxes.remove(gump)
+            s.events.push(SessionEvent.GumpDisposed { gump })
+        } else {
+            let _ = s.dialogs.message_boxes.insert(gump, state)
+        }
+        return true
+    }
+    false
+}
+
+priv fn ses_dialogs_handle_ui_event(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    match ev.kind {
+        .ContextMenuRequested => ses_dialogs_on_context_requested(mut s, ev),
+        .ButtonClick => ses_dialogs_handle_button_click(mut s, ev),
+        .MouseDoubleClick => ses_dialogs_handle_mouse_double_click(mut s, ev),
+        .MouseUp => ses_dialogs_handle_mouse_up(mut s, ev),
+        .MouseDown => ses_dialogs_handle_mouse_down(mut s, ev),
+        .MouseOver | .MouseEnter => ses_dialogs_handle_mouse_over(mut s, ev),
+        .KeyDown | .KeyUp | .TextInput | .FocusEnter | .FocusLost => {
+            ses_dialogs_handle_key_event(mut s, ev)
+        },
+        _ => false,
+    }
+}
+
+// ── Direct GumpResponse request routing ──────────────────────────────────────
+
+priv fn ses_dialogs_gump_response(
+    mut s: Session,
+    gump: u64,
+    button: i32,
+) -> bool {
+    if s.dialogs.text_entries.contains(gump) {
+        return ses_dialogs_text_entry_button(mut s, gump, button)
+    }
+    if s.dialogs.gray_menus.contains(gump) {
+        return ses_dialogs_gray_menu_button(mut s, gump, button)
+    }
+    if s.dialogs.color_pickers.contains(gump) {
+        return ses_dialogs_color_picker_button(mut s, gump, button)
+    }
+    if s.dialogs.menus.contains(gump) {
+        return ses_dialogs_menu_button(mut s, gump, button)
+    }
+    if s.dialogs.message_boxes.contains(gump) {
+        return ses_dialogs_message_box_button(mut s, gump, button)
+    }
+    if s.dialogs.entry_dialogs.contains(gump) {
+        return ses_dialogs_entry_dialog_button(mut s, gump, button)
+    }
+    false
+}
+
+// ── Cleanup ──────────────────────────────────────────────────────────────────
+
+priv fn ses_dialogs_cleanup(mut s: Session) {
+    if s.dialogs.context_menu is .Some(cm_base) {
+        let cm = cm_base.clone()
+        if cm.menu.gump >= s.p5.ui.controls.len()
+            || s.p5.ui.controls[cm.menu.gump].is_disposed
+        {
+            s.dialogs.context_menu = .None
+            s.events.push(SessionEvent.GumpDisposed { gump: cm.menu.gump })
+        }
+    }
+    if s.dialogs.popup_menu is .Some(popup_base) {
+        let popup = popup_base.clone()
+        if popup.id >= s.p5.ui.controls.len()
+            || s.p5.ui.controls[popup.id].is_disposed
+        {
+            s.dialogs.popup_menu = .None
+            s.events.push(SessionEvent.GumpDisposed { gump: popup.id })
+        }
+    }
+    let text_keys = s.dialogs.text_entries.keys_view().to_vec()
+    for key in text_keys {
+        if key >= s.p5.ui.controls.len() || s.p5.ui.controls[key].is_disposed {
+            if s.dialogs.text_entries.get_cloned(key) is .Some(state) {
+                let _ = s.ui10_text_boxes.remove(state.text_box_control)
+            }
+            let _ = s.dialogs.text_entries.remove(key)
+            s.events.push(SessionEvent.GumpDisposed { gump: key })
+        }
+    }
+    let menu_keys = s.dialogs.menus.keys_view().to_vec()
+    for key in menu_keys {
+        if key >= s.p5.ui.controls.len() || s.p5.ui.controls[key].is_disposed {
+            let _ = s.dialogs.menus.remove(key)
+            s.events.push(SessionEvent.GumpDisposed { gump: key })
+        }
+    }
+    let gray_keys = s.dialogs.gray_menus.keys_view().to_vec()
+    for key in gray_keys {
+        if key >= s.p5.ui.controls.len() || s.p5.ui.controls[key].is_disposed {
+            let _ = s.dialogs.gray_menus.remove(key)
+            s.events.push(SessionEvent.GumpDisposed { gump: key })
+        }
+    }
+    let color_keys = s.dialogs.color_pickers.keys_view().to_vec()
+    for key in color_keys {
+        if key >= s.p5.ui.controls.len() || s.p5.ui.controls[key].is_disposed {
+            let _ = s.dialogs.color_pickers.remove(key)
+            s.events.push(SessionEvent.GumpDisposed { gump: key })
+        }
+    }
+    let box_keys = s.dialogs.message_boxes.keys_view().to_vec()
+    for key in box_keys {
+        if key >= s.p5.ui.controls.len() || s.p5.ui.controls[key].is_disposed {
+            let _ = s.dialogs.message_boxes.remove(key)
+            s.events.push(SessionEvent.GumpDisposed { gump: key })
+        }
+    }
+    let entry_keys = s.dialogs.entry_dialogs.keys_view().to_vec()
+    for key in entry_keys {
+        if key >= s.p5.ui.controls.len() || s.p5.ui.controls[key].is_disposed {
+            if s.dialogs.entry_dialogs.get_cloned(key) is .Some(state) {
+                let _ = s.ui10_text_boxes.remove(state.input_box)
+            }
+            let _ = s.dialogs.entry_dialogs.remove(key)
+            s.events.push(SessionEvent.GumpDisposed { gump: key })
+        }
+    }
+}
