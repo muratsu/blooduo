@@ -742,10 +742,11 @@ test "minimap and world map refresh after live map data changes" {
         assert wm_rev >= 1u64
         let data_rev = s.map_data_revision()
 
-        // Live map block writes land tile 5 (blue radar color) at (3,3).
+        // Live map block writes land tile 5 (blue radar color) at (3,2), just
+        // above the player dot so the refreshed raster remains observable.
         let files = classicuo.world.UltimaLiveMapFiles.new()
         files.map = Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE)
-        files.map.put_u16_le(4u64 + (3u64 * 8u64 + 3u64) * 3u64, 5u16)
+        files.map.put_u16_le(4u64 + (2u64 * 8u64 + 3u64) * 3u64, 5u16)
         files.staidx = Vec.filled<u8>(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE, 0xFF)
         files.statics = Vec.new<u8>()
         s.set_ultima_live_files(0, move files)
@@ -768,5 +769,117 @@ test "minimap and world map refresh after live map data changes" {
         let _ = s.tick(16.0f32)
         assert !s.world_map_render_dirty()
         assert s.world_map_render_data_revision() == s.map_data_revision()
+    }
+}
+
+priv fn mcu_test_minimap_dataset() -> classicuo.asset_set.UODataSet needs { std.sys.Fs } {
+    let opts = classicuo.asset_set.AssetSetOptions.new()
+    opts.version = classicuo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    let map = Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE)
+    for block in 0..32u64 {
+        let base = block * classicuo.assets.MAP_BLOCK_SIZE + 4u64
+        for cell in 0..64u64 {
+            map.put_u16_le(base + cell * 3u64, 5u16)
+        }
+    }
+    opts.add_preload("map0.mul", map)
+    opts.add_preload("staidx0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE))
+    opts.add_preload("statics0.mul", Vec.new<u8>())
+    opts.add_preload("tiledata.mul", Vec.zeroed_u8(
+        512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE + classicuo.assets.OLD_STATIC_GROUP_SIZE,
+    ))
+    opts.add_preload("hues.mul", Vec.zeroed_u8(classicuo.assets.HUES_GROUP_SIZE))
+    let radar = Vec.zeroed_u8(512u64 * 2u64)
+    radar.put_u16_le(0u64, 0x7C00u16)
+    radar.put_u16_le(5u64 * 2u64, 0x001Fu16)
+    opts.add_preload("radarcol.mul", radar)
+    classicuo.asset_set.UODataSet.load(opts)
+}
+
+priv fn mcu_test_add_mobile(
+    mut s: Session,
+    serial: u64,
+    x: u16,
+    y: u16,
+    name: str,
+    notoriety: classicuo.game.NotorietyFlag,
+) {
+    let m = classicuo.world.WorldMobile.new(serial)
+    m.x = x
+    m.y = y
+    m.name = name.clone()
+    m.notoriety = notoriety
+    m.distance = 1
+    let _ = s.state.world.mobiles.insert(serial, m)
+}
+
+priv fn mcu_test_set_party(mut s: Session, player_serial: u32, member_serial: u32) {
+    let bytes: Vec<u8> = []
+    bytes.push_byte(1)
+    bytes.push_byte(2)
+    bytes.push_u32_be(player_serial)
+    bytes.push_u32_be(member_serial)
+    let reader = classicuo.io.StackDataReader.new(bytes.view_of())
+    let party = s.ctx3.party
+    let _ = party.parse_packet(mut reader, player_serial, 0x44u16, false)
+    s.ctx3.party = party
+}
+
+test "session minimap pulses player party ally and hostile dots over the raster" {
+    provide { std.sys.MemFs } {
+        let set = mcu_test_minimap_dataset()
+        assert set.maps_loaded()
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        if s.state.world.mobiles.get_cloned(0x1122_3344u64) is .Some(p) {
+            p.x = 3
+            p.y = 3
+            let _ = s.state.world.mobiles.insert(0x1122_3344u64, p)
+        }
+        mcu_test_set_party(mut s, 0x1122_3344u32, 0x0000_0077u32)
+        mcu_test_add_mobile(mut s, 0x0000_0077u64, 4u16, 4u16, "Pal", .Ally)
+        mcu_test_add_mobile(mut s, 0x0000_0055u64, 2u16, 2u16, "Ally", .Ally)
+        mcu_test_add_mobile(mut s, 0x0000_0066u64, 3u16, 4u16, "Orc", .Enemy)
+        s.set_dataset(set)
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert s.request_action(.OpenMiniMap)
+        let _ = s.tick(16.0f32)
+        let st = s.minimap_state() ?? return
+        assert st.width == 100 && st.height == 100 && st.draw
+        let pixels = st.small_pixels ?? return
+        let blue = 0xFFFF_0000u32
+        let white = 0xFFFF_FFFFu32
+        let yellow = 0xFF00_FFFFu32
+        let lime = 0xFF00_FF00u32
+        let red = 0xFF00_00FFu32
+        // Raster blue tile (player tile 5) and 2x2 player/party/ally/hostile dots.
+        assert pixels[44u64 * 100u64 + 50u64] == blue
+        assert pixels[50u64 * 100u64 + 50u64] == white
+        assert pixels[51u64 * 100u64 + 51u64] == white
+        assert pixels[48u64 * 100u64 + 50u64] == lime
+        assert pixels[49u64 * 100u64 + 50u64] == lime
+        assert pixels[51u64 * 100u64 + 49u64] == red
+        assert pixels[52u64 * 100u64 + 50u64] == yellow
+        assert pixels[53u64 * 100u64 + 51u64] == yellow
+
+        // 500 ms pulse toggles dots off then on again.
+        let _ = s.tick(600.0f32)
+        let st2 = s.minimap_state() ?? return
+        assert !st2.draw
+        let pixels2 = st2.small_pixels ?? return
+        assert pixels2[50u64 * 100u64 + 50u64] == blue
+        let _ = s.tick(600.0f32)
+        let st3 = s.minimap_state() ?? return
+        assert st3.draw
+        let pixels3 = st3.small_pixels ?? return
+        assert pixels3[50u64 * 100u64 + 50u64] == white
+
+        // Large map keeps the same centered dot layout at (100,100).
+        assert s.minimap_toggle_size(.Some(true))
+        let st4 = s.minimap_state() ?? return
+        let big = st4.big_pixels ?? return
+        assert big[100u64 * 200u64 + 100u64] == white
     }
 }
