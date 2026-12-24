@@ -66,11 +66,13 @@ overrides and `MapChanged`/`MapDestroyed` events, and applies `AnimatedStaticsMa
 plus the session tooltip overlay (background, border, per-tag/notoriety/item-color HTML tooltip runs with plain OPL fallback), the
 death-screen "You are dead." overlay when `Session.death_screen_active()` is armed, and
 journal/overhead text into live frames. The synthetic non-`UODataSet` live renderer also draws
-a centered red-bordered "YOU ARE DEAD." placeholder overlay through `GpuSpriteFont` when the
-session death screen is active. Tests cover a synthetic preloaded `UODataSet`
+session weather particles, projected world effects with their protocol blend state, overhead
+text/damage numbers, the journal tail and the centered red-bordered "YOU ARE DEAD." placeholder
+overlay through `GpuSpriteFont` when active. Tests cover a synthetic preloaded `UODataSet`
 (render-demo frames, PNG, metadata-file loading, live attachment), deterministic patched
 map/static rendering, UltimaLive terrain/statics updates, tooltip overlay pixels,
-death-screen overlay pixels and journal/overhead scene composition.
+death-screen overlay pixels, synthetic weather/effect/world-text placeholders and
+journal/overhead scene composition.
 
 ### Transport encryption (`transport.blood`, `live.blood`)
 
