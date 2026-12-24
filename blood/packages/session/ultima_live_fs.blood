@@ -1,0 +1,276 @@
+// Filesystem-backed UltimaLive session wiring.
+//
+// Keeps `Session.feed_bytes` effect-free for deterministic packet tests while exposing
+// explicit `needs std.sys.Fs` entry points used by the live app runtime: shard directory
+// preparation, loading existing shard files, persisting statics/terrain updates and
+// loading map-patch payload files from the UO data directory.
+
+namespace classicuo.session
+
+priv fn ses_ul_fs_blocks(s: Session, map_id: u8) -> (i32, i32) {
+    if s.ultima_live.map_sizes.get_cloned(map_id) is .Some(size) {
+        let w = size.blocks_width()
+        let h = size.blocks_height()
+        return (if w > 0 { w } else { 1 }, if h > 0 { h } else { 1 })
+    }
+    if s.ctx3.maps.default_size(map_id.to_u64()) is .Some(def) {
+        let w = (def.width() >> 3).to_i32()
+        let h = (def.height() >> 3).to_i32()
+        return (if w > 0 { w } else { 1 }, if h > 0 { h } else { 1 })
+    }
+    (1, 1)
+}
+
+priv fn ses_ul_fs_clear_invalid_shard(mut s: Session) {
+    s.ultima_live.shard_name = ""
+    s.ultima_live.real_shard_name = ""
+}
+
+priv fn ses_ul_fs_preload_map(mut s: Session, map_id: u8) needs { std.sys.Fs } {
+    if !s.ultima_live.active() || s.ultima_live_files.contains(map_id) {
+        return
+    }
+    if s.ultima_live.files_map_count != 0 && map_id >= s.ultima_live.files_map_count {
+        return
+    }
+    let shard = s.ultima_live.shard_name.clone()
+    if classicuo.world.load_shard_map_files(shard, map_id) is .Some(files) {
+        s.set_ultima_live_files(map_id, move files)
+    }
+}
+
+/// Creates/loads the shard directory and map files for every valid map, mirroring
+/// `ULMapLoader.CheckForShardMapFile` + `Load` after a 0x01 map definition.
+pub fn Session.prepare_ultima_live_shard(mut s: Session) -> bool needs { std.sys.Fs } {
+    if !s.ultima_live.active() {
+        return false
+    }
+    let shard = s.ultima_live.shard_name.clone()
+    if !classicuo.world.ensure_shard_directory(shard) {
+        ses_ul_fs_clear_invalid_shard(mut s)
+        s.events.push(SessionEvent.Log { message: "ultima_live_shard_invalid" })
+        return false
+    }
+    let source_dir = s.settings.ultima_online_directory.trim().clone()
+    let maps = s.ultima_live.valid_maps.clone()
+    for i in 0..maps.len() {
+        let map_id = maps[i]
+        let (width_blocks, height_blocks) = ses_ul_fs_blocks(s, map_id)
+        let _ = classicuo.world.check_for_shard_map_file(
+            shard.clone(),
+            source_dir.clone(),
+            map_id,
+            width_blocks,
+            height_blocks,
+        )
+        if classicuo.world.load_shard_map_files(shard.clone(), map_id) is .Some(files) {
+            s.set_ultima_live_files(map_id, move files)
+        }
+    }
+    true
+}
+
+/// Loads existing shard map/staidx/statics files for the active shard into the in-memory
+/// store, reloading the map loader blocks and dataset. When no map definitions are known
+/// yet it probes maps 0..127 so a startup shard can be restored before the server talks.
+pub fn Session.load_ultima_live_existing_files(mut s: Session) -> u64 needs { std.sys.Fs } {
+    if !s.ultima_live.active() {
+        return 0
+    }
+    let shard = s.ultima_live.shard_name.clone()
+    if !classicuo.world.shard_directory_exists(shard) {
+        return 0
+    }
+    let valid = s.ultima_live.valid_maps.clone()
+    let ids: Vec<u8> = if valid.len() > 0 {
+        valid
+    } else {
+        let out: Vec<u8> = Vec.with_capacity(classicuo.world.UL_MAP_MAX.to_u64())
+        for i in 0..classicuo.world.UL_MAP_MAX {
+            out.push(i)
+        }
+        out
+    }
+    let loaded: u64 = 0
+    for i in 0..ids.len() {
+        let map_id = ids[i]
+        if s.ultima_live_files.contains(map_id) {
+            continue
+        }
+        if classicuo.world.load_shard_map_files(shard.clone(), map_id) is .Some(files) {
+            s.set_ultima_live_files(map_id, move files)
+            loaded += 1
+        }
+    }
+    loaded
+}
+
+/// Replaces the session's map-patch payloads with files read from `data_dir`
+/// (`mapdiflN.mapdif/stadifl/stadifi/stadif`), aligning indices with the map loader.
+pub fn Session.load_map_patch_files(mut s: Session, data_dir: str) -> u64 needs { std.sys.Fs } {
+    let dir = data_dir.trim()
+    if dir.is_empty() || !(std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }) {
+        return 0
+    }
+    let is_dir = try {
+        std.sys.Fs.lstat(dir)?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !is_dir {
+        return 0
+    }
+    let count = s.ctx3.maps.maps_count()
+    let files = classicuo.assets.load_map_patch_files_from_directory(dir.clone(), count)
+    s.ctx3.map_patch_files.clear()
+    let present: u64 = 0
+    for i in 0..files.len() {
+        if !files[i].is_empty() {
+            present += 1
+        }
+        s.ctx3.map_patch_files.push(files[i].clone())
+    }
+    if s.dataset is .Some(_) {
+        ses_dataset_sync_map_patches(mut s)
+    }
+    present
+}
+
+/// Configures the UltimaLive base directory from `settings.ultima_live_directory`.
+pub fn Session.configure_ultima_live_from_settings(mut s: Session) {
+    let dir = s.settings.ultima_live_directory.trim()
+    if !dir.is_empty() {
+        s.ultima_live_base_dir = dir.clone()
+    }
+}
+
+/// Dispatches one packet with filesystem-backed UltimaLive side effects.
+pub fn ses_dispatch_packet_fs(
+    mut s: Session,
+    packet: [u8],
+    offset: i64,
+) -> PacketDispatch needs { std.sys.Fs } {
+    if packet.len() == 0 {
+        return PacketDispatch {
+            handled: false,
+            packet_id: 0,
+            group: .Unknown,
+            action_count: 0,
+        }
+    }
+    let id = packet[0]
+    if id == 0x3F || id == 0x40 {
+        ses_sync_all(mut s)
+        let count = ses_ultima_live_dispatch_fs(mut s, id, packet)
+        ses_sync_all(mut s)
+        return ses_record_dispatch(mut s, id, .World, true, count)
+    }
+    ses_dispatch_packet(mut s, packet, offset)
+}
+
+/// Fs-aware counterpart to `ses_ultima_live_dispatch`: preloads existing shard files
+/// before hash/statics/terrain handling, prepares/loads shard files after map
+/// definitions, and persists statics/terrain updates to disk after in-memory reloads.
+pub fn ses_ultima_live_dispatch_fs(
+    mut s: Session,
+    id: u8,
+    packet: [u8],
+) -> u64 needs { std.sys.Fs } {
+    let kind: u8 = 0
+    let target_map: u8 = 0
+    if id == 0x40 {
+        if classicuo.world.parse_terrain_packet(packet) is .Some(terrain) {
+            kind = 4
+            target_map = terrain.map_id
+        }
+    } else if id == 0x3F {
+        match classicuo.world.parse_ultima_live_packet(packet) {
+            .LoginConfirmation { .. } => kind = 1,
+            .MapDefinition { .. } => kind = 2,
+            .StaticsUpdate { map_id, .. } => {
+                kind = 3
+                target_map = map_id
+            },
+            .HashQuery { map_id, .. } => {
+                kind = 5
+                target_map = map_id
+            },
+            _ => {},
+        }
+    }
+    if kind == 3 || kind == 4 || kind == 5 {
+        ses_ul_fs_preload_map(mut s, target_map)
+    }
+    let result = ses_ultima_live_dispatch(mut s, id, packet)
+    if kind == 2 && result > 0u64 && s.ultima_live.active() {
+        let _ = Session.prepare_ultima_live_shard(mut s)
+    } else if kind == 3 && result > 0u64 && s.ultima_live.active() {
+        let shard = s.ultima_live.shard_name.clone()
+        if s.ultima_live_files.map_files(target_map) is .Some(files) {
+            let _ = classicuo.world.write_shard_statics_files(
+                shard,
+                target_map,
+                files.staidx.view_of(),
+                files.statics.view_of(),
+            )
+        }
+    } else if kind == 4 && result > 0u64 && s.ultima_live.active() {
+        let shard = s.ultima_live.shard_name.clone()
+        if s.ultima_live_files.map_files(target_map) is .Some(files) {
+            let _ = classicuo.world.write_shard_map_file(
+                shard,
+                target_map,
+                files.map.view_of(),
+            )
+        }
+    }
+    result
+}
+
+/// Appends incoming bytes and dispatches complete packets, using the filesystem-backed
+/// UltimaLive handler for 0x3F/0x40. Mirrors `Session.feed_bytes`.
+pub fn Session.feed_bytes_fs(mut s: Session, data: [u8]) -> u64 needs { std.sys.Fs } {
+    for b in data {
+        s.recv.push(b)
+    }
+    let table = classicuo.network.PacketsTable.new(s.version)
+    let processed: u64 = 0
+    while s.recv.len() > 0 {
+        let info = classicuo.packets.get_packet_info(
+            table,
+            s.recv.view_of(),
+            s.recv.len().to_i64(),
+        )
+        if !info.ok {
+            break
+        }
+        if info.length <= 0 {
+            s.events.push(SessionEvent.PacketWarning {
+                kind: .InvalidId,
+                packet_id: info.packet_id,
+            })
+            s.recv.clear()
+            break
+        }
+        let len = info.length.to_u64()
+        if s.recv.len() < len {
+            break
+        }
+        let packet = s.recv[0..len].to_vec()
+        let rest = s.recv[len..].to_vec()
+        s.recv = rest
+        if s.plugin_bridge.is_attached() {
+            let filtered = s.plugin_bridge.process_packet_in(packet.view_of())
+            if filtered.keep && !filtered.data.is_empty() {
+                let _ = ses_dispatch_packet_fs(mut s, filtered.data.view_of(), info.offset)
+                ses_inspector_refresh_all(mut s)
+                processed += 1
+            }
+        } else {
+            let _ = ses_dispatch_packet_fs(mut s, packet.view_of(), info.offset)
+            ses_inspector_refresh_all(mut s)
+            processed += 1
+        }
+    }
+    processed
+}

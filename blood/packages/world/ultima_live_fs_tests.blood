@@ -1,0 +1,156 @@
+// Deterministic filesystem tests for UltimaLive shard helpers using std.sys.MemFs.
+
+namespace classicuo.world
+
+test "ultima live filesystem shard directory validation and blank files" {
+    provide { std.sys.MemFs } {
+        assert !ensure_shard_directory_for("/data", "bad/name").is_some()
+        assert !ensure_shard_directory_for("/data", "").is_some()
+        assert !ensure_shard_directory_for("/data", "   ").is_some()
+        assert !ensure_shard_directory_for("/data", "bad\\name").is_some()
+        assert !shard_directory_exists("/data/ShardA")
+
+        let created = ensure_shard_directory_for("/data", "ShardA") ?? ""
+        assert created == "/data/ShardA"
+        assert shard_directory_exists("/data/ShardA")
+        assert (std.sys.Fs.lstat("/data/ShardA")?.kind is .Dir)
+
+        // Existing directory is accepted; a file at the same path is rejected.
+        assert ensure_shard_directory_for("/data", "ShardA") == .Some("/data/ShardA")
+        std.sys.Fs.write("/data/NotADir", b"x")?
+        assert !ensure_shard_directory("/data/NotADir")
+        assert !ensure_shard_directory_for("/data", "NotADir").is_some()
+
+        assert !create_blank_shard_map_files("/data/ShardA", 0, 0, 2)
+        assert create_blank_shard_map_files("/data/ShardA", 0, 2, 2)
+        let files = load_shard_map_files("/data/ShardA", 0) ?? UltimaLiveMapFiles.new()
+        assert files.map.len() == 4 * 196
+        assert files.staidx.len() == 4 * 12
+        assert files.statics.len() == 0
+        assert files.map[0] == 0 && files.map[3] == 0
+        assert files.map[4] == 0x44 && files.map[5] == 0x02 && files.map[6] == 0
+        assert files.map[196 * 3 + 4] == 0x44 && files.map[196 * 3 + 195] == 0x00
+        assert files.staidx[0] == 0xFF && files.staidx[3] == 0xFF
+        assert files.staidx[11] == 0
+        assert load_shard_map_files("/data/ShardA", 1).is_none()
+        assert load_shard_map_files("/missing", 0).is_none()
+    }
+}
+
+test "ultima live filesystem copies source files and persists update plans" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/uo")?
+        let source_map = Vec.filled<u8>(196, 0x11)
+        let source_idx = Vec.filled<u8>(12, 0x22)
+        let source_statics = Vec.filled<u8>(7, 0x33)
+        std.sys.Fs.write("/uo/map0.mul", source_map)?
+        std.sys.Fs.write("/uo/staidx0.mul", source_idx)?
+        std.sys.Fs.write("/uo/statics0.mul", source_statics)?
+
+        assert check_for_shard_map_file("/data/ShardB", "/uo", 0, 2, 2)
+        let copied = load_shard_map_files("/data/ShardB", 0) ?? UltimaLiveMapFiles.new()
+        assert copied.map.len() == 196 && copied.map[0] == 0x11 && copied.map[195] == 0x11
+        assert copied.staidx.len() == 12 && copied.staidx[0] == 0x22
+        assert copied.statics.len() == 7 && copied.statics[0] == 0x33
+
+        // Missing source map creates a blank persistent map instead of failing.
+        assert check_for_shard_map_file("/data/ShardB", "/uo", 1, 1, 2)
+        let blank = load_shard_map_files("/data/ShardB", 1) ?? UltimaLiveMapFiles.new()
+        assert blank.map.len() == 2 * 196
+        assert blank.staidx.len() == 2 * 12
+        assert blank.statics.len() == 0
+        assert blank.map[4] == 0x44
+        assert load_shard_map_files("/data/ShardB", 2).is_none()
+
+        // Existing destination files are not replaced by source copies.
+        assert check_for_shard_map_file("/data/ShardB", "/uo", 0, 2, 2)
+        let again = load_shard_map_files("/data/ShardB", 0) ?? UltimaLiveMapFiles.new()
+        assert again.map[0] == 0x11 && again.staidx[0] == 0x22
+
+        // Terrain plan patch extends/rewrites the exact record offset.
+        let land = Vec.filled<u8>(192, 0x5A)
+        let terrain = TerrainUpdatePlan {
+            map_id: 0,
+            block: 0,
+            file_offset: 4,
+            land_data: land,
+            chunks_to_reload: [],
+        }
+        assert write_terrain_plan_to_disk("/data/ShardB", terrain)
+        let after_terrain = load_shard_map_files("/data/ShardB", 0) ?? UltimaLiveMapFiles.new()
+        assert after_terrain.map.len() == 196
+        assert after_terrain.map[3] == 0x11 && after_terrain.map[4] == 0x5A
+        assert after_terrain.map[195] == 0x5A
+        // Writing beyond EOF zero-fills the gap.
+        let terrain2 = TerrainUpdatePlan {
+            map_id: 0,
+            block: 2,
+            file_offset: 2 * 196 + 4,
+            land_data: Vec.filled<u8>(192, 0x6B),
+            chunks_to_reload: [],
+        }
+        assert write_terrain_plan_to_disk("/data/ShardB", terrain2)
+        let extended = load_shard_map_files("/data/ShardB", 0) ?? UltimaLiveMapFiles.new()
+        assert extended.map.len() == 2 * 196 + 196
+        assert extended.map[196] == 0 && extended.map[2 * 196 + 4] == 0x6B
+
+        // Statics plan appends statics at lookup and writes the staidx entry.
+        let statics_data = Vec.filled<u8>(14, 0x7C)
+        let statics_plan = StaticsWritePlan {
+            map_id: 0,
+            block: 0,
+            index_offset: 0,
+            lookup: 7,
+            existing_lookup: 0xFFFF_FFFF,
+            existing_length: 0,
+            reuse_existing: false,
+            new_eof: 21,
+            index_entry: [7, 0, 0, 0, 14, 0, 0, 0],
+            statics_data,
+            reload_chunk: true,
+        }
+        assert write_statics_plan_to_disk("/data/ShardB", statics_plan)
+        let after_statics = load_shard_map_files("/data/ShardB", 0) ?? UltimaLiveMapFiles.new()
+        assert after_statics.statics.len() == 21
+        assert after_statics.statics[0] == 0x33 && after_statics.statics[6] == 0x33
+        assert after_statics.statics[7] == 0x7C && after_statics.statics[20] == 0x7C
+        assert after_statics.staidx[0] == 7 && after_statics.staidx[4] == 14
+        assert after_statics.map.len() == 2 * 196 + 196
+
+        // Zero-length statics plans only update the index entry.
+        let zero_plan = StaticsWritePlan {
+            map_id: 0,
+            block: 1,
+            index_offset: 12,
+            lookup: 0xFFFF_FFFF,
+            existing_lookup: 0xFFFF_FFFF,
+            existing_length: 0,
+            reuse_existing: false,
+            new_eof: 21,
+            index_entry: [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0],
+            statics_data: Vec.new(),
+            reload_chunk: false,
+        }
+        assert write_statics_plan_to_disk("/data/ShardB", zero_plan)
+        let after_zero = load_shard_map_files("/data/ShardB", 0) ?? UltimaLiveMapFiles.new()
+        assert after_zero.staidx[12] == 0xFF && after_zero.staidx[16] == 0
+        assert after_zero.statics.len() == 21
+
+        // Whole-file writes and missing directories are deterministic.
+        let triple = UltimaLiveMapFiles.new()
+        triple.map = Vec.filled<u8>(8, 1)
+        triple.staidx = Vec.filled<u8>(8, 2)
+        triple.statics = Vec.filled<u8>(8, 3)
+        assert write_shard_map_triple("/data/ShardB", 3, triple)
+        let written = load_shard_map_files("/data/ShardB", 3) ?? UltimaLiveMapFiles.new()
+        assert written.map[0] == 1 && written.staidx[0] == 2 && written.statics[0] == 3
+        assert !write_shard_statics_files("/missing", 0, [1], [2])
+        assert !write_terrain_plan_to_disk("/missing", TerrainUpdatePlan {
+            map_id: 0,
+            block: 0,
+            file_offset: 0,
+            land_data: [],
+            chunks_to_reload: [],
+        })
+    }
+}

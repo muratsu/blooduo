@@ -1,0 +1,300 @@
+// Deterministic filesystem-backed UltimaLive session tests using std.sys.MemFs.
+
+namespace classicuo.session
+
+priv fn ulf_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn ulf_inject_fs(mut s: Session, id: u8, body: Vec<u8>) -> u64 needs { std.sys.Fs } {
+    let bytes = ulf_packet(s.version, id, body)
+    s.feed_bytes_fs(bytes.view_of())
+}
+
+priv fn ulf_find_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for pkt in packets {
+        if pkt.id == id {
+            return .Some(pkt.clone())
+        }
+    }
+    .None
+}
+
+priv fn ulf_write_patch_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let parent = std.path.parent(path) ?? ""
+        if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.write(path, bytes.to_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+test "session ultima live filesystem map definition shard files hash statics and terrain" {
+    provide { std.sys.MemFs } {
+        let settings = classicuo.configuration.Settings.new()
+        settings.ultima_live_directory = "/data"
+        let s = Session.new(settings)
+        assert s.ultima_live_base_dir() == "/data"
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let _ = s.drain_outgoing()
+        let _ = s.drain_events()
+
+        // Login resolves the shard path but does not create the directory yet.
+        assert ulf_inject_fs(mut s, 0x3F, ul_login_body("ShardA")) == 1
+        assert s.ultima_live_active()
+        assert s.ultima_live_shard_name() == "/data/ShardA"
+        assert !std.sys.Fs.exists("/data/ShardA")?
+
+        // Map definition creates the shard directory and blank persistent files.
+        assert ulf_inject_fs(mut s, 0x3F, ul_map_definition_body(64, 32)) == 1
+        assert std.sys.Fs.exists("/data/ShardA")?
+        assert (std.sys.Fs.lstat("/data/ShardA")?.kind is .Dir)
+        assert std.sys.Fs.exists("/data/ShardA/map0.mul")?
+        assert std.sys.Fs.exists("/data/ShardA/staidx0.mul")?
+        assert std.sys.Fs.exists("/data/ShardA/statics0.mul")?
+        let disk0 = classicuo.world.load_shard_map_files("/data/ShardA", 0) ?? classicuo.world.UltimaLiveMapFiles.new()
+        assert disk0.map.len() == 32 * 196
+        assert disk0.staidx.len() == 32 * 12
+        assert disk0.statics.len() == 0
+        assert disk0.map[4] == 0x44 && disk0.staidx[0] == 0xFF
+        assert s.ultima_live_has_files(0)
+        if s.ultima_live_map_files(0) is .Some(files) {
+            assert files.map.len() == disk0.map.len() && files.staidx.len() == disk0.staidx.len()
+        } else {
+            assert false
+        }
+        if s.map_loader().block_size(0) is .Some(bs) {
+            assert bs.width() == 8 && bs.height() == 4
+        } else {
+            assert false
+        }
+        if s.map_loader().get_index(0, 0, 0) is .Some(entry) {
+            assert entry.map_file_id == classicuo.assets.LIVE_MAP_FILE_ID
+            assert entry.static_count == 0
+        } else {
+            assert false
+        }
+
+        // Hash query responds using CRCs from the shard files on disk.
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert ulf_inject_fs(mut s, 0x3F, ul_hash_body(0, 0)) == 1
+        let crc0 = s.ultima_live_crc(0, 0)
+        assert crc0 != 0
+        if ulf_find_outgoing(s.drain_outgoing(), 0x3F) is .Some(pkt) {
+            let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+            assert r.read_u8() == 0x3F
+            assert r.read_u16_be() == 65
+            assert r.read_u32_be() == 0u32
+            for _ in 0..6 {
+                assert r.read_u8() == 0
+            }
+            assert r.read_u8() == 0xFF && r.read_u8() == 0
+            for _ in 0..12 {
+                let _ = r.read_u16_be()
+            }
+            assert r.read_u16_be() == crc0
+        } else {
+            assert false
+        }
+
+        // Statics update persists staidx/statics and reloads the block callback.
+        let statics_bytes: [u8; 7] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11]
+        let _ = s.drain_events()
+        assert ulf_inject_fs(mut s, 0x3F, ul_statics_body(1, 0, statics_bytes)) == 1
+        let disk_after_statics = classicuo.world.load_shard_map_files("/data/ShardA", 0) ?? classicuo.world.UltimaLiveMapFiles.new()
+        assert disk_after_statics.staidx[12] == 0 && disk_after_statics.staidx[16] == 7
+        assert disk_after_statics.statics.len() == 7
+        assert disk_after_statics.statics[0] == 0xAA && disk_after_statics.statics[6] == 0x11
+        if s.map_loader().get_index(0, 0, 1) is .Some(entry) {
+            assert entry.static_file_id == classicuo.assets.LIVE_STATIC_FILE_ID
+            assert entry.static_address == 0 && entry.static_count == 1
+        } else {
+            assert false
+        }
+        if s.ultima_live.map_crcs.get_cloned(0) is .Some(cache) {
+            assert cache[1] == 0xFFFF
+        } else {
+            assert false
+        }
+
+        // Terrain update persists map land data and reloads the block callback.
+        let _ = s.drain_events()
+        assert ulf_inject_fs(mut s, 0x40, ul_terrain_body(2, 0)) == 1
+        let disk_after_terrain = classicuo.world.load_shard_map_files("/data/ShardA", 0) ?? classicuo.world.UltimaLiveMapFiles.new()
+        let off = 2 * 196 + 4
+        assert disk_after_terrain.map[off] == 1
+        assert disk_after_terrain.map[off + 191] == 192
+        if s.map_loader().get_index(0, 0, 2) is .Some(entry) {
+            assert entry.map_file_id == classicuo.assets.LIVE_MAP_FILE_ID
+            assert entry.map_address == 2 * 196
+        } else {
+            assert false
+        }
+        if s.ultima_live.map_crcs.get_cloned(0) is .Some(cache) {
+            assert cache[2] == 0xFFFF
+        } else {
+            assert false
+        }
+
+        // A second map definition reuses existing files rather than overwriting them.
+        assert ulf_inject_fs(mut s, 0x3F, ul_map_definition_body(64, 32)) == 1
+        let reused = classicuo.world.load_shard_map_files("/data/ShardA", 0) ?? classicuo.world.UltimaLiveMapFiles.new()
+        assert reused.statics.len() == 7 && reused.statics[0] == 0xAA
+        assert reused.map[off] == 1 && reused.staidx[16] == 7
+    }
+}
+
+test "session ultima live filesystem loads existing shard map and statics files" {
+    provide { std.sys.MemFs } {
+        // Pre-existing shard files must be loaded instead of generating blank ones.
+        let existing_map = Vec.filled<u8>(32 * 196 + 8, 0)
+        for i in 0..192u64 {
+            existing_map[4 + i] = (i + 10).to_u8()
+        }
+        let existing_idx = Vec.filled<u8>(32 * 12, 0xFF)
+        existing_idx[0] = 0
+        existing_idx[1] = 0
+        existing_idx[2] = 0
+        existing_idx[3] = 0
+        existing_idx[4] = 7
+        existing_idx[5] = 0
+        existing_idx[6] = 0
+        existing_idx[7] = 0
+        let existing_statics: Vec<u8> = []
+        existing_statics.push(1)
+        existing_statics.push(2)
+        existing_statics.push(3)
+        existing_statics.push(4)
+        existing_statics.push(5)
+        existing_statics.push(6)
+        existing_statics.push(7)
+        assert ulf_write_patch_file("/data/ShardB/map0.mul", existing_map.view_of())
+        assert ulf_write_patch_file("/data/ShardB/staidx0.mul", existing_idx.view_of())
+        assert ulf_write_patch_file("/data/ShardB/statics0.mul", existing_statics.view_of())
+
+        let settings = classicuo.configuration.Settings.new()
+        settings.ultima_live_directory = "/data"
+        let s = Session.new(settings)
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let _ = s.drain_outgoing()
+        let _ = s.drain_events()
+        assert ulf_inject_fs(mut s, 0x3F, ul_login_body("ShardB")) == 1
+        assert ulf_inject_fs(mut s, 0x3F, ul_map_definition_body(64, 32)) == 1
+
+        if s.ultima_live_map_files(0) is .Some(files) {
+            assert files.map.len() == existing_map.len()
+            assert files.map[4] == 10 && files.map[4 + 191] == 201u8
+            assert files.statics.len() == 7 && files.statics[2] == 3 && files.statics[6] == 7
+            assert files.staidx[4] == 7 && files.staidx[0] == 0
+            let expected = classicuo.world.block_crc(
+                files.map.view_of(),
+                files.staidx.view_of(),
+                files.statics.view_of(),
+                0,
+            )
+            assert s.ultima_live_crc(0, 0) == expected
+            // Not a blank map CRC (first land byte 10 instead of 0x44).
+            assert s.ultima_live_crc(0, 0) != classicuo.world.block_crc(
+                Vec.filled<u8>(32 * 196 + 8, 0).view_of(),
+                Vec.filled<u8>(32 * 12, 0xFF).view_of(),
+                Vec.new<u8>().view_of(),
+                0,
+            )
+        } else {
+            assert false
+        }
+        if s.map_loader().get_index(0, 0, 0) is .Some(entry) {
+            assert entry.static_count == 1 && entry.static_address == 0
+            assert entry.map_file_id == classicuo.assets.LIVE_MAP_FILE_ID
+        } else {
+            assert false
+        }
+        if s.map_loader().get_index(0, 0, 1) is .Some(entry) {
+            assert entry.static_count == 0
+        } else {
+            assert false
+        }
+        // The on-disk files remain untouched by loading.
+        let reloaded = classicuo.world.load_shard_map_files("/data/ShardB", 0) ?? classicuo.world.UltimaLiveMapFiles.new()
+        assert reloaded.map[4] == 10 && reloaded.statics.len() == 7
+    }
+}
+
+test "session ultima live filesystem loads map patch files from UO directory" {
+    provide { std.sys.MemFs } {
+        let map_difl: Vec<u8> = []
+        map_difl.push_u32_le(1)
+        let map_dif = Vec.filled<u8>(classicuo.assets.MAP_BLOCK_SIZE * 2, 0)
+        map_dif[classicuo.assets.MAP_BLOCK_SIZE + 4] = 5
+        let sta_difl: Vec<u8> = []
+        sta_difl.push_u32_le(0)
+        let sta_difi = Vec.filled<u8>(classicuo.assets.STAIDX_BLOCK_SIZE, 0)
+        sta_difi.put_u32_le(0, 0u32)
+        sta_difi.put_u32_le(4, 14u32)
+        let sta_dif = Vec.filled<u8>(14, 9)
+        assert ulf_write_patch_file("/uo/mapdifl0.mul", map_difl.view_of())
+        assert ulf_write_patch_file("/uo/mapdif0.mul", map_dif.view_of())
+        assert ulf_write_patch_file("/uo/stadifl0.mul", sta_difl.view_of())
+        assert ulf_write_patch_file("/uo/stadifi0.mul", sta_difi.view_of())
+        assert ulf_write_patch_file("/uo/stadif0.mul", sta_dif.view_of())
+
+        let s = Session.new(classicuo.configuration.Settings.new())
+        let loader = classicuo.assets.MapLoader.new("64,32;64,32")
+        let idx_data = Vec.filled<u8>(32 * classicuo.assets.STAIDX_BLOCK_SIZE, 0)
+        assert loader.build_map_blocks(0, false, 100, [], 10, idx_data.view_of(), 20, 500)
+        s.set_map_loader(move loader)
+        assert s.load_map_patch_files("/uo") == 1
+        assert s.ctx3.map_patch_files.len() == 2
+        assert !s.ctx3.map_patch_files[0].map_difl.is_empty()
+        assert s.ctx3.map_patch_files[1].map_difl.is_empty()
+
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let _ = s.drain_outgoing()
+        let _ = s.drain_events()
+        let patch_body: Vec<u8> = []
+        patch_body.push_u16_be(0x18)
+        patch_body.push_u32_be(1)
+        patch_body.push_u32_be(1) // static patches
+        patch_body.push_u32_be(1) // land patches
+        assert ses_inject(mut s, 0xBF, patch_body) == 1
+        assert s.snapshot().map_patches == 1
+        let maps = s.map_loader()
+        assert maps.map_patch_count()[0] == 1
+        assert maps.static_patch_count()[0] == 1
+        if maps.get_index(0, 0, 1) is .Some(entry) {
+            assert entry.map_file_id == classicuo.assets.MAP_PATCH_FILE_ID
+            assert entry.map_address == 0
+        } else {
+            assert false
+        }
+        if maps.get_index(0, 0, 0) is .Some(entry) {
+            assert entry.static_file_id == classicuo.assets.STATIC_PATCH_FILE_ID
+            assert entry.static_address == 0 && entry.static_count == 2
+        } else {
+            assert false
+        }
+    }
+}

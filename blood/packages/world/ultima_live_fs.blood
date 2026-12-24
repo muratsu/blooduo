@@ -1,0 +1,368 @@
+// Filesystem-backed UltimaLive shard storage helpers.
+//
+// Mirrors the disk-facing parts of `ClassicUO.Game.UltimaLive` and its `ULMapLoader`:
+// shard-directory validation/creation, blank `mapN.mul`/`staidxN.mul`/`staticsN.mul`
+// creation, copying original UO files into the shard, loading existing shard files and
+// persisting statics/terrain write plans. Every operation goes through `std.sys.Fs`, so
+// deterministic tests can run against `std.sys.MemFs`.
+
+namespace classicuo.world
+
+priv fn ulfs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let found = try {
+        std.sys.Fs.exists(path)? && (std.sys.Fs.lstat(path)?.kind is .Dir)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    found
+}
+
+priv fn ulfs_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found = try {
+        std.sys.Fs.exists(path)? && (std.sys.Fs.lstat(path)?.kind is .File)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    found
+}
+
+pub fn shard_map_path(shard_dir: str, map_id: u8) -> str {
+    std.path.join(shard_dir, "map${map_id}.mul")
+}
+
+pub fn shard_staidx_path(shard_dir: str, map_id: u8) -> str {
+    std.path.join(shard_dir, "staidx${map_id}.mul")
+}
+
+pub fn shard_statics_path(shard_dir: str, map_id: u8) -> str {
+    std.path.join(shard_dir, "statics${map_id}.mul")
+}
+
+/// `Directory.Exists` equivalent for an UltimaLive shard directory.
+pub fn shard_directory_exists(path: str) -> bool needs { std.sys.Fs } {
+    !path.trim().is_empty() && ulfs_is_dir(path)
+}
+
+/// Mirrors the map-definition branch's `Directory.CreateDirectory(ShardName)` followed by
+/// a second `Directory.Exists` check. Returns false when the path already exists as a
+/// non-directory or creation fails.
+pub fn ensure_shard_directory(shard_dir: str) -> bool needs { std.sys.Fs } {
+    if shard_dir.trim().is_empty() {
+        return false
+    }
+    if ulfs_is_dir(shard_dir) {
+        return true
+    }
+    let created = try {
+        std.sys.Fs.make_dir_all(shard_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    created && ulfs_is_dir(shard_dir)
+}
+
+/// Validates the server-provided shard name, resolves it under `base_dir` and creates the
+/// shard directory if needed. Invalid names never touch the filesystem.
+pub fn ensure_shard_directory_for(base_dir: str, raw_name: str) -> Option<str> needs { std.sys.Fs } {
+    if !validate_shard_name(raw_name) {
+        return .None
+    }
+    let path = match resolve_shard_path(base_dir, raw_name) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !ensure_shard_directory(path) {
+        return .None
+    }
+    .Some(path)
+}
+
+/// Writes the same blank persistent map files as `ULMapLoader.CreateNewPersistentMap`:
+/// `width_blocks * height_blocks` blank 196-byte map blocks, matching 12-byte staidx
+/// blocks and an empty statics file.
+pub fn create_blank_shard_map_files(
+    shard_dir: str,
+    map_id: u8,
+    width_blocks: i32,
+    height_blocks: i32,
+) -> bool needs { std.sys.Fs } {
+    if width_blocks < 1 || height_blocks < 1 {
+        return false
+    }
+    if !ensure_shard_directory(shard_dir) {
+        return false
+    }
+    let w = width_blocks.to_u64()
+    let h = height_blocks.to_u64()
+    let map_block = blank_map_block()
+    let sta_block = blank_staidx_block()
+    let map_bytes: Vec<u8> = Vec.with_capacity(w * h * 196u64)
+    let sta_bytes: Vec<u8> = Vec.with_capacity(w * h * 12u64)
+    for _ in 0..w {
+        for _ in 0..h {
+            for i in 0..map_block.len() {
+                map_bytes.push(map_block[i])
+            }
+            for i in 0..sta_block.len() {
+                sta_bytes.push(sta_block[i])
+            }
+        }
+    }
+    let ok = try {
+        std.sys.Fs.write(shard_map_path(shard_dir, map_id), map_bytes)?
+        std.sys.Fs.write(shard_staidx_path(shard_dir, map_id), sta_bytes)?
+        std.sys.Fs.write(shard_statics_path(shard_dir, map_id), Vec.new<u8>())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn ulfs_source_path(source_dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if source_dir.trim().is_empty() {
+        return .None
+    }
+    let resolved = try {
+        classicuo.utility.get_path_ignore_case(source_dir, name)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if ulfs_is_file(resolved) {
+        .Some(resolved)
+    } else {
+        .None
+    }
+}
+
+priv fn ulfs_copy_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let copied = try {
+        let bytes = std.sys.Fs.read(from)?
+        std.sys.Fs.write(to, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    copied
+}
+
+priv fn ulfs_write_if_missing_from_source(
+    source_dir: str,
+    source_name: str,
+    dest: str,
+) -> bool needs { std.sys.Fs } {
+    if ulfs_is_file(dest) {
+        return true
+    }
+    if ulfs_source_path(source_dir, source_name) is .Some(from) {
+        if ulfs_copy_file(from, dest) && ulfs_is_file(dest) {
+            return true
+        }
+    }
+    false
+}
+
+/// Mirrors `ULMapLoader.CheckForShardMapFile`: creates a blank persistent map when the
+/// source UO map is absent, otherwise copies `mapN.mul`/`staidxN.mul`/`staticsN.mul` from
+/// `source_dir`. Missing source statics/staidx fall back to empty/blank files so a shard
+/// remains usable in headless setups without a full UO installation.
+pub fn check_for_shard_map_file(
+    shard_dir: str,
+    source_dir: str,
+    map_id: u8,
+    width_blocks: i32,
+    height_blocks: i32,
+) -> bool needs { std.sys.Fs } {
+    if !ensure_shard_directory(shard_dir) {
+        return false
+    }
+    let map_path = shard_map_path(shard_dir, map_id)
+    if !ulfs_is_file(map_path) {
+        if ulfs_source_path(source_dir, "map${map_id}.mul") is .Some(from) {
+            if !ulfs_copy_file(from, map_path) {
+                return false
+            }
+        } else {
+            return create_blank_shard_map_files(shard_dir, map_id, width_blocks, height_blocks)
+        }
+    }
+    let statics_path = shard_statics_path(shard_dir, map_id)
+    if !ulfs_is_file(statics_path) {
+        if !ulfs_write_if_missing_from_source(source_dir, "statics${map_id}.mul", statics_path) {
+            let wrote = try {
+                std.sys.Fs.write(statics_path, Vec.new<u8>())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                return false
+            }
+        }
+    }
+    let staidx_path = shard_staidx_path(shard_dir, map_id)
+    if !ulfs_is_file(staidx_path) {
+        if !ulfs_write_if_missing_from_source(source_dir, "staidx${map_id}.mul", staidx_path) {
+            if width_blocks < 1 || height_blocks < 1 {
+                return false
+            }
+            let blocks = width_blocks.to_u64() * height_blocks.to_u64()
+            let blank = blank_staidx_block()
+            let bytes: Vec<u8> = Vec.with_capacity(blocks * 12u64)
+            for _ in 0..blocks {
+                for i in 0..blank.len() {
+                    bytes.push(blank[i])
+                }
+            }
+            let wrote = try {
+                std.sys.Fs.write(staidx_path, bytes)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                return false
+            }
+        }
+    }
+    ulfs_is_file(map_path) && ulfs_is_file(statics_path) && ulfs_is_file(staidx_path)
+}
+
+/// Reads an existing shard map triple; returns `.None` when any file is missing or I/O
+/// fails (matching `ULMapLoader.Load`'s requirement for all three files).
+pub fn load_shard_map_files(shard_dir: str, map_id: u8) -> Option<UltimaLiveMapFiles> needs { std.sys.Fs } {
+    let map_path = shard_map_path(shard_dir, map_id)
+    let staidx_path = shard_staidx_path(shard_dir, map_id)
+    let statics_path = shard_statics_path(shard_dir, map_id)
+    let loaded: Option<UltimaLiveMapFiles> = try {
+        if ulfs_is_file(map_path) && ulfs_is_file(staidx_path) && ulfs_is_file(statics_path) {
+            .Some(UltimaLiveMapFiles {
+                map: std.sys.Fs.read(map_path)?,
+                staidx: std.sys.Fs.read(staidx_path)?,
+                statics: std.sys.Fs.read(statics_path)?,
+            })
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    loaded
+}
+
+/// Writes complete shard files back to disk from an in-memory store entry.
+pub fn write_shard_map_triple(
+    shard_dir: str,
+    map_id: u8,
+    files: UltimaLiveMapFiles,
+) -> bool needs { std.sys.Fs } {
+    if !shard_directory_exists(shard_dir) {
+        return false
+    }
+    let ok = try {
+        std.sys.Fs.write(shard_map_path(shard_dir, map_id), files.map.clone())?
+        std.sys.Fs.write(shard_staidx_path(shard_dir, map_id), files.staidx.clone())?
+        std.sys.Fs.write(shard_statics_path(shard_dir, map_id), files.statics.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+pub fn write_shard_statics_files(
+    shard_dir: str,
+    map_id: u8,
+    staidx: [u8],
+    statics: [u8],
+) -> bool needs { std.sys.Fs } {
+    if !shard_directory_exists(shard_dir) {
+        return false
+    }
+    let ok = try {
+        std.sys.Fs.write(shard_staidx_path(shard_dir, map_id), staidx.to_vec())?
+        std.sys.Fs.write(shard_statics_path(shard_dir, map_id), statics.to_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+pub fn write_shard_map_file(shard_dir: str, map_id: u8, map_data: [u8]) -> bool needs { std.sys.Fs } {
+    if !shard_directory_exists(shard_dir) {
+        return false
+    }
+    let ok = try {
+        std.sys.Fs.write(shard_map_path(shard_dir, map_id), map_data.to_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Read-modify-writes an existing file range, extending with zero bytes when the write
+/// starts at or beyond the current end of file (C# `ULFileMul.WriteArray`).
+pub fn patch_existing_file(path: str, offset: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    if !ulfs_is_file(path) {
+        return false
+    }
+    let ok = try {
+        let bytes = std.sys.Fs.read(path)?
+        let end = offset + data.len()
+        while bytes.len() < end {
+            bytes.push(0)
+        }
+        for i in 0..data.len() {
+            bytes[offset + i] = data[i]
+        }
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Persists a `StaticsWritePlan` (staidx entry and optional statics payload) to shard
+/// files, matching the two `WriteArray` calls in the C# 0x00 branch.
+pub fn write_statics_plan_to_disk(
+    shard_dir: str,
+    plan: StaticsWritePlan,
+) -> bool needs { std.sys.Fs } {
+    if !shard_directory_exists(shard_dir) {
+        return false
+    }
+    if plan.reload_chunk && plan.statics_data.len() > 0 {
+        if !patch_existing_file(
+            shard_statics_path(shard_dir, plan.map_id),
+            plan.lookup.to_u64(),
+            plan.statics_data.view_of(),
+        ) {
+            return false
+        }
+    }
+    patch_existing_file(
+        shard_staidx_path(shard_dir, plan.map_id),
+        plan.index_offset,
+        plan.index_entry,
+    )
+}
+
+/// Persists a `TerrainUpdatePlan` land block at `block * 196 + 4`, matching the C# 0x40
+/// branch's `_filesMap[mapId].WriteArray(...)`.
+pub fn write_terrain_plan_to_disk(
+    shard_dir: str,
+    plan: TerrainUpdatePlan,
+) -> bool needs { std.sys.Fs } {
+    if !shard_directory_exists(shard_dir) {
+        return false
+    }
+    patch_existing_file(
+        shard_map_path(shard_dir, plan.map_id),
+        plan.file_offset,
+        plan.land_data.view_of(),
+    )
+}
