@@ -18,6 +18,10 @@ pub struct App9WorldStage {
     pub frames: u64
     pub last_stats: classicuo.uo_renderer.UorFrameStats
     priv camera: Option<(i32, i32, i32)>
+    priv last_season: Option<classicuo.game.Season>
+    priv season_from: classicuo.game.Season
+    priv season_progress: f32
+    priv last_now_ms: i64
 }
 
 pub fn App9WorldStage.new(
@@ -36,6 +40,10 @@ pub fn App9WorldStage.new(
         frames: 0,
         last_stats: classicuo.uo_renderer.UorFrameStats.zero(),
         camera: .None,
+        last_season: .None,
+        season_from: .Spring,
+        season_progress: 1.0f32,
+        last_now_ms: 0i64,
     }
     if stage.dataset.hues_count() > 0u64 {
         let _ = stage.renderer.set_hue_lut(stage.dataset)
@@ -104,6 +112,55 @@ pub fn App9WorldStage.render_snapshot(
     (frame, stats)
 }
 
+/// Renders one live frame from a live `Session`, populating every visible world
+/// entity (animated mobiles with equipment/mounts, ground items, multis), profile
+/// rendering options, seasonal transitions, lighting and world text.
+pub fn App9WorldStage.render_session(
+    mut s: App9WorldStage,
+    session: classicuo.session.Session,
+) -> (classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats)
+    fails { classicuo.graphics.GraphicsError } {
+    let snap = session.snapshot()
+    let season = session.render_season()
+    let now_ms = snap.now_ms
+    if s.last_season is .None {
+        s.last_season = .Some(season)
+        s.season_from = season
+        s.season_progress = 1.0f32
+    } else if s.last_season is .Some(prev) {
+        if prev != season {
+            s.season_from = prev
+            s.last_season = .Some(season)
+            s.season_progress = 0.0f32
+        }
+    }
+    if s.season_progress < 1.0f32 {
+        let dt = if s.last_now_ms > 0i64 && now_ms > s.last_now_ms {
+            (now_ms - s.last_now_ms).to_f32()
+        } else {
+            16.0f32
+        }
+        s.season_progress = std.f32.clamp(s.season_progress + dt / 2000.0f32, 0.0f32, 1.0f32)
+    }
+    s.last_now_ms = now_ms
+    let scene = app9_world_scene_for_session(
+        s.dataset,
+        s.camera,
+        session,
+        s.season_from,
+        season,
+        s.season_progress,
+        s.width,
+        s.height,
+    )
+    let out = s.renderer.render_frame(s.dataset, scene)?
+    let frame = out.0
+    let stats = out.1
+    s.last_stats = stats.clone()
+    s.frames += 1
+    (frame, stats)
+}
+
 /// True when a loaded data set has enough map/art data to drive `UorWorldRenderer`.
 pub fn app9_dataset_usable(set: classicuo.asset_set.UODataSet) -> bool {
     set.maps_loaded() && set.art_loaded() && set.map_default_size(0u64) is .Some(_)
@@ -155,7 +212,8 @@ pub fn app9_world_scene_at(
     scene.draw_gumps = set.gumps_loaded()
     scene.draw_texts = set.fonts_loaded()
     scene.draw_lights = set.lights_loaded()
-    scene.prefer_texmaps = false
+    scene.prefer_texmaps = true
+    scene.stretched_land_texmaps = true
     scene.season_foliage = true
     scene
 }
@@ -202,6 +260,167 @@ priv fn app9_world_scene_for_stage(
             snap.player_z,
             0x0190u16,
         ))
+    }
+    scene
+}
+
+priv fn app9_world_scene_for_session(
+    set: classicuo.asset_set.UODataSet,
+    camera_override: Option<(i32, i32, i32)>,
+    session: classicuo.session.Session,
+    season_from: classicuo.game.Season,
+    season_to: classicuo.game.Season,
+    season_progress: f32,
+    view_w: u32,
+    view_h: u32,
+) -> classicuo.uo_renderer.UorScene {
+    let snap = session.snapshot()
+    if camera_override is .Some(cam) {
+        return app9_world_scene_at(set, cam.0, cam.1, cam.2, 0u64)
+    }
+    let map: u64 = if snap.map_index is .Some(index) && index >= 0 {
+        index.to_u64()
+    } else {
+        0u64
+    }
+    let x: i32 = if snap.in_game { snap.player_x.to_i32() } else { 0 }
+    let y: i32 = if snap.in_game { snap.player_y.to_i32() } else { 0 }
+    let z: i32 = if snap.in_game { snap.player_z.to_i32() } else { 0 }
+    let cam_x = if snap.in_game {
+        x
+    } else if set.map_default_size(map) is .Some(size) {
+        let w = size.width().to_i32()
+        if w > 0 { w / 2 } else { 0 }
+    } else {
+        0
+    }
+    let cam_y = if snap.in_game {
+        y
+    } else if set.map_default_size(map) is .Some(size) {
+        let h = size.height().to_i32()
+        if h > 0 { h / 2 } else { 0 }
+    } else {
+        0
+    }
+    let scene = app9_world_scene_at(set, cam_x, cam_y, z, map)
+    let opts = session.render_options()
+    let light = session.render_light_state()
+    scene.season = season_to
+    scene.old_season = season_from
+    scene.season_progress = season_progress
+    scene.use_seasonal_graphics = session.render_seasonal_graphics()
+    scene.shadows_enabled = opts.shadows_enabled
+    scene.shadows_statics = opts.shadows_statics
+    scene.animated_water = opts.animated_water
+    scene.use_colored_lights = opts.use_colored_lights
+    scene.hide_roofs = !opts.draw_roofs
+    scene.circle_of_transparency = opts.use_circle_of_transparency
+    scene.cot_radius = opts.cot_radius.to_f32()
+    scene.cot_gradient = opts.cot_type == 1i64
+    if scene.circle_of_transparency {
+        scene.cot_center_x = (view_w.to_i32() / 2).to_f32()
+        scene.cot_center_y = (view_h.to_i32() / 2).to_f32()
+    }
+    scene.animation_time_ms = if snap.now_ms > 0i64 { snap.now_ms.to_u64() } else { 0u64 }
+    scene.water_time = if snap.now_ms > 0i64 { (snap.now_ms.to_f64() / 1000.0f64).to_f32() } else { 0.0f32 }
+    scene.use_lights = light.use_lights || light.use_alt_lights
+    scene.ambient_light = light.ambient
+    scene.draw_lights = set.lights_loaded() && scene.use_lights
+    let bright = (opts.terrain_shadows_level.to_f32() * 0.1f32)
+    scene.brightlight = if bright > 1.0f32 { 1.0f32 } else if bright < 0.0f32 { 0.0f32 } else { bright }
+    if !snap.in_game {
+        return scene
+    }
+    // Ground items and multis.
+    for it in session.render_items() {
+        let e = classicuo.uo_renderer.UorEntity.new(
+            it.serial,
+            if it.is_multi { .Multi } else { .Item },
+            it.x.to_i32(),
+            it.y.to_i32(),
+            it.z,
+            it.graphic,
+        )
+        e.hue = it.hue
+        e.partial_hue = it.is_partial_hue
+        scene.add_entity(e)
+    }
+    // Animated mobiles with equipment layers and mounts.
+    for m in session.render_mobiles() {
+        let is_gargoyle = m.graphic == 666u16 || m.graphic == 667u16
+            || m.graphic == 0x02B6u16 || m.graphic == 0x02B7u16
+        let e = classicuo.uo_renderer.UorEntity.new(
+            m.serial,
+            .Mobile,
+            m.x.to_i32(),
+            m.y.to_i32(),
+            m.z,
+            m.graphic,
+        )
+        e.hue = m.hue
+        e.is_dead = m.is_dead
+        e.is_human = m.is_human
+        e.is_female = (m.flags & classicuo.game.FLAG_FEMALE) != 0
+        e.is_gargoyle = is_gargoyle
+        e.draw_shadow = true
+        let mount_graphic: u16 = 0
+        let mount_hue: u16 = 0
+        let mount_offset: i8 = 0
+        for layer in m.layers {
+            if layer.layer == .Mount {
+                if m.is_human && layer.graphic != 0x3E96u16 && layer.graphic != 0xFFFFu16 {
+                    let g = layer.graphic
+                    let mut_g = g
+                    if g == 0x3E9Bu16 || g == 0x3E9Du16 {
+                        mut_g = 0x00C0u16
+                    } else if g == 0x3E9Cu16 {
+                        mut_g = 0x00BFu16
+                    } else if classicuo.game.try_get(g) is .Some(mi) {
+                        mut_g = mi.graphic
+                    }
+                    if set.static_tile(g.to_u64()) is .Some(tile) {
+                        if tile.anim_id() != 0 {
+                            mut_g = tile.anim_id()
+                        }
+                    }
+                    mount_graphic = mut_g
+                    if classicuo.game.try_get(g) is .Some(mi) {
+                        mount_offset = mi.offset_y
+                    }
+                    mount_hue = layer.hue
+                }
+            } else {
+                e = e.add_layer(classicuo.uo_renderer.UorEntityLayer {
+                    graphic: layer.graphic,
+                    hue: layer.hue,
+                    partial_hue: layer.is_partial_hue,
+                    layer: layer.layer,
+                })
+            }
+        }
+        let _ = mount_hue
+        if mount_graphic != 0 {
+            e.mount_graphic = mount_graphic
+            e.mount_hue = mount_hue
+            e.mount_offset_y = mount_offset
+        }
+        let is_war = m.in_war_mode || (m.flags & classicuo.game.FLAG_WAR_MODE) != 0
+        let action = classicuo.uo_renderer.uor_mobile_action_group(
+            set,
+            m.graphic,
+            mount_graphic != 0,
+            is_war,
+            m.is_dead,
+            false,
+        )
+        e.anim_group = action
+        e.anim_frame = 0u8
+        e.direction = m.direction & 7u8
+        if m.serial == (snap.player_serial ?? 0u64) {
+            // Player direction preferred; body stands out with full opacity.
+            e.alpha = 255u8
+        }
+        scene.add_entity(e)
     }
     scene
 }

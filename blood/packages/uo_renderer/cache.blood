@@ -13,6 +13,9 @@ pub struct UorAssetCache {
     priv texmaps: Map<u64, UorCachedTexture>
     priv lights: Map<u64, UorCachedTexture>
     priv texts: Map<str, UorCachedTexture>
+    priv anims: Map<u64, Vec<UorMobileFrame>>
+    priv missing_anims: Set<u64>
+    priv black_tex: Option<UorCachedTexture>
     priv hits: u64
     priv misses: u64
     priv textures_created: u64
@@ -21,6 +24,7 @@ pub struct UorAssetCache {
     priv texmaps_decoded: u64
     priv lights_decoded: u64
     priv texts_decoded: u64
+    priv animation_groups_decoded: u64
 }
 
 pub fn UorAssetCache.new() -> UorAssetCache {
@@ -30,6 +34,9 @@ pub fn UorAssetCache.new() -> UorAssetCache {
         texmaps: Map.new(),
         lights: Map.new(),
         texts: Map.new(),
+        anims: Map.new(),
+        missing_anims: Set.new(),
+        black_tex: .None,
         hits: 0,
         misses: 0,
         textures_created: 0,
@@ -38,6 +45,7 @@ pub fn UorAssetCache.new() -> UorAssetCache {
         texmaps_decoded: 0,
         lights_decoded: 0,
         texts_decoded: 0,
+        animation_groups_decoded: 0,
     }
 }
 
@@ -56,6 +64,8 @@ pub fn UorAssetCache.stats(c: UorAssetCache) -> UorCacheStats {
         texmaps_decoded: c.texmaps_decoded,
         lights_decoded: c.lights_decoded,
         texts_decoded: c.texts_decoded,
+        animation_groups_decoded: c.animation_groups_decoded,
+        atlas_pages: 0,
     }
 }
 
@@ -65,6 +75,9 @@ pub fn UorAssetCache.clear(mut c: UorAssetCache) {
     c.texmaps.clear()
     c.lights.clear()
     c.texts.clear()
+    c.anims.clear()
+    c.missing_anims.clear()
+    c.black_tex = .None
 }
 
 /// Converts ClassicUO packed pixels (`0xAABBGGRR`: R in the low byte, matching
@@ -271,7 +284,17 @@ pub fn UorAssetCache.text(
         .Some(loader) => loader,
         .None => classicuo.assets.HuesLoader.from_bytes([], []),
     }
-    let info = fonts.generate_ascii(font, text, hue, width, align, flags, false, 0, hues)
+    let unicode = false
+    for i in 0..text.len() {
+        if text.byte(i) >= 128u8 {
+            unicode = true
+        }
+    }
+    let info = if unicode {
+        set.render_unicode_text(font, text, hue, width, align, flags)
+    } else {
+        fonts.generate_ascii(font, text, hue, width, align, flags, false, 0, hues)
+    }
     if info.is_empty() || info.width() <= 0 || info.height() <= 0 {
         c.misses += 1
         return .None
@@ -287,4 +310,91 @@ pub fn UorAssetCache.text(
     c.texts.insert(key.clone(), entry)
     c.texts_decoded += 1
     .Some(entry)
+}
+
+
+/// Caches and returns one decoded mobile animation frame for a graphic/action
+/// direction. Falls back to `.None` when that animation group is absent.
+pub fn UorAssetCache.mobile_anim(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+    action: u8,
+    dir_raw: u8,
+    frame_index: u8,
+    is_equip: bool,
+) -> Option<UorMobileFrame> fails { classicuo.graphics.GraphicsError } {
+    let (dir, _mirror) = uor_anim_direction(dir_raw)
+    let equip_bit: u64 = if is_equip { 1u64 } else { 0u64 }
+    let key = (graphic.to_u64() << 48)
+        | (action.to_u64() << 40)
+        | (dir.to_u64() << 32)
+        | equip_bit
+    if c.anims.lookup(key) is .Some(frames) {
+        if frames.len() > 0u64 {
+            c.hits += 1
+            return .Some(frames[frame_index.to_u64() % frames.len()])
+        }
+    }
+    if c.missing_anims.contains(key) {
+        return .None
+    }
+    c.misses += 1
+    let decoded = uor_mobile_frames(set, graphic, action, dir, is_equip)
+    if decoded.is_empty() {
+        c.missing_anims.insert(key)
+        return .None
+    }
+    let frames: Vec<UorMobileFrame> = Vec.with_capacity(decoded.len())
+    for info in decoded {
+        let w = info.width().to_i32()
+        let h = info.height().to_i32()
+        if w <= 0 || h <= 0 || info.is_empty() {
+            frames.push(UorMobileFrame.empty())
+            continue
+        }
+        let pixels = info.pixels().to_vec()
+        let uploaded = uor_upload(mut c, mut b, w.to_u64(), h.to_u64(), move pixels)?
+        let .Some(tex) = uploaded else {
+            frames.push(UorMobileFrame.empty())
+            continue
+        }
+        frames.push(UorMobileFrame {
+            texture: tex.texture,
+            width: w,
+            height: h,
+            center_x: info.center_x(),
+            center_y: info.center_y(),
+            u0: 0.0f32,
+            v0: 0.0f32,
+            u1: 1.0f32,
+            v1: 1.0f32,
+        })
+    }
+    if frames.is_empty() {
+        c.missing_anims.insert(key)
+        return .None
+    }
+    let chosen = frames[frame_index.to_u64() % frames.len()]
+    c.anims.insert(key, move frames)
+    c.animation_groups_decoded += 1
+    .Some(chosen)
+}
+
+
+/// 1x1 opaque black texture for the night/ambient darkness pass.
+pub fn UorAssetCache.black_texture(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if c.black_tex is .Some(found) {
+        return .Some(found)
+    }
+    let pixels: Vec<u32> = [0xFF00_0000u32]
+    let uploaded = uor_upload(mut c, mut b, 1u64, 1u64, move pixels)?
+    if uploaded is .Some(tex) {
+        c.black_tex = .Some(tex)
+    }
+    uploaded
 }
