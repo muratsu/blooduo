@@ -1,0 +1,1521 @@
+// Session integration for ported name overheads, the overhead handler gump, text
+// container gumps and world text containers.
+//
+// The gump/world ports keep pure state machines; this module bridges them to real
+// `Session` world entities (names, health, notoriety, OPL/tile names), the profile
+// overhead options and the session tick/UI event loop.
+
+namespace classicuo.session
+
+pub const OVERHEAD_TEXT_CHAR_WIDTH: i32 = 7
+pub const OVERHEAD_TEXT_LINE_HEIGHT: i32 = 15
+pub const OVERHEAD_MAX_TEXT_WIDTH: i32 = 200
+
+pub struct SessionOverhead {
+    pub serial: u32
+    pub gump: classicuo.gumps.NameOverheadGump
+    pub placed: Option<classicuo.renderer.Rect>
+    pub hp_bar: Option<(i32, i32, i32, i32, classicuo.gumps.NameOverheadHpColor)>
+}
+
+priv fn oh_abs(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn oh_screen_anchor(s: Session, x: i32, y: i32, z: i32) -> (i32, i32) {
+    let w = s.p5.ui.client_width
+    let h = s.p5.ui.client_height
+    let px: i32 = 0
+    let py: i32 = 0
+    let pz: i32 = 0
+    if s.state.world.player() is .Some(p) {
+        px = p.x.to_i32()
+        py = p.y.to_i32()
+        pz = p.z.to_i32()
+    } else if s.state.world.player_serial is .None {
+        px = s.state.world.range_x
+        py = s.state.world.range_y
+    }
+    let rx = w / 2 + ((x - px) - (y - py)) * 22
+    let ry = h / 2 + ((x - px) + (y - py)) * 22 - (z - pz) * 4
+    (rx, ry)
+}
+
+priv fn oh_distance(s: Session, x: i32, y: i32) -> i32 {
+    if s.state.world.player() is .Some(p) {
+        let dx = oh_abs(x - p.x.to_i32())
+        let dy = oh_abs(y - p.y.to_i32())
+        return if dx > dy { dx } else { dy }
+    }
+    65535
+}
+
+priv fn oh_mobile_mounted(s: Session, m: classicuo.world.WorldMobile) -> bool {
+    for child in m.children {
+        if s.state.world.items.get_cloned(child) is .Some(it) {
+            if !it.is_destroyed && it.layer == .Mount && it.graphic != 0 && it.graphic != 0xFFFF {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn ses_overhead_mobile_snapshot(
+    s: Session,
+    serial: u32,
+    status: classicuo.game.ObjectHandlesStatus,
+) -> Option<classicuo.gumps.NameOverheadEntitySnapshot> {
+    let key = serial.to_u64()
+    let .Some(m) = s.state.world.mobiles.get_cloned(key) else { return .None }
+    if m.is_destroyed {
+        return .None
+    }
+    let e = classicuo.gumps.NameOverheadEntitySnapshot.new(serial, .Mobile)
+    e.present = true
+    e.serial = serial
+    e.is_destroyed = false
+    e.name = m.name.clone()
+    e.notoriety = m.notoriety
+    let pct: i32 = if m.hits_max > 0 {
+        let p = m.hits.to_i32() * 100 / m.hits_max.to_i32()
+        if p > 100 { 100 } else if p < 0 { 0 } else { p }
+    } else {
+        m.hits_percentage.to_i32()
+    }
+    e.hits_percentage = pct.to_u8()
+    e.graphic = m.graphic
+    e.displayed_graphic = m.graphic
+    e.graphic_for_animation = m.graphic
+    e.x = m.x.to_i32()
+    e.y = m.y.to_i32()
+    e.z = m.z.to_i32()
+    e.distance = oh_distance(s, m.x.to_i32(), m.y.to_i32())
+    let (rx, ry) = oh_screen_anchor(s, m.x.to_i32(), m.y.to_i32(), m.z.to_i32())
+    e.real_screen_x = rx
+    e.real_screen_y = ry
+    e.offset_x = 0.0f32
+    e.offset_y = 0.0f32
+    e.offset_z = 0.0f32
+    e.anim_height = 0
+    e.anim_center_y = 0
+    e.art_bounds_height = 0
+    e.is_mounted = oh_mobile_mounted(s, m)
+    e.is_gargoyle = m.graphic == 666u16
+        || m.graphic == 667u16
+        || m.graphic == 0x02B6u16
+        || m.graphic == 0x02B7u16
+    e.is_flying = (m.flags & classicuo.game.FLAG_POISONED) != 0
+        && s.version >= classicuo.utility.CV_7000
+    e.object_handles_status = status
+    .Some(e)
+}
+
+pub fn ses_overhead_item_snapshot(
+    s: Session,
+    serial: u32,
+    status: classicuo.game.ObjectHandlesStatus,
+) -> Option<classicuo.gumps.NameOverheadEntitySnapshot> {
+    let key = serial.to_u64()
+    let .Some(it) = s.state.world.items.get_cloned(key) else { return .None }
+    if it.is_destroyed {
+        return .None
+    }
+    let e = classicuo.gumps.NameOverheadEntitySnapshot.new(serial, .Item)
+    e.present = true
+    e.serial = serial
+    e.is_destroyed = false
+    let opl_name = ""
+    if s.ctx2.opl.try_get_name_and_data(serial) is .Some(pair) {
+        if !pair.0.is_empty() {
+            opl_name = pair.0.clone()
+        }
+    }
+    e.opl_name = opl_name.clone()
+    if opl_name.is_empty() {
+        let extra = s.state.item_extra(serial)
+        if !extra.name.is_empty() {
+            e.item_data_name = extra.name.clone()
+        } else if s.ctx2.item_names.get_cloned(key) is .Some(n) && !n.is_empty() {
+            e.item_data_name = n
+        } else {
+            e.item_data_name = ""
+        }
+        if e.item_data_name.is_empty() {
+            if s.tile_name(it.graphic) is .Some(name) {
+                e.item_data_name = name
+            } else if s.ctx2.tile_names.get_cloned(it.graphic) is .Some(name) {
+                e.item_data_name = name
+            }
+        }
+        if e.item_data_name.is_empty() {
+            let cliloc = 1020000 + it.graphic.to_i32()
+            e.cliloc_name = s.cliloc_text(cliloc)
+        }
+    }
+    e.amount = if it.amount == 0u16 { 1u16 } else { it.amount }
+    e.is_corpse = it.is_corpse()
+    e.graphic = it.graphic
+    e.displayed_graphic = it.graphic
+    e.is_container = it.layer == .Backpack || it.children.len() > 0u64
+    e.is_surface = false
+    e.is_stackable = it.is_stackable
+    e.item_height = 0
+    e.x = it.x.to_i32()
+    e.y = it.y.to_i32()
+    e.z = it.z.to_i32()
+    e.distance = oh_distance(s, it.x.to_i32(), it.y.to_i32())
+    let (rx, ry) = oh_screen_anchor(s, it.x.to_i32(), it.y.to_i32(), it.z.to_i32())
+    e.real_screen_x = rx
+    e.real_screen_y = ry
+    if s.art_size(it.graphic, false) is .Some(size) {
+        e.art_bounds_height = size.1
+    }
+    e.object_handles_status = status
+    .Some(e)
+}
+
+pub fn ses_overhead_snapshot(
+    s: Session,
+    serial: u32,
+    status: classicuo.game.ObjectHandlesStatus,
+) -> Option<classicuo.gumps.NameOverheadEntitySnapshot> {
+    if classicuo.game.is_mobile(serial) {
+        if ses_overhead_mobile_snapshot(s, serial, status) is .Some(e) {
+            return .Some(e)
+        }
+    }
+    if ses_overhead_item_snapshot(s, serial, status) is .Some(e) {
+        return .Some(e)
+    }
+    if classicuo.game.is_mobile(serial) {
+        return ses_overhead_item_snapshot(s, serial, status)
+    }
+    ses_overhead_mobile_snapshot(s, serial, status)
+}
+
+priv fn oh_name_overhead_entity(s: Session, serial: u32) -> Option<classicuo.game.NameOverheadEntity> {
+    if classicuo.game.is_mobile(serial) {
+        if s.state.world.mobiles.get_cloned(serial.to_u64()) is .Some(m) {
+            let e = classicuo.game.NameOverheadEntity.new(serial, .Mobile)
+            e.is_corpse = false
+            e.can_be_drawn = true
+            e.notoriety = m.notoriety
+            return .Some(e)
+        }
+    }
+    if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
+        let e = classicuo.game.NameOverheadEntity.new(serial, .Item)
+        e.is_corpse = it.is_corpse()
+        e.can_be_drawn = true
+        return .Some(e)
+    }
+    .None
+}
+
+pub fn ses_overhead_allowed(s: Session, serial: u32) -> bool {
+    let manager = s.overhead_manager
+    classicuo.game.NameOverHeadManager.is_allowed(manager, oh_name_overhead_entity(s, serial))
+}
+
+fn oh_remove_state(
+    mut s: Session,
+    serial: u32,
+    mark_closed: bool,
+    emit_event: bool,
+) {
+    if s.overhead_states.get_cloned(serial) is .Some(st) {
+        let gid = st.gump.gump
+        if st.gump.valid
+            && gid < s.p5.ui.controls.len()
+            && !s.p5.ui.controls[gid].is_disposed
+        {
+            s.p5.ui.dispose(gid)
+        }
+        if emit_event {
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+        let _ = s.overhead_states.remove(serial)
+    }
+    let _ = s.name_overheads.remove(serial.to_u64())
+    let _ = s.ctx2.ui.name_overheads.remove(serial.to_u64())
+    if mark_closed {
+        let _ = s.overhead_status.insert(serial, .Closed)
+    } else {
+        let _ = s.overhead_status.remove(serial)
+    }
+}
+
+pub fn ses_overhead_dispose_all(mut s: Session) {
+    let states = s.overhead_states.keys_view().to_vec()
+    for serial in states {
+        oh_remove_state(mut s, serial, false, true)
+    }
+    let bars = s.overhead_health_bars.keys_view().to_vec()
+    for serial in bars {
+        if s.overhead_health_bars.get_cloned(serial) is .Some(hb) {
+            if hb.id < s.p5.ui.controls.len() && !s.p5.ui.controls[hb.id].is_disposed {
+                s.p5.ui.dispose(hb.id)
+                s.events.push(SessionEvent.GumpDisposed { gump: hb.id })
+            }
+        }
+        let _ = s.overhead_health_bars.remove(serial)
+    }
+    s.overhead_status.clear()
+    s.name_overheads.clear()
+    s.ctx2.ui.name_overheads.clear()
+}
+
+pub fn ses_overheads_clear_world(mut s: Session) {
+    ses_overhead_dispose_all(mut s)
+    let text_keys = s.text_containers.keys_view().to_vec()
+    for gid in text_keys {
+        if s.text_containers.get_cloned(gid) is .Some(g) {
+            if g.id < s.p5.ui.controls.len() && !s.p5.ui.controls[g.id].is_disposed {
+                s.p5.ui.dispose(g.id)
+            }
+        }
+        let _ = s.text_containers.remove(gid)
+    }
+    s.world_text_containers.clear()
+    s.state.world_text.clear()
+    if s.overhead_handler.clone() is .Some(h) {
+        if h.id < s.p5.ui.controls.len() && !s.p5.ui.controls[h.id].is_disposed {
+            s.p5.ui.dispose(h.id)
+            s.events.push(SessionEvent.GumpDisposed { gump: h.id })
+        }
+        s.overhead_handler = .None
+    }
+    s.overhead_handler_forced = false
+}
+
+// ── Profile / manager / handler gump ────────────────────────────────────────
+
+pub fn ses_overheads_sync_profile(mut s: Session) {
+    let allowed = classicuo.game.NameOverheadTypeAllowed.from_bits(s.profile.name_overhead_type_allowed.bits)
+    let toggled = s.profile.name_overhead_toggled
+    s.overhead_manager.set_type_allowed(allowed)
+    s.overhead_manager.set_toggled(toggled)
+    if s.overhead_handler.clone() is .Some(h_base) {
+        let h = h_base
+        if h.id >= s.p5.ui.controls.len() || s.p5.ui.controls[h.id].is_disposed {
+            s.overhead_handler = .None
+            return
+        }
+        if s.p5.ui.controls[h.stay_active].checkbox.is_checked != toggled {
+            s.p5.ui.controls[h.stay_active].checkbox.is_checked = toggled
+        }
+        let all_checked = allowed.bits == classicuo.game.NameOverheadTypeAllowed.all().bits
+        if s.p5.ui.controls[h.cb_all].checkbox.is_checked != all_checked {
+            s.p5.ui.controls[h.cb_all].checkbox.is_checked = all_checked
+        }
+        let labels = [
+            classicuo.game.NameOverheadTypeAllowed.items(),
+            classicuo.game.NameOverheadTypeAllowed.corpses(),
+            classicuo.game.NameOverheadTypeAllowed.innocent(),
+            classicuo.game.NameOverheadTypeAllowed.ally(),
+            classicuo.game.NameOverheadTypeAllowed.gray(),
+            classicuo.game.NameOverheadTypeAllowed.criminal(),
+            classicuo.game.NameOverheadTypeAllowed.enemy(),
+            classicuo.game.NameOverheadTypeAllowed.murderer(),
+            classicuo.game.NameOverheadTypeAllowed.invulnerable(),
+        ]
+        for i in 0..h.individual.len() {
+            if i < 9u64 {
+                let checked = allowed.has(labels[i])
+                if s.p5.ui.controls[h.individual[i]].checkbox.is_checked != checked {
+                    s.p5.ui.controls[h.individual[i]].checkbox.is_checked = checked
+                }
+            }
+        }
+        s.overhead_handler = .Some(h)
+    }
+}
+
+priv fn oh_open_handler_gump(mut s: Session) -> u64 {
+    if s.overhead_handler.clone() is .Some(h_base) {
+        let h = h_base
+        if h.id < s.p5.ui.controls.len() && !s.p5.ui.controls[h.id].is_disposed {
+            let existing_id = h.id
+            s.overhead_handler = .Some(h)
+            return existing_id
+        }
+        s.overhead_handler = .None
+    }
+    let manager = s.overhead_manager
+    let pos = s.overhead_last_position
+    let h = classicuo.gumps.NameOverHeadHandlerGump.new(mut s.p5.ui, manager, pos)
+    let hid = h.id
+    s.overhead_handler = .Some(h)
+    if s.overhead_handler is .Some(h2) {
+        s.overhead_last_position = h2.last_position
+    }
+    s.events.push(SessionEvent.GumpOpened {
+        gump: hid,
+        gump_type: .NameOverHeadHandler,
+        local_serial: 0,
+        server_serial: 0,
+    })
+    hid
+}
+
+pub fn Session.open_name_overhead_handler(mut s: Session) -> u64 {
+    s.overhead_handler_forced = true
+    let id = oh_open_handler_gump(mut s)
+    if id < s.p5.ui.controls.len() && !s.p5.ui.controls[id].is_disposed {
+        s.p5.ui.controls[id].is_visible = true
+        s.p5.ui.controls[id].is_enabled = true
+    }
+    s.overhead_manager.open()
+    s.overhead_manager.set_menu_visible(true)
+    id
+}
+
+pub fn Session.close_name_overhead_handler(mut s: Session) {
+    s.overhead_handler_forced = false
+    if s.overhead_handler.clone() is .Some(h) {
+        if h.id < s.p5.ui.controls.len() && !s.p5.ui.controls[h.id].is_disposed {
+            s.p5.ui.controls[h.id].is_visible = false
+            s.p5.ui.controls[h.id].is_enabled = false
+        }
+    }
+    s.overhead_manager.close()
+}
+
+pub fn Session.dispose_name_overhead_handler(mut s: Session) {
+    s.overhead_handler_forced = false
+    if s.overhead_handler.clone() is .Some(h) {
+        if h.id < s.p5.ui.controls.len() && !s.p5.ui.controls[h.id].is_disposed {
+            s.p5.ui.dispose(h.id)
+            s.events.push(SessionEvent.GumpDisposed { gump: h.id })
+        }
+        s.overhead_handler = .None
+    }
+    s.overhead_manager.close()
+}
+
+pub fn Session.overhead_handler(s: Session) -> Option<classicuo.gumps.NameOverHeadHandlerGump> {
+    s.overhead_handler.clone()
+}
+
+pub fn Session.name_overhead_handler_gump(s: Session) -> Option<classicuo.gumps.NameOverHeadHandlerGump> {
+    s.overhead_handler.clone()
+}
+
+pub fn Session.name_overhead_handler_id(s: Session) -> Option<u64> {
+    if s.overhead_handler.clone() is .Some(h) {
+        return .Some(h.id)
+    }
+    .None
+}
+
+pub fn Session.toggle_name_overheads(mut s: Session) -> bool {
+    s.profile.name_overhead_toggled = !s.profile.name_overhead_toggled
+    s.overhead_manager.set_toggled(s.profile.name_overhead_toggled)
+    ses_overheads_update(mut s, s.now_ms.to_u64())
+    s.profile.name_overhead_toggled
+}
+
+pub fn Session.set_name_overhead_visible(mut s: Session, visible: bool) {
+    s.profile.show_names = visible
+    ses_overheads_update(mut s, s.now_ms.to_u64())
+}
+
+pub fn Session.set_name_overhead_type_allowed(
+    mut s: Session,
+    allowed: classicuo.configuration.NameOverheadTypeAllowed,
+) {
+    s.profile.name_overhead_type_allowed = allowed
+    s.overhead_manager.set_type_allowed(classicuo.game.NameOverheadTypeAllowed.from_bits(allowed.bits))
+    ses_overheads_sync_profile(mut s)
+    ses_overheads_update(mut s, s.now_ms.to_u64())
+}
+
+pub fn Session.set_overhead_modifiers(mut s: Session, ctrl: bool, shift: bool) {
+    s.overhead_ctrl = ctrl
+    s.overhead_shift = shift
+    s.p5.ui.ctrl_down = ctrl
+    s.p5.ui.shift_down = shift
+}
+
+pub fn ses_overheads_key_modifiers(mut s: Session, mods: u32, down: bool) {
+    let _ = down
+    s.overhead_ctrl = (mods & classicuo.input.MOD_CTRL) != 0
+    s.overhead_shift = (mods & classicuo.input.MOD_SHIFT) != 0
+    s.p5.ui.ctrl_down = s.overhead_ctrl
+    s.p5.ui.shift_down = s.overhead_shift
+}
+
+// ── Overhead gump creation/update/placement ─────────────────────────────────
+
+priv fn oh_place_state(mut s: Session, mut state: SessionOverhead) {
+    let camera = classicuo.renderer.Camera.new()
+    camera.bounds = classicuo.renderer.Rect.new(0, 0, s.p5.ui.client_width, s.p5.ui.client_height)
+    let mut_camera = camera
+    let rect = classicuo.gumps.name_overhead_place(mut s.p5.ui, mut state.gump, mut mut_camera)
+    state.placed = rect
+    let gid = state.gump.gump
+    if gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed {
+        s.p5.ui.controls[gid].is_visible = rect is .Some(_)
+    }
+}
+
+priv fn oh_update_state(mut s: Session, serial: u32) -> bool {
+    let .Some(state_base) = s.overhead_states.get_cloned(serial) else { return false }
+    let state = state_base
+    let gid = state.gump.gump
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        // Closed externally (right click or generic dispose): remember Closed so the
+        // overhead does not immediately reopen while handles remain active.
+        let _ = s.overhead_states.remove(serial)
+        let _ = s.name_overheads.remove(serial.to_u64())
+        let _ = s.ctx2.ui.name_overheads.remove(serial.to_u64())
+        let _ = s.overhead_status.insert(serial, .Closed)
+        s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        return false
+    }
+    let .Some(snapshot) = ses_overhead_snapshot(s, serial, .Displaying) else {
+        oh_remove_state(mut s, serial, false, true)
+        return false
+    }
+    let profile = s.profile.clone()
+    let last_target = s.state.world.target.last_target_info.serial
+    classicuo.gumps.name_overhead_update(
+        mut s.p5.ui,
+        mut state.gump,
+        .Some(snapshot.clone()),
+        profile.clone(),
+        last_target,
+    )
+    if !state.gump.valid {
+        let _ = s.overhead_states.remove(serial)
+        let _ = s.name_overheads.remove(serial.to_u64())
+        let _ = s.ctx2.ui.name_overheads.remove(serial.to_u64())
+        let _ = s.overhead_status.remove(serial)
+        return false
+    }
+    let named = classicuo.gumps.name_overhead_set_name(
+        mut s.p5.ui,
+        mut state.gump,
+        profile.clone(),
+    )
+    if state.gump.gump < s.p5.ui.controls.len() && !s.p5.ui.controls[state.gump.gump].is_disposed {
+        if !named {
+            s.p5.ui.controls[state.gump.gump].is_visible = false
+        }
+    }
+    state.hp_bar = classicuo.gumps.name_overhead_hp_bar(state.gump)
+    oh_place_state(mut s, mut state)
+    let _ = s.overhead_states.insert(serial, state)
+    true
+}
+
+priv fn oh_create_state(mut s: Session, serial: u32) -> bool {
+    if s.overhead_states.contains(serial) {
+        return true
+    }
+    let .Some(snapshot) = ses_overhead_snapshot(s, serial, .Displaying) else {
+        return false
+    }
+    let profile = s.profile.clone()
+    let gump = classicuo.gumps.NameOverheadGump.new(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        serial,
+        snapshot,
+        profile,
+    )
+    if !gump.valid || gump.gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump.gump].is_disposed {
+        return false
+    }
+    let gid = gump.gump
+    let state = SessionOverhead {
+        serial,
+        gump,
+        placed: .None,
+        hp_bar: .None,
+    }
+    let _ = s.overhead_states.insert(serial, state)
+    let _ = s.name_overheads.insert(serial.to_u64())
+    let _ = s.ctx2.ui.name_overheads.insert(serial.to_u64())
+    let _ = s.overhead_status.insert(serial, .Displaying)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .None,
+        local_serial: serial,
+        server_serial: 0,
+    })
+    let _ = oh_update_state(mut s, serial)
+    true
+}
+
+pub fn Session.name_overhead(s: Session, serial: u32) -> Option<classicuo.gumps.NameOverheadGump> {
+    if s.overhead_states.get_cloned(serial) is .Some(st) {
+        return .Some(st.gump)
+    }
+    .None
+}
+
+pub fn Session.name_overhead_state(s: Session, serial: u32) -> Option<SessionOverhead> {
+    s.overhead_states.get_cloned(serial)
+}
+
+pub fn Session.overhead_gump(s: Session, serial: u32) -> Option<classicuo.gumps.NameOverheadGump> {
+    s.name_overhead(serial)
+}
+
+pub fn Session.name_overhead_hp_bar(
+    s: Session,
+    serial: u32,
+) -> Option<(i32, i32, i32, i32, classicuo.gumps.NameOverheadHpColor)> {
+    if s.overhead_states.get_cloned(serial) is .Some(st) {
+        return st.hp_bar
+    }
+    .None
+}
+
+pub fn Session.name_overhead_serials(s: Session) -> Vec<u32> {
+    s.overhead_states.keys_view().to_vec()
+}
+
+pub fn Session.name_overhead_count(s: Session) -> u64 {
+    s.overhead_states.len()
+}
+
+pub fn Session.overhead_manager(s: Session) -> classicuo.game.NameOverHeadManager {
+    s.overhead_manager
+}
+
+pub fn Session.name_overhead_label(s: Session, serial: u32) -> str {
+    if s.overhead_states.get_cloned(serial) is .Some(st) {
+        return st.gump.name.clone()
+    }
+    ""
+}
+
+pub fn Session.name_overhead_placement(s: Session, serial: u32) -> Option<classicuo.renderer.Rect> {
+    if s.overhead_states.get_cloned(serial) is .Some(st) {
+        return st.placed
+    }
+    .None
+}
+
+pub fn ses_overhead_refresh_name(mut s: Session, serial: u32, name: str) {
+    let _ = name
+    let _ = s.ctx2.ui.name_overheads.insert(serial.to_u64())
+    if s.overhead_states.contains(serial) {
+        let _ = oh_update_state(mut s, serial)
+    }
+}
+
+// ── Health bars spawned by overhead drag ────────────────────────────────────
+
+priv fn oh_health_bar_entity(s: Session, serial: u32) -> Option<classicuo.gumps.HealthBarEntity> {
+    if classicuo.game.is_mobile(serial) {
+        if s.state.world.mobiles.get_cloned(serial.to_u64()) is .Some(m) {
+            let e = classicuo.gumps.HealthBarEntity.new(serial, m.name.clone())
+            e.is_destroyed = m.is_destroyed
+            e.hits = m.hits
+            e.hits_max = m.hits_max
+            e.is_mobile = true
+            e.notoriety_flag = m.notoriety
+            e.is_dead = m.is_dead
+            e.in_war_mode = m.in_war_mode
+            e.is_renamable = m.is_renamable
+            e.is_player = s.state.world.player_serial == .Some(serial.to_u64())
+            if s.state.mobile_extras.get_cloned(serial) is .Some(extra) {
+                e.is_poisoned = extra.is_sa_poisoned
+            }
+            return .Some(e)
+        }
+    }
+    if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
+        let e = classicuo.gumps.HealthBarEntity.new(serial, "")
+        e.is_destroyed = it.is_destroyed
+        e.is_mobile = false
+        e.is_item = true
+        e.layer_is_zero = it.layer == .Invalid
+        return .Some(e)
+    }
+    .None
+}
+
+priv fn oh_spawn_health_bar(mut s: Session, serial: u32) {
+    if s.overhead_health_bars.get_cloned(serial) is .Some(existing) {
+        if existing.id < s.p5.ui.controls.len() && !s.p5.ui.controls[existing.id].is_disposed {
+            s.p5.ui.bring_on_top(existing.id)
+            return
+        }
+        let _ = s.overhead_health_bars.remove(serial)
+    }
+    let profile = s.profile.clone()
+    let entity = oh_health_bar_entity(s, serial)
+    let variant = if profile.custom_bars_toggled {
+        classicuo.gumps.HealthBarVariant.Custom
+    } else {
+        classicuo.gumps.HealthBarVariant.Classic
+    }
+    let settings = classicuo.gumps.HealthBarSettings.from_profile(profile)
+    let mx = s.p5.ui.mouse_position.x
+    let my = s.p5.ui.mouse_position.y
+    let hb = classicuo.gumps.HealthBarGump.new(
+        mut s.p5.ui,
+        serial,
+        mx - 60,
+        my - 20,
+        entity,
+        variant,
+        settings,
+        false,
+    )
+    let hid = hb.id
+    s.p5.ui.controls[hid].local_serial = 0
+    s.p5.ui.controls[hid].server_serial = serial
+    let _ = s.overhead_health_bars.insert(serial, hb)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: hid,
+        gump_type: .HealthBar,
+        local_serial: 0,
+        server_serial: serial,
+    })
+}
+
+priv fn ses_overhead_update_health_bars(mut s: Session, now: u64) {
+    let keys = s.overhead_health_bars.keys_view().to_vec()
+    for serial in keys {
+        let .Some(hb_base) = s.overhead_health_bars.get_cloned(serial) else { continue }
+        let hb = hb_base
+        if hb.id >= s.p5.ui.controls.len() || s.p5.ui.controls[hb.id].is_disposed {
+            let _ = s.overhead_health_bars.remove(serial)
+            continue
+        }
+        let entity = oh_health_bar_entity(s, serial)
+        let ctx = classicuo.gumps.HealthBarContext.new(ses2_player_serial(s))
+        ctx.target_is_targeting = s.state.world.target.is_targeting
+        ctx.last_attack_serial = s.state.world.target.last_attack.to_u32()
+        ctx.last_target_serial = s.state.world.target.new_target_system_serial.to_u32()
+        let settings = classicuo.gumps.HealthBarSettings.from_profile(s.profile)
+        classicuo.gumps.HealthBarGump.update(
+            mut hb,
+            mut s.p5.ui,
+            entity,
+            ctx,
+            settings,
+            s.ctx3.party.clone(),
+            now,
+        )
+        let events = std.mem.take(mut hb.events)
+        for ev in events {
+            if ev.kind == .SendCloseStatus {
+                let _ = s.request_action(.CloseStatus { serial: ev.serial.to_u64() })
+            } else if ev.kind == .Dispose {
+                let _ = s.p5.ui.dispose(hb.id)
+                let _ = s.overhead_health_bars.remove(serial)
+                s.events.push(SessionEvent.GumpDisposed { gump: hb.id })
+            }
+        }
+        if s.overhead_health_bars.contains(serial) {
+            let _ = s.overhead_health_bars.insert(serial, hb)
+        }
+    }
+}
+
+pub fn Session.overhead_health_bar(s: Session, serial: u32) -> Option<classicuo.gumps.HealthBarGump> {
+    s.overhead_health_bars.get_cloned(serial)
+}
+
+// ── Main session update loop ────────────────────────────────────────────────
+
+pub fn ses_overheads_update(mut s: Session, now: u64) {
+    ses_overheads_sync_profile(mut s)
+    let ctrl_shift = s.overhead_ctrl && s.overhead_shift
+    let use_handles = s.profile.name_overhead_toggled
+        || s.profile.show_names
+        || ctrl_shift
+        || s.overhead_handler_forced
+    let was_open = s.overhead_manager.gump_enabled
+    if use_handles {
+        if !was_open {
+            s.overhead_manager.open()
+        }
+        let show_menu = ctrl_shift || s.overhead_handler_forced
+        if show_menu {
+            let hid = oh_open_handler_gump(mut s)
+            if hid < s.p5.ui.controls.len() && !s.p5.ui.controls[hid].is_disposed {
+                s.p5.ui.controls[hid].is_visible = true
+                s.p5.ui.controls[hid].is_enabled = true
+            }
+        } else if s.overhead_handler.clone() is .Some(h) {
+            if h.id < s.p5.ui.controls.len() && !s.p5.ui.controls[h.id].is_disposed {
+                s.p5.ui.controls[h.id].is_visible = false
+                s.p5.ui.controls[h.id].is_enabled = false
+            }
+        }
+        s.overhead_manager.set_menu_visible(show_menu)
+        s.overhead_manager.set_toggled(s.profile.name_overhead_toggled)
+
+        let seen: Set<u32> = Set.new()
+        let mobiles = s.state.world.mobiles.keys_view().to_vec()
+        for key in mobiles {
+            let serial = key.to_u32()
+            let _ = seen.insert(serial)
+            let allowed = ses_overhead_allowed(s, serial)
+            if !allowed {
+                if s.overhead_states.contains(serial) {
+                    oh_remove_state(mut s, serial, false, true)
+                }
+                let _ = s.overhead_status.remove(serial)
+                continue
+            }
+            if s.overhead_status.get_cloned(serial) is .Some(.Closed) {
+                continue
+            }
+            if !s.overhead_states.contains(serial) {
+                let _ = oh_create_state(mut s, serial)
+            } else {
+                let _ = oh_update_state(mut s, serial)
+            }
+        }
+        let items = s.state.world.items.keys_view().to_vec()
+        for key in items {
+            let serial = key.to_u32()
+            if seen.contains(serial) {
+                continue
+            }
+            if s.state.world.items.get_cloned(key) is .Some(it) {
+                if it.container != classicuo.world.WORLD_CONTAINER_NONE && !it.on_ground() {
+                    // Overheads only apply to world-visible items; equipped/contained
+                    // items are excluded from object handles.
+                    if s.overhead_states.contains(serial) {
+                        oh_remove_state(mut s, serial, false, true)
+                    }
+                    let _ = s.overhead_status.remove(serial)
+                    continue
+                }
+            }
+            let _ = seen.insert(serial)
+            let allowed = ses_overhead_allowed(s, serial)
+            if !allowed {
+                if s.overhead_states.contains(serial) {
+                    oh_remove_state(mut s, serial, false, true)
+                }
+                let _ = s.overhead_status.remove(serial)
+                continue
+            }
+            if s.overhead_status.get_cloned(serial) is .Some(.Closed) {
+                continue
+            }
+            if !s.overhead_states.contains(serial) {
+                let _ = oh_create_state(mut s, serial)
+            } else {
+                let _ = oh_update_state(mut s, serial)
+            }
+        }
+
+        let states = s.overhead_states.keys_view().to_vec()
+        for serial in states {
+            if !seen.contains(serial) {
+                oh_remove_state(mut s, serial, false, true)
+            }
+        }
+    } else {
+        if was_open {
+            s.overhead_manager.close()
+        }
+        if s.overhead_states.len() > 0u64 {
+            ses_overhead_dispose_all(mut s)
+        }
+        if s.overhead_status.len() > 0u64 {
+            s.overhead_status.clear()
+        }
+        if s.overhead_handler.clone() is .Some(h) {
+            if h.id < s.p5.ui.controls.len() && !s.p5.ui.controls[h.id].is_disposed {
+                s.p5.ui.controls[h.id].is_visible = false
+                s.p5.ui.controls[h.id].is_enabled = false
+            }
+        }
+        s.overhead_manager.set_menu_visible(false)
+    }
+
+    ses_overhead_update_health_bars(mut s, now);
+    ses_text_containers_update(mut s, now);
+    ses_world_text_update(mut s, now);
+}
+
+// ── UI event routing ────────────────────────────────────────────────────────
+
+priv fn oh_find_ancestor_gump(s: Session, id: u64) -> Option<u64> {
+    let cur = id
+    let guard: u64 = 0
+    while cur < s.p5.ui.controls.len() && guard < 64u64 {
+        if s.p5.ui.controls[cur].kind == .Gump {
+            return .Some(cur)
+        }
+        let .Some(parent) = s.p5.ui.controls[cur].parent else { return .None }
+        if parent == s.p5.ui.root {
+            return .None
+        }
+        cur = parent
+        guard += 1u64
+    }
+    .None
+}
+
+priv fn oh_control_serial(s: Session, control: u64) -> Option<u32> {
+    let .Some(gid) = oh_find_ancestor_gump(s, control) else { return .None }
+    let keys = s.overhead_states.keys_view().to_vec()
+    for serial in keys {
+        if s.overhead_states.get_cloned(serial) is .Some(st) {
+            if st.gump.gump == gid {
+                return .Some(serial)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ses_overheads_is_overhead_control(s: Session, control: u64) -> bool {
+    oh_control_serial(s, control) is .Some(_)
+}
+
+priv fn oh_click_context(s: Session) -> classicuo.gumps.NameOverheadClickContext {
+    let ctx = classicuo.gumps.NameOverheadClickContext.new()
+    let hold = s.state.cursor.item_hold
+    ctx.item_hold_enabled = hold.is_enabled()
+    ctx.item_hold_fixed = hold.is_fixed_position
+    ctx.hold_serial = hold.serial
+    ctx.hold_displayed_graphic = hold.displayed_graphic
+    ctx.ui_dragging = s.p5.ui.dragging is .Some(_)
+    let t = s.state.world.target
+    ctx.targeting = t.is_targeting
+    ctx.targeting_state = t.targeting_state
+    ctx.delayed_click_enabled = false
+    ctx.mouse_x = s.p5.ui.mouse_position.x
+    ctx.mouse_y = s.p5.ui.mouse_position.y
+    ctx.ticks = s.now_ms.to_u32()
+    ctx
+}
+
+priv fn oh_apply_drag_action(mut s: Session, serial: u32, action: classicuo.gumps.NameOverheadDragAction) {
+    match action {
+        .None => {},
+        .CreateHealthBar { custom, serial: bar_serial } => {
+            let _ = custom
+            let _ = serial
+            oh_spawn_health_bar(mut s, bar_serial)
+        },
+        .PickUp { serial: pick_serial } => {
+            let _ = serial
+            let _ = ses_world_pick_up(mut s, pick_serial.to_u64(), 0, false)
+        },
+    }
+}
+
+priv fn oh_apply_mouse_up_action(
+    mut s: Session,
+    serial: u32,
+    action: classicuo.gumps.NameOverheadMouseUpAction,
+) {
+    match action {
+        .None => {},
+        .Target { serial: target_serial, open_inspector, reset_last_click } => {
+            let _ = reset_last_click
+            let t = s.state.world.target
+            let _ = target_serial
+            let _ = s.request_action(.TargetObject {
+                serial: serial.to_u64(),
+                cursor_id: t.target_cursor_id,
+                target_type: t.targeting_type,
+            })
+            if open_inspector {
+                s.events.push(SessionEvent.Log { message: "open_inspector" })
+            }
+        },
+        .HueTarget { serial: hue_serial } => {
+            let _ = hue_serial
+            s.events.push(SessionEvent.Log { message: "hue_target" })
+        },
+        .PlaySound { id } => {
+            s.events.push(SessionEvent.Sound { sound: id })
+        },
+        .DropItem { serial: drop_serial, x, y, z, container } => {
+            let _ = drop_serial
+            let _ = ses_world_drop_held_at(mut s, x, y, z, container.to_u64())
+        },
+        .DelayedClick { serial: click_serial, .. } => {
+            let _ = click_serial
+            let _ = s.request_action(.SingleClick { serial: serial.to_u64() })
+        },
+    }
+}
+
+pub fn ses_overheads_handle_ui_event(mut s: Session, ev: classicuo.ui.UiEvent) {
+    // Handler gump checkbox toggles and drag end.
+    if s.overhead_handler.clone() is .Some(h_base) {
+        let h = h_base
+        if h.id < s.p5.ui.controls.len() && !s.p5.ui.controls[h.id].is_disposed {
+            if ev.kind == .ValueChanged
+                && (ev.target == h.stay_active
+                    || ev.target == h.cb_all
+                    || h.individual.contains(ev.target))
+            {
+                let manager = s.overhead_manager
+                let changed = classicuo.gumps.NameOverHeadHandlerGump.sync_from_checkbox(
+                    mut s.p5.ui,
+                    mut h,
+                    mut manager,
+                    ev.target,
+                )
+                s.overhead_manager = manager
+                if changed {
+                    s.profile.name_overhead_toggled = manager.is_toggled
+                    s.profile.name_overhead_type_allowed = classicuo.configuration.NameOverheadTypeAllowed.from_bits(manager.type_allowed.bits)
+                }
+                s.overhead_handler = .Some(h)
+                return
+            }
+            if ev.kind == .DragEnd && (ev.target == h.id || oh_find_ancestor_gump(s, ev.target) == .Some(h.id)) {
+                classicuo.gumps.NameOverHeadHandlerGump.on_drag_end(mut s.p5.ui, mut h)
+                s.overhead_last_position = h.last_position
+                s.overhead_handler = .Some(h)
+                return
+            }
+        } else {
+            s.overhead_handler = .None
+        }
+    }
+
+    let .Some(serial) = oh_control_serial(s, ev.target) else { return }
+    let .Some(state_base) = s.overhead_states.get_cloned(serial) else { return }
+    let state = state_base
+    let gump_id = state.gump.gump
+    if gump_id >= s.p5.ui.controls.len() || s.p5.ui.controls[gump_id].is_disposed && ev.kind != .MouseUp && ev.kind != .MouseDown {
+        return
+    }
+    let mx = s.p5.ui.mouse_position.x
+    let my = s.p5.ui.mouse_position.y
+    match ev.kind {
+        .MouseDown => {
+            if ev.button == .Left {
+                classicuo.gumps.name_overhead_mouse_down(mut state.gump, mx, my, ev.button)
+                let _ = s.overhead_states.insert(serial, state)
+            }
+        },
+        .MouseOver => {
+            if state.gump.entity.kind == .Mobile {
+                classicuo.gumps.name_overhead_lock_position(mut state.gump)
+            }
+            let action = classicuo.gumps.name_overhead_on_mouse_over(
+                mut state.gump,
+                mx,
+                my,
+                s.p5.ui.dragging is .Some(_),
+                s.profile.clone(),
+            )
+            let _ = s.overhead_states.insert(serial, state)
+            oh_apply_drag_action(mut s, serial, action)
+        },
+        .MouseExit => {
+            classicuo.gumps.name_overhead_on_mouse_exit(mut state.gump)
+            let _ = s.overhead_states.insert(serial, state)
+        },
+        .MouseUp => {
+            if ev.button == .Right {
+                let status = classicuo.gumps.name_overhead_close_with_right_click(
+                    mut s.p5.ui,
+                    state.gump,
+                )
+                let _ = status
+                state.gump.valid = false
+                oh_remove_state(mut s, serial, true, true)
+                return
+            }
+            if ev.button == .Left {
+                let ctx = oh_click_context(s)
+                let action = classicuo.gumps.name_overhead_mouse_up(
+                    mut state.gump,
+                    ev.button,
+                    ctx,
+                )
+                let _ = s.overhead_states.insert(serial, state)
+                oh_apply_mouse_up_action(mut s, serial, action)
+            }
+        },
+        .MouseDoubleClick => {
+            let player_war = if s.state.world.player() is .Some(p) {
+                p.in_war_mode || (p.flags & classicuo.game.FLAG_WAR_MODE) != 0
+            } else {
+                false
+            }
+            if classicuo.gumps.name_overhead_double_click(
+                state.gump,
+                ev.button,
+                player_war,
+            ) is .Some(action) {
+                match action {
+                    .Attack { serial: target } => {
+                        let _ = s.request_action(.Attack { serial: target.to_u64() })
+                    },
+                    .DoubleClick { serial: target } => {
+                        let _ = s.request_action(.DoubleClick { serial: target.to_u64() })
+                    },
+                    .OpenCorpseOrDoubleClick { serial: target } => {
+                        let _ = s.request_action(.DoubleClick { serial: target.to_u64() })
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// ── Text container gumps and world text ─────────────────────────────────────
+
+priv fn oh_text_object_from_message(
+    s: Session,
+    parent: Option<u64>,
+    text: str,
+    hue: u16,
+    mtype: classicuo.game.MessageType,
+    font_in: u8,
+    unicode_in: bool,
+) -> Option<classicuo.game.TextObjectState> {
+    if text.is_empty() {
+        return .None
+    }
+    let mut_font = font_in
+    let mut_unicode = unicode_in
+    if s.profile.override_all_fonts {
+        mut_font = s.profile.chat_font
+        mut_unicode = s.profile.override_all_fonts_is_unicode
+    }
+    let _ = mut_unicode
+    let chars = text.len().to_i32()
+    let raw_width = chars * OVERHEAD_TEXT_CHAR_WIDTH
+    let width: i32 = if raw_width > OVERHEAD_MAX_TEXT_WIDTH { OVERHEAD_MAX_TEXT_WIDTH } else { raw_width }
+    let mut_lines: i64 = 1
+    if raw_width > OVERHEAD_MAX_TEXT_WIDTH && OVERHEAD_MAX_TEXT_WIDTH > 0 {
+        mut_lines = ((raw_width + OVERHEAD_MAX_TEXT_WIDTH - 1) / OVERHEAD_MAX_TEXT_WIDTH).to_i64()
+        if mut_lines < 1 { mut_lines = 1 }
+    }
+    let ttl = classicuo.game.calculate_time_to_live(
+        mut_lines,
+        s.profile.speech_delay.to_i32(),
+        s.profile.scale_speech_delay,
+        s.now_ms,
+    )
+    let obj = classicuo.game.TextObjectState.create()
+    obj.alpha = 0xFF
+    obj.hue = classicuo.game.message_fixed_color(hue)
+    obj.msg_type = mtype
+    obj.owner = parent
+    obj.time = ttl
+    obj.second_time = 0
+    obj.x = s.p5.ui.mouse_position.x
+    obj.y = s.p5.ui.mouse_position.y
+    obj.rendered_present = true
+    obj.rendered_width = if width < 1 { 1 } else { width }
+    obj.rendered_height = (mut_lines * OVERHEAD_TEXT_LINE_HEIGHT.to_i64()).to_i32()
+    obj.rendered_has_content = true
+    obj.rendered_destroyed = false
+    .Some(obj)
+}
+
+pub fn ses_text_object_from_message(
+    s: Session,
+    parent: Option<u64>,
+    text: str,
+    hue: u16,
+    mtype: classicuo.game.MessageType,
+    font: u8,
+    unicode: bool,
+) -> Option<classicuo.game.TextObjectState> {
+    oh_text_object_from_message(s, parent, text, hue, mtype, font, unicode)
+}
+
+priv fn oh_attach_text_to_gumps(
+    mut s: Session,
+    item_serial: u64,
+    container_serial: u32,
+    msg: classicuo.game.TextObjectState,
+) {
+    let mut_added = false
+    let count = s.p5.ui.controls.len()
+    let mut_i = count
+    while mut_i > 0 && !mut_added {
+        mut_i -= 1
+        if s.p5.ui.controls[mut_i].kind != .Gump || s.p5.ui.controls[mut_i].is_disposed {
+            continue
+        }
+        let kind = s.p5.ui.controls[mut_i].gump_type
+        let server = s.p5.ui.controls[mut_i].server_serial
+        let local = s.p5.ui.controls[mut_i].local_serial
+        let matches = (kind == .PaperDoll || kind == .Container)
+            && (server == container_serial || local == container_serial)
+        if !matches {
+            continue
+        }
+        let gid = mut_i
+        if !s.text_containers.contains(gid) {
+            let g = classicuo.gumps.TextContainerGump {
+                id: gid,
+                messages: Vec.new(),
+                draw_pointer: .None,
+                updated: false,
+                unlinked: false,
+            }
+            let _ = s.text_containers.insert(gid, g)
+        }
+        if s.text_containers.get_cloned(gid) is .Some(g_base) {
+            let g = g_base
+            let copy = msg.clone()
+            copy.is_text_gump = true
+            copy.owner = .Some(item_serial)
+            let _ = classicuo.gumps.TextContainerGump.add_text(
+                mut g,
+                s.now_ms,
+                move copy,
+            )
+            let _ = s.text_containers.insert(gid, g)
+            mut_added = true
+        }
+    }
+}
+
+/// Message lifecycle entry point: mirrors MessageManager.HandleMessage overhead/gump
+/// routing using real world entity text containers.
+pub fn ses_overheads_on_text_message(
+    mut s: Session,
+    parent: Option<u64>,
+    text: str,
+    name: str,
+    hue: u16,
+    mtype: classicuo.game.MessageType,
+    font: u8,
+    unicode: bool,
+    text_type: classicuo.game.TextType,
+) {
+    let _ = text_type
+    if s.phase != .InGame || text.is_empty() {
+        return
+    }
+    if classicuo.game.message_is_overhead(mtype) {
+        if !s.profile.overhead_party_messages {
+            return
+        }
+        if parent is .None {
+            // Party member fallback by name.
+            let names = s.state.world.party_members.items_view().to_vec()
+            for mm in names {
+                if s.state.world.mobiles.get_cloned(mm) is .Some(m) {
+                    if m.name == name {
+                        let _ = parent;
+                        break
+                    }
+                }
+            }
+        }
+    } else if !classicuo.game.message_is_regular(mtype) {
+        return
+    }
+    let .Some(parent_serial) = parent else { return }
+    let .Some(obj) = oh_text_object_from_message(
+        s,
+        parent,
+        text,
+        hue,
+        mtype,
+        font,
+        unicode,
+    ) else {
+        return
+    }
+    let pkey = parent_serial
+    let mut_container_serial: Option<u32> = .None
+    let mut_is_container_item = false
+    if classicuo.game.is_item(pkey.to_u32()) {
+        if s.state.world.items.get_cloned(pkey) is .Some(it) {
+            if !it.on_ground() && classicuo.game.is_valid(it.container) {
+                mut_is_container_item = true
+                mut_container_serial = .Some(it.container)
+            }
+        }
+    }
+    if !s.world_text_containers.contains(pkey) {
+        let c = classicuo.game.TextContainerState.new()
+        let _ = s.world_text_containers.insert(pkey, c)
+    }
+    if s.world_text_containers.get_cloned(pkey) is .Some(c_base) {
+        let c = c_base
+        let stored = obj.clone()
+        let removed = classicuo.game.TextContainerState.add(mut c, obj.clone())
+        let _ = removed
+        let _ = s.world_text_containers.insert(pkey, c)
+    }
+    if mut_is_container_item {
+        if mut_container_serial is .Some(cs) {
+            let copy = obj
+            copy.is_text_gump = true
+            oh_attach_text_to_gumps(mut s, pkey, cs, copy)
+        }
+    }
+}
+
+pub fn Session.world_text_messages(s: Session, serial: u64) -> Vec<classicuo.game.TextObjectState> {
+    if s.world_text_containers.get_cloned(serial) is .Some(c) {
+        return c.items_view().to_vec()
+    }
+    Vec.new()
+}
+
+pub fn Session.entity_text_messages(s: Session, serial: u32) -> Vec<classicuo.game.TextObjectState> {
+    s.world_text_messages(serial.to_u64())
+}
+
+pub fn Session.overhead_texts(s: Session, serial: u32) -> Vec<classicuo.game.TextObjectState> {
+    s.world_text_messages(serial.to_u64())
+}
+
+pub fn ses_world_text_message_count(s: Session) -> u64 {
+    let total: u64 = 0
+    let keys = s.world_text_containers.keys_view().to_vec()
+    for key in keys {
+        if s.world_text_containers.get_cloned(key) is .Some(c) {
+            total += classicuo.game.TextContainerState.len(c)
+        }
+    }
+    total
+}
+
+pub fn Session.world_text_count(s: Session) -> u64 {
+    ses_world_text_message_count(s)
+}
+
+priv fn oh_fade_text(mut t: classicuo.game.TextObjectState, now: i64, text_fading: bool) {
+    if !text_fading {
+        return
+    }
+    if t.time >= now && t.rendered_present && !t.rendered_destroyed {
+        if t.owner is .Some(_) {
+            let delta0 = t.time - now
+            if delta0 >= 0 && delta0 <= 1000 {
+                let d0 = delta0 / 10
+                let d1: i64 = if d0 > 100 { 100 } else if d0 < 1 { 0 } else { d0 }
+                let alpha_v = 255 * d1 / 100
+                if !t.is_transparent || alpha_v <= 0x7F {
+                    t.alpha = alpha_v.to_u8()
+                }
+                t.is_transparent = true
+            }
+        }
+    }
+}
+
+pub fn ses_world_text_update(mut s: Session, now: u64) {
+    if s.state.world_text.damage_count() > 0u64 {
+        s.state.world_text.update(now)
+    }
+
+    // Entity overhead text containers: layout and fade like GameObject.UpdateTextCoordsV.
+    let text_fading = s.profile.text_fading
+    let keys = s.world_text_containers.keys_view().to_vec()
+    for key in keys {
+        let exists = s.state.world.mobiles.contains(key) || s.state.world.items.contains(key)
+        if !exists {
+            let _ = s.world_text_containers.remove(key)
+            continue
+        }
+        let .Some(c_base) = s.world_text_containers.get_cloned(key) else { continue }
+        let c = c_base
+        let anchor = oh_text_anchor_for_serial(s, key)
+        if anchor is .Some(p) {
+            classicuo.game.TextContainerState.layout_vertical(
+                mut c,
+                p.0,
+                p.1,
+                now.to_i64(),
+            )
+        }
+        let skip_container_item = if classicuo.game.is_item(key.to_u32()) {
+            if s.state.world.items.get_cloned(key) is .Some(it) {
+                !it.on_ground() && classicuo.game.is_valid(it.container)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        classicuo.game.TextContainerState.fix_screen_coordinates(
+            mut c,
+            now.to_i64(),
+            0,
+            0,
+            s.p5.ui.client_width,
+            s.p5.ui.client_height,
+            0,
+            skip_container_item,
+        )
+        let view = c.items_view().to_vec()
+        let rebuilt = classicuo.game.TextContainerState.new()
+        rebuilt.max_size = c.max_size
+        for i in 0..view.len() {
+            let updated = view[i].clone()
+            oh_fade_text(mut updated, now.to_i64(), text_fading)
+            let _ = classicuo.game.TextContainerState.add(mut rebuilt, updated.clone())
+        }
+        let _ = s.world_text_containers.insert(key, rebuilt)
+    }
+}
+
+priv fn oh_text_anchor_for_serial(s: Session, key: u64) -> Option<(i32, i32)> {
+    let extra_y: i32 = if classicuo.game.is_item(key.to_u32()) { 22 } else { 44 }
+    if s.state.world.mobiles.get_cloned(key) is .Some(m) {
+        let (rx, ry) = oh_screen_anchor(s, m.x.to_i32(), m.y.to_i32(), m.z.to_i32())
+        return .Some((rx + 22, ry + extra_y))
+    }
+    if s.state.world.items.get_cloned(key) is .Some(it) {
+        let (rx, ry) = oh_screen_anchor(s, it.x.to_i32(), it.y.to_i32(), it.z.to_i32())
+        let art_half = if s.art_size(it.graphic, false) is .Some(size) { size.1 >> 1 } else { 0 }
+        return .Some((rx + 22, ry - art_half + extra_y))
+    }
+    .None
+}
+
+// ── Text container gump APIs ────────────────────────────────────────────────
+
+pub fn ses_text_container_open(mut s: Session, local_serial: u32, server_serial: u32) -> u64 {
+    let g = classicuo.gumps.TextContainerGump.new(mut s.p5.ui, local_serial, server_serial)
+    let gid = g.id
+    s.p5.ui.controls[gid].gump_type = .None
+    let _ = s.text_containers.insert(gid, g)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .None,
+        local_serial,
+        server_serial,
+    })
+    gid
+}
+
+pub fn Session.open_text_container_gump(mut s: Session, local_serial: u32, server_serial: u32) -> u64 {
+    ses_text_container_open(mut s, local_serial, server_serial)
+}
+
+pub fn Session.text_container_gump(s: Session, gump: u64) -> Option<classicuo.gumps.TextContainerGump> {
+    s.text_containers.get_cloned(gump)
+}
+
+pub fn Session.overhead_text_container_messages(s: Session, gump: u64) -> Vec<classicuo.game.TextObjectState> {
+    if s.text_containers.get_cloned(gump) is .Some(g) {
+        return classicuo.gumps.TextContainerGump.messages_view(g).to_vec()
+    }
+    Vec.new()
+}
+
+pub fn Session.add_text_container_message(
+    mut s: Session,
+    gump: u64,
+    msg: classicuo.game.TextObjectState,
+) -> u64 {
+    if s.text_containers.get_cloned(gump) is .Some(g_base) {
+        let g = g_base
+        let count = classicuo.gumps.TextContainerGump.add_text(mut g, s.now_ms, msg.clone())
+        let _ = s.text_containers.insert(gump, g)
+        return count
+    }
+    0u64
+}
+
+pub fn Session.dispose_text_container_gump(mut s: Session, gump: u64) {
+    if s.text_containers.get_cloned(gump) is .Some(g_base) {
+        let g = g_base
+        classicuo.gumps.TextContainerGump.dispose(mut s.p5.ui, mut g)
+        let _ = s.text_containers.insert(gump, g)
+        let _ = s.text_containers.remove(gump)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+    }
+}
+
+pub fn Session.text_container_count(s: Session) -> u64 {
+    s.text_containers.len()
+}
+
+pub fn ses_text_containers_update(mut s: Session, now: u64) {
+    let keys = s.text_containers.keys_view().to_vec()
+    for gid in keys {
+        let .Some(g_base) = s.text_containers.get_cloned(gid) else { continue }
+        let g = g_base
+        if g.id >= s.p5.ui.controls.len() || s.p5.ui.controls[g.id].is_disposed {
+            g.unlinked = true
+            g.draw_pointer = .None
+            let _ = s.text_containers.insert(gid, g)
+            let _ = s.text_containers.remove(gid)
+            continue
+        }
+        classicuo.gumps.TextContainerGump.update(mut g, now.to_i64())
+        classicuo.gumps.TextContainerGump.process_world_text(
+            mut g,
+            now.to_i64(),
+            s.profile.text_fading,
+        )
+        let _ = s.text_containers.insert(gid, g)
+    }
+}
+
+pub fn ses_overheads_add_damage(mut s: Session, serial: u32, damage: i32) {
+    let player32: Option<u32> = if s.state.world.player_serial is .Some(ps) {
+        .Some(ps.to_u32())
+    } else {
+        .None
+    }
+    let parent: Option<u32> = if s.state.world.mobiles.contains(serial.to_u64())
+        || s.state.world.items.contains(serial.to_u64())
+    {
+        .Some(serial)
+    } else {
+        .None
+    }
+    s.state.world_text.add_damage(
+        serial,
+        damage,
+        s.now_ms.to_u64(),
+        parent,
+        player32,
+    )
+}
+
+pub fn Session.overhead_state(s: Session, serial: u32) -> Option<SessionOverhead> {
+    s.name_overhead_state(serial)
+}
+
+pub fn Session.name_overheads_count(s: Session) -> u64 {
+    s.name_overhead_count()
+}
+
+pub fn Session.name_overhead_snapshot(
+    s: Session,
+    serial: u32,
+    status: classicuo.game.ObjectHandlesStatus = .Displaying,
+) -> Option<classicuo.gumps.NameOverheadEntitySnapshot> {
+    ses_overhead_snapshot(s, serial, status)
+}
+
+pub fn Session.set_show_names(mut s: Session, visible: bool) {
+    s.set_name_overhead_visible(visible)
+}
+
+pub fn Session.dispose_text_container(mut s: Session, gump: u64) {
+    s.dispose_text_container_gump(gump)
+}
+
+pub fn Session.text_container_gumps(s: Session) -> Vec<u64> {
+    s.text_containers.keys_view().to_vec()
+}
+
+pub fn Session.world_text_container_serials(s: Session) -> Vec<u64> {
+    s.world_text_containers.keys_view().to_vec()
+}
+
+pub fn Session.overhead_health_bars(s: Session) -> Vec<u32> {
+    s.overhead_health_bars.keys_view().to_vec()
+}

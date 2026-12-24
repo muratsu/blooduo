@@ -1,0 +1,420 @@
+// Tests for session name overhead gumps, handler gump, text containers and world text.
+
+namespace classicuo.session
+
+priv fn oh_test_has_event(events: [SessionEvent], gump: u64) -> bool {
+    for ev in events {
+        if ev is .GumpDisposed { gump: g } {
+            if g == gump {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn oh_test_mobile(mut s: Session, serial: u64, name: str, notoriety: classicuo.game.NotorietyFlag) {
+    let m = s.state.world.ensure_mobile(serial)
+    m.name = name.clone()
+    m.notoriety = notoriety
+    m.hits = 80
+    m.hits_max = 100
+    m.hits_percentage = 80
+    m.graphic = 0x0190
+    m.x = 1005
+    m.y = 1002
+    m.z = 0
+    let _ = s.state.world.mobiles.insert(serial, m)
+}
+
+test "session name overhead gump creation update placement hp bar and close" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    oh_test_mobile(mut s, 0x0000_0020, "Guard", .Innocent)
+    s.profile.innocent_hue = 0x005A
+    s.profile.name_overhead_toggled = true
+    let _ = s.tick(16.0f32)
+
+    assert s.name_overheads.contains(0x0000_0020u64)
+    assert s.name_overhead_count() >= 1
+    assert s.ctx2.ui.name_overheads.contains(0x0000_0020u64)
+    let g = s.name_overhead(0x0000_0020u32)
+    if g is .Some(gump) {
+        assert gump.valid
+        assert gump.name == "Guard"
+        assert gump.hue == 0x005A && gump.text_hue == 0x005A
+        assert gump.show_hp_bar
+        assert gump.width == 104 && gump.height == 26
+        assert s.p5.ui.controls[gump.background].color_box.hue == 0x005A
+        assert s.p5.ui.controls[gump.gump].tooltip is .Some(_)
+    } else {
+        assert false
+    }
+    let bar = s.name_overhead_hp_bar(0x0000_0020u32)
+    match bar {
+        .Some((_, _, width, filled, color)) => {
+            assert width == 104 && filled == 83
+            assert color is .Green
+        },
+        .None => assert false,
+    }
+    assert s.name_overhead_placement(0x0000_0020u32) is .Some(_)
+
+    // Real name/health/notoriety changes flow into the existing gump label and hp bar.
+    if s.state.world.mobiles.get_cloned(0x0000_0020) is .Some(m) {
+        m.name = "Renamed Guard"
+        m.notoriety = .Enemy
+        m.hits = 20
+        m.hits_max = 100
+        m.hits_percentage = 20
+        let _ = s.state.world.mobiles.insert(0x0000_0020, m)
+    }
+    let _ = s.tick(16.0f32)
+    assert s.name_overhead_label(0x0000_0020u32) == "Renamed Guard"
+    if s.name_overhead(0x0000_0020u32) is .Some(gump) {
+        assert gump.hue == s.profile.enemy_hue
+    } else {
+        assert false
+    }
+    match s.name_overhead_hp_bar(0x0000_0020u32) {
+        .Some((_, _, _, filled, color)) => {
+            assert filled == 20
+            assert color is .Red
+        },
+        .None => assert false,
+    }
+
+    // Filtering the notoriety type removes the gump; re-enabling restores it.
+    let without_enemy = classicuo.configuration.NameOverheadTypeAllowed.from_bits(511 & ~64)
+    s.set_name_overhead_type_allowed(without_enemy)
+    assert !s.name_overheads.contains(0x0000_0020u64)
+    assert s.name_overhead(0x0000_0020u32) is .None
+    s.set_name_overhead_type_allowed(classicuo.configuration.NameOverheadTypeAllowed.all())
+    let _ = s.tick(16.0f32)
+    assert s.name_overheads.contains(0x0000_0020u64)
+
+    // Right-clicking the overhead gump closes it and records Closed.
+    if s.name_overhead_placement(0x0000_0020u32) is .Some(rect) {
+        let _ = s.drain_events()
+        let gid = if s.name_overhead(0x0000_0020u32) is .Some(gump) { gump.gump } else { 0u64 }
+        s.ui_mouse_down(rect.x + 4, rect.y + 4, .Right)
+        s.ui_mouse_up(rect.x + 4, rect.y + 4, .Right)
+        assert s.name_overhead(0x0000_0020u32) is .None
+        assert !s.name_overheads.contains(0x0000_0020u64)
+        let events = s.drain_events()
+        assert oh_test_has_event(events, gid)
+    } else {
+        assert false
+    }
+
+    // Disabling handles disposes all overhead gumps; closed state resets after turning off.
+    s.profile.name_overhead_toggled = false
+    let _ = s.tick(16.0f32)
+    assert s.name_overhead_count() == 0
+    s.profile.name_overhead_toggled = true
+    let _ = s.tick(16.0f32)
+    assert s.name_overheads.contains(0x0000_0020u64)
+}
+
+test "session overhead handler gump controls profile toggles and modifiers" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    oh_test_mobile(mut s, 0x0000_0021, "Smith", .Innocent)
+    let _ = s.drain_events()
+
+    // Ctrl+Shift opens the handler menu and shows overheads.
+    s.set_overhead_modifiers(true, true)
+    let _ = s.tick(16.0f32)
+    assert s.name_overhead_handler_id() is .Some(_)
+    let hid = s.name_overhead_handler_id() ?? 0u64
+    assert s.p5.ui.controls[hid].gump_type == .NameOverHeadHandler
+    assert s.p5.ui.controls[hid].is_visible
+    assert s.name_overheads.contains(0x0000_0021u64)
+
+    // Stay active checkbox writes the profile toggle; All/individual cascade bits.
+    if s.overhead_handler() is .Some(h) {
+        assert s.ui_click_control(h.stay_active)
+        assert s.profile.name_overhead_toggled
+        assert s.ui_click_control(h.cb_all)
+        assert s.profile.name_overhead_type_allowed.bits == 0
+        assert s.ui_click_control(h.cb_all)
+        assert s.profile.name_overhead_type_allowed.bits == 511
+        assert s.ui_click_control(h.individual[0])
+        assert s.profile.name_overhead_type_allowed.bits == 510
+        assert s.ui_click_control(h.individual[0])
+        assert s.profile.name_overhead_type_allowed.bits == 511
+    } else {
+        assert false
+    }
+    let _ = s.tick(16.0f32)
+    assert s.profile.name_overhead_toggled
+    assert s.name_overheads.contains(0x0000_0021u64)
+
+    // Releasing Ctrl+Shift hides the menu while stay-active keeps overheads visible.
+    s.set_overhead_modifiers(false, false)
+    let _ = s.tick(16.0f32)
+    assert !s.p5.ui.controls[hid].is_visible
+    assert s.name_overheads.contains(0x0000_0021u64)
+
+    // Turning stay-active off closes the overheads again.
+    if s.overhead_handler() is .Some(h) {
+        assert s.ui_click_control(h.stay_active)
+        assert !s.profile.name_overhead_toggled
+    } else {
+        assert false
+    }
+    let _ = s.tick(16.0f32)
+    assert s.name_overhead_count() == 0
+
+    // Explicit open/close handler API and drag-end position persistence.
+    let opened = s.open_name_overhead_handler()
+    assert opened == hid
+    assert s.p5.ui.controls[opened].is_visible
+    assert s.p5.ui.controls[opened].can_move
+    if s.overhead_handler() is .Some(h) {
+        let hm = h
+        s.p5.ui.controls[hm.id].x = -400
+        s.p5.ui.controls[hm.id].y = -400
+        classicuo.gumps.NameOverHeadHandlerGump.on_drag_end(mut s.p5.ui, mut hm)
+        s.overhead_last_position = hm.last_position
+        assert hm.last_position is .Some(_)
+        assert s.p5.ui.controls[hm.id].x == 0 && s.p5.ui.controls[hm.id].y == 0
+        s.overhead_handler = .Some(hm)
+    }
+    s.close_name_overhead_handler()
+    assert !s.p5.ui.controls[opened].is_visible
+    s.dispose_name_overhead_handler()
+    assert s.name_overhead_handler_id() is .None
+}
+
+test "session TextContainer gump message lifecycle fading and dispose" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.tick(1000.0f32)
+    let gid = s.open_text_container_gump(7, 9)
+    assert gid != 0u64
+    assert s.text_container_count() == 1
+    assert s.text_container_gump(gid) is .Some(_)
+    assert s.overhead_text_container_messages(gid).len() == 0
+
+    let t = classicuo.game.TextObjectState.create()
+    t.owner = .Some(0x4000_0001)
+    t.rendered_present = true
+    t.rendered_width = 30
+    t.rendered_height = 14
+    assert s.add_text_container_message(gid, t) == 1
+    let msgs = s.overhead_text_container_messages(gid)
+    assert msgs.len() == 1
+    assert msgs[0].time == 5000
+
+    let _ = s.tick(16.0f32)
+    if s.text_container_gump(gid) is .Some(g) {
+        assert g.updated
+        assert g.draw_pointer is .Some(_)
+    } else {
+        assert false
+    }
+    // Last second fades owned messages when text_fading is enabled.
+    let _ = s.tick(3500.0f32)
+    let faded = s.overhead_text_container_messages(gid)
+    assert faded.len() == 1
+    assert faded[0].is_transparent
+    assert faded[0].alpha <= 127 && faded[0].alpha > 0
+
+    let _ = s.drain_events()
+    s.dispose_text_container_gump(gid)
+    assert s.text_container_gump(gid) is .None
+    assert s.p5.ui.controls[gid].is_disposed
+    let events = s.drain_events()
+    assert oh_test_has_event(events, gid)
+}
+
+test "session world text overhead speech layout fading and cleanup" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    oh_test_mobile(mut s, 0x0000_0022, "Baker", .Innocent)
+    let _ = s.drain_events()
+
+    // Regular speech with a parent entity creates overhead world text.
+    let talk: Vec<u8> = []
+    talk.push_u32_be(0x0000_0022)
+    talk.push_u16_be(0)
+    talk.push_byte(0)
+    talk.push_u16_be(0x0044)
+    talk.push_u16_be(3)
+    ses_pad_ascii(mut talk, "Baker", 30)
+    talk.push_str("Fresh bread")
+    assert ses_inject(mut s, 0x1C, talk) == 1
+    let msgs = s.world_text_messages(0x0000_0022u64)
+    assert msgs.len() == 1
+    assert msgs[0].owner == .Some(0x0000_0022u64)
+    assert msgs[0].rendered_present && msgs[0].rendered_has_content
+    assert msgs[0].hue == classicuo.game.message_fixed_color(0x0044)
+    assert msgs[0].time > s.now_ms
+    assert s.snapshot().world_text_messages == 1
+
+    let _ = s.tick(16.0f32)
+    let laid = s.world_text_messages(0x0000_0022u64)
+    assert laid.len() == 1
+    // Anchored horizontally centered over the mobile at x/y-44.
+    assert laid[0].real_screen_x != 0 || laid[0].real_screen_y != 0
+
+    // System/party overhead speech is gated by profile.overhead_party_messages.
+    let sys: Vec<u8> = []
+    sys.push_u32_be(0x0000_0022)
+    sys.push_u16_be(1)
+    sys.push_byte(1)
+    sys.push_u16_be(0x0035)
+    sys.push_u16_be(3)
+    ses_pad_ascii(mut sys, "Baker", 30)
+    sys.push_str("System overhead")
+    assert ses_inject(mut s, 0x1C, sys.clone()) == 1
+    assert s.world_text_messages(0x0000_0022u64).len() == 1
+    s.profile.overhead_party_messages = true
+    assert ses_inject(mut s, 0x1C, sys) == 1
+    assert s.world_text_messages(0x0000_0022u64).len() == 2
+
+    // Messages fade in their final second and expire out of the container.
+    let expiry = s.world_text_messages(0x0000_0022u64)[0].time
+    let mut_fade_ms = (expiry - s.now_ms - 500).to_f32()
+    if mut_fade_ms < 1.0f32 { mut_fade_ms = 1.0f32 }
+    let _ = s.tick(mut_fade_ms)
+    let fading = s.world_text_messages(0x0000_0022u64)
+    assert fading.len() == 2
+    assert fading[0].is_transparent
+    let _ = s.tick(2000.0f32)
+    assert s.world_text_messages(0x0000_0022u64).len() == 2
+    // A new message past capacity keeps the container at five entries.
+    for i in 0..5 {
+        let more: Vec<u8> = []
+        more.push_u32_be(0x0000_0022)
+        more.push_u16_be(0)
+        more.push_byte(0)
+        more.push_u16_be(0x0044)
+        more.push_u16_be(3)
+        ses_pad_ascii(mut more, "Baker", 30)
+        more.push_str("More")
+        assert ses_inject(mut s, 0x1C, more) == 1
+        let _ = i
+    }
+    assert s.world_text_messages(0x0000_0022u64).len() == 5
+
+    // Destroying the entity clears its text container and damage managers update.
+    let talk2: Vec<u8> = []
+    talk2.push_u32_be(0x0000_0022)
+    talk2.push_u16_be(0)
+    talk2.push_byte(0)
+    talk2.push_u16_be(0x0044)
+    talk2.push_u16_be(3)
+    ses_pad_ascii(mut talk2, "Baker", 30)
+    talk2.push_str("Closing time")
+    if s.state.world.mobiles.get_cloned(0x0000_0022) is .Some(m) {
+        m.is_destroyed = true
+        let _ = s.state.world.mobiles.insert(0x0000_0022, m)
+    }
+    let _ = s.tick(16.0f32)
+    assert s.world_text_messages(0x0000_0022u64).len() == 0
+}
+
+test "session TextContainer gump receives container item speech and world text damage updates" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    // Open a real container gump and add a contained item.
+    let container_item: Vec<u8> = []
+    container_item.push_u32_be(0x4000_0002)
+    container_item.push_u16_be(0x0E75)
+    container_item.push_u16_be(1000)
+    container_item.push_u16_be(1000)
+    container_item.push_byte(0)
+    assert ses_inject(mut s, 0x1A, container_item) == 1
+    let open: Vec<u8> = []
+    open.push_u32_be(0x4000_0002)
+    open.push_u16_be(0x003C)
+    assert ses_inject(mut s, 0x24, open) == 1
+    let contained: Vec<u8> = []
+    contained.push_u32_be(0x4000_0010)
+    contained.push_u16_be(0x0EED)
+    contained.push_byte(0)
+    contained.push_u16_be(5)
+    contained.push_u16_be(10)
+    contained.push_u16_be(20)
+    contained.push_byte(0)
+    contained.push_u32_be(0x4000_0002)
+    contained.push_u16_be(0x0444)
+    assert ses_inject(mut s, 0x25, contained) == 1
+    let _ = s.tick(16.0f32)
+    let gump: u64 = 9999
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type == .Container
+        {
+            gump = i
+        }
+    }
+    assert gump != 9999
+    let _ = s.drain_events()
+
+    // Speech from an item inside the container also enters that gump's TextContainer.
+    let talk: Vec<u8> = []
+    talk.push_u32_be(0x4000_0010)
+    talk.push_u16_be(0)
+    talk.push_byte(0)
+    talk.push_u16_be(0x0044)
+    talk.push_u16_be(3)
+    ses_pad_ascii(mut talk, "Item", 30)
+    talk.push_str("Container speech")
+    assert ses_inject(mut s, 0x1C, talk) == 1
+    let gmsgs = s.overhead_text_container_messages(gump)
+    assert gmsgs.len() == 1
+    assert gmsgs[0].is_text_gump
+    assert gmsgs[0].owner == .Some(0x4000_0010u64)
+    assert gmsgs[0].time == s.now_ms + 4000
+    let _ = s.tick(16.0f32)
+    if s.text_container_gump(gump) is .Some(g) {
+        assert g.updated
+        assert g.messages_view().len() == 1
+    } else {
+        assert false
+    }
+
+    // Closing the container gump cleans up its TextContainer on the next update.
+    if s.p5.ui.controls[gump].can_close_with_right_click {
+        let gx = s.p5.ui.screen_x(gump)
+        let gy = s.p5.ui.screen_y(gump)
+        s.ui_mouse_down(gx + 4, gy + 4, .Right)
+        s.ui_mouse_up(gx + 4, gy + 4, .Right)
+    } else {
+        s.p5.ui.dispose(gump)
+    }
+    let _ = s.tick(16.0f32)
+    assert s.text_container_gump(gump) is .None
+
+    // World text damage numbers are recorded once, age and expire via the tick loop.
+    oh_test_mobile(mut s, 0x0000_0023, "Target", .Enemy)
+    let dmg: Vec<u8> = []
+    dmg.push_u32_be(0x0000_0023)
+    dmg.push_u16_be(25)
+    assert ses_inject(mut s, 0x0B, dmg) == 1
+    assert s.state.world_text.has_damage(0x23)
+    assert s.state.world_text.damage_count() == 1
+    let info = s.state.world_text.damage_info(0x23)
+    if info is .Some(i) {
+        assert i.message_count == 1
+    } else {
+        assert false
+    }
+    let _ = s.tick(25.0f32)
+    let entry = s.state.world_text.damage_entry(0x23, 0)
+    if entry is .Some(e) {
+        assert e.damage == 25
+        assert e.offset_y == 1
+    } else {
+        assert false
+    }
+    let _ = s.tick(1600.0f32)
+    assert !s.state.world_text.has_damage(0x23)
+}
