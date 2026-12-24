@@ -92,7 +92,10 @@ Suites:
   peer close propagation, refused connect, pure staged adapter behavior.
 - `ws_transport_tests.blood`: RFC 6455 masked-frame vector, real HTTP upgrade handshake,
   binary send/recv, fragmented messages, ping/pong, text ignore, close, bad accept,
-  oversized header rejection.
+  oversized header rejection, subprotocols/redirects/proxy/permessage-deflate. Native
+  `wss://` SecureTransport/OpenSSL loopback handshake tests are intentionally opt-in
+  manual checks outside `blood test` so the default suite cannot trigger a macOS
+  Keychain prompt. Test identities use `kSecImportToMemoryOnly` when invoked manually.
 
 ## Platform notes and limitations
 
