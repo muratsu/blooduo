@@ -476,6 +476,84 @@ test "memory backend engine process and partial write underruns" {
     assert engine.process(1) == 0
 }
 
+test "memory backend bounded ring retains tail drops bytes and bounds chunks" {
+    let b = MemoryAudioBackend.bounded(16u64)
+    assert b.is_bounded()
+    assert b.retention_limit() == 16
+    assert b.open_format(PcmFormat.mono(1000))
+    assert b.write_pcm(b"abcdefgh") == 8
+    assert b.retained_bytes() == 8
+    assert b.dropped_bytes() == 0
+    assert b.chunk_count() == 0
+    assert b.write_pcm(b"ijklmnop") == 8
+    assert b.retained_bytes() == 16
+    assert b.dropped_bytes() == 0
+    assert b.write_pcm(b"qrstuvwx") == 8
+    assert b.retained_bytes() == 16
+    assert b.dropped_bytes() == 8
+    let pcm = b.pcm_bytes()
+    assert pcm.len() == 16
+    assert pcm[0] == 'i' && pcm[7] == 'p' && pcm[8] == 'q' && pcm[15] == 'x'
+
+    // A single oversized write keeps the newest tail and counts the evicted head.
+    let big = MemoryAudioBackend.bounded(8u64)
+    assert big.open_format(PcmFormat.mono(1000))
+    assert big.write_pcm(b"0123456789abcdefghij") == 20
+    assert big.retained_bytes() == 8
+    assert big.dropped_bytes() == 12
+    assert big.pcm_bytes().len() == 8
+    assert big.pcm_bytes()[0] == 'c' && big.pcm_bytes()[7] == 'j'
+
+    // Explicit bounded chunk retention also stays within its byte budget.
+    MemoryAudioBackend.set_chunk_retention_limit(mut b, 12u64)
+    assert b.write_pcm(b"12345678") == 8
+    assert b.chunk_count() == 1
+    assert b.chunk_retained_bytes() == 8
+    assert b.write_pcm(b"ABCDEFGH") == 8
+    assert b.chunk_count() == 1
+    assert b.chunk_retained_bytes() == 8
+    assert b.dropped_chunks() == 1
+    if b.chunk(0u64) is .Some(chunk) {
+        assert chunk.len() == 8 && chunk[0] == 'A'
+    } else {
+        assert false
+    }
+
+    // Full-capture default keeps both PCM and per-write chunks.
+    let full = MemoryAudioBackend.new()
+    assert !full.is_bounded()
+    assert full.open_format(PcmFormat.mono(1000))
+    assert full.write_pcm(b"abcd") == 4
+    assert full.write_pcm(b"efgh") == 4
+    assert full.retained_bytes() == 8
+    assert full.pcm_bytes().len() == 8
+    assert full.chunk_count() == 2
+    assert full.dropped_bytes() == 0
+}
+
+test "memory backend bounded ring stays bounded over simulated hour of writes" {
+    let limit = 65536u64
+    let b = MemoryAudioBackend.bounded(limit)
+    assert b.open_format(PcmFormat.cd())
+    let block: Vec<u8> = Vec.zeroed_u8(20480u64)
+    // Scaled hour: 3600 writes of 20 KiB (~74 MiB total, ~7 minutes of CD audio)
+    // exercises the same eviction/compaction path as a full hour at 60 FPS.
+    let writes: u64 = 3600u64
+    let i = 0u64
+    while i < writes {
+        assert b.write_pcm(block) == 20480
+        assert b.retained_bytes() <= limit
+        assert b.pcm_bytes().len() <= limit
+        assert b.chunk_count() == 0
+        i += 1
+    }
+    assert b.retained_bytes() == limit
+    assert b.pcm_bytes().len() == limit
+    assert b.dropped_bytes() > 0
+    assert b.accepted_bytes() == writes * 20480u64
+    assert b.rejected_bytes() == 0
+}
+
 test "wav file backend renders decodable wav and saves through memfs" {
     let format = PcmFormat.stereo(1000)
     let backend = WavFileBackend.new()
@@ -799,12 +877,22 @@ test "coreaudio backend is guarded and pumps when a device is available" {
             assert CoreAudioBackend.backend_status(engine.backend) is .Closed
         } else if engine.is_ready() {
             // Silence only: no voices are playing, so the device receives zeros.
+            assert engine.backend.ring_capacity_bytes() >= 65536
+            assert engine.backend.consumed_bytes() == 0
+            assert engine.backend.dropped_bytes() == 0
+            assert engine.backend.callback_underruns() == 0
+            assert engine.backend.callback_underrun_frames() == 0
             let accepted = engine.process(512)
             assert accepted == 512 * 2 * 2
             assert engine.backend.accepted_bytes() == accepted
             assert engine.backend.write_calls() == 1
             assert engine.chunks_processed() == 1
             assert engine.backend_underruns() == 0
+            assert engine.backend.rejected_bytes() == 0
+            assert engine.backend.dropped_bytes() == 0
+            assert engine.backend.queued_bytes() == accepted
+            assert engine.backend.callback_underruns() == 0
+            assert engine.backend.callback_underrun_frames() == 0
             assert CoreAudioBackend.status_code(engine.backend) == 1
             engine.close()
             assert engine.backend.close_calls() == 1

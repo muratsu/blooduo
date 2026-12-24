@@ -20,6 +20,13 @@ pub trait AudioBackend {
 }
 
 /// Deterministic in-memory backend used for headless rendering and tests.
+///
+/// With `retention_limit == 0` (the default, used by tests and exports) every
+/// accepted byte is kept in `pcm` and a copy is kept per write chunk. Setting a
+/// non-zero retention limit turns it into a bounded rolling ring: only the most
+/// recent `retention_limit` bytes are retained and evicted bytes are counted in
+/// `dropped_bytes()`. Bounded mode stores no per-chunk copies unless an explicit
+/// `chunk_retention_limit` is configured, keeping live fallback memory bounded.
 pub struct MemoryAudioBackend {
     priv status_value: BackendStatus
     priv format_value: PcmFormat
@@ -32,6 +39,13 @@ pub struct MemoryAudioBackend {
     priv accepted_bytes: u64
     priv rejected_bytes: u64
     priv write_limit: u64
+    priv retention_limit: u64
+    priv chunk_limit: u64
+    priv pcm_start: u64
+    priv chunk_start: u64
+    priv chunk_retained: u64
+    priv dropped_retention_bytes: u64
+    priv dropped_chunks: u64
 }
 
 pub fn MemoryAudioBackend.new() -> MemoryAudioBackend {
@@ -47,11 +61,28 @@ pub fn MemoryAudioBackend.new() -> MemoryAudioBackend {
         accepted_bytes: 0,
         rejected_bytes: 0,
         write_limit: 0,
+        retention_limit: 0,
+        chunk_limit: 0,
+        pcm_start: 0,
+        chunk_start: 0,
+        chunk_retained: 0,
+        dropped_retention_bytes: 0,
+        dropped_chunks: 0,
     }
 }
 
+/// Creates a bounded rolling-ring memory backend retaining at most `limit_bytes`.
+pub fn MemoryAudioBackend.bounded(limit_bytes: u64) -> MemoryAudioBackend {
+    let b = MemoryAudioBackend.new()
+    b.retention_limit = limit_bytes
+    b
+}
+
 pub fn MemoryAudioBackend.pcm_bytes(b: MemoryAudioBackend) -> [u8] {
-    b.pcm
+    if b.pcm_start == 0u64 {
+        return b.pcm
+    }
+    b.pcm.view_range(b.pcm_start, b.pcm.len())
 }
 
 /// Inherent status accessor usable where trait ops are not in scope.
@@ -82,8 +113,71 @@ pub fn MemoryAudioBackend.write_pcm(mut b: MemoryAudioBackend, pcm: [u8]) -> u64
     if b.write_limit > 0 && b.write_limit < n {
         n = b.write_limit
     }
-    b.pcm.push_bytes(pcm[0..n])
-    b.chunks.push(pcm[0..n].to_vec())
+    if b.retention_limit == 0 {
+        b.pcm.push_bytes(pcm[0..n])
+        b.chunks.push(pcm[0..n].to_vec())
+        b.accepted_bytes += n
+        b.rejected_bytes += pcm.len() - n
+        return n
+    }
+    let limit = b.retention_limit
+    let keep = n
+    let skip = 0u64
+    if keep > limit {
+        skip = keep - limit
+        keep = limit
+    }
+    if skip > 0 {
+        b.dropped_retention_bytes += skip
+    }
+    let active = b.pcm.len() - b.pcm_start
+    if keep >= limit {
+        // Incoming write alone fills (or exceeds) the ring; drop all older bytes.
+        b.dropped_retention_bytes += active
+        b.pcm.clear()
+        b.pcm_start = 0
+        b.pcm.push_bytes(pcm[n - limit..n])
+    } else {
+        if active + keep > limit {
+            let evict = active + keep - limit
+            b.pcm_start += evict
+            b.dropped_retention_bytes += evict
+            if b.pcm_start >= b.pcm.len() {
+                b.pcm.clear()
+                b.pcm_start = 0
+            } else if b.pcm_start >= limit {
+                // Amortized O(1) compaction: discard the consumed prefix in bulk.
+                b.pcm.consume(b.pcm_start)
+                b.pcm_start = 0
+            }
+        }
+        b.pcm.push_bytes(pcm[skip..n])
+    }
+    if b.chunk_limit > 0 && keep > 0 {
+        let chunk_len = keep
+        if chunk_len > b.chunk_limit {
+            chunk_len = b.chunk_limit
+        }
+        b.chunks.push(pcm[n - chunk_len..n].to_vec())
+        b.chunk_retained += chunk_len
+        while b.chunk_retained > b.chunk_limit && b.chunk_start < b.chunks.len() {
+            let oldest_len = b.chunks[b.chunk_start].len()
+            b.chunk_retained -= oldest_len
+            b.chunk_start += 1
+            b.dropped_chunks += 1
+        }
+        if b.chunk_start > 0 && (b.chunk_start >= 32 || b.chunk_start * 2 >= b.chunks.len()) {
+            let live = b.chunks.len() - b.chunk_start
+            let next: Vec<Vec<u8>> = Vec.with_capacity(live)
+            let i = b.chunk_start
+            while i < b.chunks.len() {
+                next.push(b.chunks[i].clone())
+                i += 1
+            }
+            b.chunks = next
+            b.chunk_start = 0
+        }
+    }
     b.accepted_bytes += n
     b.rejected_bytes += pcm.len() - n
     n
@@ -99,12 +193,13 @@ pub fn MemoryAudioBackend.close_backend(mut b: MemoryAudioBackend) {
 }
 
 pub fn MemoryAudioBackend.chunk_count(b: MemoryAudioBackend) -> u64 {
-    b.chunks.len()
+    b.chunks.len() - b.chunk_start
 }
 
 pub fn MemoryAudioBackend.chunk(b: MemoryAudioBackend, index: u64) -> Option<Vec<u8>> {
-    if index < b.chunks.len() {
-        return .Some(b.chunks[index].clone())
+    let at = b.chunk_start + index
+    if at < b.chunks.len() {
+        return .Some(b.chunks[at].clone())
     }
     .None
 }
@@ -115,6 +210,84 @@ pub fn MemoryAudioBackend.close_calls(b: MemoryAudioBackend) -> u64 { b.close_ca
 pub fn MemoryAudioBackend.flush_calls(b: MemoryAudioBackend) -> u64 { b.flush_calls }
 pub fn MemoryAudioBackend.accepted_bytes(b: MemoryAudioBackend) -> u64 { b.accepted_bytes }
 pub fn MemoryAudioBackend.rejected_bytes(b: MemoryAudioBackend) -> u64 { b.rejected_bytes }
+
+/// Bytes currently retained in the PCM buffer (the whole capture in full mode).
+pub fn MemoryAudioBackend.retained_bytes(b: MemoryAudioBackend) -> u64 {
+    b.pcm.len() - b.pcm_start
+}
+
+/// Bytes evicted from the bounded ring because it was full (0 in full mode).
+pub fn MemoryAudioBackend.dropped_bytes(b: MemoryAudioBackend) -> u64 {
+    b.dropped_retention_bytes
+}
+
+pub fn MemoryAudioBackend.chunk_retained_bytes(b: MemoryAudioBackend) -> u64 {
+    b.chunk_retained
+}
+
+pub fn MemoryAudioBackend.dropped_chunks(b: MemoryAudioBackend) -> u64 {
+    b.dropped_chunks
+}
+
+pub fn MemoryAudioBackend.retention_limit(b: MemoryAudioBackend) -> u64 {
+    b.retention_limit
+}
+
+pub fn MemoryAudioBackend.chunk_retention_limit(b: MemoryAudioBackend) -> u64 {
+    b.chunk_limit
+}
+
+pub fn MemoryAudioBackend.is_bounded(b: MemoryAudioBackend) -> bool {
+    b.retention_limit > 0
+}
+
+/// Sets the PCM retention limit in bytes; 0 restores unbounded full capture.
+pub fn MemoryAudioBackend.set_retention_limit(mut b: MemoryAudioBackend, limit_bytes: u64) {
+    b.retention_limit = limit_bytes
+    if limit_bytes > 0u64 {
+        let active = b.pcm.len() - b.pcm_start
+        if active > limit_bytes {
+            let evict = active - limit_bytes
+            b.pcm_start += evict
+            b.dropped_retention_bytes += evict
+            if b.pcm_start >= b.pcm.len() {
+                b.pcm.clear()
+                b.pcm_start = 0
+            } else {
+                b.pcm.consume(b.pcm_start)
+                b.pcm_start = 0
+            }
+        }
+    }
+}
+
+/// Bounds retained chunk copies in bounded mode (0 disables per-chunk copies).
+pub fn MemoryAudioBackend.set_chunk_retention_limit(mut b: MemoryAudioBackend, limit_bytes: u64) {
+    b.chunk_limit = limit_bytes
+    while b.chunk_retained > b.chunk_limit && b.chunk_start < b.chunks.len() {
+        let oldest_len = b.chunks[b.chunk_start].len()
+        b.chunk_retained -= oldest_len
+        b.chunk_start += 1
+        b.dropped_chunks += 1
+    }
+    if b.chunk_start > 0 {
+        if b.chunk_start >= b.chunks.len() {
+            b.chunks.clear()
+            b.chunk_start = 0
+            b.chunk_retained = 0
+        } else {
+            let live = b.chunks.len() - b.chunk_start
+            let next: Vec<Vec<u8>> = Vec.with_capacity(live)
+            let i = b.chunk_start
+            while i < b.chunks.len() {
+                next.push(b.chunks[i].clone())
+                i += 1
+            }
+            b.chunks = next
+            b.chunk_start = 0
+        }
+    }
+}
 
 pub fn MemoryAudioBackend.is_ready(b: MemoryAudioBackend) -> bool {
     b.status_value is .Ready
@@ -132,6 +305,11 @@ pub fn MemoryAudioBackend.write_limit(b: MemoryAudioBackend) -> u64 {
 pub fn MemoryAudioBackend.clear(mut b: MemoryAudioBackend) {
     b.pcm.clear()
     b.chunks.clear()
+    b.pcm_start = 0
+    b.chunk_start = 0
+    b.chunk_retained = 0
+    b.dropped_retention_bytes = 0
+    b.dropped_chunks = 0
     b.accepted_bytes = 0
     b.rejected_bytes = 0
     b.write_calls = 0
