@@ -64,6 +64,23 @@ pub fn UltimaLiveFileStore.clear(mut store: UltimaLiveFileStore) {
     store.maps.clear()
 }
 
+pub fn UltimaLiveFileStore.map_files(store: UltimaLiveFileStore, map_id: u8) -> Option<UltimaLiveMapFiles> {
+    store.maps.get_cloned(map_id)
+}
+
+pub fn UltimaLiveFileStore.map_count(store: UltimaLiveFileStore) -> u64 {
+    store.maps.len()
+}
+
+priv fn w9_ensure_len(mut data: Vec<u8>, size: u64) {
+    if data.len() < size {
+        data.reserve(size - data.len())
+        while data.len() < size {
+            data.push(0)
+        }
+    }
+}
+
 priv fn w9_read_u32_le(data: [u8], at: u64) -> u32 {
     if at + 4 > data.len() {
         return 0
@@ -262,14 +279,31 @@ pub fn parse_ultima_live_packet(data: [u8]) -> UltimaLivePacket {
 }
 
 /// Parses the 0x40 terrain update packet (`OnUpdateTerrainPacket`).
+///
+/// The C# reader starts at packet offset 1 (after the 0x40 id), so a raw packet
+/// carries the block number at bytes 1..5, land data at 5..197 and the map id at
+/// byte 200. The older body-only representation (block at 0, map at 200/199) is
+/// still accepted for direct callers and existing fixtures.
 pub fn parse_terrain_packet(data: [u8]) -> Option<TerrainPacket> {
-    if data.len() < 201 {
-        return .None
+    if data.len() >= 201 && data[0] == 0x40 {
+        let block = w9_read_u32_be(data, 1)
+        let land_data = data[5..197].to_vec()
+        let map_id = data[200]
+        return .Some(TerrainPacket { block, land_data, map_id })
     }
-    let block = w9_read_u32_be(data, 0)
-    let land_data = data[4..196].to_vec()
-    let map_id = data[200]
-    .Some(TerrainPacket { block, land_data, map_id })
+    if data.len() >= 201 {
+        let block = w9_read_u32_be(data, 0)
+        let land_data = data[4..196].to_vec()
+        let map_id = data[200]
+        return .Some(TerrainPacket { block, land_data, map_id })
+    }
+    if data.len() >= 200 {
+        let block = w9_read_u32_be(data, 0)
+        let land_data = data[4..196].to_vec()
+        let map_id = data[199]
+        return .Some(TerrainPacket { block, land_data, map_id })
+    }
+    .None
 }
 
 /// Mirrors `UltimaLive.ValidatePath`'s name restriction (no directory separators).
@@ -652,6 +686,64 @@ pub fn UltimaLiveState.handle_statics_update(
         statics_data,
         reload_chunk: total_length > 0,
     })
+}
+
+/// Applies a statics write plan to the in-memory files, mirroring the disk writes
+/// performed by the 0x00 branch of `OnUltimaLivePacket`.
+pub fn UltimaLiveFileStore.apply_statics_plan(
+    mut store: UltimaLiveFileStore,
+    plan: StaticsWritePlan,
+) -> bool {
+    let files_opt = store.maps.get_cloned(plan.map_id)
+    if files_opt is .None {
+        return false
+    }
+    let files = files_opt ?? UltimaLiveMapFiles.new()
+    if plan.reload_chunk && plan.statics_data.len() > 0 {
+        let start = plan.lookup.to_u64()
+        w9_ensure_len(mut files.statics, start + plan.statics_data.len())
+        for i in 0..plan.statics_data.len() {
+            files.statics[start + i] = plan.statics_data[i]
+        }
+    }
+    w9_ensure_len(mut files.staidx, plan.index_offset + 8)
+    for i in 0..8 {
+        files.staidx[plan.index_offset + i] = plan.index_entry[i]
+    }
+    let _ = store.maps.insert(plan.map_id, move files)
+    true
+}
+
+/// Applies a terrain write plan to the in-memory map file at `block * 196 + 4`.
+pub fn UltimaLiveFileStore.apply_terrain_plan(
+    mut store: UltimaLiveFileStore,
+    plan: TerrainUpdatePlan,
+) -> bool {
+    let files_opt = store.maps.get_cloned(plan.map_id)
+    if files_opt is .None {
+        return false
+    }
+    let files = files_opt ?? UltimaLiveMapFiles.new()
+    w9_ensure_len(mut files.map, plan.file_offset + plan.land_data.len())
+    for i in 0..plan.land_data.len() {
+        files.map[plan.file_offset + i] = plan.land_data[i]
+    }
+    let _ = store.maps.insert(plan.map_id, move files)
+    true
+}
+
+pub fn UltimaLiveFileStore.write_statics_plan(
+    mut store: UltimaLiveFileStore,
+    plan: StaticsWritePlan,
+) -> bool {
+    store.apply_statics_plan(plan)
+}
+
+pub fn UltimaLiveFileStore.write_terrain_plan(
+    mut store: UltimaLiveFileStore,
+    plan: TerrainUpdatePlan,
+) -> bool {
+    store.apply_terrain_plan(plan)
 }
 
 pub struct TerrainUpdatePlan {

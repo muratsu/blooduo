@@ -1,0 +1,403 @@
+// Session wiring for UltimaLive packets (0x3F / 0x40), map changes and map patches.
+//
+// The packet parsing/state machines live in `classicuo.world.ultima_live`; this file
+// adapts them to Session events, in-memory map files, outgoing hash responses and the
+// shared map-switch side effects used by 0xBF map commands.
+
+namespace classicuo.session
+
+// ── Map / world-map helpers ─────────────────────────────────────────────────
+
+pub fn ses_map_count(s: Session) -> i32 {
+    if s.ultima_live.files_map_count > 0 {
+        return s.ultima_live.files_map_count.to_i32()
+    }
+    s.ctx3.maps.maps_count().to_i32()
+}
+
+pub fn ses_wmap_encrypted(s: Session) -> bool {
+    if s.net.encryption is .Some(helper) {
+        return !(helper.encryption_type() is .None)
+    }
+    false
+}
+
+pub fn ses_wmap_gump_open(s: Session) -> bool {
+    for i in 0..s.p5.ui.controls.len() {
+        let c = s.p5.ui.controls[i]
+        if c.kind == .Gump && !c.is_disposed && c.gump_type == .WorldMap {
+            return true
+        }
+    }
+    false
+}
+
+/// Mirrors `WorldMapEntityManager.Enabled` with the session's profile, features,
+/// encryption state and world-map gump presence.
+pub fn ses_wmap_enabled(s: Session) -> bool {
+    let env = classicuo.game.WorldMapEnvironment {
+        has_new_movement: (s.p5.features.flags & classicuo.game.CLF_NEW_MOVEMENT_SYSTEM) != 0,
+        encrypted: ses_wmap_encrypted(s),
+        profile_show_party: s.profile.world_map_show_party,
+        world_map_gump_open: ses_wmap_gump_open(s),
+    }
+    s.ctx2.wmap.enabled(env)
+}
+
+/// Applies a `MapChangeReport` from `WorldState.set_map_index`, preserving report
+/// fields that are not represented as `WorldEvent`s (cursor graphic reset and the
+/// UOAssist map signal) and resynchronising the packet-side world snapshots.
+pub fn ses_apply_map_change_report(
+    mut s: Session,
+    move report: classicuo.world.MapChangeReport,
+) {
+    let cursor_reset = report.cursor_reset
+    let uoa_map = report.uoa_map_signal
+    ses_apply_world_events(mut s, move report.events)
+    if cursor_reset {
+        let _ = s.state.cursor.set_graphic(0xFFFF)
+        let _ = s.p5.cursor.set_graphic(0xFFFF)
+        s.state.cursor.is_dragging_cursor_forced = false
+        s.p5.cursor.is_dragging_cursor_forced = false
+        s.events.push(SessionEvent.Cursor { graphic: 0xFFFF })
+    }
+    if uoa_map is .Some(map) {
+        s.events.push(SessionEvent.UoAssist { signal: .MapInfo { map } })
+    }
+    s.ctx2.world = s.state.world.clone()
+    s.p5.world = s.state.world.clone()
+}
+
+pub fn ses_apply_map_index(mut s: Session, map_index: i32) -> bool {
+    let report = s.state.world.set_map_index(map_index, ses_map_count(s))
+    let changed = report.changed
+    ses_apply_map_change_report(mut s, report)
+    changed
+}
+
+/// Mirrors the 0xBF 0x18 map-patch reload: `world.MapIndex = -1; world.MapIndex = map`.
+pub fn ses_apply_map_patches_reload(mut s: Session, map_index: i32) {
+    let count = ses_map_count(s)
+    let destroyed = s.state.world.set_map_index(-1, count)
+    ses_apply_map_change_report(mut s, destroyed)
+    let reloaded = s.state.world.set_map_index(map_index, count)
+    ses_apply_map_change_report(mut s, reloaded)
+}
+
+// ── Session state accessors ─────────────────────────────────────────────────
+
+pub fn Session.ultima_live_active(s: Session) -> bool {
+    s.ultima_live.active()
+}
+
+pub fn Session.ultima_live_shard_name(s: Session) -> str {
+    s.ultima_live.shard_name.clone()
+}
+
+pub fn Session.ultima_live_real_shard_name(s: Session) -> str {
+    s.ultima_live.real_shard_name.clone()
+}
+
+pub fn Session.ultima_live_base_dir(s: Session) -> str {
+    s.ultima_live_base_dir.clone()
+}
+
+pub fn Session.set_ultima_live_base_dir(mut s: Session, base_dir: str) {
+    s.ultima_live_base_dir = base_dir.clone()
+}
+
+pub fn Session.ultima_live_map_size(
+    s: Session,
+    map_id: u8,
+) -> Option<classicuo.world.UltimaLiveMapSize> {
+    s.ultima_live.map_sizes.get_cloned(map_id)
+}
+
+pub fn Session.ultima_live_valid_maps(s: Session) -> Vec<u8> {
+    s.ultima_live.valid_maps.clone()
+}
+
+pub fn Session.set_ultima_live_files(
+    mut s: Session,
+    map_id: u8,
+    move files: classicuo.world.UltimaLiveMapFiles,
+) {
+    let eof = files.statics.len().to_u32()
+    let _ = s.ultima_live.eof.insert(map_id, eof)
+    s.ultima_live_files.insert(map_id, move files)
+}
+
+pub fn Session.insert_ultima_live_files(
+    mut s: Session,
+    map_id: u8,
+    move files: classicuo.world.UltimaLiveMapFiles,
+) {
+    let eof = files.statics.len().to_u32()
+    let _ = s.ultima_live.eof.insert(map_id, eof)
+    s.ultima_live_files.insert(map_id, move files)
+}
+
+pub fn Session.set_ultima_live_map_files(
+    mut s: Session,
+    map_id: u8,
+    move files: classicuo.world.UltimaLiveMapFiles,
+) {
+    let eof = files.statics.len().to_u32()
+    let _ = s.ultima_live.eof.insert(map_id, eof)
+    s.ultima_live_files.insert(map_id, move files)
+}
+
+pub fn Session.ultima_live_insert_map_files(
+    mut s: Session,
+    map_id: u8,
+    move files: classicuo.world.UltimaLiveMapFiles,
+) {
+    let eof = files.statics.len().to_u32()
+    let _ = s.ultima_live.eof.insert(map_id, eof)
+    s.ultima_live_files.insert(map_id, move files)
+}
+
+pub fn Session.ultima_live_map_files(
+    s: Session,
+    map_id: u8,
+) -> Option<classicuo.world.UltimaLiveMapFiles> {
+    s.ultima_live_files.map_files(map_id)
+}
+
+pub fn Session.ultima_live_files_for(
+    s: Session,
+    map_id: u8,
+) -> Option<classicuo.world.UltimaLiveMapFiles> {
+    s.ultima_live_files.map_files(map_id)
+}
+
+pub fn Session.ultima_live_has_files(s: Session, map_id: u8) -> bool {
+    s.ultima_live_files.contains(map_id)
+}
+
+pub fn Session.ultima_live_files_count(s: Session) -> u64 {
+    s.ultima_live_files.map_count()
+}
+
+pub fn Session.ultima_live_clear_files(mut s: Session) {
+    s.ultima_live_files.clear()
+}
+
+pub fn Session.set_ultima_live_store(
+    mut s: Session,
+    move store: classicuo.world.UltimaLiveFileStore,
+) {
+    s.ultima_live_files = move store
+}
+
+pub fn Session.ultima_live_store(s: Session) -> classicuo.world.UltimaLiveFileStore {
+    s.ultima_live_files.clone()
+}
+
+pub fn Session.ultima_live_file_store(s: Session) -> classicuo.world.UltimaLiveFileStore {
+    s.ultima_live_files.clone()
+}
+
+pub fn Session.ultima_live_crc(s: Session, map_id: u8, block: u64) -> u16 {
+    classicuo.world.file_store_block_crc(s.ultima_live_files, map_id, block)
+}
+
+pub fn Session.ultima_live_state(s: Session) -> classicuo.world.UltimaLiveState {
+    s.ultima_live.clone()
+}
+
+pub fn Session.map_loader(s: Session) -> classicuo.assets.MapLoader {
+    s.ctx3.maps.clone()
+}
+
+pub fn Session.set_map_loader(mut s: Session, move loader: classicuo.assets.MapLoader) {
+    s.ctx3.maps = loader
+}
+
+pub fn Session.add_map_patch_files(
+    mut s: Session,
+    move files: classicuo.assets.MapPatchFiles,
+) {
+    s.ctx3.map_patch_files.push(move files)
+}
+
+pub fn Session.clear_map_patch_files(mut s: Session) {
+    s.ctx3.map_patch_files.clear()
+}
+
+pub fn Session.set_map_index(mut s: Session, map_index: i32) -> bool {
+    ses_apply_map_index(mut s, map_index)
+}
+
+// ── Packet handlers ─────────────────────────────────────────────────────────
+
+priv fn ses_ultima_live_rebuild_map_loader(mut s: Session) {
+    let layouts = ""
+    for i in 0..classicuo.world.UL_MAP_MAX {
+        if i > 0 {
+            layouts.push(";")
+        }
+        if s.ultima_live.map_sizes.get_cloned(i) is .Some(sz) {
+            layouts.push("${sz.width},${sz.height}")
+        } else {
+            layouts.push("0,0")
+        }
+    }
+    let loader = classicuo.assets.MapLoader.new(layouts)
+    loader.set_block_sizes_from_defaults()
+    s.ctx3.maps = loader
+}
+
+priv fn ses_ultima_live_push_warning(
+    mut s: Session,
+    map_id: u8,
+    available_maps: u8,
+) {
+    s.events.push(SessionEvent.Log {
+        message: "The server is requesting access to MAP: ${map_id} but we only have ${available_maps} maps!",
+    })
+}
+
+pub fn ses_ultima_live_dispatch(
+    mut s: Session,
+    id: u8,
+    packet: [u8],
+) -> u64 {
+    if id == 0x40 {
+        let parsed = classicuo.world.parse_terrain_packet(packet)
+        if parsed is .None {
+            s.events.push(SessionEvent.Log { message: "ultima_live_terrain_malformed" })
+            return 0
+        }
+        let terrain = parsed ?? classicuo.world.TerrainPacket {
+            block: 0,
+            land_data: [],
+            map_id: 0,
+        }
+        let outcome = s.ultima_live.apply_terrain_update(
+            terrain,
+            s.state.world.map_index,
+        )
+        match outcome {
+            .Ignored { reason } => {
+                let _ = reason
+                0
+            },
+            .Plan(plan) => {
+                let _ = s.ultima_live_files.apply_terrain_plan(plan)
+                ses_minimap_request_update(mut s)
+                s.events.push(SessionEvent.Log { message: "ultima_live_terrain_update" })
+                1
+            },
+        }
+    } else if id == 0x3F {
+        let parsed = classicuo.world.parse_ultima_live_packet(packet)
+        match parsed {
+            .Malformed => {
+                s.events.push(SessionEvent.Log { message: "ultima_live_malformed" })
+                0
+            },
+            .Unknown { command } => {
+                let _ = command
+                0
+            },
+            .LoginConfirmation { shard_path } => {
+                let result = s.ultima_live.apply_login_confirmation(
+                    shard_path,
+                    s.ultima_live_base_dir.clone(),
+                )
+                match result {
+                    .Invalid => {
+                        s.events.push(SessionEvent.Log { message: "ultima_live_login_invalid" })
+                    },
+                    .Updated => {
+                        s.events.push(SessionEvent.Log { message: "ultima_live_login" })
+                    },
+                    .Unchanged => {},
+                    .Ignored => {},
+                }
+                1
+            },
+            .MapDefinition { maps } => {
+                if !s.ultima_live.active() {
+                    return 0
+                }
+                let default_w: u16 = if s.ctx3.maps.default_size(0) is .Some(sz) {
+                    sz.width().to_u16()
+                } else {
+                    7168u16
+                }
+                let default_h: u16 = if s.ctx3.maps.default_size(0) is .Some(sz) {
+                    sz.height().to_u16()
+                } else {
+                    4096u16
+                }
+                let result = s.ultima_live.apply_map_definition(maps, default_w, default_h)
+                if result.reload_maps {
+                    ses_ultima_live_rebuild_map_loader(mut s)
+                }
+                s.events.push(SessionEvent.Log { message: "ultima_live_map_definition" })
+                1
+            },
+            .HashQuery { block, map_id } => {
+                let outcome = s.ultima_live.handle_hash_query(
+                    block,
+                    map_id,
+                    s.state.world.map_index,
+                    s.ultima_live_files,
+                    s.now_ms.to_u64(),
+                )
+                match outcome {
+                    .Ignored { reason } => {
+                        let _ = reason
+                        0
+                    },
+                    .Warning { map_id, available_maps } => {
+                        ses_ultima_live_push_warning(mut s, map_id, available_maps)
+                        1
+                    },
+                    .Response { block, map_id, checksums } => {
+                        let len = s.net.packet_length(0x3F)
+                        let bytes = classicuo.network.build_uolive_hash_response(
+                            len,
+                            block,
+                            map_id,
+                            checksums.view_of(),
+                        )
+                        ses_queue_packet(mut s, 0x3F, bytes)
+                        1
+                    },
+                }
+            },
+            .StaticsUpdate { block, map_id, length_units, statics_data } => {
+                let _ = length_units
+                let outcome = s.ultima_live.handle_statics_update(
+                    block,
+                    map_id,
+                    move statics_data,
+                    s.state.world.map_index,
+                    s.ultima_live_files,
+                    s.now_ms.to_u64(),
+                )
+                match outcome {
+                    .Ignored { reason } => {
+                        let _ = reason
+                        0
+                    },
+                    .Warning { map_id, available_maps } => {
+                        ses_ultima_live_push_warning(mut s, map_id, available_maps)
+                        1
+                    },
+                    .Plan(plan) => {
+                        let _ = s.ultima_live_files.apply_statics_plan(plan)
+                        ses_minimap_request_update(mut s)
+                        s.events.push(SessionEvent.Log { message: "ultima_live_statics_update" })
+                        1
+                    },
+                }
+            },
+        }
+    } else {
+        0
+    }
+}

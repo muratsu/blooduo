@@ -1,0 +1,417 @@
+// Session wiring tests for UltimaLive 0x3F/0x40 packets, map switches, map patches
+// and world-map entity gating.
+
+namespace classicuo.session
+
+priv fn ul_put_u32_be(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = ((value >> 24) & 0xFF).to_u8()
+    bytes[at + 1] = ((value >> 16) & 0xFF).to_u8()
+    bytes[at + 2] = ((value >> 8) & 0xFF).to_u8()
+    bytes[at + 3] = (value & 0xFF).to_u8()
+}
+
+priv fn ul_put_u16_be(mut bytes: Vec<u8>, at: u64, value: u16) {
+    bytes[at] = ((value >> 8) & 0xFF).to_u8()
+    bytes[at + 1] = (value & 0xFF).to_u8()
+}
+
+priv fn ul_login_body(shard: str) -> Vec<u8> {
+    let body = Vec.filled<u8>(40, 0)
+    body[10] = classicuo.world.UL_CMD_LOGIN_CONFIRMATION
+    let name = std.bytes.of_str(shard)
+    for i in 0..name.len() {
+        body[12 + i] = name[i]
+    }
+    body
+}
+
+priv fn ul_map_definition_body(width: u16, height: u16) -> Vec<u8> {
+    let body = Vec.filled<u8>(21, 0)
+    // raw maps count 2 -> floor(2 * 7 / 9) = 1 definition
+    ul_put_u32_be(mut body, 4, 2)
+    body[10] = classicuo.world.UL_CMD_MAP_DEFINITION
+    body[12] = 0
+    ul_put_u16_be(mut body, 13, width)
+    ul_put_u16_be(mut body, 15, height)
+    ul_put_u16_be(mut body, 17, width)
+    ul_put_u16_be(mut body, 19, height)
+    body
+}
+
+priv fn ul_hash_body(block: u32, map_id: u8) -> Vec<u8> {
+    let body = Vec.filled<u8>(12, 0)
+    ul_put_u32_be(mut body, 0, block)
+    body[10] = classicuo.world.UL_CMD_HASH_QUERY
+    body[11] = map_id
+    body
+}
+
+priv fn ul_statics_body(block: u32, map_id: u8, data: [u8]) -> Vec<u8> {
+    let body = Vec.filled<u8>(12 + data.len(), 0)
+    ul_put_u32_be(mut body, 0, block)
+    ul_put_u32_be(mut body, 4, (data.len() / 7).to_u32())
+    body[10] = classicuo.world.UL_CMD_STATICS_UPDATE
+    body[11] = map_id
+    for i in 0..data.len() {
+        body[12 + i] = data[i]
+    }
+    body
+}
+
+priv fn ul_terrain_body(block: u32, map_id: u8) -> Vec<u8> {
+    let body = Vec.filled<u8>(200, 0)
+    ul_put_u32_be(mut body, 0, block)
+    for i in 0..192u64 {
+        body[4 + i] = (i + 1).to_u8()
+    }
+    body[199] = map_id
+    body
+}
+
+priv fn ul_map_files(blocks: u64) -> classicuo.world.UltimaLiveMapFiles {
+    let files = classicuo.world.UltimaLiveMapFiles.new()
+    files.map = Vec.filled<u8>(blocks * 196 + 8, 0)
+    files.staidx = Vec.filled<u8>(blocks * 12, 0xFF)
+    files.statics = Vec.filled<u8>(16, 0)
+    files
+}
+
+priv fn ul_find_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for pkt in packets {
+        if pkt.id == id {
+            return .Some(pkt.clone())
+        }
+    }
+    .None
+}
+
+priv fn ul_has_event(events: [SessionEvent], kind: str) -> bool {
+    for ev in events {
+        if ev is .Log { message } {
+            if message == kind {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "session ultima live 0x3f and 0x40 packet state and file writes" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    s.set_ultima_live_base_dir("/data")
+    assert s.ultima_live_base_dir() == "/data"
+    assert !s.ultima_live_active()
+
+    // 0x02 login confirmation activates the shard and resolves the base path.
+    assert ses_inject(mut s, 0x3F, ul_login_body("ShardA")) == 1
+    assert s.ultima_live_active()
+    assert s.snapshot().ultima_live_active
+    assert s.ultima_live_shard_name() == "/data/ShardA"
+    assert s.ultima_live_real_shard_name() == "ShardA"
+    assert ul_has_event(s.drain_events(), "ultima_live_login")
+
+    // 0x01 map definition clamps the size, switches to 127 maps and sizes blocks.
+    assert ses_inject(mut s, 0x3F, ul_map_definition_body(64, 32)) == 1
+    assert s.ultima_live_valid_maps().len() == 1
+    let size = s.ultima_live_map_size(0) ?? classicuo.world.UltimaLiveMapSize {
+        width: 0, height: 0, wrap_width: 0, wrap_height: 0,
+    }
+    assert size.width == 64 && size.height == 32
+    assert size.blocks_width() == 8 && size.blocks_height() == 4
+    assert s.map_loader().maps_count() == 127
+    if s.map_loader().block_size(0) is .Some(bs) {
+        assert bs.width() == 8 && bs.height() == 4
+    } else {
+        assert false
+    }
+    assert s.snapshot().ultima_live_maps == 1
+    assert ul_has_event(s.drain_events(), "ultima_live_map_definition")
+
+    // In-memory file store backs CRC calculations.
+    s.set_ultima_live_files(0, ul_map_files(32))
+    assert s.ultima_live_has_files(0)
+    assert s.ultima_live_files_count() == 1
+    if s.ultima_live_map_files(0) is .Some(files) {
+        let start = 4
+        for i in 0..192u64 {
+            files.map[start + i] = (i + 1).to_u8()
+        }
+        s.set_ultima_live_files(0, move files)
+    } else {
+        assert false
+    }
+    let crc0 = s.ultima_live_crc(0, 0)
+    assert crc0 != 0
+
+    // 0xFF hash query replies with the 0x3F variable-length hash response.
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0x3F, ul_hash_body(0, 0)) == 1
+    let pkt_opt = ul_find_outgoing(s.drain_outgoing(), 0x3F)
+    if pkt_opt is .Some(pkt) {
+        let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert r.read_u8() == 0x3F
+        assert r.read_u16_be() == 65
+        assert r.read_u32_be() == 0u32
+        for _ in 0..6 {
+            assert r.read_u8() == 0
+        }
+        assert r.read_u8() == 0xFF
+        assert r.read_u8() == 0
+        let checksums: Vec<u16> = Vec.new()
+        for _ in 0..25 {
+            checksums.push(r.read_u16_be())
+        }
+        assert checksums.len() == 25
+        assert checksums[12] == crc0
+        // Center block CRC was cached on the state after the query.
+        if s.ultima_live.map_crcs.get_cloned(0) is .Some(cache) {
+            assert cache.len() == 32 && cache[0] == crc0
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // 0x00 statics update writes staidx/statics and resets the block CRC cache.
+    let statics_bytes: [u8; 7] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11]
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0x3F, ul_statics_body(1, 0, statics_bytes)) == 1
+    assert ul_has_event(s.drain_events(), "ultima_live_statics_update")
+    if s.ultima_live_map_files(0) is .Some(files) {
+        // Appended at EOF 16; index block 1 is bytes 12..20 (lookup 16, length 7).
+        assert files.staidx[12] == 16 && files.staidx[13] == 0
+        assert files.staidx[16] == 7 && files.staidx[17] == 0
+        assert files.statics.len() == 23
+        assert files.statics[16] == 0xAA && files.statics[22] == 0x11
+    } else {
+        assert false
+    }
+    if s.ultima_live.map_crcs.get_cloned(0) is .Some(cache) {
+        assert cache[1] == 0xFFFF
+    } else {
+        assert false
+    }
+
+    // 0x40 terrain update (raw packet layout: id then block) rewrites land data.
+    let old_crc2 = s.ultima_live_crc(0, 2)
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0x40, ul_terrain_body(2, 0)) == 1
+    assert ul_has_event(s.drain_events(), "ultima_live_terrain_update")
+    let new_crc2 = s.ultima_live_crc(0, 2)
+    assert new_crc2 != old_crc2
+    if s.ultima_live_map_files(0) is .Some(files) {
+        let off = 2 * 196 + 4
+        assert files.map[off] == 1 && files.map[off + 191] == 192
+    } else {
+        assert false
+    }
+    if s.ultima_live.map_crcs.get_cloned(0) is .Some(cache) {
+        assert cache[2] == 0xFFFF
+    } else {
+        assert false
+    }
+    assert ses_inject(mut s, 0x3F, ul_hash_body(2, 0)) == 1
+    if ul_find_outgoing(s.drain_outgoing(), 0x3F) is .Some(pkt) {
+        let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        let _id = r.read_u8()
+        let _len = r.read_u16_be()
+        assert r.read_u32_be() == 2u32
+        for _ in 0..8 {
+            let _ = r.read_u8()
+        }
+        for _ in 0..12 {
+            let _ = r.read_u16_be()
+        }
+        assert r.read_u16_be() == new_crc2
+    } else {
+        assert false
+    }
+
+    // Wrong-map packets are ignored without writing.
+    assert ses_inject(mut s, 0x3F, ul_hash_body(0, 1)) == 1
+    assert ul_find_outgoing(s.drain_outgoing(), 0x3F) is .None
+    assert ses_inject(mut s, 0x40, ul_terrain_body(2, 1)) == 1
+}
+
+priv fn ul_stage_player_world(mut s: Session) {
+    let _ = classicuo.world.WorldItem.new(0)
+    let mob = classicuo.world.WorldMobile.new(0x0000_0002)
+    mob.x = 200
+    mob.y = 300
+    let _ = s.state.world.add_mobile(move mob)
+    let item = classicuo.world.WorldItem.new(0x4000_0001)
+    item.x = 200
+    item.y = 300
+    let _ = s.state.world.add_item(move item)
+}
+
+test "session set map index report and map patches reload" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    ul_stage_player_world(mut s)
+    assert s.snapshot().mobiles >= 2 && s.snapshot().items >= 1
+
+    // Walk one step so ClearSteps is observable.
+    assert s.request_action(.Walk { direction: .East, run: false })
+    assert s.state.walker.steps_count > 0
+
+    // 0xBF subcommand 8 switches maps and applies the full MapChangeReport.
+    let body: Vec<u8> = []
+    body.push_u16_be(8)
+    body.push_byte(1)
+    assert ses_inject(mut s, 0xBF, body) == 1
+    assert s.snapshot().map_index == .Some(1)
+    assert s.state.walker.steps_count == 0
+    assert s.snapshot().mobiles == 1 // extra mobile cleared, player kept
+    assert s.snapshot().items == 0
+    assert s.snapshot().player_x == 1000 && s.snapshot().player_y == 1000
+    assert s.state.cursor.graphic == 0xFFFF
+    assert s.p5.cursor.graphic == 0xFFFF
+    let events = s.drain_events()
+    let saw_map_changed = false
+    let saw_map_destroyed = false
+    let saw_cursor = false
+    let saw_uoa_map = false
+    for ev in events {
+        match ev {
+            .MapChanged { map_index } => {
+                if map_index == 1 {
+                    saw_map_changed = true
+                }
+            },
+            .MapDestroyed => saw_map_destroyed = true,
+            .Cursor { graphic } => {
+                if graphic == 0xFFFF {
+                    saw_cursor = true
+                }
+            },
+            .UoAssist { signal } => {
+                if signal is .MapInfo { map } {
+                    if map == 1 {
+                        saw_uoa_map = true
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    assert saw_map_changed && saw_map_destroyed && saw_cursor && saw_uoa_map
+
+    // Request action drives the same path.
+    assert s.request_action(.SetMapIndex { map_index: 2 })
+    assert s.snapshot().map_index == .Some(2)
+
+    // Map patch application reloads the current map (destroy + recreate).
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    let _ = s2.drain_events()
+    let loader = classicuo.assets.MapLoader.new("64,32;64,32;64,32")
+    let idx_data = Vec.filled<u8>(32 * classicuo.assets.STAIDX_BLOCK_SIZE, 0)
+    assert loader.build_map_blocks(0, false, 100, [], 10, idx_data.view_of(), 20, 500)
+    assert loader.build_map_blocks(1, false, 100, [], 11, idx_data.view_of(), 21, 500)
+    s2.set_map_loader(move loader)
+    let map_difl: Vec<u8> = []
+    map_difl.push_u32_le(1)
+    map_difl.push_u32_le(5)
+    let map_dif = Vec.filled<u8>(
+        classicuo.assets.MAP_BLOCK_SIZE * 2,
+        0,
+    )
+    s2.add_map_patch_files(classicuo.assets.MapPatchFiles.new(
+        map_difl,
+        map_dif,
+        [],
+        [],
+        [],
+    ))
+    assert s2.request_action(.SetMapIndex { map_index: 1 })
+    assert s2.snapshot().map_index == .Some(1)
+    let _ = s2.drain_events()
+    ul_stage_player_world(mut s2)
+    assert s2.snapshot().mobiles >= 2 && s2.snapshot().items >= 1
+
+    let patch_body: Vec<u8> = []
+    patch_body.push_u16_be(0x18)
+    patch_body.push_u32_be(2)
+    patch_body.push_u32_be(0)
+    patch_body.push_u32_be(1)
+    patch_body.push_u32_be(0)
+    patch_body.push_u32_be(0)
+    assert ses_inject(mut s2, 0xBF, patch_body) == 1
+    assert s2.snapshot().map_index == .Some(1)
+    assert s2.snapshot().mobiles == 1 && s2.snapshot().items == 0
+    assert s2.snapshot().player_x == 1000 && s2.snapshot().player_y == 1000
+    assert s2.snapshot().map_patches == 2
+    let maps = s2.map_loader()
+    assert maps.patches_count() == 2
+    assert maps.map_patch_count()[0] == 1
+    let events2 = s2.drain_events()
+    let saw_reload = false
+    for ev in events2 {
+        if ev is .Log { message } {
+            if message == "map_patches_applied" {
+                saw_reload = true
+            }
+        }
+    }
+    assert saw_reload
+}
+
+test "session world map entity gating and tick updates" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    // 0xF0 custom party info: the entity is ignored while WorldMapGump is closed.
+    let raw: Vec<u8> = []
+    raw.push_byte(0x01)
+    raw.push_u32_be(0x0000_0022)
+    raw.push_u16_be(1001)
+    raw.push_u16_be(1002)
+    raw.push_byte(0)
+    raw.push_u32_be(0)
+    assert ses_inject(mut s, 0xF0, raw.clone()) == 1
+    assert s.world_map_entities().len() == 0
+
+    // Opening the world map enables party/guild tracking.
+    let _ = s.request_action(.OpenWorldMap)
+    assert s.snapshot().world_map_open
+    assert ses_inject(mut s, 0xF0, raw) == 1
+    assert s.world_map_entities().len() == 1
+    assert s.snapshot().world_map_entities == 1
+
+    // World.Update emits WMapUpdate for allies; Session forwards it to WMapManager.
+    let mob = classicuo.world.WorldMobile.new(0x0000_0022)
+    mob.x = 1010
+    mob.y = 1012
+    mob.hits = 50
+    mob.hits_max = 100
+    mob.name = "Ally"
+    mob.notoriety = .Ally
+    let _ = s.state.world.add_mobile(move mob)
+    let _ = s.tick(16.0f32)
+    let entities = s.world_map_entities()
+    assert entities.len() == 1
+    assert entities[0].serial == 0x0000_0022
+    assert entities[0].x == 1010 && entities[0].y == 1012
+    assert entities[0].hp == 50 && entities[0].name == "Ally"
+
+    // Turning off Show Party blocks further WMapUpdate/AddOrUpdate traffic.
+    let profile = s.profile.clone()
+    profile.world_map_show_party = false
+    s.set_profile(profile)
+    if s.state.world.mobiles.get_cloned(0x0000_0022) is .Some(m) {
+        m.x = 1005
+        m.y = 1006
+        let _ = s.state.world.mobiles.insert(0x0000_0022, m)
+    }
+    let _ = s.tick(16.0f32)
+    let entities2 = s.world_map_entities()
+    assert entities2[0].x == 1010 && entities2[0].y == 1012
+}
