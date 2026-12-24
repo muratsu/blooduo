@@ -1,0 +1,606 @@
+// Tests for minimap, world map, map gump, ChatGump/choose-name and SystemChat UI wiring.
+
+namespace classicuo.session
+
+priv fn mcu_push_unicode_be_z(mut out: Vec<u8>, text: str) {
+    for c in text.chars() {
+        out.push_u16_be(c.to_u16())
+    }
+    out.push_u16_be(0)
+}
+
+priv fn mcu_has_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> bool {
+    for packet in packets {
+        if packet.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mcu_find_outgoing(packets: [OutgoingPacket], id: u8) -> Option<OutgoingPacket> {
+    for i in 0..packets.len() {
+        if packets[i].id == id {
+            return .Some(packets[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn mcu_map_size_hook(map: u64) -> Option<(u16, u16)> {
+    if map == 0 {
+        return .Some((7168, 4096))
+    }
+    if map == 1 {
+        return .Some((2304, 1600))
+    }
+    .None
+}
+
+priv fn mcu_chat_packet(cmd: u16, text: str, has_password: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_be(cmd)
+    body.push_u32_be(0)
+    mcu_push_unicode_be_z(mut body, text)
+    if cmd == 0x03E8 {
+        body.push_u16_be(if has_password { 0x31 } else { 0 })
+    }
+    body
+}
+
+test "session minimap open toggle restore update and close" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    assert s.minimap_state().is_none()
+
+    // Opening creates a real MiniMap control sized from the small asset/default.
+    assert s.request_action(.OpenMiniMap)
+    let _ = s.tick(16.0f32)
+    let snap = s.snapshot()
+    assert snap.minimap_open
+    let st = s.minimap_state() ?? return
+    assert st.id != 0 && st.small_width == 100 && st.big_width == 200
+    assert st.width == 100 && st.height == 100
+    assert st.player_x == 1000 && st.player_y == 1000
+    if s.ui_control(st.id) is .Some(ctrl) {
+        assert ctrl.gump_type == .MiniMap && ctrl.width == 100 && ctrl.can_move
+        assert ctrl.can_close_with_right_click
+    } else {
+        assert false
+    }
+    assert s.render_commands().len() > 0
+
+    // Requesting open again toggles the size like GameActions.OpenMiniMap.
+    assert s.request_action(.OpenMiniMap)
+    let st2 = s.minimap_state() ?? return
+    assert st2.use_large_map && st2.width == 200 && st2.height == 200
+    assert classicuo.gumps.mini_map_save_is_minimized(st2)
+
+    // Double-click also toggles; right click closes and cleans up state.
+    assert s.minimap_double_click(.Left)
+    if s.minimap_state() is .Some(st3) {
+        assert !st3.use_large_map && st3.width == 100
+    } else {
+        assert false
+    }
+
+    // Restore honours isminimized and position.
+    s.minimap_close()
+    assert s.snapshot().minimap_open == false
+    let restored = s.restore_minimap(30, 40, true) ?? 0u64
+    assert restored != 0u64
+    let st4 = s.minimap_state() ?? return
+    assert st4.use_large_map && st4.width == 200
+    if s.ui_control(restored) is .Some(c) {
+        assert c.x == 30 && c.y == 40
+    } else {
+        assert false
+    }
+
+    // Packet-driven update request marks contents dirty and refreshes dimensions.
+    s.p5.ui.controls[restored].invalidate_contents = true
+    s.minimap_request_update()
+    if s.ui_control(restored) is .Some(c2) {
+        assert !c2.is_disposed
+    } else {
+        assert false
+    }
+    assert s.minimap_state() is .Some(_)
+
+    let _ = s.drain_events()
+    s.ui_mouse_move(35, 45)
+    s.ui_mouse_down(35, 45, .Right)
+    s.ui_mouse_up(35, 45, .Right)
+    let _ = s.tick(16.0f32)
+    assert s.minimap_state().is_none()
+    assert s.snapshot().minimap_open == false
+    let events = s.drain_events()
+    let saw_dispose = false
+    for ev in events {
+        if ev is .GumpDisposed { gump } {
+            if gump == restored {
+                saw_dispose = true
+            }
+        }
+    }
+    assert saw_dispose
+}
+
+test "session world map profile options markers map data and interactions" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let profile = classicuo.configuration.Profile.new()
+    profile.world_map_width = 520
+    profile.world_map_height = 480
+    profile.world_map_font = 2
+    profile.world_map_flip_map = false
+    profile.world_map_zoom_index = 4
+    profile.world_map_show_markers = true
+    profile.world_map_show_coordinates = false
+    profile.world_map_hidden_marker_files = "userMarkers"
+    s.set_profile(profile)
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.set_dataset_hooks(SessionDatasetHooks {
+        cliloc: .None,
+        tile_name: .None,
+        map_size: .Some(mcu_map_size_hook),
+        art_size: .None,
+    })
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    assert s.request_action(.OpenWorldMap)
+    let _ = s.tick(16.0f32)
+    let gid = s.world_map_gump_id()
+    assert gid != 0 && s.snapshot().world_map_open
+    let st = s.world_map_state() ?? return
+    assert st.settings.width == 520 && st.settings.height == 480
+    assert st.settings.font_index == 2
+    assert !st.settings.flip_map && !st.settings.show_coordinates
+    assert st.map_index == 0 && st.map_width == 7168 && st.map_height == 4096
+    assert st.center.x == 1000 && st.center.y == 1000
+    assert st.marker_files.len() >= 1
+    assert st.marker_files[0].name == "userMarkers" && st.marker_files[0].hidden
+    assert st.marker_files[0].is_editable
+    if s.ui_control(gid) is .Some(ctrl) {
+        assert ctrl.gump_type == .WorldMap && ctrl.width == 520 && ctrl.height == 480
+        assert ctrl.can_move && ctrl.accept_mouse_input && !ctrl.can_close_with_right_click
+        assert ctrl.layer_order == .Under
+    } else {
+        assert false
+    }
+
+    // Opening again reuses/brings the existing gump.
+    assert s.request_action(.OpenWorldMap)
+    assert s.world_map_gump_id() == gid
+
+    // Map switch updates dimensions from the dataset hook.
+    s.world_map_change_map(1)
+    let st_map = s.world_map_state() ?? return
+    assert st_map.map_index == 1 && st_map.map_width == 2304 && st_map.map_height == 1600
+
+    // Context options toggle settings and save to the profile.
+    assert s.world_map_trigger_option(classicuo.gumps.MAP_OPT_SHOW_ALL_MARKERS)
+    assert s.world_map_trigger_option(classicuo.gumps.MAP_OPT_TOP_MOST)
+    let st_opt = s.world_map_state() ?? return
+    assert !st_opt.settings.show_markers
+    assert st_opt.settings.top_most
+    assert s.profile.world_map_show_markers == false
+    assert s.profile.world_map_top_most == true
+    if s.ui_control(gid) is .Some(top_ctrl) {
+        assert top_ctrl.layer_order == .Over
+    } else {
+        assert false
+    }
+
+    // Marker creation on the player adds to the user marker file.
+    assert s.world_map_add_marker_on_player("Home")
+    let st_marker = s.world_map_state() ?? return
+    assert st_marker.marker_files[0].markers.len() == 1
+    let marker = st_marker.marker_files[0].markers[0]
+    assert marker.name == "Home" && marker.x == 1000 && marker.y == 1000
+    assert marker.color_name == "blue"
+
+    // Physical drag panning while free view is active updates the map centre.
+    s.world_map_go_to_marker(500, 400, false)
+    let before_pan = s.world_map_state() ?? return
+    assert before_pan.settings.free_view
+    s.ui_mouse_move(200, 200)
+    s.ui_mouse_down(200, 200, .Left)
+    s.ui_mouse_move(250, 220)
+    s.ui_mouse_up(250, 220, .Left)
+    let after_pan = s.world_map_state() ?? return
+    assert after_pan.center.x != before_pan.center.x || after_pan.center.y != before_pan.center.y
+    assert !after_pan.is_scrolling && after_pan.can_move
+    if s.ui_control(gid) is .Some(pan_ctrl) {
+        assert pan_ctrl.x == 100 && pan_ctrl.y == 100
+    } else {
+        assert false
+    }
+
+    // Wheel zoom and double-click top-most through physical UI input.
+    let _ = s.drain_events()
+    s.ui_mouse_wheel(140, 140, .WheelScrollUp)
+    let st_zoom = s.world_map_state() ?? return
+    assert st_zoom.settings.zoom_index == 5
+    s.ui_mouse_double_click(140, 140, .Left)
+    let st_top = s.world_map_state() ?? return
+    assert !st_top.settings.top_most
+    if s.ui_control(gid) is .Some(layer_ctrl) {
+        assert layer_ctrl.layer_order == .Under
+    } else {
+        assert false
+    }
+
+    // Option SaveClose disposes the gump and writes settings back to profile.
+    assert s.world_map_trigger_option(classicuo.gumps.MAP_OPT_SAVE_CLOSE)
+    assert s.world_map_state().is_none()
+    assert s.snapshot().world_map_open == false
+    assert s.profile.world_map_zoom_index == 5
+    let events = s.drain_events()
+    let saw_dispose = false
+    for ev in events {
+        if ev is .GumpDisposed { gump } {
+            if gump == gid {
+                saw_dispose = true
+            }
+        }
+    }
+    assert saw_dispose
+}
+
+test "session chat gump choose name channels buttons and dispose" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // EnabledUserRequest opens the real choose-name gump.
+    assert ses_inject(mut s, 0xB2, mcu_chat_packet(0x03EB, "", false)) == 1
+    assert s.snapshot().chat_channels == 0
+    assert s.request_action(.OpenChat)
+    let _ = s.tick(16.0f32)
+    assert s.snapshot().choose_name_open
+    let choose = s.choose_name_gump() ?? return
+    assert choose.id != 0
+    if s.ui_control(choose.id) is .Some(cg) {
+        assert cg.width >= 210 && cg.height == 330 && !cg.can_move
+    } else {
+        assert false
+    }
+
+    // Type a name through routed input and confirm with the OK button.
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.TextInput { code_point: 72 }))
+    assert s.request_action(.Input(.TextInput { code_point: 101 }))
+    assert s.request_action(.Input(.TextInput { code_point: 114 }))
+    let _ = s.tick(16.0f32)
+    if s.choose_name_gump() is .Some(g_now) {
+        assert g_now.text_box.text() == "Her"
+    } else {
+        assert false
+    }
+    assert s.ui_activate_control(choose.ok_button)
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if mcu_find_outgoing(out.view_of(), 0xB5) is .Some(open_chat) {
+        let r = classicuo.io.StackDataReader.new(open_chat.bytes.view_of())
+        assert r.read_u8() == 0xB5
+        assert r.read_u8() == 0
+        let units = r.read_unicode_be(3)
+        assert units == "Her"
+    } else {
+        assert false
+    }
+    assert s.choose_name_gump().is_none()
+    assert !s.snapshot().choose_name_open
+
+    // Username accepted enables chat and opens the ChatGump.
+    let _ = s.drain_outgoing()
+    assert ses_inject(mut s, 0xB2, mcu_chat_packet(0x03ED, "Alice", false)) == 1
+    let out_accept = s.drain_outgoing()
+    if mcu_find_outgoing(out_accept.view_of(), 0xB3) is .Some(join) {
+        let r = classicuo.io.StackDataReader.new(join.bytes.view_of())
+        assert r.read_u8() == 0xB3
+    } else {
+        assert false
+    }
+    assert s.request_action(.OpenChat)
+    let _ = s.tick(16.0f32)
+    assert s.snapshot().chat_gump_open
+    let chat = s.chat_gump_state() ?? return
+    if s.ui_control(chat.id) is .Some(c) {
+        assert c.width == 345 && c.height == 390 && c.can_move
+        assert c.can_close_with_right_click
+    } else {
+        assert false
+    }
+
+    // Create channel box: click create, type "Trade", press OK -> 0xB3 create packet.
+    let _ = s.drain_outgoing()
+    assert s.ui_activate_control(chat.create_button)
+    let box1 = s.chat_gump_state() ?? return
+    assert box1.creation_box is .Some(_)
+    let box_ctrl = match box1.creation_box {
+        .Some(b) => b.control_id,
+        .None => 0,
+    }
+    assert box_ctrl != 0
+    assert s.request_action(.Input(.TextInput { code_point: 84 }))
+    assert s.request_action(.Input(.TextInput { code_point: 114 }))
+    assert s.request_action(.Input(.TextInput { code_point: 97 }))
+    assert s.request_action(.Input(.TextInput { code_point: 100 }))
+    assert s.request_action(.Input(.TextInput { code_point: 101 }))
+    let _ = s.tick(16.0f32)
+    let box2 = s.chat_gump_state() ?? return
+    let ok_btn = match box2.creation_box {
+        .Some(b) => b.ok_button,
+        .None => 0,
+    }
+    assert ok_btn != 0
+    assert s.ui_activate_control(ok_btn)
+    let _ = s.tick(16.0f32)
+    let out_create = s.drain_outgoing()
+    if mcu_find_outgoing(out_create.view_of(), 0xB3) is .Some(create) {
+        let r = classicuo.io.StackDataReader.new(create.bytes.view_of())
+        assert r.read_u8() == 0xB3
+    } else {
+        assert false
+    }
+    if s.ui_control(box_ctrl) is .Some(disposed_box) {
+        assert disposed_box.is_disposed
+    } else {
+        assert false
+    }
+
+    // Server creates channel and joins it; ChatGump updates rows and current label.
+    assert ses_inject(mut s, 0xB2, mcu_chat_packet(0x03E8, "Trade", false)) == 1
+    assert ses_inject(mut s, 0xB2, mcu_chat_packet(0x03F1, "Trade", false)) == 1
+    let _ = s.tick(16.0f32)
+    let chat3 = s.chat_gump_state() ?? return
+    assert chat3.channels.len() == 1 && chat3.channels[0].text == "Trade"
+    if s.ui_control(chat3.current_channel_label) is .Some(label) {
+        assert label.text == "Trade"
+    } else {
+        assert false
+    }
+
+    // Select row, click Join -> 0xB3; Leave -> 0xB3.
+    let _ = s.drain_outgoing()
+    let row_ctrl = chat3.channels[0].control_id
+    if s.ui_control(row_ctrl) is .Some(rs) {
+        s.ui_mouse_move(rs.screen_x + 4, rs.screen_y + 4)
+        s.ui_mouse_down(rs.screen_x + 4, rs.screen_y + 4, .Left)
+        s.ui_mouse_up(rs.screen_x + 4, rs.screen_y + 4, .Left)
+    }
+    let _ = s.tick(16.0f32)
+    if s.chat_gump_state() is .Some(csel) {
+        assert csel.selected_channel_text == "Trade"
+        assert s.ui_activate_control(csel.join_button)
+        let out_join = s.drain_outgoing()
+        assert mcu_has_outgoing(out_join, 0xB3)
+        assert s.ui_activate_control(csel.leave_button)
+        let out_leave = s.drain_outgoing()
+        assert mcu_has_outgoing(out_leave, 0xB3)
+    } else {
+        assert false
+    }
+    let cid = chat3.id
+    let _ = s.drain_events()
+    s.ui_mouse_move(10, 10)
+    s.ui_mouse_down(10, 10, .Right)
+    s.ui_mouse_up(10, 10, .Right)
+    let _ = s.tick(16.0f32)
+    assert s.chat_gump_state().is_none()
+    let events = s.drain_events()
+    let closed = false
+    for ev in events {
+        if ev is .GumpDisposed { gump } {
+            if gump == cid {
+                closed = true
+            }
+        }
+    }
+    assert closed
+}
+
+test "session SystemChat input focus history routing and messages" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    s.ensure_system_chat()
+    let c = s.system_chat_control() ?? return
+    assert c.id != 0 && s.snapshot().ui_controls > 0
+    if s.ui_control(c.textbox_ui) is .Some(tb_ctrl) {
+        assert tb_ctrl.accept_keyboard_input && tb_ctrl.is_editable
+    } else {
+        assert false
+    }
+    if s.ui_control(c.trans_ui) is .Some(trans) {
+        assert trans.is_visible
+    } else {
+        assert false
+    }
+    assert s.system_chat_text() == ""
+
+    // Explicitly focusing chat routes typed text and Enter to speech.
+    assert s.focus_system_chat()
+    assert s.request_action(.Input(.TextInput { code_point: 104 }))
+    assert s.request_action(.Input(.TextInput { code_point: 105 }))
+    let _ = s.tick(16.0f32)
+    assert s.system_chat_text() == "hi"
+    assert s.request_action(.Input(.KeyDown { key: classicuo.input.KEY_RETURN, mods: 0 }))
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if mcu_find_outgoing(out.view_of(), 0xAD) is .Some(speech) {
+        assert speech.bytes[0] == 0xAD
+    } else {
+        assert false
+    }
+    assert s.system_chat_text() == ""
+    assert s.system_chat_history().len() == 1
+    assert s.system_chat_history()[0].text == "hi"
+
+    // Mode prefix switches into whisper and is routed with the whisper type/hue.
+    s.set_system_chat_mode(classicuo.gumps.ChatMode.Whisper)
+    s.set_system_chat_text("psst")
+    assert s.system_chat_mode() == .Whisper
+    s.system_chat_submit("psst")
+    let out_whisper = s.drain_outgoing()
+    if mcu_find_outgoing(out_whisper.view_of(), 0xAD) is .Some(w) {
+        let r = classicuo.io.StackDataReader.new(w.bytes.view_of())
+        assert r.read_u8() == 0xAD
+        let _len = r.read_u16_be()
+        let type_code = r.read_u8()
+        let hue = r.read_u16_be()
+        let _font = r.read_u16_be()
+        assert type_code == classicuo.game.MessageType.code(.Whisper)
+        assert hue == classicuo.configuration.Profile.new().whisper_hue
+    } else {
+        assert false
+    }
+
+    // Ctrl+Q/W walk history through the control.
+    assert s.system_chat_key_down(classicuo.input.KEY_Q, classicuo.input.MOD_CTRL)
+    let _ = s.tick(16.0f32)
+    if s.system_chat_control() is .Some(cq) {
+        assert cq.mode == .Whisper && cq.textbox.text() == "psst"
+    } else {
+        assert false
+    }
+    assert s.system_chat_key_down(classicuo.input.KEY_Q, classicuo.input.MOD_CTRL)
+    let _ = s.tick(16.0f32)
+    if s.system_chat_control() is .Some(cq2) {
+        assert cq2.mode == .Default && cq2.textbox.text() == "hi"
+    } else {
+        assert false
+    }
+
+    // UO chat mode sends a 0xB3 chat message command.
+    s.set_system_chat_mode(classicuo.gumps.ChatMode.UoChat)
+    s.system_chat_submit("room")
+    let out_chat = s.drain_outgoing()
+    assert mcu_has_outgoing(out_chat, 0xB3)
+
+    // Server messages and party messages are routed into system chat lines.
+    let before = s.system_chat_entries().len()
+    let talk: Vec<u8> = []
+    talk.push_u32_be(0xFFFF_FFFF)
+    talk.push_u16_be(0)
+    talk.push_byte(1)
+    talk.push_u16_be(0x0044)
+    talk.push_u16_be(3)
+    ses_pad_ascii(mut talk, "SYSTEM", 30)
+    talk.push_str("Welcome")
+    assert ses_inject(mut s, 0x1C, talk) == 1
+    let entries = s.system_chat_entries()
+    assert entries.len() == before + 1
+    assert entries[entries.len() - 1].text == "Welcome"
+    ses_chat_route_party_message(mut s, "Bob", "follow me", 0x44)
+    let entries2 = s.system_chat_entries()
+    assert entries2.len() == entries.len() + 1
+    assert entries2[entries2.len() - 1].text == "[Party][Bob]: follow me"
+
+    // Server prompt switches the control to Prompt mode and submits a 0xC2 response.
+    let prompt: Vec<u8> = []
+    prompt.push_u32_be(0x1122_3344)
+    prompt.push_u32_be(0x5566_7788)
+    assert ses_inject(mut s, 0xC2, prompt) == 1
+    let _ = s.tick(16.0f32)
+    assert s.system_chat_mode() == .Prompt
+    let _ = s.drain_outgoing()
+    s.system_chat_submit("yes")
+    let out_prompt = s.drain_outgoing()
+    assert mcu_has_outgoing(out_prompt, 0xC2)
+    assert s.system_chat_mode() == .Default
+
+    // Toggle visibility and deactivate.
+    s.set_system_chat_active(false)
+    if s.system_chat_control() is .Some(off) {
+        assert !off.is_active
+    } else {
+        assert false
+    }
+    s.toggle_system_chat()
+    if s.system_chat_control() is .Some(on) {
+        assert on.is_active
+    } else {
+        assert false
+    }
+}
+
+test "session map gump pins plot and buttons" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let ground: Vec<u8> = []
+    ground.push_u32_be(0x4000_0020)
+    ground.push_u16_be(0x0E75)
+    ground.push_u16_be(400)
+    ground.push_u16_be(410)
+    ground.push_byte(0)
+    assert ses_inject(mut s, 0x1A, ground) == 1
+
+    let map_open: Vec<u8> = []
+    map_open.push_u32_be(0x4000_0020)
+    map_open.push_u16_be(0x139D)
+    map_open.push_u16_be(10)
+    map_open.push_u16_be(20)
+    map_open.push_u16_be(30)
+    map_open.push_u16_be(40)
+    map_open.push_u16_be(80)
+    map_open.push_u16_be(60)
+    assert ses_inject(mut s, 0x90, map_open) == 1
+    assert s.snapshot().map_gumps == 1
+    let mg = s.map_gump_state(0x4000_0020) ?? return
+    assert mg.id != 0 && mg.width == 80 && mg.height == 60
+    assert mg.map_texture_width == 80 && mg.map_texture_height == 60
+    if s.ui_control(mg.id) is .Some(ctrl) {
+        assert ctrl.kind == .Gump
+    } else {
+        assert false
+    }
+
+    // Pin packet adds to both session state and the ported MapGump.
+    let pin: Vec<u8> = []
+    pin.push_u32_be(0x4000_0020)
+    pin.push_byte(1)
+    pin.push_byte(0)
+    pin.push_u16_be(111)
+    pin.push_u16_be(222)
+    assert ses_inject(mut s, 0x56, pin) == 1
+    let mg2 = s.map_gump_state(0x4000_0020) ?? return
+    assert mg2.pins.len() == 1
+    assert s.snapshot().map_pins == 1
+
+    // Plot state packet updates button visibility.
+    let plot: Vec<u8> = []
+    plot.push_u32_be(0x4000_0020)
+    plot.push_byte(7)
+    plot.push_byte(1)
+    plot.push_u16_be(0)
+    plot.push_u16_be(0)
+    assert ses_inject(mut s, 0x56, plot) == 1
+    let mg3 = s.map_gump_state(0x4000_0020) ?? return
+    assert mg3.plot_state == 1
+    if s.ui_control(mg3.button_plot) is .Some(bp) {
+        assert !bp.is_visible
+    } else {
+        assert false
+    }
+    if s.ui_control(mg3.button_stop) is .Some(bs) {
+        assert bs.is_visible
+    } else {
+        assert false
+    }
+
+    // Clicking the stop plot button queues a 0x56 map message.
+    let _ = s.drain_outgoing()
+    assert s.ui_activate_control(mg3.button_stop)
+    let out = s.drain_outgoing()
+    assert mcu_has_outgoing(out, 0x56)
+}
