@@ -3,14 +3,13 @@
 Runnable end-to-end integration for the ClassicUO Blood port: CLI parsing/configuration,
 headless simulation, real UO data loading, `classicuo.audio_engine` playback, `TcpNetClient`
 transport encryption, `classicuo.session.Session` packet/login/game flows, and rendering through
-either the deterministic synthetic Gpu pipeline or `classicuo.uo_renderer.UorWorldRenderer`.
+`classicuo.uo_renderer.UorWorldRenderer`; rendering requires a usable UO data set (no synthetic placeholder frames).
 
 ## Modes and flags
 
 - `--self-check` — headless subsystem simulation without UO data files.
-- `--render-demo` — render representative frames to PNG (synthetic pipeline by default).
-- `--world-demo` — render-demo through `UODataSet` + `uo_renderer` when `--data-dir` loads map/art;
-  otherwise falls back to the synthetic pipeline.
+- `--render-demo` / `--world-demo` — render representative frames to PNG through the real
+  `UODataSet` + `uo_renderer` world pipeline (requires a data directory with map/art files).
 - `--window` / `--headless` — present frames in a native window or force software/PNG output.
 - `--frames N`, `--output PATH` — frame count and PNG output path.
 - `--data-dir PATH` — load/inspect a UO installation (`UODataSet`); live and render pipelines use
@@ -60,20 +59,17 @@ recording sink for the legacy adapter test, but live runs use `AudioEngineAdapte
 cache across frames. When a data directory yields usable map/art data, render-demo,
 window, and live pipelines compose a scene from the loaded map/art/gumps/fonts
 (player camera in-game, map center otherwise) and call
-`UorWorldRenderer.render_frame`. Without `--data-dir` the existing synthetic pipeline
-is used unchanged and stays deterministic. The stage synchronizes its dataset/map index from
+`UorWorldRenderer.render_frame`. Without usable map/art data, render-demo/window/live
+rendering fails with a clear “UO data directory … required” error instead of drawing
+placeholder frames. The stage synchronizes its dataset/map index from
 session map-loader revisions, map patches (`0xBF 0x18`), UltimaLive `0x3F`/`0x40` chunk
 overrides and `MapChanged`/`MapDestroyed` events, and applies `AnimatedStaticsManager` offsets
 plus the session tooltip overlay (background, border, per-tag/notoriety/item-color HTML tooltip runs with plain OPL fallback), the
 death-screen "You are dead." overlay when `Session.death_screen_active()` is armed, and
-journal/overhead text into live frames. The synthetic non-`UODataSet` live renderer also draws
-session weather particles, projected world effects with their protocol blend state, overhead
-text/damage numbers, the journal tail and the centered red-bordered "YOU ARE DEAD." placeholder
-overlay through `GpuSpriteFont` when active. Tests cover a synthetic preloaded `UODataSet`
+journal/overhead text into live frames. Tests cover a preloaded `UODataSet`
 (render-demo frames, PNG, metadata-file loading, live attachment), deterministic patched
 map/static rendering, UltimaLive terrain/statics updates, tooltip overlay pixels,
-death-screen overlay pixels, synthetic weather/effect/world-text placeholders and
-journal/overhead scene composition.
+death-screen overlay pixels and journal/overhead scene composition.
 
 ### Transport encryption (`transport.blood`, `live.blood`)
 
@@ -100,10 +96,9 @@ drained `LoginUiAction`s are applied through `LoginUi.apply_action`/`Session.req
 CreateCharacter, Back, Quit, popup dismissal, settings/audio hooks). Resizes update both the
 login UI canvas and `Session.resize`.
 
-Each frame renders the existing synthetic or `UorWorldRenderer` world/scene frame first, then
-overlays the active tree through `classicuo.ui_renderer` (`draw_ui_over_frame`), using a
-loaded `UODataSet` as the gump/art texture provider when available and deterministic fallback
-textures otherwise. Once the session enters game, the overlay switches to a cloned session UI
+Each frame renders the `UorWorldRenderer` world/scene frame first, then overlays the active
+tree through `classicuo.ui_renderer` (`draw_ui_over_frame`), using the loaded `UODataSet` as
+the gump/art texture provider. Login screens render directly from the UI tree/provider. Once the session enters game, the overlay switches to a cloned session UI
 tree (`Session.ui_tree()`) containing server gumps/containers; mouse/key/text input is routed
 to `Session.request_action(.Input(...))`, gump button clicks send `0xB1` responses and dispose
 the gump, and arrow/WASD keys still send walk requests when no text field has focus. The
@@ -113,7 +108,7 @@ Window focus drives `GameController` pacing: unfocused live loops use the 217 ms
 `ReduceFPSWhenInactive` interval when the profile enables it. Key down/up/text events
 are normalized through `KeyboardState` and routed by `GameController` so plugin hotkey
 gates, UI/scene key handlers and `PrintScreen` screenshots stay consistent across the
-synthetic and interactive paths. `PrintScreen` captures the current software frame (or
+interactive and world paths. `PrintScreen` captures the current software frame (or
 Metal readback) and writes `Data/Client/Screenshots/screenshot_<timestamp>.png` with the
 shared `app5_write_png`/`screenshot_plan` helpers. Transport disconnects call
 `Session.on_transport_disconnected`: in-game reconnect switches to a reconnect LoginScene
@@ -125,8 +120,8 @@ delay-inclusive text when the cliloc is absent) and surface through the login po
 
 ## Tests
 
-`blood test packages/app` covers CLI/config/asset inspection/self-check, synthetic
-render-demo determinism, audio memory backend/WAV/profile/no-op behavior, live audio
+`blood test packages/app` covers CLI/config/asset inspection/self-check, real preloaded
+world render-demo determinism, audio memory backend/WAV/profile/no-op behavior, live audio
 events, world renderer synthetic dataset/PNG/live wiring, transport selection,
 plaintext protocol-0 login, encrypted Twofish loopback handshake, and the interactive UI:
 login/server/character/creation snapshots and PNGs, UODataSet texture-provider overlay,
