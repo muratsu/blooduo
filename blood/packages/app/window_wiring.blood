@@ -1,0 +1,325 @@
+// Window runtime wiring between the session/scene/options model, `GameController`,
+// and the native `UiWindowBackend` (`ui.WindowHost`).
+//
+// Boundary notes:
+// - `WindowHost` supports fullscreen toggle, logical/min content size, visibility,
+//   display metrics and (capability-gated) panel origin movement.
+// - Borderless chrome and OS maximize/restore are not exposed by `WindowHost`. Those
+//   actions are always applied to the `GameController` model and approximated with
+//   the available logical-size/display-bounds + `set_panel_origin` effects; the
+//   backend records unsupported calls in `WindowEffectLog.rejected`.
+// - OptionsGump game-window size/position/full-size effects are viewport-gump state
+//   (`WorldViewportGump`) in C#, not OS window changes; they stay on the session
+//   viewport path and are intentionally not forwarded here.
+
+namespace classicuo.app
+
+@derive(Copy, Eq)
+pub struct WindowHostGeometry {
+    /// Physical display frame size used by `GameController.SetWindowBorderless`.
+    pub display_size: classicuo.configuration.Point
+    /// Physical usable display bounds used by restore clamping/positioning.
+    pub display_usable: classicuo.renderer.Rect
+    /// Effective window DPI (backing scale * ScreenScale).
+    pub dpi_scale: f32
+    /// Native display backing scale (SDL display scale).
+    pub window_display_scale: f32
+    pub borders: classicuo.client.WindowBorderSizes
+    pub borders_retrieved: bool
+}
+
+pub fn WindowHostGeometry.default(width: i32, height: i32) -> WindowHostGeometry {
+    let w = if width <= 0 { 1 } else { width }
+    let h = if height <= 0 { 1 } else { height }
+    WindowHostGeometry {
+        display_size: classicuo.configuration.Point.new(w, h),
+        display_usable: classicuo.renderer.Rect.new(0, 0, w, h),
+        dpi_scale: 1.0f32,
+        window_display_scale: 1.0f32,
+        borders: classicuo.client.WindowBorderSizes.none(),
+        borders_retrieved: false,
+    }
+}
+
+priv fn app_window_round_i32(v: f32) -> i32 {
+    if v >= 0.0f32 {
+        (v + 0.5f32).to_i32()
+    } else {
+        (v - 0.5f32).to_i32()
+    }
+}
+
+pub fn app_window_logical_dim(physical: i32, dpi_scale: f32) -> u32 {
+    let scale = if dpi_scale > 0.0f32 { dpi_scale } else { 1.0f32 }
+    let v = app_window_round_i32(physical.to_f32() / scale)
+    if v < 1 { 1u32 } else { v.to_u32() }
+}
+
+pub fn WindowHostGeometry.from_display(
+    info: classicuo.graphics.WindowDisplayInfo,
+    screen_scale: f32,
+    borders: classicuo.client.WindowBorderSizes,
+    borders_retrieved: bool,
+) -> WindowHostGeometry {
+    let backing = if info.scale > 0.0f32 { info.scale } else { 1.0f32 }
+    let screen = if screen_scale > 0.0f32 { screen_scale } else { 1.0f32 }
+    let frame_px_w = app_window_round_i32(info.frame.width.to_f32() * backing)
+    let frame_px_h = app_window_round_i32(info.frame.height.to_f32() * backing)
+    let vis_px_x = app_window_round_i32(info.visible.x.to_f32() * backing)
+    let vis_px_y = app_window_round_i32(info.visible.y.to_f32() * backing)
+    let vis_px_w = app_window_round_i32(info.visible.width.to_f32() * backing)
+    let vis_px_h = app_window_round_i32(info.visible.height.to_f32() * backing)
+    WindowHostGeometry {
+        display_size: classicuo.configuration.Point.new(frame_px_w, frame_px_h),
+        display_usable: classicuo.renderer.Rect.new(vis_px_x, vis_px_y, vis_px_w, vis_px_h),
+        dpi_scale: backing * screen,
+        window_display_scale: backing,
+        borders,
+        borders_retrieved,
+    }
+}
+
+pub struct AppWindowRuntime {
+    pub log: classicuo.graphics.WindowEffectLog
+    pub geometry: WindowHostGeometry
+    pub last_scene: Option<classicuo.scenes.SceneType>
+}
+
+pub fn AppWindowRuntime.new(width: i32, height: i32) -> AppWindowRuntime {
+    AppWindowRuntime {
+        log: classicuo.graphics.WindowEffectLog.new(),
+        geometry: WindowHostGeometry.default(width, height),
+        last_scene: .None,
+    }
+}
+
+pub fn AppWindowRuntime.push_effect(mut r: AppWindowRuntime, effect: classicuo.graphics.WindowEffect) {
+    r.log.push_pending(effect)
+}
+
+pub fn AppWindowRuntime.note_pending_applied(mut r: AppWindowRuntime) {
+    r.log.note_pending_applied()
+}
+
+/// Flushes queued effects to the native backend, recording whether the host accepted
+/// each operation.
+pub fn AppWindowRuntime.apply_backend(
+    mut r: AppWindowRuntime,
+    mut win: classicuo.graphics.UiWindowBackend,
+) needs { ui.WindowHost } {
+    let pending = std.mem.take(mut r.log.pending)
+    for effect in pending {
+        if win.apply_effect(effect) {
+            r.log.applied.push(effect)
+        } else {
+            r.log.rejected.push(effect)
+        }
+    }
+}
+
+pub fn AppWindowRuntime.apply_game_load_plan(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    plan: classicuo.scenes.GameWindowLoadPlan,
+) {
+    controller.set_allow_user_resizing(plan.allow_user_resizing)
+    controller.set_window_min_size(plan.min_size.x, plan.min_size.y)
+    let min_w = if plan.logical_min_size.x < 1 { 1u32 } else { plan.logical_min_size.x.to_u32() }
+    let min_h = if plan.logical_min_size.y < 1 { 1u32 } else { plan.logical_min_size.y.to_u32() }
+    r.push_effect(.SetMinSize { width: min_w, height: min_h })
+    match plan.mode {
+        .None => {},
+        .Borderless => {
+            let change = controller.set_window_borderless(
+                true,
+                r.geometry.borders,
+                r.geometry.borders_retrieved,
+                r.geometry.display_size,
+                r.geometry.display_usable,
+                plan.game_window_full_size,
+            )
+            if change.changed {
+                r.push_effect(.SetLogicalSize {
+                    width: app_window_logical_dim(change.size.x, r.geometry.dpi_scale),
+                    height: app_window_logical_dim(change.size.y, r.geometry.dpi_scale),
+                })
+                if change.position_to_usable {
+                    r.push_effect(.SetPosition { x: change.position.x, y: change.position.y })
+                }
+            }
+        },
+        .Maximize => {
+            controller.maximize_window(r.geometry.display_size.x, r.geometry.display_size.y)
+            r.push_effect(.SetLogicalSize {
+                width: app_window_logical_dim(r.geometry.display_size.x, r.geometry.dpi_scale),
+                height: app_window_logical_dim(r.geometry.display_size.y, r.geometry.dpi_scale),
+            })
+        },
+        .SetSize => {
+            if controller.window_maximized {
+                controller.restore_window()
+            }
+            controller.set_window_size(plan.size.x, plan.size.y)
+            if plan.logical_size is .Some(logical) {
+                let w = if logical.x < 1 { 1u32 } else { logical.x.to_u32() }
+                let h = if logical.y < 1 { 1u32 } else { logical.y.to_u32() }
+                r.push_effect(.SetLogicalSize { width: w, height: h })
+            } else {
+                r.push_effect(.SetLogicalSize {
+                    width: app_window_logical_dim(plan.size.x, r.geometry.dpi_scale),
+                    height: app_window_logical_dim(plan.size.y, r.geometry.dpi_scale),
+                })
+            }
+        },
+    }
+}
+
+pub fn AppWindowRuntime.apply_login_load_plan(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    plan: classicuo.scenes.LoginWindowLoadPlan,
+) {
+    controller.set_allow_user_resizing(plan.allow_user_resizing)
+    controller.set_window_min_size(plan.min_size.x, plan.min_size.y)
+    let min_w = if plan.logical_min_size.x < 1 { 1u32 } else { plan.logical_min_size.x.to_u32() }
+    let min_h = if plan.logical_min_size.y < 1 { 1u32 } else { plan.logical_min_size.y.to_u32() }
+    r.push_effect(.SetMinSize { width: min_w, height: min_h })
+    if plan.restore_maximized {
+        controller.restore_window()
+    }
+    controller.set_window_size(plan.size.x, plan.size.y)
+    let lw = if plan.logical_size.x < 1 { 1u32 } else { plan.logical_size.x.to_u32() }
+    let lh = if plan.logical_size.y < 1 { 1u32 } else { plan.logical_size.y.to_u32() }
+    r.push_effect(.SetLogicalSize { width: lw, height: lh })
+}
+
+pub fn AppWindowRuntime.apply_borderless(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    borderless: bool,
+    window_position: Option<classicuo.configuration.Point>,
+    game_window_full_size: bool,
+) {
+    let change = controller.set_window_borderless(
+        borderless,
+        r.geometry.borders,
+        r.geometry.borders_retrieved,
+        r.geometry.display_size,
+        r.geometry.display_usable,
+        game_window_full_size,
+    )
+    if !change.changed {
+        return
+    }
+    r.push_effect(.SetLogicalSize {
+        width: app_window_logical_dim(change.size.x, r.geometry.dpi_scale),
+        height: app_window_logical_dim(change.size.y, r.geometry.dpi_scale),
+    })
+    if change.position_to_usable {
+        r.push_effect(.SetPosition { x: change.position.x, y: change.position.y })
+    } else {
+        let pos = classicuo.client.plan_window_position_by_settings(
+            window_position,
+            r.geometry.borders,
+            r.geometry.borders_retrieved,
+            1,
+            .Some(r.geometry.display_usable),
+        )
+        if pos.apply {
+            r.push_effect(.SetPosition { x: pos.x, y: pos.y })
+        }
+    }
+}
+
+pub fn AppWindowRuntime.apply_fullscreen(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    fullscreen: bool,
+) {
+    if controller.window_fullscreen == fullscreen {
+        return
+    }
+    let _ = controller.set_fullscreen(fullscreen)
+    r.push_effect(.ToggleFullscreen)
+}
+
+pub fn AppWindowRuntime.apply_maximize(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+) {
+    controller.maximize_window(r.geometry.display_size.x, r.geometry.display_size.y)
+    r.push_effect(.SetLogicalSize {
+        width: app_window_logical_dim(r.geometry.display_size.x, r.geometry.dpi_scale),
+        height: app_window_logical_dim(r.geometry.display_size.y, r.geometry.dpi_scale),
+    })
+}
+
+pub fn AppWindowRuntime.apply_restore(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    settings: classicuo.configuration.Settings,
+) {
+    controller.restore_window()
+    let logical = match settings.window_size {
+        .Some(size) => size,
+        .None => classicuo.configuration.Point.new(640, 480),
+    }
+    let lw = if logical.x < 1 { 1u32 } else { logical.x.to_u32() }
+    let lh = if logical.y < 1 { 1u32 } else { logical.y.to_u32() }
+    r.push_effect(.SetLogicalSize { width: lw, height: lh })
+}
+
+pub fn AppWindowRuntime.apply_screen_scale(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    scale: f32,
+) -> bool {
+    let changed = controller.set_screen_scale(scale, r.geometry.window_display_scale)
+    r.geometry.dpi_scale = controller.dpi_scale(r.geometry.window_display_scale)
+    changed
+}
+
+pub fn AppWindowRuntime.apply_mouse_visible(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    visible: bool,
+) {
+    let _ = r
+    controller.set_run_mouse_in_a_separate_thread(visible)
+}
+
+pub fn AppWindowRuntime.apply_refresh_rate(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    fps: i64,
+) {
+    let _ = r
+    let _ = controller.set_refresh_rate(fps)
+}
+
+/// Pipeline/profile bridge: synchronizes the controller and pending effects from the
+/// active profile/settings without a session event stream.
+pub fn AppWindowRuntime.sync_profile_window_options(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    profile: classicuo.configuration.Profile,
+    settings: classicuo.configuration.Settings,
+) {
+    if profile.window_borderless != controller.window_borderless {
+        r.apply_borderless(
+            mut controller,
+            profile.window_borderless,
+            settings.window_position,
+            profile.game_window_full_size,
+        )
+    }
+    if settings.screen_scale != controller.screen_scale {
+        let _ = r.apply_screen_scale(mut controller, settings.screen_scale)
+    }
+    if settings.run_mouse_in_a_separate_thread != controller.run_mouse_in_a_separate_thread {
+        r.apply_mouse_visible(mut controller, settings.run_mouse_in_a_separate_thread)
+    }
+    if settings.fps != controller.refresh_rate {
+        r.apply_refresh_rate(mut controller, settings.fps)
+    }
+}

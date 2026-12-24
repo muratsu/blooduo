@@ -91,6 +91,8 @@ priv struct App5Pipeline {
     keyboard: classicuo.input.KeyboardState
     mouse: classicuo.input.MouseState
     profile: classicuo.configuration.Profile
+    settings: classicuo.configuration.Settings
+    window_runtime: AppWindowRuntime
     is_active: bool
     screenshot_requests: u64
     frame: u64
@@ -321,7 +323,7 @@ priv fn app5_pipeline_new(
     let _ = controller.set_window_title(Option<str>.Some("classicuo.app pipeline"))
     controller.mark_content_loaded()
 
-    App5Pipeline {
+    let pipeline = App5Pipeline {
         width: APP5_FRAME_WIDTH,
         height: APP5_FRAME_HEIGHT,
         version,
@@ -338,6 +340,8 @@ priv fn app5_pipeline_new(
         keyboard: classicuo.input.KeyboardState.new(),
         mouse: classicuo.input.MouseState.new(),
         profile: profile.clone(),
+        settings: settings.clone(),
+        window_runtime: AppWindowRuntime.new(APP5_FRAME_WIDTH.to_i32(), APP5_FRAME_HEIGHT.to_i32()),
         is_active: true,
         screenshot_requests: 0,
         frame: 0,
@@ -352,6 +356,12 @@ priv fn app5_pipeline_new(
         should_close: false,
         plugins: classicuo.session.SessionPluginBridge.new(),
     }
+    pipeline.window_runtime.sync_profile_window_options(
+        mut pipeline.controller,
+        pipeline.profile,
+        pipeline.settings,
+    )
+    pipeline
 }
 
 /// Deterministic opaque SDL-style event id for the WndProc/SdlEvent hook boundary.
@@ -1028,6 +1038,11 @@ priv fn app5_pipeline_step(mut p: App5Pipeline) -> App5StepOutput fails { classi
         mouse_point,
     )
     let _ = p.game_scene.update_ping(tick)
+    p.window_runtime.sync_profile_window_options(
+        mut p.controller,
+        p.profile,
+        p.settings,
+    )
     let outcome = p.controller.advance_frame(classicuo.client.FrameInput {
         elapsed_ms: 16.0f64,
         is_active: p.is_active,
@@ -1056,10 +1071,47 @@ priv fn app5_pipeline_step(mut p: App5Pipeline) -> App5StepOutput fails { classi
 priv fn app5_pipeline_shutdown(mut p: App5Pipeline) {
     p.plugins.on_closing()
     p.main_scene.unload()
+    let result = classicuo.scenes.persist_game_window_unload(
+        mut p.profile,
+        mut p.settings,
+        p.game_scene.scene.camera.bounds,
+        classicuo.renderer.Camera.zoom(p.game_scene.scene.camera),
+        p.width.to_i32(),
+        p.height.to_i32(),
+        p.controller.window_maximized,
+    )
+    if result.set_window_borderless_false && p.controller.window_borderless {
+        p.window_runtime.apply_borderless(
+            mut p.controller,
+            false,
+            p.settings.window_position,
+            p.profile.game_window_full_size,
+        )
+    }
     p.controller.shutdown()
     let _ = p.world.clear()
     let gid = p.gump_id
     classicuo.ui.Ui.dispose(mut p.ui, gid)
+}
+
+priv fn app5_pipeline_sync_window_geometry(
+    mut p: App5Pipeline,
+    mut win: classicuo.graphics.UiWindowBackend,
+) needs { ui.WindowHost } {
+    if win.window_display() is .Some(info) {
+        let borders = p.window_runtime.geometry.borders
+        let borders_retrieved = p.window_runtime.geometry.borders_retrieved
+        let geom = WindowHostGeometry.from_display(
+            info,
+            p.controller.screen_scale,
+            borders,
+            borders_retrieved,
+        )
+        p.window_runtime.geometry = geom
+        if p.controller.display_scale != geom.dpi_scale {
+            let _ = p.controller.initialize_display_scale(geom.window_display_scale)
+        }
+    }
 }
 
 priv fn app5_render_demo_frames_impl(
@@ -1268,6 +1320,8 @@ priv fn app5_run_window(
     let i = 0u64
     let failed = false
     while i < options.frames && !pipeline.should_close && !failed {
+        app5_pipeline_sync_window_geometry(mut pipeline, mut win)
+        pipeline.window_runtime.apply_backend(mut win)
         let events: Vec<classicuo.graphics.WindowEvent> = Vec.new()
         let _ = win.poll_events(0u64, mut events)
         for raw in events {
@@ -1301,6 +1355,7 @@ priv fn app5_run_window(
                 total_commands += step.commands
                 last_hash = step.hash
                 last_frame = step.frame
+                pipeline.window_runtime.apply_backend(mut win)
                 if win.present_frame(last_frame) {
                     presented += 1u64
                 } else {
@@ -1347,8 +1402,9 @@ priv fn app5_run_window(
         plugin_sdl_events: plugins.sdl_events,
         plugin_sdl_events_handled: plugins.sdl_events_handled,
     }
-    win.close()
     app5_pipeline_shutdown(mut pipeline)
+    pipeline.window_runtime.apply_backend(mut win)
+    win.close()
     report.plugin_closed = true
     let line = app5_report_line(report)
     let _ = write_line(line)
