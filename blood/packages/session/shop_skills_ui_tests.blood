@@ -1,0 +1,605 @@
+// Session wiring tests for the ported ShopGump and advanced SkillGumpAdvanced.
+
+namespace classicuo.session
+
+priv fn shop_test_has_log(events: [SessionEvent], message: str) -> bool {
+    for ev in events {
+        if ev is .Log { message: m } {
+            if m == message {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn shop_test_has_outgoing(packets: [OutgoingPacket], id: u8) -> bool {
+    for packet in packets {
+        if packet.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shop_test_has_disposed(events: [SessionEvent], gump: u64) -> bool {
+    for ev in events {
+        if ev is .GumpDisposed { gump: g } {
+            if g == gump {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn shop_test_cliloc_loader(clilocs: [i32], texts: [str]) -> classicuo.assets.ClilocLoader {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0)
+    b.push_u16_le(0)
+    for i in 0..clilocs.len() {
+        b.push_u32_le(clilocs[i].to_u32())
+        b.push_byte(0)
+        let text = texts[i]
+        b.push_u16_le(text.len().to_u16())
+        b.push_str(text)
+    }
+    classicuo.assets.ClilocLoader.from_payload(b.view_of())
+}
+
+priv fn shop_test_add_shop_container(
+    mut s: Session,
+    vendor: u32,
+    container: u32,
+    child_serial: u32,
+    graphic: u16,
+    amount: u16,
+) {
+    let _ = s.state.world.ensure_mobile(vendor.to_u64())
+    let cont = classicuo.world.WorldItem.new(container.to_u64())
+    cont.container = vendor
+    cont.layer = .ShopBuy
+    cont.graphic = 0x2AF8
+    let _ = s.state.world.add_item(cont)
+    let child = classicuo.world.WorldItem.new(child_serial.to_u64())
+    child.graphic = graphic
+    child.hue = 0x0481
+    child.amount = amount
+    let _ = s.state.world.add_item(child)
+    let _ = s.state.world.attach_item_to_container(child_serial.to_u64(), container.to_u64())
+}
+
+test "shop gump packet buy and sell lists keep real items and metadata" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(800, 600)
+    let profile = s.profile.clone()
+    profile.vendor_gump_height = 80
+    s.set_profile(profile)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let vendor: u32 = 0x0000_0030
+    let container: u32 = 0x4000_0030
+    let item_a: u32 = 0x4000_0040
+    let item_b: u32 = 0x4000_0041
+    shop_test_add_shop_container(mut s, vendor, container, item_a, 0x0EED, 2)
+    let child_b = classicuo.world.WorldItem.new(item_b.to_u64())
+    child_b.graphic = 0x0F5E
+    child_b.amount = 3
+    let _ = s.state.world.add_item(child_b)
+    let _ = s.state.world.attach_item_to_container(item_b.to_u64(), container.to_u64())
+
+    // 0x74 BuyList: OpenShopGump first, then ShopItemAdded actions.
+    let buy: Vec<u8> = Vec.new()
+    buy.push_u32_be(container)
+    buy.push_byte(2)
+    buy.push_u32_be(111)
+    buy.push_byte(5)
+    buy.push_str("Sword")
+    buy.push_u32_be(222)
+    buy.push_byte(3)
+    buy.push_str("Axe")
+    assert ses_inject(mut s, 0x74, buy) == 1
+
+    let gid = 0u64
+    let keys = s.shop_states.keys_view().to_vec()
+    assert keys.len() == 1
+    gid = keys[0]
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert g.is_buy_gump && g.serial == vendor
+        assert g.shop_items.len() == 2
+        assert g.shop_items[0].serial == item_a
+        assert g.shop_items[0].price == 111
+        assert g.shop_items[0].name == "Sword"
+        assert g.shop_items[0].in_buy_gump
+        assert g.shop_items[0].name_label_id != 0
+        assert g.shop_items[1].serial == item_b
+        assert g.shop_items[1].price == 222
+        assert g.shop_items[1].name == "Axe"
+        assert s.p5.ui.controls[gid].x == 150 && s.p5.ui.controls[gid].y == 5
+        assert g.vendor_gump_height == 80
+    } else {
+        assert false
+    }
+    assert s.p5.ui.controls[gid].gump_type == .None
+    assert s.p5.ui.controls[gid].local_serial == 0
+    assert s.p5.ui.controls[gid].server_serial == vendor
+    if s.ctx2.ui.shops.get_cloned(vendor.to_u64()) is .Some(shop) {
+        assert shop.items.len() == 2
+    } else {
+        assert false
+    }
+    let events_open = s.drain_events()
+    let saw_open = false
+    for ev in events_open {
+        if ev is .GumpOpened { gump, gump_type, local_serial, server_serial } {
+            if gump == gid {
+                assert gump_type == .None && local_serial == 0 && server_serial == vendor
+                saw_open = true
+            }
+        }
+    }
+    assert saw_open
+
+    // Real tile height drives row height when a dataset is loaded; tooltip metadata
+    // follows ClientFeatures.TooltipsEnabled.
+    let _ = s.tick(16.0f32)
+    assert ses_gump_alive(s, gid)
+    assert s.shop_states.get_cloned(gid) is .Some(_)
+
+    // 0xD6 MegaCliloc in a shop container updates the item name via SetShopName.
+    s.clilocs = shop_test_cliloc_loader([500], ["Shiny Sword"])
+    let opl: Vec<u8> = Vec.new()
+    opl.push_u16_be(0)
+    opl.push_u32_be(item_a)
+    opl.push_u16_be(0)
+    opl.push_u32_be(7)
+    opl.push_u32_be(500)
+    opl.push_u16_be(0)
+    opl.push_u32_be(0)
+    assert ses_inject(mut s, 0xD6, opl) == 1
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        let label = g.shop_items[0].name_label_id
+        assert s.p5.ui.controls[label].label.text == "Shiny Sword at 111gp"
+    } else {
+        assert false
+    }
+
+    // Sell list actions arrive before OpenShopGump; opening must show all sell items.
+    let vendor2: u32 = 0x0000_0031
+    let _ = s.state.world.ensure_mobile(vendor2.to_u64())
+    let sell: Vec<u8> = Vec.new()
+    sell.push_u32_be(vendor2)
+    sell.push_u16_be(2)
+    sell.push_u32_be(0x4000_0050)
+    sell.push_u16_be(0x0E21)
+    sell.push_u16_be(5)
+    sell.push_u16_be(4)
+    sell.push_u16_be(15)
+    sell.push_u16_be(10)
+    sell.push_str("Red Potion")
+    sell.push_u32_be(0x4000_0051)
+    sell.push_u16_be(0x0F5E)
+    sell.push_u16_be(0)
+    sell.push_u16_be(1)
+    sell.push_u16_be(20)
+    sell.push_u16_be(10)
+    sell.push_str("Long Sword")
+    assert ses_inject(mut s, 0x9E, sell) == 1
+    let sell_gid = 0u64
+    let keys2 = s.shop_states.keys_view().to_vec()
+    for gid2 in keys2 {
+        if gid2 != gid {
+            sell_gid = gid2
+        }
+    }
+    assert sell_gid != 0u64
+    if s.shop_states.get_cloned(sell_gid) is .Some(g) {
+        assert !g.is_buy_gump && g.serial == vendor2
+        assert g.shop_items.len() == 2
+        assert g.shop_items[0].serial == 0x4000_0050
+        assert g.shop_items[0].name == "Red Potion"
+        assert g.shop_items[0].name_from_cliloc == false
+        assert g.shop_items[1].serial == 0x4000_0051
+        assert !g.shop_items[1].in_buy_gump
+    } else {
+        assert false
+    }
+    let _ = s.tick(16.0f32)
+    assert ses_gump_alive(s, sell_gid)
+    if s.ctx2.ui.shops.get_cloned(vendor2.to_u64()) is .Some(shop) {
+        assert shop.items.len() == 2
+    } else {
+        assert false
+    }
+
+    // DisposeShopGump packet closes the gump with lifecycle metadata and clears state.
+    let close: Vec<u8> = Vec.new()
+    close.push_u32_be(vendor2)
+    assert ses_inject(mut s, 0x3B, close) == 1
+    assert !ses_gump_alive(s, sell_gid)
+    assert s.shop_states.contains(sell_gid) == false
+    assert shop_test_has_disposed(s.drain_events(), sell_gid)
+}
+
+test "shop gump expander scroll transaction controls and disposal" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(900, 700)
+    let profile = s.profile.clone()
+    profile.vendor_gump_height = 80
+    s.set_profile(profile)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let vendor: u32 = 0x0000_0500
+    let gid = ses_shop_open_gump(mut s, vendor, true, 40, 40, 80)
+    assert gid != 0u64
+    ses_shop_add_item(mut s, vendor, 0x4000_0010, 0x0E21, 0, 5, 10, "Red Potion", false)
+    ses_shop_add_item(mut s, vendor, 0x4000_0011, 0x0F5E, 0, 4, 25, "Sword", true)
+    ses_shop_add_item(mut s, vendor, 0x4000_0012, 0x0E21, 0, 3, 5, "Yellow Potion", false)
+    let _ = s.tick(16.0f32)
+    assert ses_gump_alive(s, gid)
+
+    let expander = if s.shop_states.get_cloned(gid) is .Some(g) { g.expander } else { 0 }
+    let left_middle = if s.shop_states.get_cloned(gid) is .Some(g) { g.left_middle } else { 0 }
+    assert expander != 0 && left_middle != 0
+    let ex = s.p5.ui.screen_x(expander) + 10
+    let ey = s.p5.ui.screen_y(expander) + 10
+    s.ui_mouse_down(ex, ey, .Left)
+    let _ = s.tick(16.0f32)
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert g.is_pressing
+    }
+    s.ui_mouse_move(ex, ey + 40)
+    let _ = s.tick(16.0f32)
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert s.p5.ui.controls[g.left_middle].height == 120
+        assert g.vendor_gump_height == 120
+        assert g.height == 300
+    } else {
+        assert false
+    }
+    assert s.profile.vendor_gump_height == 120
+    s.ui_mouse_up(ex, ey + 40, .Left)
+    let _ = s.tick(16.0f32)
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert !g.is_pressing
+    }
+    let resized_events = s.drain_events()
+    assert shop_test_has_log(resized_events, "shop_resized")
+
+    // Scroll button hold repeats after the 60ms scroll delay and release stops it.
+    let scroll_area = if s.shop_states.get_cloned(gid) is .Some(g) { g.shop_scroll } else { 0 }
+    let left_down = if s.shop_states.get_cloned(gid) is .Some(g) { g.left_down } else { 0 }
+    assert scroll_area != 0 && left_down != 0
+    let bar = s.p5.ui.controls[scroll_area].scroll_area.scrollbar ?? 0
+    assert bar != 0
+    classicuo.ui.Ui.scroll_set_max(mut s.p5.ui, bar, 200)
+    let dx = s.p5.ui.screen_x(left_down) + 5
+    let dy = s.p5.ui.screen_y(left_down) + 5
+    let before_scroll = s.p5.ui.controls[bar].scroll.value
+    s.ui_mouse_down(dx, dy, .Left)
+    let _ = s.tick(70.0f32)
+    let after_scroll = s.p5.ui.controls[bar].scroll.value
+    assert after_scroll > before_scroll
+    assert shop_test_has_log(s.drain_events(), "shop_scroll_left_down")
+    let _ = s.tick(10.0f32)
+    assert s.p5.ui.controls[bar].scroll.value == after_scroll
+    s.ui_mouse_up(dx, dy, .Left)
+    let _ = s.tick(80.0f32)
+    assert s.p5.ui.controls[bar].scroll.value == after_scroll
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert g.button_scroll == .None
+    }
+
+    // Double click adds one transaction row; + / - buttons adjust and remove it.
+    let item_ctrl = if s.shop_states.get_cloned(gid) is .Some(g) { g.shop_items[0].control_id } else { 0 }
+    assert ses_shop_handle_double_click(mut s, gid, item_ctrl, .Left)
+    let _ = s.tick(16.0f32)
+    let add_btn = if s.shop_states.get_cloned(gid) is .Some(g) { g.transaction_items[0].add_button_id } else { 0 }
+    let remove_btn = if s.shop_states.get_cloned(gid) is .Some(g) { g.transaction_items[0].remove_button_id } else { 0 }
+    assert add_btn != 0 && remove_btn != 0
+    assert s.ui_click_control(add_btn)
+    let _ = s.tick(16.0f32)
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert g.transaction_items[0].amount == 2
+        assert g.shop_items[0].amount == 3
+        assert s.p5.ui.controls[g.total_label].label.text == "20"
+    } else {
+        assert false
+    }
+    s.p5.ui.shift_down = true
+    assert s.ui_click_control(remove_btn)
+    s.p5.ui.shift_down = false
+    let _ = s.tick(16.0f32)
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert g.transaction_items.len() == 0
+        assert g.shop_items[0].amount == 5
+        assert s.p5.ui.controls[g.total_label].label.text == "0"
+    } else {
+        assert false
+    }
+    let tx_events = s.drain_events()
+    assert shop_test_has_log(tx_events, "shop_transaction_increased")
+    assert shop_test_has_log(tx_events, "shop_transaction_decreased")
+
+    // Hold-repeat on add button: pressing for >500ms increments while held.
+    assert ses_shop_handle_double_click(mut s, gid, item_ctrl, .Left)
+    let _ = s.tick(16.0f32)
+    let add_btn2 = if s.shop_states.get_cloned(gid) is .Some(g) { g.transaction_items[0].add_button_id } else { 0 }
+    assert ses_shop_handle_mouse_down(mut s, gid, add_btn2, .Left)
+    let _ = s.tick(600.0f32)
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert g.transaction_items[0].amount == 2
+    } else {
+        assert false
+    }
+    assert ses_shop_handle_mouse_up(mut s, gid, add_btn2)
+    let _ = s.tick(16.0f32)
+
+    // Clear restores all shop amounts and keeps the gump alive.
+    let clear = if s.shop_states.get_cloned(gid) is .Some(g) { g.clear } else { 0 }
+    assert clear != 0
+    assert ses_shop_handle_mouse_up(mut s, gid, clear)
+    let _ = s.tick(16.0f32)
+    if s.shop_states.get_cloned(gid) is .Some(g) {
+        assert g.transaction_items.len() == 0
+        assert g.shop_items[0].amount == 5
+    } else {
+        assert false
+    }
+    assert shop_test_has_log(s.drain_events(), "shop_clear")
+
+    // Accept sends 0x3B and emits GumpDisposed while clearing adapter state.
+    let item_ctrl2 = if s.shop_states.get_cloned(gid) is .Some(g) { g.shop_items[0].control_id } else { 0 }
+    assert ses_shop_handle_double_click(mut s, gid, item_ctrl2, .Left)
+    let accept = if s.shop_states.get_cloned(gid) is .Some(g) { g.accept } else { 0 }
+    let _ = s.drain_outgoing()
+    assert ses_shop_handle_mouse_up(mut s, gid, accept)
+    let out = s.drain_outgoing()
+    assert shop_test_has_outgoing(out, 0x3B)
+    assert !ses_gump_alive(s, gid)
+    assert s.shop_states.contains(gid) == false
+    assert s.ctx2.ui.shops.contains(vendor.to_u64()) == false
+    assert shop_test_has_disposed(s.drain_events(), gid)
+    let _ = s.tick(16.0f32)
+    assert s.shop_states.keys_view().to_vec().len() == 0
+
+    // Opening a shop with no items auto-disposes on update with metadata.
+    let empty_gid = ses_shop_open_gump(mut s, 0x501, true, 40, 40, 80)
+    let _ = s.drain_events()
+    let _ = s.tick(16.0f32)
+    assert !ses_gump_alive(s, empty_gid)
+    assert s.shop_states.contains(empty_gid) == false
+    let empty_events = s.drain_events()
+    assert shop_test_has_disposed(empty_events, empty_gid)
+    assert shop_test_has_log(empty_events, "shop_dispose_empty")
+}
+
+test "advanced skills gump opens sorts locks uses and updates" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let profile = s.profile.clone()
+    profile.standard_skills_gump = false
+    s.set_profile(profile)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // 0x3A type 0xFE: two clickable skill definitions (Alchemy, Magery).
+    let defs: Vec<u8> = Vec.new()
+    defs.push_byte(0xFE)
+    defs.push_u16_be(2)
+    defs.push_byte(1)
+    defs.push_byte(7)
+    defs.push_str("Alchemy")
+    defs.push_byte(1)
+    defs.push_byte(6)
+    defs.push_str("Magery")
+    assert ses_inject(mut s, 0x3A, defs) == 1
+
+    // 0x3A type 1 opens the advanced gump and provides two real skill values.
+    let skills: Vec<u8> = Vec.new()
+    skills.push_byte(1)
+    skills.push_u16_be(0)
+    skills.push_u16_be(125)
+    skills.push_u16_be(100)
+    skills.push_byte(0)
+    skills.push_u16_be(1000)
+    skills.push_u16_be(1)
+    skills.push_u16_be(505)
+    skills.push_u16_be(502)
+    skills.push_byte(0)
+    skills.push_u16_be(800)
+    assert ses_inject(mut s, 0x3A, skills) == 1
+
+    assert s.advanced_skills_state is .Some(_)
+    assert s.ctx2.ui.advanced_skills_gump_open
+    assert !s.ctx2.ui.standard_skills_gump_open
+    let gid = if s.advanced_skills_state is .Some(g) { g.id } else { 0 }
+    assert gid != 0u64
+    assert s.p5.ui.controls[gid].gump_type == .SkillMenu
+    assert s.p5.ui.controls[gid].local_serial == 0 && s.p5.ui.controls[gid].server_serial == 0
+    assert s.p5.ui.controls[gid].x == 100 && s.p5.ui.controls[gid].y == 100
+    let open_events = s.drain_events()
+    let saw_open = false
+    for ev in open_events {
+        if ev is .GumpOpened { gump, gump_type, .. } {
+            if gump == gid {
+                assert gump_type == .SkillMenu
+                saw_open = true
+            }
+        }
+    }
+    assert saw_open
+    if s.advanced_skills_state is .Some(g) {
+        assert g.entries.len() >= 2
+        assert g.sort_field == "Name"
+        let alchemy = 0u64
+        let magery = 0u64
+        let magery_value = 0u64
+        for i in 0..g.entries.len() {
+            if g.entries[i].skill_index == 0 {
+                assert g.entries[i].skill_name == "Alchemy"
+                alchemy = g.entries[i].name_label
+            }
+            if g.entries[i].skill_index == 1 {
+                assert g.entries[i].skill_name == "Magery"
+                magery = g.entries[i].value_label
+                magery_value = g.entries[i].control_id
+            }
+        }
+        assert alchemy != 0 && magery != 0 && magery_value != 0
+        assert g.total_real == 60.2
+        assert g.total_value == 63.0
+        assert s.p5.ui.controls[g.total_labels[1]].label.text == "60.2"
+        assert s.p5.ui.controls[g.total_labels[2]].label.text == "63.0"
+        assert s.p5.ui.controls[alchemy].label.text == "Alchemy"
+        assert s.p5.ui.controls[magery].label.text == "50.5"
+    } else {
+        assert false
+    }
+    let _ = s.tick(16.0f32)
+    assert s.advanced_skills_state is .Some(_)
+
+    // Sort buttons toggle sort order and rebuild entries immediately.
+    let sort_name = if s.advanced_skills_state is .Some(g) { g.sort_buttons[0] } else { 0 }
+    assert sort_name != 0
+    assert s.ui_click_control(sort_name)
+    if s.advanced_skills_state is .Some(g) {
+        assert g.sort_asc
+        assert g.entries[0].skill_name != "Alchemy"
+        assert s.p5.ui.controls[g.sort_order_indicator].gump_pic.graphic == 0x0985
+    } else {
+        assert false
+    }
+    let sort_real = if s.advanced_skills_state is .Some(g) { g.sort_buttons[1] } else { 0 }
+    assert s.ui_click_control(sort_real)
+    if s.advanced_skills_state is .Some(g) {
+        assert g.sort_field == "Base"
+        assert g.entries[0].skill_name == "Magery"
+    } else {
+        assert false
+    }
+
+    // Lock icon click cycles the lock, updates real skill state and sends 0x3A.
+    let lock_pic = 0u64
+    if s.advanced_skills_state is .Some(g) {
+        for i in 0..g.entries.len() {
+            if g.entries[i].skill_index == 1 {
+                lock_pic = g.entries[i].lock_pic
+            }
+        }
+    }
+    assert lock_pic != 0
+    let _ = s.drain_outgoing()
+    let lx = s.p5.ui.screen_x(lock_pic) + 8
+    let ly = s.p5.ui.screen_y(lock_pic) + 8
+    s.ui_mouse_down(lx, ly, .Left)
+    s.ui_mouse_up(lx, ly, .Left)
+    let lock_out = s.drain_outgoing()
+    assert shop_test_has_outgoing(lock_out, 0x3A)
+    assert s.ctx2.skills.player_skills[1].lock == .Down
+    if s.advanced_skills_state is .Some(g) {
+        let found_lock = false
+        for i in 0..g.entries.len() {
+            if g.entries[i].skill_index == 1 {
+                assert g.entries[i].lock == .Down
+                assert s.p5.ui.controls[g.entries[i].lock_pic].gump_pic.graphic == 0x0985
+                found_lock = true
+            }
+        }
+        assert found_lock
+    } else {
+        assert false
+    }
+
+    // Active-use button uses the skill index and sends 0x12.
+    let use_btn = 0u64
+    if s.advanced_skills_state is .Some(g) {
+        for i in 0..g.entries.len() {
+            if g.entries[i].skill_index == 1 {
+                use_btn = g.entries[i].active_use ?? 0
+            }
+        }
+    }
+    assert use_btn != 0
+    let _ = s.drain_outgoing()
+    assert s.ui_click_control(use_btn)
+    let use_out = s.drain_outgoing()
+    assert shop_test_has_outgoing(use_out, 0x12)
+
+    // Dragging a clickable skill entry spawns a floating skill button gump.
+    let entry_ctrl = 0u64
+    if s.advanced_skills_state is .Some(g) {
+        entry_ctrl = g.entries[0].control_id
+    }
+    assert entry_ctrl != 0
+    let ex = s.p5.ui.screen_x(entry_ctrl) + 20
+    let ey = s.p5.ui.screen_y(entry_ctrl) + 10
+    s.ui_mouse_down(ex, ey, .Left)
+    s.ui_mouse_move(ex + 10, ey + 10)
+    s.ui_mouse_up(ex + 10, ey + 10, .Left)
+    let skill_gump = 0u64
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type == .SkillButton
+        {
+            skill_gump = i
+        }
+    }
+    assert skill_gump != 0u64
+    assert s.p5.ui.controls[skill_gump].tag == 1
+    assert s.p5.ui.controls[skill_gump].x == ex + 44
+    assert s.p5.ui.controls[skill_gump].y == ey + 22
+    let _ = s.drain_outgoing()
+    let sbx = s.p5.ui.screen_x(skill_gump) + 44
+    let sby = s.p5.ui.screen_y(skill_gump) + 22
+    let _ = s.ui_mouse_double_click(sbx, sby, .Left)
+    let sb_out = s.drain_outgoing()
+    assert shop_test_has_outgoing(sb_out, 0x12)
+
+    // Server single-skill update refreshes values, totals, lock icon and labels.
+    let update: Vec<u8> = Vec.new()
+    update.push_byte(0xFF)
+    update.push_u16_be(1)
+    update.push_u16_be(700)
+    update.push_u16_be(600)
+    update.push_byte(2)
+    update.push_u16_be(900)
+    assert ses_inject(mut s, 0x3A, update) == 1
+    if s.advanced_skills_state is .Some(g) {
+        let magery_found = false
+        for i in 0..g.entries.len() {
+            if g.entries[i].skill_index == 1 {
+                magery_found = true
+                assert g.entries[i].skill_name == "Magery"
+                assert s.p5.ui.controls[g.entries[i].value_label].label.text == "70.0"
+                assert s.p5.ui.controls[g.entries[i].base_label].label.text == "60.0"
+                assert g.entries[i].lock == .Locked
+                assert s.p5.ui.controls[g.entries[i].lock_pic].gump_pic.graphic == 0x082C
+            }
+        }
+        assert magery_found
+        assert s.p5.ui.controls[g.total_labels[1]].label.text == "70.0"
+        assert s.p5.ui.controls[g.total_labels[2]].label.text == "82.5"
+    } else {
+        assert false
+    }
+
+    // Closing the gump clears open metadata; a later open packet creates a new gump.
+    s.p5.ui.dispose(gid)
+    let _ = s.tick(16.0f32)
+    assert s.advanced_skills_state is .None
+    assert !s.ctx2.ui.advanced_skills_gump_open
+    assert shop_test_has_disposed(s.drain_events(), gid)
+    assert ses_inject(mut s, 0x3A, skills) == 1
+    if s.advanced_skills_state is .Some(new_g) {
+        assert new_g.id != gid
+        assert new_g.entries.len() >= 2
+    } else {
+        assert false
+    }
+}

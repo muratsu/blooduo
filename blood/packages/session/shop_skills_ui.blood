@@ -1,0 +1,941 @@
+// Session adapters for the ported ShopGump and SkillGumpAdvanced (advanced skills)
+// models: real layout/art data, mouse hold/release state, gump lifecycle metadata
+// and advanced-skills interactions.
+
+namespace classicuo.session
+
+pub fn ses_gump_alive(s: Session, gid: u64) -> bool {
+    gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed
+}
+
+// ── Shop layout / item metadata ─────────────────────────────────────────────
+
+/// Resolve the four gump-art sizes used by `ShopGump` from loaded data, falling
+/// back to the default 282x240 / 210x240 atlas dimensions when art is unavailable.
+pub fn ses_shop_metrics(s: Session, is_buy: bool) -> classicuo.gumps.ShopMetrics {
+    let metrics = classicuo.gumps.ShopMetrics {}
+    if s.dataset is .Some(ds) {
+        let left_graphic: u16 = if is_buy { 0x0870 } else { 0x0872 }
+        let right_graphic: u16 = if is_buy { 0x0871 } else { 0x0873 }
+        if ds.gump(left_graphic.to_u64()) is .Some(info) {
+            if !info.is_empty() && info.width() > 0 && info.height() > 0 {
+                metrics.left_width = info.width().to_i32()
+                metrics.left_height = info.height().to_i32()
+            }
+        }
+        if ds.gump(right_graphic.to_u64()) is .Some(info) {
+            if !info.is_empty() && info.width() > 0 && info.height() > 0 {
+                metrics.right_width = info.width().to_i32()
+                metrics.right_height = info.height().to_i32()
+            }
+        }
+    }
+    metrics
+}
+
+/// ClassicUO `ShopItem` uses the static tile height for real item serials so tall
+/// shop rows get the same visual height as the item artwork.
+pub fn ses_shop_item_tile_height(s: Session, serial: u32, graphic: u16) -> i32 {
+    if !classicuo.game.is_item(serial) {
+        return 0
+    }
+    if s.dataset is .Some(ds) {
+        if ds.static_tile(graphic.to_u64()) is .Some(tile) {
+            return tile.height().to_i32()
+        }
+    }
+    0
+}
+
+pub fn ses_shop_apply_item_tooltips(mut s: Session, g: classicuo.gumps.ShopGump) {
+    let enabled = s.p5.features.tooltips_enabled
+    for i in 0..g.shop_items.len() {
+        let item = g.shop_items[i]
+        if item.control_id < s.p5.ui.controls.len()
+            && !s.p5.ui.controls[item.control_id].is_disposed
+        {
+            if enabled && classicuo.game.is_valid(item.serial) {
+                classicuo.ui.Ui.set_tooltip_entity(mut s.p5.ui, item.control_id, item.serial)
+            } else if !enabled {
+                classicuo.ui.Ui.clear_tooltip(mut s.p5.ui, item.control_id)
+            }
+        }
+    }
+}
+
+pub fn ses_shop_process_events(mut s: Session, g_base: classicuo.gumps.ShopGump) -> classicuo.gumps.ShopGump {
+    let g = g_base.clone()
+    let events = std.mem.take(mut g.events)
+    for ev in events {
+        match ev {
+            .AddItem => {
+                s.events.push(SessionEvent.Log { message: "shop_item_added" })
+            },
+            .SelectItem => {
+                s.events.push(SessionEvent.Log { message: "shop_item_selected" })
+            },
+            .TransactionAdded => {
+                s.events.push(SessionEvent.Log { message: "shop_transaction_added" })
+            },
+            .TransactionRemoved => {
+                s.events.push(SessionEvent.Log { message: "shop_transaction_removed" })
+            },
+            .TransactionIncreased => {
+                s.events.push(SessionEvent.Log { message: "shop_transaction_increased" })
+            },
+            .TransactionDecreased => {
+                s.events.push(SessionEvent.Log { message: "shop_transaction_decreased" })
+            },
+            .Accept => {
+                s.events.push(SessionEvent.Log { message: "shop_accept" })
+            },
+            .Clear => {
+                s.events.push(SessionEvent.Log { message: "shop_clear" })
+            },
+            .ScrollLeftUp => {
+                s.events.push(SessionEvent.Log { message: "shop_scroll_left_up" })
+            },
+            .ScrollLeftDown => {
+                s.events.push(SessionEvent.Log { message: "shop_scroll_left_down" })
+            },
+            .ScrollRightUp => {
+                s.events.push(SessionEvent.Log { message: "shop_scroll_right_up" })
+            },
+            .ScrollRightDown => {
+                s.events.push(SessionEvent.Log { message: "shop_scroll_right_down" })
+            },
+            .Resized => {
+                s.events.push(SessionEvent.Log { message: "shop_resized" })
+            },
+            .DisposeEmpty => {
+                s.events.push(SessionEvent.Log { message: "shop_dispose_empty" })
+            },
+        }
+    }
+    g
+}
+
+priv fn ses_shop_remove_order(mut s: Session, vendor: u64) {
+    let idx: u64 = 0
+    while idx < s.ctx2.ui.shop_order.len() {
+        if s.ctx2.ui.shop_order[idx] == vendor {
+            let _ = s.ctx2.ui.shop_order.try_remove(idx)
+        } else {
+            idx += 1
+        }
+    }
+}
+
+pub fn ses_shop_cleanup_disposed(mut s: Session, gump: u64, vendor: u32) {
+    let _ = s.shop_states.remove(gump)
+    let _ = s.ctx2.ui.shops.remove(vendor.to_u64())
+    ses_shop_remove_order(mut s, vendor.to_u64())
+    if s.shop_drag_gump == gump {
+        s.shop_drag_active = false
+        s.shop_drag_gump = 0u64
+        s.shop_drag_start_y = 0
+    }
+}
+
+/// Re-stores a live shop gump or removes it and emits lifecycle metadata.
+pub fn ses_shop_store_or_dispose(
+    mut s: Session,
+    gump: u64,
+    g_base: classicuo.gumps.ShopGump,
+) -> bool {
+    let g = ses_shop_process_events(mut s, g_base)
+    if ses_gump_alive(s, g.id) {
+        ses_shop_apply_item_tooltips(mut s, g)
+        let _ = s.shop_states.insert(gump, g)
+        true
+    } else {
+        let vendor = g.serial
+        ses_shop_cleanup_disposed(mut s, gump, vendor)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        false
+    }
+}
+
+pub fn ses_shop_refresh_item_tooltips(mut s: Session, gump: u64) {
+    if s.shop_states.get_cloned(gump) is .Some(g_base) {
+        let g = g_base
+        ses_shop_apply_item_tooltips(mut s, g)
+    }
+}
+
+// ── Shop mouse and transaction interactions ─────────────────────────────────
+
+pub fn ses_shop_handle_mouse_down(
+    mut s: Session,
+    gump: u64,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    let .Some(g_base) = s.shop_states.get_cloned(gump) else { return false }
+    let g = g_base
+    if !ses_gump_alive(s, g.id) {
+        let vendor = g.serial
+        ses_shop_cleanup_disposed(mut s, gump, vendor)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        return false
+    }
+    let handled = false
+    if button == .Left {
+        if target == g.expander {
+            classicuo.gumps.ShopGump.on_expander_mouse_down(mut g, mut s.p5.ui)
+            s.shop_drag_active = true
+            s.shop_drag_gump = gump
+            s.shop_drag_start_y = s.p5.ui.mouse_position.y
+            handled = true
+        } else if target == g.left_up {
+            classicuo.gumps.ShopGump.set_button_scroll(mut g, .LeftScrollUp)
+            handled = true
+        } else if target == g.left_down {
+            classicuo.gumps.ShopGump.set_button_scroll(mut g, .LeftScrollDown)
+            handled = true
+        } else if target == g.right_up {
+            classicuo.gumps.ShopGump.set_button_scroll(mut g, .RightScrollUp)
+            handled = true
+        } else if target == g.right_down {
+            classicuo.gumps.ShopGump.set_button_scroll(mut g, .RightScrollDown)
+            handled = true
+        } else {
+            let now = s.now_ms.to_u64()
+            for i in 0..g.transaction_items.len() {
+                if g.transaction_items[i].add_button_id == target {
+                    g.transaction_items[i].pressed_add = true
+                    g.transaction_items[i].pressed_remove = false
+                    g.transaction_items[i].status = 2
+                    g.transaction_items[i].step_changer = 0
+                    g.transaction_items[i].t0 = now + 500u64
+                    handled = true
+                } else if g.transaction_items[i].remove_button_id == target {
+                    g.transaction_items[i].pressed_remove = true
+                    g.transaction_items[i].pressed_add = false
+                    g.transaction_items[i].status = 2
+                    g.transaction_items[i].step_changer = 0
+                    g.transaction_items[i].t0 = now + 500u64
+                    handled = true
+                }
+            }
+        }
+    }
+    let _ = s.shop_states.insert(gump, g)
+    handled
+}
+
+pub fn ses_shop_flush_shop_requests(
+    mut s: Session,
+    g_base: classicuo.gumps.ShopGump,
+) -> classicuo.gumps.ShopGump {
+    let g = g_base.clone()
+    if g.requests.len() > 0u64 {
+        for i in 0..g.requests.len() {
+            let req = g.requests[i]
+            let items = Vec.new<(u32, u16)>()
+            for it in req.items {
+                items.push((it.serial, it.amount))
+            }
+            let payload = if req.is_buy {
+                classicuo.network.build_buy_request(-1, req.serial, items.view_of())
+            } else {
+                classicuo.network.build_sell_request(-1, req.serial, items.view_of())
+            }
+            if payload.len() > 0 {
+                let id = payload[0]
+                ses_queue_packet(mut s, id, payload)
+            }
+        }
+        g.requests.clear()
+    }
+    g
+}
+
+pub fn ses_shop_handle_mouse_up_full(
+    mut s: Session,
+    gump: u64,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    let _ = button
+    let .Some(g_base) = s.shop_states.get_cloned(gump) else { return false }
+    let g = g_base
+    if !ses_gump_alive(s, g.id) {
+        let vendor = g.serial
+        ses_shop_cleanup_disposed(mut s, gump, vendor)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        return false
+    }
+    if target == g.expander {
+        classicuo.gumps.ShopGump.on_expander_mouse_up(mut g)
+        if s.shop_drag_gump == gump {
+            s.shop_drag_active = false
+            s.shop_drag_gump = 0u64
+            s.shop_drag_start_y = 0
+        }
+    } else if target == g.left_up
+        || target == g.left_down
+        || target == g.right_up
+        || target == g.right_down
+    {
+        classicuo.gumps.ShopGump.set_button_scroll(mut g, .None)
+    } else {
+        for i in 0..g.transaction_items.len() {
+            if g.transaction_items[i].add_button_id == target
+                || g.transaction_items[i].remove_button_id == target
+            {
+                g.transaction_items[i].pressed_add = false
+                g.transaction_items[i].pressed_remove = false
+                g.transaction_items[i].status = 0
+                g.transaction_items[i].step_changer = 1
+                g.transaction_items[i].steps_done = 1
+            }
+        }
+    }
+    if target == g.accept {
+        classicuo.gumps.ShopGump.on_button_click(mut g, mut s.p5.ui, 0)
+    } else if target == g.clear {
+        classicuo.gumps.ShopGump.on_button_click(mut g, mut s.p5.ui, 1)
+    } else if ses_shop_item_serial(s, g, target) is .Some(serial) {
+        classicuo.gumps.ShopGump.on_shop_item_click(mut g, mut s.p5.ui, serial)
+    }
+    let g2 = ses_shop_flush_shop_requests(mut s, g)
+    let _ = ses_shop_store_or_dispose(mut s, gump, g2)
+    true
+}
+
+pub fn ses_shop_item_serial(
+    s: Session,
+    g: classicuo.gumps.ShopGump,
+    target: u64,
+) -> Option<u32> {
+    let cur = target
+    let mut_guard: i32 = 0
+    while cur < s.p5.ui.controls.len() && mut_guard < 16 {
+        for i in 0..g.shop_items.len() {
+            if g.shop_items[i].control_id == cur {
+                return .Some(g.shop_items[i].serial)
+            }
+        }
+        if cur == g.id {
+            break
+        }
+        let .Some(parent) = s.p5.ui.controls[cur].parent else { break }
+        cur = parent
+        mut_guard += 1
+    }
+    if target < s.p5.ui.controls.len() {
+        let ser = s.p5.ui.controls[target].local_serial
+        if ser != 0 {
+            for i in 0..g.shop_items.len() {
+                if g.shop_items[i].serial == ser {
+                    return .Some(ser)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn ses_shop_process_transaction_holds(
+    mut s: Session,
+    mut g: classicuo.gumps.ShopGump,
+    now: u64,
+) {
+    let serials = Vec.new<u32>()
+    let adds = Vec.new<bool>()
+    let removes = Vec.new<bool>()
+    for i in 0..g.transaction_items.len() {
+        let ti = g.transaction_items[i]
+        if ti.status == 2 && now > ti.t0 && (ti.pressed_add || ti.pressed_remove) {
+            serials.push(ti.serial)
+            adds.push(ti.pressed_add)
+            removes.push(ti.pressed_remove)
+        }
+    }
+    for h in 0..serials.len() {
+        let serial = serials[h]
+        let mut_idx: i64 = -1
+        for i in 0..g.transaction_items.len() {
+            if g.transaction_items[i].serial == serial {
+                mut_idx = i.to_i64()
+            }
+        }
+        if mut_idx < 0 {
+            continue
+        }
+        let idx = mut_idx.to_u64()
+        let step = g.transaction_items[idx].step_changer
+        g.transaction_items[idx].t0 = now + (45 - step).to_u64()
+        if adds[h] {
+            classicuo.gumps.ShopGump.on_transaction_increase(mut g, mut s.p5.ui, serial)
+        } else if removes[h] {
+            classicuo.gumps.ShopGump.on_transaction_decrease(
+                mut g,
+                mut s.p5.ui,
+                serial,
+                s.p5.ui.shift_down,
+            )
+        }
+        let mut_found: i64 = -1
+        for i in 0..g.transaction_items.len() {
+            if g.transaction_items[i].serial == serial {
+                mut_found = i.to_i64()
+            }
+        }
+        if mut_found >= 0 {
+            let idx2 = mut_found.to_u64()
+            g.transaction_items[idx2].steps_done += 1
+            if g.transaction_items[idx2].step_changer < 45
+                && g.transaction_items[idx2].steps_done % 3 == 0
+            {
+                g.transaction_items[idx2].step_changer += 2
+            }
+        }
+    }
+}
+
+pub fn ses_shop_update_one_gump(mut s: Session, gump: u64, now: u64) -> bool {
+    let .Some(g_base) = s.shop_states.get_cloned(gump) else { return false }
+    let g = g_base
+    if !ses_gump_alive(s, g.id) {
+        let vendor = g.serial
+        ses_shop_cleanup_disposed(mut s, gump, vendor)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        return false
+    }
+    if s.shop_drag_active && s.shop_drag_gump == gump && !s.p5.ui.left_pressed {
+        classicuo.gumps.ShopGump.on_expander_mouse_up(mut g)
+        s.shop_drag_active = false
+        s.shop_drag_gump = 0u64
+        s.shop_drag_start_y = 0
+    }
+    ses_shop_process_transaction_holds(mut s, mut g, now)
+    let gold = s.state.player_stats.gold
+    let drag_offset: i32 = 0
+    if s.shop_drag_active && s.shop_drag_gump == gump && s.p5.ui.left_pressed {
+        drag_offset = s.p5.ui.mouse_position.y - s.shop_drag_start_y
+    }
+    let old_height = g.vendor_gump_height
+    classicuo.gumps.ShopGump.update(
+        mut g,
+        mut s.p5.ui,
+        now,
+        s.phase == .InGame,
+        drag_offset,
+        gold,
+    )
+    let g2 = ses_shop_process_events(mut s, g)
+    let vendor = g2.serial
+    if !ses_gump_alive(s, g2.id) {
+        ses_shop_cleanup_disposed(mut s, gump, vendor)
+        s.events.push(SessionEvent.GumpDisposed { gump })
+        return false
+    }
+    if g2.vendor_gump_height != old_height {
+        s.profile.vendor_gump_height = g2.vendor_gump_height.to_i64()
+    }
+    if ses_gump_alive(s, g2.id) {
+        s.p5.ui.controls[g2.id].server_serial = vendor
+        g2.x = s.p5.ui.controls[g2.id].x
+        g2.y = s.p5.ui.controls[g2.id].y
+    }
+    ses_shop_apply_item_tooltips(mut s, g2)
+    let _ = s.shop_states.insert(gump, g2)
+    true
+}
+
+pub fn ses_shop_drag_mouse_move(mut s: Session) {
+    if !s.shop_drag_active || !s.p5.ui.left_pressed {
+        return
+    }
+    let gid = s.shop_drag_gump
+    let _ = ses_shop_update_one_gump(mut s, gid, s.now_ms.to_u64())
+}
+
+pub fn ses_shop_release_drag(mut s: Session) {
+    if !s.shop_drag_active {
+        return
+    }
+    let gid = s.shop_drag_gump
+    if s.shop_states.get_cloned(gid) is .Some(g_base) {
+        let g = g_base
+        classicuo.gumps.ShopGump.on_expander_mouse_up(mut g)
+        let _ = s.shop_states.insert(gid, g)
+    }
+    s.shop_drag_active = false
+    s.shop_drag_gump = 0u64
+    s.shop_drag_start_y = 0
+}
+
+pub fn ses_shop_set_name(
+    mut s: Session,
+    container_serial: u32,
+    entity_serial: u32,
+    name: str,
+) {
+    let _ = s.ctx2.item_names.insert(entity_serial.to_u64(), name.clone())
+    let _ = s.ctx2.item_names.insert(container_serial.to_u64(), name.clone())
+    let keys = s.shop_states.keys_view().to_vec()
+    for gid in keys {
+        if s.shop_states.get_cloned(gid) is .Some(g_base) {
+            if g_base.serial == container_serial {
+                let g = g_base
+                let found = false
+                let from_cliloc = false
+                for i in 0..g.shop_items.len() {
+                    if g.shop_items[i].serial == entity_serial {
+                        found = true
+                        from_cliloc = g.shop_items[i].name_from_cliloc
+                    }
+                }
+                if found {
+                    if from_cliloc {
+                        classicuo.gumps.ShopGump.set_shop_item_name(
+                            mut g,
+                            mut s.p5.ui,
+                            entity_serial,
+                            name.clone(),
+                            true,
+                        )
+                    } else {
+                        classicuo.gumps.ShopGump.set_name_to(
+                            mut g,
+                            mut s.p5.ui,
+                            entity_serial,
+                            name.clone(),
+                        )
+                    }
+                    let g2 = ses_shop_process_events(mut s, g)
+                    let _ = s.shop_states.insert(gid, g2)
+                }
+            }
+        }
+    }
+    s.events.push(SessionEvent.Log { message: "shop_name_set" })
+}
+
+// ── Advanced skills gump adapter ────────────────────────────────────────────
+
+pub fn ses_advanced_skills_infos(s: Session) -> Vec<classicuo.gumps.AdvancedSkill> {
+    let infos = ses_skill_infos(s)
+    let out = Vec.new<classicuo.gumps.AdvancedSkill>()
+    for i in 0..infos.len() {
+        let info = infos[i]
+        out.push(classicuo.gumps.AdvancedSkill {
+            name: info.name.clone(),
+            base: info.base,
+            value: info.value,
+            cap: info.cap,
+            index: i.to_u16(),
+            is_clickable: info.is_clickable,
+            lock: info.lock,
+        })
+    }
+    out
+}
+
+priv fn ses_skills_lock_code(lock: classicuo.game.Lock) -> u8 {
+    match lock {
+        .Up => 0u8,
+        .Down => 1u8,
+        .Locked => 2u8,
+    }
+}
+
+pub fn ses_advanced_skills_open_gump(mut s: Session, x: i32, y: i32) -> u64 {
+    if s.advanced_skills_state.clone() is .Some(g_base) {
+        let g = g_base
+        if ses_gump_alive(s, g.id) {
+            s.p5.ui.bring_on_top(g.id)
+            return g.id
+        }
+        s.advanced_skills_state = .None
+        s.ctx2.ui.advanced_skills_gump_open = false
+    }
+    let skills = ses_advanced_skills_infos(s)
+    let state_base = classicuo.gumps.skill_gump_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        skills.view_of(),
+    )
+    let state = state_base
+    let id = state.id
+    s.p5.ui.controls[id].x = x
+    s.p5.ui.controls[id].y = y
+    s.p5.ui.controls[id].local_serial = 0
+    s.p5.ui.controls[id].server_serial = 0
+    s.p5.ui.controls[id].can_move = true
+    s.p5.ui.controls[id].gump_type = .SkillMenu
+    let state_mut = state
+    classicuo.gumps.skill_gump_build_entries(mut s.p5.ui, mut state_mut)
+    s.advanced_skills_state = .Some(state_mut)
+    s.ctx2.ui.advanced_skills_gump_open = true
+    s.ctx2.ui.standard_skills_gump_open = false
+    s.events.push(SessionEvent.GumpOpened {
+        gump: id,
+        gump_type: .SkillMenu,
+        local_serial: 0,
+        server_serial: 0,
+    })
+    id
+}
+
+pub fn ses_advanced_skills_refresh(mut s: Session, now: u64) -> bool {
+    let _ = now
+    let .Some(state_base) = s.advanced_skills_state.clone() else { return false }
+    let state = state_base
+    if !ses_gump_alive(s, state.id) {
+        ses_advanced_skills_mark_disposed(mut s, state.id)
+        return false
+    }
+    let skills = ses_advanced_skills_infos(s)
+    state.skills = skills
+    classicuo.gumps.skill_gump_force_update(mut state)
+    classicuo.gumps.skill_gump_build_entries(mut s.p5.ui, mut state)
+    s.advanced_skills_state = .Some(state)
+    true
+}
+
+pub fn ses_advanced_skills_tick(mut s: Session, now: u64) {
+    let .Some(state_base) = s.advanced_skills_state.clone() else { return }
+    let state = state_base
+    if !ses_gump_alive(s, state.id) {
+        ses_advanced_skills_mark_disposed(mut s, state.id)
+        return
+    }
+    if state.update_needed {
+        let state_mut = state
+        classicuo.gumps.skill_gump_update(mut s.p5.ui, mut state_mut, now)
+        s.advanced_skills_state = .Some(state_mut)
+    }
+}
+
+pub fn ses_advanced_skills_mark_disposed(mut s: Session, gump: u64) {
+    s.advanced_skills_state = .None
+    s.ctx2.ui.advanced_skills_gump_open = false
+    s.events.push(SessionEvent.GumpDisposed { gump })
+}
+
+pub fn ses_advanced_skills_sync_disposed(mut s: Session) {
+    if s.advanced_skills_state.clone() is .Some(g_base) {
+        let g = g_base
+        if !ses_gump_alive(s, g.id) {
+            ses_advanced_skills_mark_disposed(mut s, g.id)
+        }
+    }
+}
+
+pub fn ses_standard_skills_mark_disposed(mut s: Session, gump: u64) {
+    s.skills_state = .None
+    s.ctx2.ui.standard_skills_gump_open = false
+    s.events.push(SessionEvent.GumpDisposed { gump })
+}
+
+pub fn ses_standard_skills_sync_disposed(mut s: Session) {
+    if s.skills_state.clone() is .Some(g_base) {
+        let g = g_base
+        if !ses_gump_alive(s, g.id) {
+            ses_standard_skills_mark_disposed(mut s, g.id)
+        }
+    }
+}
+
+pub fn ses_skills_handle_button_gump(
+    mut s: Session,
+    gump: u64,
+    source: u64,
+    button: i32,
+) -> bool {
+    if s.skills_state.clone() is .Some(g_base) {
+        let g = g_base
+        if g.id == gump {
+            return ses_skills_handle_button(mut s, source, button)
+        }
+    }
+    ses_advanced_skills_handle_button(mut s, gump, source, button)
+}
+
+pub fn ses_skills_handle_mouse_up_gump(
+    mut s: Session,
+    gump: u64,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if s.skills_state.clone() is .Some(g_base) {
+        let g = g_base
+        if g.id == gump {
+            return ses_skills_handle_mouse_up(mut s, target, button)
+        }
+    }
+    ses_advanced_skills_handle_mouse_up(mut s, gump, target, button)
+}
+
+pub fn ses_advanced_skills_handle_button(
+    mut s: Session,
+    gump: u64,
+    source: u64,
+    button: i32,
+) -> bool {
+    let .Some(state_base) = s.advanced_skills_state.clone() else { return false }
+    let state = state_base
+    if state.id != gump {
+        return false
+    }
+    if !ses_gump_alive(s, state.id) {
+        ses_advanced_skills_mark_disposed(mut s, state.id)
+        return false
+    }
+    let button_id = button
+    let handled = false
+    if source < s.p5.ui.controls.len()
+        && s.p5.ui.controls[source].kind == .Button
+    {
+        let ctrl_button = s.p5.ui.controls[source].button.button_id
+        let _ = ctrl_button
+    }
+    for i in 0..state.entries.len() {
+        if state.entries[i].active_use == .Some(source) {
+            if classicuo.gumps.skill_entry_on_button_click(
+                state,
+                state.entries[i].control_id,
+                1,
+            ) is .Some(skill_index)
+            {
+                if s.request_action(.UseSkill { index: skill_index.to_i32() }) {
+                    handled = true
+                }
+            }
+        }
+    }
+    if !handled {
+        let matched_sort = false
+        for i in 0..state.sort_buttons.len() {
+            if state.sort_buttons[i] == source {
+                matched_sort = true
+            }
+        }
+        if !matched_sort
+            && (source == state.id || source == 0u64)
+            && button >= 1
+            && button <= 4
+        {
+            matched_sort = true
+        }
+        if matched_sort {
+            let sort_id = if button_id >= 1 && button_id <= 4 {
+                button_id
+            } else if source < s.p5.ui.controls.len()
+                && s.p5.ui.controls[source].kind == .Button
+            {
+                s.p5.ui.controls[source].button.button_id
+            } else {
+                button_id
+            }
+            classicuo.gumps.skill_gump_on_button_click(mut s.p5.ui, mut state, sort_id)
+            classicuo.gumps.skill_gump_build_entries(mut s.p5.ui, mut state)
+            s.advanced_skills_state = .Some(state)
+            return true
+        }
+    }
+    s.advanced_skills_state = .Some(state)
+    handled
+}
+
+pub fn ses_advanced_skills_try_begin_drag(mut s: Session, target: u64) -> bool {
+    let .Some(state_base) = s.advanced_skills_state.clone() else { return false }
+    let state = state_base
+    if !ses_gump_alive(s, state.id) || target >= s.p5.ui.controls.len() {
+        return false
+    }
+    if s.p5.ui.controls[target].kind == .Button {
+        return false
+    }
+    let cur = target
+    let guard: i32 = 0
+    while cur < s.p5.ui.controls.len() && guard < 12 {
+        for i in 0..state.entries.len() {
+            let entry = state.entries[i]
+            if entry.control_id == cur {
+                if target == entry.lock_pic || entry.active_use == .Some(target) {
+                    return false
+                }
+                s.advanced_drag_active = true
+                s.advanced_drag_gump = state.id
+                s.advanced_drag_entry = entry.control_id
+                s.advanced_drag_start_x = s.p5.ui.mouse_position.x
+                s.advanced_drag_start_y = s.p5.ui.mouse_position.y
+                return true
+            }
+        }
+        if cur == state.id {
+            break
+        }
+        let .Some(parent) = s.p5.ui.controls[cur].parent else { break }
+        cur = parent
+    }
+    false
+}
+
+pub fn ses_advanced_skills_end_drag(mut s: Session) {
+    s.advanced_drag_active = false
+    s.advanced_drag_gump = 0u64
+    s.advanced_drag_entry = 0u64
+}
+
+pub fn ses_advanced_skills_drag_move(mut s: Session) {
+    if !s.advanced_drag_active || !s.p5.ui.left_pressed {
+        return
+    }
+    let moved_x = s.p5.ui.mouse_position.x != s.advanced_drag_start_x
+    let moved_y = s.p5.ui.mouse_position.y != s.advanced_drag_start_y
+    if !moved_x && !moved_y {
+        return
+    }
+    s.advanced_drag_active = false
+    let .Some(state_base) = s.advanced_skills_state.clone() else { return }
+    let state = state_base
+    if state.id != s.advanced_drag_gump {
+        return
+    }
+    let half_w: i32 = 44
+    let half_h: i32 = 22
+    if s.dataset is .Some(ds) {
+        if ds.gump(0x24B8) is .Some(info) && !info.is_empty() {
+            let w = info.width().to_i32()
+            let h = info.height().to_i32()
+            if w > 0 && h > 0 {
+                half_w = w >> 1
+                half_h = h >> 1
+            }
+        }
+    }
+    if classicuo.gumps.skill_entry_drag_begin(
+        state,
+        s.advanced_drag_entry,
+        true,
+        s.advanced_drag_start_x,
+        s.advanced_drag_start_y,
+        half_w,
+        half_h,
+    ) is .Some(spawn) {
+        for i in 0..state.entries.len() {
+            if state.entries[i].control_id == s.advanced_drag_entry {
+                let idx = spawn.skill_index.to_i32()
+                let old_ids = s.p5.ui.controls.len()
+                for j in 0..old_ids {
+                    if s.p5.ui.controls[j].kind == .Gump
+                        && !s.p5.ui.controls[j].is_disposed
+                        && s.p5.ui.controls[j].gump_type == .SkillButton
+                        && s.p5.ui.controls[j].tag == idx.to_i64()
+                    {
+                        s.p5.ui.dispose(j)
+                        s.events.push(SessionEvent.GumpDisposed { gump: j })
+                    }
+                }
+                let btn = classicuo.gumps.SkillButtonGump.new(
+                    mut s.p5.ui,
+                    classicuo.gumps.SkillButtonSkillInfo.new(idx, state.entries[i].skill_name.clone()),
+                    spawn.x,
+                    spawn.y,
+                )
+                s.p5.ui.controls[btn.id].tag = idx.to_i64()
+                s.events.push(SessionEvent.GumpOpened {
+                    gump: btn.id,
+                    gump_type: .SkillButton,
+                    local_serial: 0,
+                    server_serial: 0,
+                })
+            }
+        }
+    }
+}
+
+pub fn ses_skill_button_skill_index(s: Session, gump: u64) -> i32 {
+    if gump >= s.p5.ui.controls.len() || s.p5.ui.controls[gump].is_disposed {
+        return -1
+    }
+    s.p5.ui.controls[gump].tag.to_i32()
+}
+
+pub fn ses_skill_button_mouse_up(
+    mut s: Session,
+    gump: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if button != .Left || s.p5.ui.alt_down || !s.profile.cast_spells_by_one_click {
+        return false
+    }
+    let idx = ses_skill_button_skill_index(s, gump)
+    if idx < 0 {
+        return false
+    }
+    s.request_action(.UseSkill { index: idx })
+}
+
+pub fn ses_skill_button_double_click(
+    mut s: Session,
+    gump: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if button != .Left || s.p5.ui.alt_down || s.profile.cast_spells_by_one_click {
+        return false
+    }
+    let idx = ses_skill_button_skill_index(s, gump)
+    if idx < 0 {
+        return false
+    }
+    s.request_action(.UseSkill { index: idx })
+}
+
+pub fn ses_advanced_skills_handle_mouse_up(
+    mut s: Session,
+    gump: u64,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if button != .Left {
+        return false
+    }
+    let .Some(state_base) = s.advanced_skills_state.clone() else { return false }
+    let state = state_base
+    if state.id != gump {
+        return false
+    }
+    if !ses_gump_alive(s, state.id) {
+        ses_advanced_skills_mark_disposed(mut s, state.id)
+        return false
+    }
+    for i in 0..state.entries.len() {
+        if state.entries[i].lock_pic == target {
+            let entry_cid = state.entries[i].control_id
+            if classicuo.gumps.skill_entry_on_lock_click(
+                mut s.p5.ui,
+                mut state,
+                entry_cid,
+            ) is .Some(change)
+            {
+                for j in 0..state.skills.len() {
+                    if state.skills[j].index == change.index {
+                        state.skills[j].lock = change.lock
+                    }
+                }
+                let idx = change.index.to_u64()
+                if idx < s.ctx2.skills.player_skills.len() {
+                    let slot = s.ctx2.skills.player_skills[idx]
+                    slot.lock = change.lock
+                    s.ctx2.skills.player_skills[idx] = slot
+                }
+                let code = ses_skills_lock_code(change.lock)
+                let _ = s.request_action(.ChangeSkillLock {
+                    skill_index: change.index,
+                    lock_state: code,
+                })
+                s.advanced_skills_state = .Some(state)
+                return true
+            }
+        }
+    }
+    s.advanced_skills_state = .Some(state)
+    false
+}
