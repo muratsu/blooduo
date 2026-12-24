@@ -30,7 +30,7 @@ decoding or playback, so it is intentionally not a dependency.
   `play_clip(clip_id, VoiceParams) -> Option<VoiceId>`,
   `play_stream(format, data, params, eof) -> Option<VoiceId>`, `push_stream`, `finish_stream`,
   `set_volume` / `set_pan` / `set_priority` / `set_looping` / `set_distance`, `set_listener`,
-  `pause` / `resume` / `stop` / `stop_all` / `pause_all` / `resume_all`, `fade_out(voice, ms)` /
+  `pause` / `resume` / `stop` / `stop_all` / `stop_all_except` / `pause_all` / `resume_all`, `fade_out(voice, ms)` /
   `cancel_fade_out`, `mix_frames(frames) -> Vec<u8>` (interleaved PCM16 LE),
   `mix_samples(frames) -> Vec<i16>`, `mix_into(frames, out)`.
 - **VoiceParams:** `volume`, `pan`, `priority`, `looping`, `fade_in_ms`, `fade_out_ms` (tail fade),

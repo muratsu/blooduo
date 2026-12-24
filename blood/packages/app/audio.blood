@@ -74,10 +74,13 @@ pub struct AudioEngineAdapter {
     pub available: bool
     pub sound_enabled: bool
     pub music_enabled: bool
+    pub login_music_enabled: bool
+    pub music_is_login: bool
     pub muted: bool
     pub master_volume: f32
     pub sound_volume: f32
     pub music_volume: f32
+    pub login_music_volume: f32
     priv engine: classicuo.audio_engine.AudioEngine<classicuo.audio_engine.MemoryAudioBackend>
     priv clips: Map<u64, classicuo.audio_engine.ClipId>
     priv music_voice: Option<classicuo.audio_engine.VoiceId>
@@ -101,6 +104,10 @@ priv fn app9_clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
     } else {
         value
     }
+}
+
+priv fn app9_delta_volume_fraction(value: f32) -> f32 {
+    app9_clamp_f32(value / 250.0f32, 0.0f32, 1.0f32)
 }
 
 /// Deterministic low-amplitude square-wave tone used when no UO sound asset is
@@ -161,10 +168,13 @@ pub fn AudioEngineAdapter.new() -> AudioEngineAdapter {
         available,
         sound_enabled: true,
         music_enabled: true,
+        login_music_enabled: true,
+        music_is_login: false,
         muted: false,
         master_volume: 1.0f32,
         sound_volume: 1.0f32,
         music_volume: 1.0f32,
+        login_music_volume: 1.0f32,
         engine,
         clips: Map.new(),
         music_voice: .None,
@@ -183,6 +193,13 @@ pub fn AudioEngineAdapter.active_voices(a: AudioEngineAdapter) -> u64 {
     a.engine.mixer.active_voice_count()
 }
 
+pub fn AudioEngineAdapter.music_voice_volume(a: AudioEngineAdapter) -> Option<f32> {
+    if a.music_voice is .Some(voice) {
+        return a.engine.mixer.voice_volume(voice)
+    }
+    .None
+}
+
 pub fn AudioEngineAdapter.effective_sound_volume(a: AudioEngineAdapter) -> f32 {
     if !a.available || !a.sound_enabled || a.muted {
         0.0f32
@@ -199,6 +216,25 @@ pub fn AudioEngineAdapter.effective_music_volume(a: AudioEngineAdapter) -> f32 {
     }
 }
 
+priv fn app9_audio_refresh_music_voice(mut a: AudioEngineAdapter) {
+    if a.music_voice is .Some(voice) {
+        if a.available && !a.muted {
+            if a.music_is_login {
+                let volume = if a.login_music_enabled { a.login_music_volume } else { 0.0f32 }
+                a.engine.mixer.set_volume(voice, a.master_volume * volume)
+            } else if a.music_enabled {
+                a.engine.mixer.set_volume(voice, a.master_volume * a.music_volume)
+            } else {
+                let _ = a.engine.mixer.stop(voice)
+                a.music_voice = .None
+            }
+        } else {
+            let _ = a.engine.mixer.stop(voice)
+            a.music_voice = .None
+        }
+    }
+}
+
 /// Applies `Profile.enable_sound`/`sound_volume`/`enable_music`/`music_volume`.
 pub fn AudioEngineAdapter.apply_profile(mut a: AudioEngineAdapter, profile: classicuo.configuration.Profile) {
     a.sound_enabled = profile.enable_sound
@@ -210,14 +246,40 @@ pub fn AudioEngineAdapter.apply_profile(mut a: AudioEngineAdapter, profile: clas
     } else {
         a.engine.mixer.set_master_volume(a.master_volume)
     }
-    if a.music_voice is .Some(voice) {
-        if a.music_enabled && !a.muted && a.available && a.music_volume > 0.0f32 {
-            a.engine.mixer.set_volume(voice, a.master_volume * a.music_volume)
-        } else {
-            let _ = a.engine.mixer.stop(voice)
-            a.music_voice = .None
-        }
+    if !a.sound_enabled {
+        a.stop_sounds()
     }
+    app9_audio_refresh_music_voice(mut a)
+}
+
+/// Applies live `AudioSettings` snapshot (profile volume/mute/background and
+/// global login-music enable/volume) immediately to the mixer and voice.
+pub fn AudioEngineAdapter.apply_audio_settings(
+    mut a: AudioEngineAdapter,
+    settings: classicuo.game.AudioSettings,
+) {
+    a.sound_enabled = settings.enable_sound
+    a.music_enabled = settings.enable_music
+    a.login_music_enabled = settings.login_music
+    a.sound_volume = app9_delta_volume_fraction(settings.sound_volume)
+    a.music_volume = app9_delta_volume_fraction(settings.music_volume)
+    a.login_music_volume = app9_delta_volume_fraction(settings.login_music_volume)
+    if !settings.can_reproduce_audio {
+        a.master_volume = 0.0f32
+    } else if settings.is_active || settings.reproduce_sounds_in_background {
+        a.master_volume = 1.0f32
+    } else {
+        a.master_volume = 0.0f32
+    }
+    if a.muted || !a.available {
+        a.engine.mixer.set_master_volume(0.0f32)
+    } else {
+        a.engine.mixer.set_master_volume(a.master_volume)
+    }
+    if !a.sound_enabled {
+        a.stop_sounds()
+    }
+    app9_audio_refresh_music_voice(mut a)
 }
 
 priv fn app9_audio_set_muted(mut a: AudioEngineAdapter, muted: bool) {
@@ -232,6 +294,7 @@ priv fn app9_audio_set_muted(mut a: AudioEngineAdapter, muted: bool) {
             let _ = a.engine.mixer.stop(voice)
         }
         a.music_voice = .None
+        a.music_is_login = false
     }
 }
 
@@ -249,6 +312,16 @@ pub fn AudioEngineAdapter.stop_music(mut a: AudioEngineAdapter) {
         let _ = a.engine.mixer.stop(voice)
     }
     a.music_voice = .None
+    a.music_is_login = false
+}
+
+/// Stops active sound-effect voices while leaving the current music voice alone.
+pub fn AudioEngineAdapter.stop_sounds(mut a: AudioEngineAdapter) {
+    if a.music_voice is .Some(voice) {
+        a.engine.mixer.stop_all_except(voice)
+    } else {
+        a.engine.mixer.stop_all()
+    }
 }
 
 /// Music event with explicit looping flag from `SessionEvent.Music`.
@@ -267,6 +340,7 @@ pub fn AudioEngineAdapter.play_music_looped(
     if a.effective_music_volume() <= 0.0f32 {
         return false
     }
+    a.music_is_login = false
     let key = app9_audio_clip_key(track, true)
     let clip_id = app9_ensure_clip(mut a, key, 11025u64)
     let params = classicuo.audio_engine.VoiceParams.default()
@@ -277,6 +351,76 @@ pub fn AudioEngineAdapter.play_music_looped(
     if a.engine.mixer.play_clip(clip_id, params) is .Some(voice) {
         a.music_voice = .Some(voice)
         a.music_started += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Login-mode music event (mirrors `PlayMusic(..., is_login: true)`). Uses the
+/// global login-music enable/volume instead of profile music settings.
+pub fn AudioEngineAdapter.play_login_music_looped(
+    mut a: AudioEngineAdapter,
+    track: u16,
+    looped: bool,
+) -> bool {
+    a.music_calls += 1
+    a.last_music = .Some(track)
+    if track == 0u16 {
+        a.stop_music()
+        return false
+    }
+    a.stop_music()
+    if !a.available || a.muted {
+        return false
+    }
+    let volume = if a.login_music_enabled { a.login_music_volume } else { 0.0f32 }
+    let key = app9_audio_clip_key(track, true)
+    let clip_id = app9_ensure_clip(mut a, key, 11025u64)
+    let params = classicuo.audio_engine.VoiceParams.default()
+    params.volume = a.master_volume * volume
+    params.priority = 0
+    params.looping = looped
+    params.fade_in_ms = 25.0f32
+    if a.engine.mixer.play_clip(clip_id, params) is .Some(voice) {
+        a.music_voice = .Some(voice)
+        a.music_is_login = true
+        a.music_started += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Positioned sound event with ClassicUO distance attenuation (no stereo pan in
+/// the C# client). Sets the mixer listener before starting the clip.
+pub fn AudioEngineAdapter.play_sound_positioned(
+    mut a: AudioEngineAdapter,
+    sound: u16,
+    x: i32,
+    y: i32,
+    listener_x: i32,
+    listener_y: i32,
+    view_range: i32,
+) -> bool {
+    a.sound_calls += 1
+    a.last_sound = .Some(sound)
+    a.played_sounds.push(sound)
+    if a.effective_sound_volume() <= 0.0f32 {
+        return false
+    }
+    a.engine.mixer.set_listener(listener_x, listener_y, view_range)
+    let key = app9_audio_clip_key(sound, false)
+    let clip_id = app9_ensure_clip(mut a, key, 2205u64)
+    let params = classicuo.audio_engine.VoiceParams.default()
+    params.volume = a.master_volume * a.sound_volume
+    params.priority = 1
+    params.spam_guard_ms = 20u32
+    params.distance = true
+    params.x = x
+    params.y = y
+    if a.engine.mixer.play_clip(clip_id, params) is .Some(_voice) {
+        a.sounds_started += 1
         true
     } else {
         false
@@ -340,5 +484,6 @@ impl AudioAdapter for AudioEngineAdapter {
         a.stop_calls += 1
         a.engine.mixer.stop_all()
         a.music_voice = .None
+        a.music_is_login = false
     }
 }

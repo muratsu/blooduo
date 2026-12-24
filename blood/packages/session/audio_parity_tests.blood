@@ -1,0 +1,217 @@
+// Deterministic tests for session audio parity: login music, profile changes,
+// war-mode music transitions, and positioned sound state.
+
+namespace classicuo.session
+
+priv fn apt_has_music(events: [SessionEvent], wanted: u16, wanted_looped: bool) -> bool {
+    for ev in events {
+        if ev is .Music { index, looped } {
+            if index == wanted && looped == wanted_looped {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn apt_has_stop_sounds(events: [SessionEvent]) -> bool {
+    for ev in events {
+        if ev is .StopSounds {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apt_send_music(mut s: Session, index: u8) {
+    let body: Vec<u8> = []
+    body.push_byte(0x10)
+    body.push_byte(index)
+    let _ = ses_inject(mut s, 0x6D, body)
+}
+
+test "session login music starts with settings and stops cleanly" {
+    let settings = classicuo.configuration.Settings.new()
+    settings.login_music = true
+    settings.login_music_volume = 35
+    let s = Session.new(settings)
+    let events = s.drain_events()
+    assert apt_has_music(events, 78, true)
+    assert s.music_is_login()
+    assert s.snapshot().music_index == 78
+    let as = s.audio_settings()
+    assert as.login_music && as.login_music_volume == 87.5f32
+    let vol = classicuo.game.audio_music_volume(as, .Login) ?? 9.0f32
+    assert vol > 0.34f32 && vol < 0.36f32
+
+    s.update_login_music(false, 40)
+    let as2 = s.audio_settings()
+    assert !as2.login_music && as2.login_music_volume == 100.0f32
+    assert classicuo.game.audio_music_volume(as2, .Login) == .Some(0.0f32)
+
+    let old = Session.with_version(
+        classicuo.configuration.Settings.new(),
+        0x0308_007A,
+    )
+    let old_events = old.drain_events()
+    assert apt_has_music(old_events, 8, true)
+    assert old.snapshot().music_index == 8
+
+    old.stop_audio()
+    assert old.snapshot().music_index == -1
+    assert !old.music_is_login()
+    let stop_events = old.drain_events()
+    assert apt_has_music(stop_events, 0, false)
+    assert apt_has_stop_sounds(stop_events)
+}
+
+test "session profile changes apply audio settings and stop disabled channels" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    apt_send_music(mut s, 12)
+    let _ = s.drain_events()
+    assert s.snapshot().music_index == 12
+
+    let quiet = classicuo.configuration.Profile.new()
+    quiet.enable_sound = false
+    quiet.enable_music = false
+    quiet.enable_combat_music = false
+    quiet.sound_volume = 25
+    quiet.music_volume = 40
+    s.set_profile(quiet)
+    let as = s.audio_settings()
+    assert !as.enable_sound && !as.enable_music && !as.enable_combat_music
+    assert as.sound_volume == 62.5f32 && as.music_volume == 100.0f32
+    assert classicuo.game.audio_play_sound_volume(as) == .Some(0.0f32)
+    assert classicuo.game.audio_music_volume(as, .Normal) == .Some(0.0f32)
+    assert classicuo.game.audio_music_volume(as, .WarMode).is_none()
+    assert s.snapshot().music_index == -1
+    let events = s.drain_events()
+    assert apt_has_music(events, 0, false)
+
+    let loud = classicuo.configuration.Profile.new()
+    loud.sound_volume = 50
+    loud.music_volume = 80
+    s.set_profile(loud)
+    let as2 = s.audio_settings()
+    assert classicuo.game.audio_play_sound_volume(as2) == .Some(0.5f32)
+    assert classicuo.game.audio_music_volume(as2, .Normal) == .Some(0.8f32)
+
+    // Window deactivation respects reproduce_sounds_in_background.
+    s.set_window_active(false)
+    assert !s.audio.is_active && s.audio.master_volume == 0.0f32
+    s.set_window_active(true)
+    assert s.audio.is_active && s.audio.master_volume == 1.0f32
+}
+
+test "session war music starts restarts and stop restores normal track" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    apt_send_music(mut s, 12)
+    let events = s.drain_events()
+    assert apt_has_music(events, 12, false)
+    assert s.audio.current_music[0] == 12 && s.audio.current_music_indices[0] == 12
+
+    assert s.request_action(.ChangeWarMode { war: true })
+    let war_events = s.drain_events()
+    let war_index = s.audio.current_music[1]
+    assert war_index >= 38 && war_index <= 40
+    assert s.audio.current_music[0] == -1 && s.audio.current_music[1] == war_index
+    assert apt_has_music(war_events, war_index.to_u16(), true)
+    assert !s.music_is_login()
+
+    assert s.request_action(.ChangeWarMode { war: false })
+    let peace_events = s.drain_events()
+    assert s.audio.current_music[0] == 12 && s.audio.current_music[1] == -1
+    assert apt_has_music(peace_events, 12, true)
+
+    // Repeated StopWarMusic while normal music is untouched is a no-op.
+    assert s.request_action(.ChangeWarMode { war: false })
+    let noop_events = s.drain_events()
+    assert !apt_has_music(noop_events, 0, false)
+    assert s.audio.current_music[0] == 12
+}
+
+test "session positioned sound emits one bookkeeping request and both events" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let listener = s.audio_listener()
+    assert listener.0 == 1000 && listener.1 == 1000 && listener.2 > 0
+
+    let sound: Vec<u8> = []
+    sound.push_byte(0)
+    sound.push_u16_be(16)
+    sound.push_u16_be(32)
+    sound.push_u16_be(1005)
+    sound.push_u16_be(1000)
+    sound.push_u16_be(0)
+    assert ses_inject(mut s, 0x54, sound) == 1
+    let events = s.drain_events()
+    let saw_sound = false
+    let saw_pos = false
+    for ev in events {
+        if ev is .Sound { sound: id } {
+            if id == 16 {
+                saw_sound = true
+            }
+        }
+        if ev is .SoundPosition { sound: id, x, y, .. } {
+            if id == 16 && x == 1005 && y == 1000 {
+                saw_pos = true
+            }
+        }
+    }
+    assert saw_sound && saw_pos
+    assert s.audio.current_sound_count == 1u64
+
+    // Non-positioned sound only emits Sound and increments once too.
+    let sound2: Vec<u8> = []
+    sound2.push_byte(0)
+    sound2.push_u16_be(17)
+    sound2.push_u16_be(0)
+    sound2.push_u16_be(0)
+    sound2.push_u16_be(0)
+    sound2.push_u16_be(0)
+    assert ses_inject(mut s, 0x54, sound2) == 1
+    let events2 = s.drain_events()
+    let saw_plain = false
+    let saw_plain_pos = false
+    for ev in events2 {
+        if ev is .Sound { sound: id } {
+            if id == 17 {
+                saw_plain = true
+            }
+        }
+        if ev is .SoundPosition { sound: id, .. } {
+            if id == 17 {
+                saw_plain_pos = true
+            }
+        }
+    }
+    assert saw_plain && !saw_plain_pos
+    assert s.audio.current_sound_count == 2u64
+}
+
+test "session death music uses war channel and keeps stop-war semantics" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    apt_send_music(mut s, 12)
+    let _ = s.drain_events()
+
+    let body: Vec<u8> = []
+    body.push_byte(0)
+    assert ses_inject(mut s, 0x2C, body) == 1
+    let events = s.drain_events()
+    assert apt_has_music(events, 42, true)
+    // DeathScreen sends StopWarMusic while the player was still marked alive,
+    // which restores the previous normal track like the C# handler flow.
+    assert apt_has_music(events, 12, true)
+    assert s.audio.current_music[0] == 12 && s.audio.current_music[1] == -1
+    assert s.snapshot().music_index == 12
+}
