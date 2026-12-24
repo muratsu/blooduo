@@ -7,6 +7,7 @@ The goal is to let a person or coding agent inspect and operate a running client
 - [Implementation checklist](implementation.md) tracks all 170 items by original number and phase.
 - [Runtime and protocol design](runtime.md) covers integration points, commands, observable state, input, capture and safety.
 - [Testing and delivery](testing.md) defines milestones, fixtures, replay, benchmarks and acceptance checks.
+- [macOS performance and stability](macos-performance.md) prioritizes Blood client fixes and proposes native gameplay benchmarks.
 
 ## Delivery order
 
