@@ -7,7 +7,7 @@ concrete backends and a real-window adapter:
   frame state, records ordered command kinds and counters).
 - **`SoftwareBackend`** — CPU triangle/sprite rasterizer producing RGBA8
   `SoftwareFrame`s, with scissor clipping, render targets sampled as textures,
-  nearest/bilinear sampling, alpha/additive/opaque plus ClassicUO effect multiply/screen-less/normal-half/shadow-blue blending, and the UO shader
+  nearest/bilinear sampling, alpha/additive/One-One-screen/opaque plus ClassicUO effect multiply/screen-less/normal-half/shadow-blue blending, and the UO shader
   hue/lighting modes (exact when a 512x1024 hue LUT is uploaded).
 - **`UiWindowBackend`** — `pkg/ui` native window adapter: uploads a `SoftwareFrame` as
   an RGBA image, presents it through a one-node `ui.Scene`, and normalizes
@@ -148,7 +148,7 @@ pub fn main() -> u8 needs { ui.WindowHost } {
 | `GraphicsDevice.SetRenderTarget(rt)` / `null` | `set_render_target(.Some(rt))` / `set_render_target(.None)` (emits viewport + scissor reset) |
 | `GraphicsDevice.Clear(ClearOptions.Target, color, ...)` | `clear(color)` (later `Command.Clear`) |
 | `GraphicsDevice.ScissorRectangle` + `ScissorStack` | `push_scissor(rect)` / `pop_scissor()` (clipped against target viewport and parent, emits absolute `SetScissor`) |
-| `GraphicsDevice.BlendState = BlendState.AlphaBlend` / custom `GameEffectView` BlendStates | `set_blend(.AlphaBlend | .NonPremultiplied | .Additive | .Opaque | .Multiply | .ScreenLess | .NormalHalf | .ShadowBlue)` (effect states mirror C# factor/operation sets in software and Metal) |
+| `GraphicsDevice.BlendState = BlendState.AlphaBlend` / custom `GameEffectView` BlendStates | `set_blend(.AlphaBlend | .NonPremultiplied | .Additive | .Screen | .Opaque | .Multiply | .ScreenLess | .NormalHalf | .ShadowBlue)` (effect states mirror C# factor/operation sets in software and Metal) |
 | `GraphicsDevice.SamplerStates[0] = SamplerState.PointClamp/LinearClamp` | `set_sampler(SamplerState.point_clamp() / linear_clamp())` |
 | `GraphicsDevice.DrawIndexedPrimitives(...)` with bound texture | `draw_quad`, `draw_sprite_batch`, `draw_triangle` (or `*_source` with `TextureSource`) |
 | `RenderTarget2D` passed as a `Texture2D` (e.g. `RenderTargets.Draw`) | `TextureSource.RenderTarget(rt)` in `draw_quad_source` / `draw_sprite_batch_source` |

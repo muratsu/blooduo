@@ -35,7 +35,7 @@ typedef struct UoTexList {
 typedef struct UoMetal {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> pipelines[7]; // 0 alpha/nonpremult, 1 additive, 2 opaque, 3 multiply, 4 screenless, 5 normalhalf, 6 shadowblue
+    id<MTLRenderPipelineState> pipelines[8]; // 0 alpha/nonpremult, 1 additive, 2 opaque, 3 multiply, 4 screenless, 5 normalhalf, 6 shadowblue, 7 screen
     id<MTLTexture> back;
     IOSurfaceRef back_surface;
     uint32_t width;
@@ -59,7 +59,7 @@ typedef struct UoMetal {
     // Dynamic state (mirrors SoftwareBackend).
     int scissor_enabled;
     int sx, sy, sw, sh;
-    uint32_t blend; // 0 alpha, 1 nonpremult, 2 additive, 3 opaque, 4 multiply, 5 screenless, 6 normalhalf, 7 shadowblue
+    uint32_t blend; // 0 alpha, 1 nonpremult, 2 additive, 3 opaque, 4 multiply, 5 screenless, 6 normalhalf, 7 shadowblue, 8 screen
     uint32_t filter_linear;
     uint32_t clamp_enabled;
     float brightlight;
@@ -394,7 +394,7 @@ static int uo_create_backbuffer(UoMetal *m, uint32_t w, uint32_t h) {
 
 static int uo_pipeline_ensure(UoMetal *m) {
     if (m->pipelines[0] && m->pipelines[1] && m->pipelines[2] && m->pipelines[3]
-        && m->pipelines[4] && m->pipelines[5] && m->pipelines[6]) return 1;
+        && m->pipelines[4] && m->pipelines[5] && m->pipelines[6] && m->pipelines[7]) return 1;
     NSError *err = nil;
     NSString *src = [NSString stringWithUTF8String:UO_METAL_SHADER];
     id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:nil error:&err];
@@ -408,7 +408,7 @@ static int uo_pipeline_ensure(UoMetal *m) {
         [lib release];
         return 0;
     }
-    for (int mode = 0; mode < 7; mode++) {
+    for (int mode = 0; mode < 8; mode++) {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = vfn;
         pd.fragmentFunction = ffn;
@@ -451,11 +451,15 @@ static int uo_pipeline_ensure(UoMetal *m) {
                 // NormalHalf: dst * src + src * dst.
                 pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
                 pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorSourceColor;
-            } else {
+            } else if (mode == 6) {
                 // ShadowBlue: reverse-subtract with src / inverse-src factors.
                 pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceColor;
                 pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
                 pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationReverseSubtract;
+            } else {
+                // Screen/ScreenMore: One/One RGB add, source alpha kept.
+                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+                pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
             }
         }
         NSError *perr = nil;
@@ -482,6 +486,7 @@ static int uo_blend_mode_slot(uint32_t blend) {
     if (blend == 5u) return 4;
     if (blend == 6u) return 5;
     if (blend == 7u) return 6;
+    if (blend == 8u) return 7;
     return 0;
 }
 
@@ -616,7 +621,7 @@ void uo_metal_destroy(uint64_t handle) {
         if (m->hue_lut) { [m->hue_lut release]; m->hue_lut = nil; }
         if (m->back) { [m->back release]; m->back = nil; }
         if (m->back_surface) { CFRelease(m->back_surface); m->back_surface = NULL; }
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 8; i++) {
             if (m->pipelines[i]) { [m->pipelines[i] release]; m->pipelines[i] = nil; }
         }
         if (m->queue) { [m->queue release]; m->queue = nil; }
