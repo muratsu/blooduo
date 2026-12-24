@@ -57,6 +57,28 @@ priv fn aud_test_theme_wav() -> Vec<u8> {
     )
 }
 
+priv fn aud_test_long_wav() -> Vec<u8> {
+    let frames: u64 = 16384
+    let pcm: Vec<u8> = Vec.with_capacity(frames * 4)
+    let i: u64 = 0
+    while i < frames {
+        pcm.push_bytes(b"\x00\x40\x00\xc0")
+        i += 1
+    }
+    classicuo.audio_engine.encode_wav_pcm(
+        classicuo.audio_engine.PcmFormat.stereo(44100),
+        pcm,
+    )
+}
+
+priv fn aud_test_long_music_dataset() -> classicuo.asset_set.UODataSet needs { std.sys.Fs } {
+    let opts = classicuo.asset_set.AssetSetOptions.new()
+    opts.version = classicuo.utility.CV_6000
+    opts.add_preload("music/digital/config.txt", std.bytes.of_str("8 long loop\n"))
+    opts.add_preload("music/digital/long.wav", aud_test_long_wav())
+    classicuo.asset_set.UODataSet.load(opts)
+}
+
 priv fn aud_test_dataset() -> classicuo.asset_set.UODataSet needs { std.sys.Fs } {
     let pair = aud_test_sound_mul_idx()
     let loose_wav = aud_test_loose_wav()
@@ -137,14 +159,18 @@ test "audio adapter decodes preloaded wav music and follows config loop flag" {
         assert audio.play_music_looped(5, false)
         assert audio.music_started == 1u64
         assert audio.active_voices() == 1u64
+        assert audio.music_is_streaming()
+        assert audio.clip_count() == 0u64
         let _ = audio.process_frames(512u64)
         assert audio.active_voices() == 1u64
 
-        // Config says no loop; caller says true -> clip finishes after its 2 frames.
+        // Config says no loop; caller says true -> stream finishes after its 2 frames.
         assert audio.play_music_looped(6, true)
         assert audio.music_started == 2u64
+        assert audio.music_is_streaming()
         let _ = audio.process_frames(512u64)
         assert audio.active_voices() == 0u64
+        assert !audio.music_is_streaming()
 
         // Unknown track in attached dataset does not fall back to synthetic music.
         assert !audio.play_music_looped(42, true)
@@ -206,14 +232,45 @@ test "audio adapter decodes preloaded mp3 music through the MP3Sharp decoder" {
     }
 }
 
+test "audio adapter streams long music chunks and loops through mixer pump" {
+    provide { std.sys.MemFs } {
+        let set = aud_test_long_music_dataset()
+        let audio = AudioEngineAdapter.new()
+        audio.attach_dataset(move set)
+        let settings = classicuo.game.AudioSettings.default()
+        audio.apply_audio_settings(settings)
+        assert audio.play_music_looped(8, false)
+        assert audio.music_is_streaming()
+        assert audio.clip_count() == 0u64
+        assert audio.music_stream_chunks_read() == 1u64
+        let accepted = audio.process_frames(16384u64)
+        assert accepted == 16384u64 * 2u64 * 2u64
+        assert app9_audio_nonzero(app9_audio_pcm_bytes(audio))
+        assert audio.active_voices() == 1u64
+        assert audio.music_stream_chunks_read() >= 2u64
+        assert audio.music_stream_bytes_read() > 32768u64
+        // Playback wraps past the source length and keeps streaming chunks.
+        let _ = audio.process_frames(16384u64)
+        assert audio.active_voices() == 1u64
+        assert audio.music_stream_chunks_read() >= 3u64
+        audio.stop_music()
+        assert audio.active_voices() == 0u64
+        assert !audio.music_is_streaming()
+        assert audio.music_stream_chunks_read() == 0u64
+    }
+}
+
 test "audio backend mode parses settings and env overrides" {
     assert parse_audio_backend("memory") is .Some(.Memory)
     assert parse_audio_backend(" SOFTWARE ") is .Some(.Memory)
     assert parse_audio_backend("coreaudio") is .Some(.CoreAudio)
+    assert parse_audio_backend("alsa") is .Some(.Alsa)
+    assert parse_audio_backend("linux") is .Some(.Alsa)
     assert parse_audio_backend("native") is .Some(.CoreAudio)
     assert parse_audio_backend("auto") is .Some(.Auto)
     assert parse_audio_backend("bogus").is_none()
     assert AudioBackendMode.name(.CoreAudio) == "coreaudio"
+    assert AudioBackendMode.name(.Alsa) == "alsa"
     assert AudioBackendMode.name(.Auto) == "auto"
 
     provide { std.sys.Env.Test } {
@@ -262,7 +319,7 @@ test "audio adapter coreaudio selection pumps or safely falls back to memory" {
         let native = AudioEngineAdapter.new_with_mode(.CoreAudio)
         assert native.requested_backend_name() == "coreaudio"
         if classicuo.audio_engine.native_platform_supported() && native.native_active() {
-            assert native.backend_name() == "coreaudio"
+            assert native.backend_name() == classicuo.audio_engine.native_backend_name()
             assert native.backend_status() is .Ready
             assert !native.fell_back_to_memory()
             let settings = classicuo.game.AudioSettings.default()
@@ -287,7 +344,8 @@ test "audio adapter coreaudio selection pumps or safely falls back to memory" {
         let auto = AudioEngineAdapter.new_with_mode(.Auto)
         assert auto.requested_backend_name() == "auto"
         if classicuo.audio_engine.native_platform_supported() {
-            assert auto.backend_name() == "coreaudio" || auto.backend_name() == "memory"
+            assert auto.backend_name() == classicuo.audio_engine.native_backend_name()
+                || auto.backend_name() == "memory"
         } else {
             assert auto.backend_name() == "memory"
             assert auto.fell_back_to_memory()
@@ -420,7 +478,7 @@ test "live runtime selects memory backend from env override and falls back safel
         )?
         assert rt.audio.requested_backend_name() == "coreaudio"
         if classicuo.audio_engine.native_platform_supported() && rt.audio.native_active() {
-            assert rt.audio.backend_name() == "coreaudio"
+            assert rt.audio.backend_name() == classicuo.audio_engine.native_backend_name()
             assert rt.audio.backend_status() is .Ready
             assert !rt.audio.fell_back_to_memory()
             let accepted = rt.audio.process_frames_native(128u64)
