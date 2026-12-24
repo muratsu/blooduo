@@ -1,0 +1,543 @@
+// End-to-end tests for the real TradingGump / GridLootGump session wiring.
+
+namespace classicuo.session
+
+priv fn tui_ground_item(mut s: Session, serial: u32, graphic: u16, x: u16, y: u16) {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_u16_be(graphic)
+    body.push_u16_be(x)
+    body.push_u16_be(y)
+    body.push_byte(0)
+    assert ses_inject(mut s, 0x1A, body) == 1
+}
+
+priv fn tui_contained_item(
+    mut s: Session,
+    serial: u32,
+    graphic: u16,
+    amount: u16,
+    x: u16,
+    y: u16,
+    container: u32,
+) {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_u16_be(graphic)
+    body.push_byte(0)
+    body.push_u16_be(amount)
+    body.push_u16_be(x)
+    body.push_u16_be(y)
+    body.push_byte(0)
+    body.push_u32_be(container)
+    body.push_u16_be(0)
+    assert ses_inject(mut s, 0x25, body) == 1
+}
+
+priv fn tui_outgoing_has(packets: Vec<OutgoingPacket>, id: u8) -> bool {
+    for packet in packets {
+        if packet.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tui_outgoing_packet(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for packet in packets {
+        if packet.id == id {
+            return .Some(packet.clone())
+        }
+    }
+    .None
+}
+
+priv fn tui_events_have_trade(events: Vec<SessionEvent>, kind: TradeEventKind) -> bool {
+    for ev in events {
+        if ev is .Trade { kind: k, .. } {
+            if k == kind {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn tui_events_have_message(events: Vec<SessionEvent>, needle: str) -> bool {
+    for ev in events {
+        if ev is .Message { text, .. } {
+            if text == needle {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn tui_events_have_grid_loot(events: Vec<SessionEvent>, serial: u64, gump: u64) -> bool {
+    for ev in events {
+        if ev is .GridLootOpened { serial: s, gump: g } {
+            if s == serial && g == gump {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "trading ui real gump lifecycle gold entries and right click cleanup" {
+    let s = Session.with_version(
+        classicuo.configuration.Settings.new(),
+        classicuo.utility.CV_704565,
+    )
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let px: u16 = 500
+    let py: u16 = 500
+    if s.player_info() is .Some(p) {
+        px = p.x
+        py = p.y
+    }
+    tui_ground_item(mut s, 0x4000_0021, 0x0EED, px, py)
+    tui_ground_item(mut s, 0x4000_0022, 0x0EED, px, py)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // 0x6F open creates a real modern TradingGump keyed by the trade box serial.
+    let open: Vec<u8> = []
+    open.push_byte(0)
+    open.push_u32_be(0x4000_0060)
+    open.push_u32_be(0x4000_0021)
+    open.push_u32_be(0x4000_0022)
+    open.push_byte(1)
+    open.push_str("Bob")
+    assert ses_inject(mut s, 0x6F, open.clone()) == 1
+    assert s.trading_gump(0x4000_0060) is .Some(_)
+    assert tui_events_have_trade(s.drain_events(), .Opened)
+    let gid: u64 = 0
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        gid = state.gump
+        assert state.id1 == 0x4000_0021 && state.id2 == 0x4000_0022
+        assert state.name == "Bob"
+        assert state.my_coin_labels.len() == 2 && state.my_coin_entries.len() == 2
+        assert state.my_checkbox is .Some(_) && state.his_pic is .Some(_)
+    } else {
+        assert false
+    }
+    assert gid != 0
+    assert s.p5.ui.controls[gid].local_serial == 0x4000_0060
+    assert s.p5.ui.controls[gid].server_serial == 0
+    assert s.p5.ui.controls[gid].gump_type == .None
+    assert s.p5.ui.controls[gid].width == 370 && s.p5.ui.controls[gid].height == 280
+
+    // Accepted states update schemes and checkbox graphics.
+    let upd: Vec<u8> = []
+    upd.push_byte(2)
+    upd.push_u32_be(0x4000_0060)
+    upd.push_u32_be(1)
+    upd.push_u32_be(1)
+    assert ses_inject(mut s, 0x6F, upd) == 1
+    assert tui_events_have_trade(s.drain_events(), .Updated)
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        assert state.im_accepting && state.he_is_accepting
+        // VERSION >= CV_704565 uses the 0x0869/0x086A artwork pair.
+        assert s.p5.ui.controls[state.my_checkbox ?? 0].checkbox.inactive_graphic == 0x0869
+        assert s.p5.ui.controls[state.my_checkbox ?? 0].checkbox.active_graphic == 0x086A
+        assert s.p5.ui.controls[state.his_pic ?? 0].gump_pic.graphic == 0x0869
+    } else {
+        assert false
+    }
+
+    // Gold/platinum updates (type 4 own, type 3 other) are formatted with N0.
+    let own_gold: Vec<u8> = []
+    own_gold.push_byte(4)
+    own_gold.push_u32_be(0x4000_0060)
+    own_gold.push_u32_be(1234)
+    own_gold.push_u32_be(2)
+    assert ses_inject(mut s, 0x6F, own_gold) == 1
+    let his_gold: Vec<u8> = []
+    his_gold.push_byte(3)
+    his_gold.push_u32_be(0x4000_0060)
+    his_gold.push_u32_be(42)
+    his_gold.push_u32_be(1)
+    assert ses_inject(mut s, 0x6F, his_gold) == 1
+    assert tui_events_have_trade(s.drain_events(), .Gold)
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        assert state.gold == 1234 && state.platinum == 2
+        assert state.his_gold == 42 && state.his_platinum == 1
+        assert s.p5.ui.controls[state.my_coin_labels[0]].label.text == "1,234"
+        assert s.p5.ui.controls[state.my_coin_labels[1]].label.text == "2"
+        assert s.p5.ui.controls[state.his_coin_labels[0]].label.text == "42"
+        assert s.p5.ui.controls[state.his_coin_labels[1]].label.text == "1"
+    } else {
+        assert false
+    }
+
+    // Items added to the trade box appear in the gump's item list.
+    tui_contained_item(mut s, 0x4000_0101, 0x0EED, 5, 10, 20, 0x4000_0021)
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        assert state.my_item_controls.len() == 1
+        assert s.p5.ui.controls[state.my_item_controls[0]].local_serial == 0x4000_0101
+    } else {
+        assert false
+    }
+
+    // Clicking the accept checkbox sends the 0x6F response and toggles state.
+    let checkbox_id: u64 = 0
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        checkbox_id = state.my_checkbox ?? 0
+        assert checkbox_id != 0
+        assert s.p5.ui.controls[state.my_coin_entries[0]].is_editable
+    } else {
+        assert false
+    }
+    let _ = s.drain_outgoing()
+    assert s.ui_click_control(checkbox_id)
+    assert tui_outgoing_has(s.drain_outgoing(), 0x6F)
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        assert !state.im_accepting
+    } else {
+        assert false
+    }
+
+    // Typing in the modern gold entry is capped/encoded as a 0x6F gold update.
+    let entry_id: u64 = 0
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        entry_id = state.my_coin_entries[0]
+    }
+    assert entry_id != 0
+    assert s.ui_focus_control(entry_id)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(SessionInput.KeyDown {
+        key: classicuo.input.KEY_BACKSPACE,
+        mods: 0,
+    }))
+    assert s.request_action(.Input(SessionInput.TextInput { code_point: 53 }))
+    assert s.request_action(.Input(SessionInput.TextInput { code_point: 48 }))
+    assert s.request_action(.Input(SessionInput.TextInput { code_point: 48 }))
+    let _ = s.tick(16.0f32)
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        assert state.my_gold_entry == 500
+        assert state.my_coin_entry_text[0] == "500"
+        assert s.p5.ui.controls[entry_id].label.text == "500"
+    } else {
+        assert false
+    }
+    assert tui_outgoing_has(s.drain_outgoing(), 0x6F)
+
+    // Right-click closing the gump cleans up state and sends the cancel packet.
+    let gx = s.p5.ui.controls[gid].x
+    let gy = s.p5.ui.controls[gid].y
+    let _ = s.drain_outgoing()
+    s.ui_mouse_down(gx + 5, gy + 5, .Right)
+    s.ui_mouse_up(gx + 5, gy + 5, .Right)
+    assert s.p5.ui.controls[gid].is_disposed
+    assert s.trading_state(0x4000_0060) is .None
+    assert tui_outgoing_has(s.drain_outgoing(), 0x6F)
+
+    // Server-side dispose also removes the real gump and sends the cancel.
+    assert ses_inject(mut s, 0x6F, open.clone()) == 1
+    assert s.trading_state(0x4000_0060) is .Some(_)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let dispose: Vec<u8> = []
+    dispose.push_byte(1)
+    dispose.push_u32_be(0x4000_0060)
+    assert ses_inject(mut s, 0x6F, dispose) == 1
+    assert s.trading_state(0x4000_0060) is .None
+    assert tui_events_have_trade(s.drain_events(), .Disposed)
+    assert tui_outgoing_has(s.drain_outgoing(), 0x6F)
+}
+
+test "trading ui drop target and explicit cancel request" {
+    let s = Session.with_version(
+        classicuo.configuration.Settings.new(),
+        classicuo.utility.CV_704565,
+    )
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let px: u16 = 500
+    let py: u16 = 500
+    if s.player_info() is .Some(p) {
+        px = p.x
+        py = p.y
+    }
+    tui_ground_item(mut s, 0x4000_0021, 0x0EED, px, py)
+    tui_ground_item(mut s, 0x4000_0022, 0x0EED, px, py)
+    let _ = s.drain_events()
+
+    let open: Vec<u8> = []
+    open.push_byte(0)
+    open.push_u32_be(0x4000_0060)
+    open.push_u32_be(0x4000_0021)
+    open.push_u32_be(0x4000_0022)
+    open.push_byte(1)
+    open.push_str("Bob")
+    assert ses_inject(mut s, 0x6F, open) == 1
+    let _ = s.drain_events()
+
+    let gid: u64 = 0
+    if s.trading_state(0x4000_0060) is .Some(state) {
+        gid = state.gump
+    }
+    assert gid != 0
+    // Simulate a held item hovering the trade box: drop target resolves to ID1.
+    let hold = s.state.cursor.item_hold
+    hold.set_enabled(true)
+    hold.serial = 0x4000_0123
+    hold.graphic = 0x0E21
+    hold.displayed_graphic = 0x0E21
+    hold.amount = 1
+    s.state.cursor.item_hold = hold
+    let bx = s.p5.ui.screen_x(gid) + 30 + 20
+    let by = s.p5.ui.screen_y(gid) + 110 + 20
+    if s.item_drop_target(bx, by) is .Some(target) {
+        assert target.serial == 0x4000_0021
+        assert target.x == 20 && target.y == 20
+    } else {
+        assert false
+    }
+    let empty = hold
+    empty.clear()
+    empty.set_enabled(false)
+    s.state.cursor.item_hold = empty
+
+    let _ = s.drain_outgoing()
+    assert s.request_action(.TradeCancel { serial: 0x4000_0060 })
+    assert tui_outgoing_has(s.drain_outgoing(), 0x6F)
+}
+
+test "grid loot ui open refresh grab target and close cleanup" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let px: u16 = 500
+    let py: u16 = 500
+    if s.player_info() is .Some(p) {
+        px = p.x
+        py = p.y
+    }
+    tui_ground_item(mut s, 0x4000_0040, 0x2006, px, py)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    s.profile.grid_loot_type = 1
+    let open: Vec<u8> = []
+    open.push_u32_be(0x4000_0040)
+    open.push_u16_be(0x2006)
+    assert ses_inject(mut s, 0x24, open) == 1
+    assert s.snapshot().gumps == 0
+
+    tui_contained_item(mut s, 0x4000_0041, 0x0EED, 20, 10, 20, 0x4000_0040)
+    let events = s.drain_events()
+    let gid: u64 = 0
+    for ev in events {
+        if ev is .GridLootOpened { serial, gump } {
+            if serial == 0x4000_0040 {
+                gid = gump
+            }
+        }
+    }
+    assert gid != 0
+    assert s.snapshot().gumps >= 1
+    let state = s.grid_loot_state(0x4000_0040) ?? classicuo.gumps.GridLootGump.new(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        0,
+        .None,
+        mut classicuo.gumps.GridLootSettings.new(),
+    )
+    assert state.valid && state.gump == gid
+    assert state.corpse_serial == 0x4000_0040
+    assert s.p5.ui.controls[gid].local_serial == 0x4000_0040
+    assert s.p5.ui.controls[gid].server_serial == 0
+    assert s.p5.ui.controls[gid].width == 300
+    assert s.p5.ui.controls[gid].height == 170
+    assert state.placements.len() == 1
+    assert state.placements[0].serial == 0x4000_0041
+    assert s.p5.ui.controls[state.set_lootbag].button.caption == "Set Loot Bag"
+
+    // Adding a second item refreshes the existing grid gump through packet5.
+    tui_contained_item(mut s, 0x4000_0042, 0x0E21, 1, 30, 20, 0x4000_0040)
+    let _ = s.drain_events()
+    let state2 = s.grid_loot_state(0x4000_0040) ?? state
+    assert state2.placements.len() == 2
+    assert state2.gump == gid
+
+    // Create a backpack and a grab bag target.
+    let ps = s.state.world.player_serial ?? 0
+    let bag = classicuo.world.WorldItem.new(0x4000_0099)
+    bag.graphic = 0x0E75
+    bag.layer = .Backpack
+    bag.container = ps.to_u32()
+    assert s.state.world.add_item(move bag)
+
+    // Left-click a grid item: GrabItem sends pick-up (0x07) and drop (0x08).
+    let hit_id: u64 = 0
+    for cid in state2.item_controls {
+        if s.p5.ui.controls[cid].kind == .HitBox
+            && s.p5.ui.controls[cid].tag == 0x4000_0041u64.to_i64()
+        {
+            hit_id = cid
+        }
+    }
+    assert hit_id != 0
+    let sx = s.p5.ui.screen_x(hit_id) + 25
+    let sy = s.p5.ui.screen_y(hit_id) + 25
+    assert s.ui_hit_test(sx, sy) == .Some(hit_id)
+    let _ = s.drain_outgoing()
+    s.ui_mouse_down(sx, sy, .Left)
+    s.ui_mouse_up(sx, sy, .Left)
+    let out = s.drain_outgoing()
+    assert tui_outgoing_has(out, 0x07)
+    assert tui_outgoing_has(out, 0x08)
+
+    // World removal emits GridLootRefresh and refreshes remaining placements.
+    let _ = s.tick(16.0f32)
+    let _ = s.drain_events()
+    let state3 = s.grid_loot_state(0x4000_0040) ?? state2
+    assert state3.valid && state3.placements.len() == 1
+    assert state3.placements[0].serial == 0x4000_0042
+
+    // Set Loot Bag button enters target mode and prints the resource string.
+    let _ = s.drain_events()
+    assert s.ui_click_control(state3.set_lootbag)
+    assert s.state.world.target.is_targeting
+    assert s.state.world.target.targeting_state == .SetGrabBag
+    let ev_target = s.drain_events()
+    assert tui_events_have_message(
+        ev_target,
+        "Target the container to Grab items into.",
+    )
+    let _ = s.drain_outgoing()
+    assert s.request_action(.TargetObject {
+        serial: 0x4000_0099,
+        cursor_id: 0,
+        target_type: .Neutral,
+    })
+    assert s.profile.grab_bag_serial == 0x4000_0099
+    assert !s.state.world.target.is_targeting
+    let ev_bag = s.drain_events()
+    let saw_bag = false
+    for ev in ev_bag {
+        if ev is .Message { text, .. } {
+            if text.len() > 0 && text[0..14] == "Grab Bag set: " {
+                saw_bag = true
+            }
+        }
+    }
+    assert saw_bag
+    assert !tui_outgoing_has(s.drain_outgoing(), 0x6C)
+
+    // Grabbing the last item empties the corpse: gump closes and prints ResGumps.
+    let state4 = s.grid_loot_state(0x4000_0040) ?? state3
+    let hit2: u64 = 0
+    for cid in state4.item_controls {
+        if s.p5.ui.controls[cid].kind == .HitBox
+            && s.p5.ui.controls[cid].tag == 0x4000_0042u64.to_i64()
+        {
+            hit2 = cid
+        }
+    }
+    assert hit2 != 0
+    let sx2 = s.p5.ui.screen_x(hit2) + 25
+    let sy2 = s.p5.ui.screen_y(hit2) + 25
+    let _ = s.drain_outgoing()
+    s.ui_mouse_down(sx2, sy2, .Left)
+    s.ui_mouse_up(sx2, sy2, .Left)
+    let out2 = s.drain_outgoing()
+    assert tui_outgoing_has(out2, 0x07)
+    if tui_outgoing_packet(out2, 0x08) is .Some(drop) {
+        let reader = classicuo.io.StackDataReader.new(drop.bytes.view_of())
+        assert reader.read_u8() == 0x08
+        let _ = reader.read_u32_be()
+        let _ = reader.read_u16_be()
+        let _ = reader.read_u16_be()
+        let _ = reader.read_i8()
+        let _ = reader.read_u8()
+        assert reader.read_u32_be() == 0x4000_0099
+    } else {
+        assert false
+    }
+    let _ = s.tick(16.0f32)
+    assert s.grid_loot_state(0x4000_0040) is .None
+    assert s.p5.ui.controls[gid].is_disposed
+    let ev_empty = s.drain_events()
+    assert tui_events_have_message(ev_empty, "[GridLoot]: Corpse is empty!")
+}
+
+test "grid loot ui pagination button interception and right click position" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let px: u16 = 500
+    let py: u16 = 500
+    if s.player_info() is .Some(p) {
+        px = p.x
+        py = p.y
+    }
+    let corpse_serial: u64 = 0x4000_0080
+    let corpse = classicuo.world.WorldItem.new(corpse_serial)
+    corpse.graphic = 0x2006
+    corpse.x = px
+    corpse.y = py
+    corpse.distance = 0
+    for i in 0..17 {
+        let child_serial = 0x4000_0200u64 + i
+        let child = classicuo.world.WorldItem.new(child_serial)
+        child.graphic = 0x0EED
+        child.amount = 1
+        child.container = corpse_serial.to_u32()
+        corpse.children.push(child_serial)
+        assert s.state.world.add_item(move child)
+    }
+    assert s.state.world.add_item(move corpse)
+    let _ = s.drain_events()
+
+    let gid = ses_grid_loot_open(mut s, corpse_serial)
+    assert gid != 0
+    let state = s.grid_loot_state(0x4000_0080) ?? classicuo.gumps.GridLootGump.new(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        0,
+        .None,
+        mut classicuo.gumps.GridLootSettings.new(),
+    )
+    assert state.pages_count == 2
+    assert state.current_page == 1
+    assert s.ui_click_control(state.button_next)
+    assert !s.p5.ui.controls[gid].is_disposed
+    let state2 = s.grid_loot_state(0x4000_0080) ?? state
+    assert state2.current_page == 2
+    assert s.p5.ui.controls[state2.current_page_label].label.text == "2"
+    assert s.ui_click_control(state2.button_prev)
+    let state3 = s.grid_loot_state(0x4000_0080) ?? state2
+    assert state3.current_page == 1
+
+    // Right-click close records the last gump position in session settings.
+    s.p5.ui.controls[gid].x = 333
+    s.p5.ui.controls[gid].y = 222
+    s.ui_mouse_down(338, 227, .Right)
+    s.ui_mouse_up(338, 227, .Right)
+    assert s.p5.ui.controls[gid].is_disposed
+    assert s.grid_loot_state(0x4000_0080) is .None
+    assert s.grid_loot_settings.last_x == 333
+    assert s.grid_loot_settings.last_y == 222
+}
+
+test "grid loot auto open corpses tracks auto opened set" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let px: u16 = 500
+    let py: u16 = 500
+    if s.player_info() is .Some(p) {
+        px = p.x
+        py = p.y
+    }
+    tui_ground_item(mut s, 0x4000_00A0, 0x2006, px, py)
+    s.profile.auto_open_corpses = true
+    s.profile.auto_open_corpse_range = 2
+    let _ = s.drain_outgoing()
+    assert ses_auto_open_corpses(mut s)
+    assert s.grid_loot_settings.auto_opened_corpses.contains(0x4000_00A0)
+    assert tui_outgoing_has(s.drain_outgoing(), 0x06)
+    let _ = s.drain_outgoing()
+    assert !ses_auto_open_corpses(mut s)
+    assert !tui_outgoing_has(s.drain_outgoing(), 0x06)
+}

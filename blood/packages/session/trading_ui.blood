@@ -1,0 +1,918 @@
+// Session adapters for the ported TradingGump and GridLootGump.
+//
+// Packet handlers, world actions and the headless UI all meet here: secure trade
+// state is kept in classicuo.gumps.TradingGump instances keyed by their UI control
+// id, and grid loot state in classicuo.gumps.GridLootGump instances keyed the same
+// way. The session owns the persistent GridLootSettings so positions and auto-opened
+// corpse bookkeeping survive individual gumps.
+
+namespace classicuo.session
+
+priv fn ses_trade_u64_text(value: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, value)
+    out
+}
+
+priv fn ses_trade_entity_exists(s: Session, id: u32) -> bool {
+    s.state.world.get_entity_kind(id.to_u64()) is .Some(_)
+}
+
+priv fn ses_trade_entity_children(s: Session, id: u32) -> Vec<u64> {
+    if s.state.world.get_item(id.to_u64()) is .Some(it) {
+        return it.children.clone()
+    }
+    if s.state.world.get_mobile(id.to_u64()) is .Some(m) {
+        return m.children.clone()
+    }
+    Vec.new()
+}
+
+priv fn ses_trade_displayed_graphic(it: classicuo.world.WorldItem) -> u16 {
+    if it.is_coin() {
+        if it.amount > 5 {
+            return it.graphic.wrapping_add(2)
+        }
+        if it.amount > 1 {
+            return it.graphic.wrapping_add(1)
+        }
+    }
+    it.graphic
+}
+
+priv fn ses_trade_container(s: Session, id: u32) -> Option<classicuo.gumps.TradingContainer> {
+    if !ses_trade_entity_exists(s, id) {
+        return .None
+    }
+    let container = classicuo.gumps.TradingContainer.new(id)
+    container.present = true
+    let children = ses_trade_entity_children(s, id)
+    for child in children {
+        let .Some(it) = s.state.world.get_item(child) else { continue }
+        if it.is_destroyed {
+            continue
+        }
+        let graphic = ses_trade_displayed_graphic(it)
+        let mut_w: i32 = 0
+        let mut_h: i32 = 0
+        let mut_texture = false
+        if s.art_size(graphic, false) is .Some((w, h)) {
+            if w > 0 && h > 0 {
+                mut_w = w
+                mut_h = h
+                mut_texture = true
+            }
+        }
+        let entry = classicuo.gumps.TradingItem.new(
+            it.serial.to_u32(),
+            graphic,
+            it.x.to_i32(),
+            it.y.to_i32(),
+            mut_w,
+            mut_h,
+        )
+        entry.hue = it.hue
+        entry.has_texture = mut_texture
+        container.items.push(entry)
+    }
+    .Some(container)
+}
+
+priv fn ses_trade_find_gid(s: Session, serial: u32) -> Option<u64> {
+    let keys = s.trading_states.keys_view().to_vec()
+    for gid in keys {
+        if s.trading_states.get_cloned(gid) is .Some(state) {
+            if state.id1 == serial || state.id2 == serial {
+                return .Some(gid)
+            }
+            if gid < s.p5.ui.controls.len() && s.p5.ui.controls[gid].local_serial == serial {
+                return .Some(gid)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Session.trading_state(s: Session, serial: u32) -> Option<classicuo.gumps.TradingGump> {
+    if ses_trade_find_gid(s, serial) is .Some(gid) {
+        if s.trading_states.get_cloned(gid) is .Some(state) {
+            return .Some(state)
+        }
+    }
+    .None
+}
+
+priv fn ses_trade_refresh_gid(mut s: Session, gid: u64) -> bool {
+    let .Some(state_base) = s.trading_states.get_cloned(gid) else { return false }
+    let state = state_base
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        let _ = s.trading_states.remove(gid)
+        let _ = s.p5.gump_kinds.remove(gid)
+        return false
+    }
+    let c1 = ses_trade_container(s, state.id1)
+    let c2 = ses_trade_container(s, state.id2)
+    let c1_items = if c1 is .Some(c) { c.items.clone() } else { Vec.new<classicuo.gumps.TradingItem>() }
+    let c2_items = if c2 is .Some(c) { c.items.clone() } else { Vec.new<classicuo.gumps.TradingItem>() }
+    classicuo.gumps.trading_update_contents(mut s.p5.ui, mut state, c1, c2)
+    // Keep each item picture addressable by its item serial so drag/drop can
+    // resolve the hovered trade item the same way ItemGump does in ClassicUO.
+    for i in 0..state.my_item_controls.len() {
+        if i < c1_items.len() {
+            let ctrl = state.my_item_controls[i]
+            if ctrl < s.p5.ui.controls.len() && !s.p5.ui.controls[ctrl].is_disposed {
+                s.p5.ui.controls[ctrl].local_serial = c1_items[i].serial
+                s.p5.ui.controls[ctrl].tag = c1_items[i].serial.to_i64()
+            }
+        }
+    }
+    for i in 0..state.his_item_controls.len() {
+        if i < c2_items.len() {
+            let ctrl = state.his_item_controls[i]
+            if ctrl < s.p5.ui.controls.len() && !s.p5.ui.controls[ctrl].is_disposed {
+                s.p5.ui.controls[ctrl].local_serial = c2_items[i].serial
+                s.p5.ui.controls[ctrl].tag = c2_items[i].serial.to_i64()
+            }
+        }
+    }
+    let _ = s.trading_states.insert(gid, state)
+    true
+}
+
+pub fn ses_trading_open(
+    mut s: Session,
+    serial: u32,
+    name: str,
+    id1: u32,
+    id2: u32,
+) -> u64 {
+    // Replace a stale instance for the same trade box serial.
+    if ses_trade_find_gid(s, serial) is .Some(old_gid) {
+        let _ = s.trading_states.remove(old_gid)
+        let _ = s.p5.gump_kinds.remove(old_gid)
+        if old_gid < s.p5.ui.controls.len() && !s.p5.ui.controls[old_gid].is_disposed {
+            s.p5.ui.dispose(old_gid)
+        }
+    }
+    let mut_player_name = ""
+    if s.state.world.player() is .Some(p) {
+        mut_player_name = p.name.clone()
+    }
+    let state = classicuo.gumps.TradingGump.new(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        serial,
+        name.clone(),
+        id1,
+        id2,
+        s.version,
+        mut_player_name,
+    )
+    let gid = state.gump
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        return 0
+    }
+    s.p5.ui.controls[gid].x = 60
+    s.p5.ui.controls[gid].y = 60
+    s.p5.ui.controls[gid].local_serial = serial
+    s.p5.ui.controls[gid].server_serial = 0
+    s.p5.ui.controls[gid].gump_type = .None
+    for entry in state.my_coin_entries {
+        if entry < s.p5.ui.controls.len() {
+            s.p5.ui.controls[entry].is_editable = true
+        }
+    }
+    let _ = s.trading_states.insert(gid, state)
+    let _ = s.p5.register_gump(gid, .TradingGump)
+    let _ = ses_trade_refresh_gid(mut s, gid)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .None,
+        local_serial: serial,
+        server_serial: 0,
+    })
+    gid
+}
+
+pub fn ses_trading_request_update_found(mut s: Session, serial: u32) -> bool {
+    if ses_trade_find_gid(s, serial) is .Some(gid) {
+        let _ = ses_trade_refresh_gid(mut s, gid)
+        return true
+    }
+    false
+}
+
+pub fn ses_trading_request_update(mut s: Session, serial: u32) {
+    let _ = ses_trading_request_update_found(mut s, serial)
+}
+
+pub fn ses_trading_update_accept(
+    mut s: Session,
+    serial: u32,
+    im_accepting: bool,
+    he_is_accepting: bool,
+) {
+    let .Some(gid) = ses_trade_find_gid(s, serial) else { return }
+    let .Some(state_base) = s.trading_states.get_cloned(gid) else { return }
+    let state = state_base
+    classicuo.gumps.TradingGump.set_im_accepting(mut state, mut s.p5.ui, im_accepting)
+    classicuo.gumps.TradingGump.set_he_is_accepting(mut state, mut s.p5.ui, he_is_accepting)
+    let _ = s.trading_states.insert(gid, state)
+    let _ = ses_trade_refresh_gid(mut s, gid)
+}
+
+pub fn ses_trading_update_gold(
+    mut s: Session,
+    serial: u32,
+    own: bool,
+    gold: u32,
+    platinum: u32,
+) {
+    let .Some(gid) = ses_trade_find_gid(s, serial) else { return }
+    let .Some(state_base) = s.trading_states.get_cloned(gid) else { return }
+    let state = state_base
+    if own {
+        classicuo.gumps.TradingGump.set_gold(mut state, mut s.p5.ui, gold)
+        classicuo.gumps.TradingGump.set_platinum(mut state, mut s.p5.ui, platinum)
+    } else {
+        classicuo.gumps.TradingGump.set_his_gold(mut state, mut s.p5.ui, gold)
+        classicuo.gumps.TradingGump.set_his_platinum(mut state, mut s.p5.ui, platinum)
+    }
+    let _ = s.trading_states.insert(gid, state)
+}
+
+pub fn ses_trading_dispose(
+    mut s: Session,
+    serial: u32,
+    send_cancel: bool,
+    emit_event: bool,
+) -> bool {
+    let .Some(gid) = ses_trade_find_gid(s, serial) else {
+        // Still dispose any generic gump carrying this serial for compatibility.
+        if s.p5.ui.controls.len() > 0 {
+            for i in 0..s.p5.ui.controls.len() {
+                if s.p5.ui.controls[i].kind == .Gump
+                    && !s.p5.ui.controls[i].is_disposed
+                    && (s.p5.ui.controls[i].server_serial == serial
+                        || s.p5.ui.controls[i].local_serial == serial)
+                {
+                    s.p5.ui.dispose(i)
+                    if emit_event {
+                        s.events.push(SessionEvent.GumpDisposed { gump: i })
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let .Some(state) = s.trading_states.get_cloned(gid) else { return false }
+    let _ = s.trading_states.remove(gid)
+    let _ = s.p5.gump_kinds.remove(gid)
+    let was_disposed = gid < s.p5.ui.controls.len() && s.p5.ui.controls[gid].is_disposed
+    if gid < s.p5.ui.controls.len() {
+        let _cancel = classicuo.gumps.trading_dispose(mut s.p5.ui, state)
+    }
+    if send_cancel {
+        let _ = s.request_action(.TradeCancel { serial: state.id1.to_u64() })
+    }
+    if emit_event {
+        if !was_disposed || gid < s.p5.ui.controls.len() {
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+    true
+}
+
+pub fn ses_trading_handle_value_changed(mut s: Session, target: u64) -> bool {
+    let keys = s.trading_states.keys_view().to_vec()
+    for gid in keys {
+        let .Some(state_base) = s.trading_states.get_cloned(gid) else { continue }
+        let state = state_base
+        if state.my_checkbox != .Some(target) {
+            continue
+        }
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            continue
+        }
+        let _pkt = classicuo.gumps.trading_toggle_accepting(mut s.p5.ui, mut state)
+        let accepted = state.im_accepting
+        let trade_serial = state.id1
+        let _ = s.trading_states.insert(gid, state)
+        let _ = s.request_action(.TradeAccept {
+            serial: trade_serial.to_u64(),
+            accepted,
+        })
+        return true
+    }
+    false
+}
+
+pub fn ses_trading_handle_text_event(mut s: Session, target: u64) -> bool {
+    let keys = s.trading_states.keys_view().to_vec()
+    for gid in keys {
+        let .Some(state_base) = s.trading_states.get_cloned(gid) else { continue }
+        let state = state_base
+        let entry_index: i64 = -1
+        for i in 0..state.my_coin_entries.len() {
+            if state.my_coin_entries[i] == target {
+                entry_index = i.to_i64()
+            }
+        }
+        if entry_index < 0 {
+            continue
+        }
+        if target >= s.p5.ui.controls.len() || s.p5.ui.controls[target].is_disposed {
+            continue
+        }
+        let idx = entry_index.to_u64()
+        let text = s.p5.ui.controls[target].label.text.clone()
+        let tag = entry_index.to_i32()
+        let pkt = classicuo.gumps.trading_on_coin_text_changed(
+            mut s.p5.ui,
+            mut state,
+            tag,
+            text,
+        )
+        if pkt is .Some(bytes) {
+            if bytes.len() > 0 {
+                let id = bytes[0]
+                ses_queue_packet(mut s, id, bytes)
+            }
+        } else {
+            // Reject non-numeric edits like StbTextBox.NumbersOnly does.
+            let desired = state.my_coin_entry_text[idx].clone()
+            if s.p5.ui.controls[target].label.text != desired {
+                s.p5.ui.controls[target].label.text = desired
+            }
+        }
+        let _ = s.trading_states.insert(gid, state)
+        return true
+    }
+    false
+}
+
+pub fn ses_trading_drop_target(
+    s: Session,
+    gid: u64,
+    screen_x: i32,
+    screen_y: i32,
+) -> Option<SessionDropTarget> {
+    let .Some(state) = s.trading_states.get_cloned(gid) else { return .None }
+    let hold = s.state.cursor.item_hold
+    if !hold.is_enabled() || hold.is_fixed_position {
+        return .None
+    }
+    let gx = s.p5.ui.screen_x(gid)
+    let gy = s.p5.ui.screen_y(gid)
+    let lx = screen_x - gx
+    let ly = screen_y - gy
+    let ctx = classicuo.gumps.TradingClickContext.new()
+    ctx.item_hold_enabled = true
+    ctx.item_hold_fixed = hold.is_fixed_position
+    ctx.hold_serial = hold.serial
+    ctx.hold_displayed_graphic = hold.displayed_graphic
+    if s.art_size(hold.displayed_graphic, false) is .Some((w, h)) {
+        if w > 0 && h > 0 {
+            ctx.hold_width = w
+            ctx.hold_height = h
+        }
+    }
+    let action = classicuo.gumps.trading_on_mouse_up(s.p5.ui, state, lx, ly, .Left, ctx)
+    match action {
+        .Some(.DropItem { x, y, container, .. }) => {
+            .Some(SessionDropTarget {
+                serial: container.to_u64(),
+                x: x.to_u16(),
+                y: y.to_u16(),
+                z: 0,
+                equip: false,
+                fallback: 0,
+            })
+        }
+        _ => .None,
+    }
+}
+
+// ── Grid loot ───────────────────────────────────────────────────────────────
+
+priv fn ses_grid_loot_find_gid(s: Session, corpse_serial: u32) -> Option<u64> {
+    let keys = s.grid_loot_states.keys_view().to_vec()
+    for gid in keys {
+        if s.grid_loot_states.get_cloned(gid) is .Some(state) {
+            if state.corpse_serial == corpse_serial {
+                return .Some(gid)
+            }
+        }
+        if gid < s.p5.ui.controls.len()
+            && !s.p5.ui.controls[gid].is_disposed
+            && s.p5.ui.controls[gid].kind == .Gump
+            && s.p5.ui.controls[gid].local_serial == corpse_serial
+        {
+            // only accept if a grid button marker matches; this avoids stealing
+            // an unrelated generic gump with the same serial.
+            let children = s.p5.ui.controls[gid].children.clone()
+            for cid in children {
+                if cid < s.p5.ui.controls.len()
+                    && s.p5.ui.controls[cid].kind == .Button
+                    && s.p5.ui.controls[cid].button.caption == "Set Loot Bag"
+                {
+                    return .Some(gid)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Session.grid_loot_state(s: Session, corpse_serial: u32) -> Option<classicuo.gumps.GridLootGump> {
+    if ses_grid_loot_find_gid(s, corpse_serial) is .Some(gid) {
+        if s.grid_loot_states.get_cloned(gid) is .Some(state) {
+            return .Some(state)
+        }
+    }
+    .None
+}
+
+priv fn ses_grid_loot_is_lootable(s: Session, it: classicuo.world.WorldItem) -> bool {
+    if it.graphic == 0 {
+        return false
+    }
+    if it.layer == .Hair || it.layer == .Beard || it.layer == .Face {
+        return false
+    }
+    if s.dataset is .Some(ds) {
+        if ds.static_tile(it.graphic.to_u64()) is .Some(tile) {
+            let layer = tile.layer()
+            if layer == classicuo.game.Layer.Hair.code()
+                || layer == classicuo.game.Layer.Beard.code()
+                || layer == classicuo.game.Layer.Face.code()
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ses_grid_loot_is_stackable(s: Session, it: classicuo.world.WorldItem) -> bool {
+    if it.is_stackable {
+        return true
+    }
+    if s.dataset is .Some(ds) {
+        if ds.static_tile(it.graphic.to_u64()) is .Some(tile) {
+            return tile.is_stackable()
+        }
+    }
+    false
+}
+
+priv fn ses_grid_loot_corpse(s: Session, serial: u32) -> Option<classicuo.gumps.GridLootCorpse> {
+    let .Some(it) = s.state.world.get_item(serial.to_u64()) else { return .None }
+    let mut_name = ""
+    let extra = s.state.item_extra(serial)
+    if !extra.name.is_empty() {
+        mut_name = extra.name.clone()
+    }
+    let corpse = classicuo.gumps.GridLootCorpse.new(serial, mut_name)
+    corpse.is_destroyed = it.is_destroyed
+    corpse.on_ground = it.on_ground()
+    corpse.distance = it.distance
+    for child in it.children {
+        let .Some(cit) = s.state.world.get_item(child) else { continue }
+        if cit.is_destroyed {
+            continue
+        }
+        corpse.items.push(classicuo.gumps.GridLootItemInput {
+            serial: cit.serial.to_u32(),
+            is_lootable: ses_grid_loot_is_lootable(s, cit),
+            is_stackable: ses_grid_loot_is_stackable(s, cit),
+            amount: cit.amount,
+        })
+    }
+    .Some(corpse)
+}
+
+priv fn ses_grid_loot_prepare_settings(s: Session) -> classicuo.gumps.GridLootSettings {
+    let settings = s.grid_loot_settings.clone()
+    settings.grid_loot_type = s.profile.grid_loot_type
+    settings.skip_empty_corpse = s.profile.skip_empty_corpse
+    settings.manual_opened_corpses.clear()
+    if s.state.world.player() is .Some(p) {
+        for serial in p.manual_opened_corpses {
+            let v = serial.to_u32()
+            if !settings.manual_opened_corpses.contains(v) {
+                settings.manual_opened_corpses.push(v)
+            }
+        }
+    }
+    settings
+}
+
+priv fn ses_grid_loot_consume_manual_opened(mut s: Session, serial: u32) {
+    if s.state.world.player_serial is .None {
+        return
+    }
+    let ps = s.state.world.player_serial ?? 0
+    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+        p.manual_opened_corpses.retain { x => x != serial.to_u64() }
+        let _ = s.state.world.mobiles.insert(ps, p)
+    }
+}
+
+priv fn ses_grid_loot_record_position(mut s: Session, gid: u64) {
+    if gid < s.p5.ui.controls.len() {
+        s.grid_loot_settings.last_x = s.p5.ui.controls[gid].x
+        s.grid_loot_settings.last_y = s.p5.ui.controls[gid].y
+    }
+}
+
+priv fn ses_grid_loot_drop_state(mut s: Session, gid: u64) -> Option<classicuo.gumps.GridLootGump> {
+    let state_opt = s.grid_loot_states.get_cloned(gid)
+    ses_grid_loot_record_position(mut s, gid)
+    let _ = s.grid_loot_states.remove(gid)
+    let _ = s.p5.gump_kinds.remove(gid)
+    if state_opt is .Some(state) {
+        let _ = s.state.ui.grid_loot_gumps.remove(state.corpse_serial)
+        return .Some(state)
+    }
+    .None
+}
+
+priv fn ses_grid_loot_empty_message(mut s: Session) {
+    ses2_message(
+        mut s,
+        "System",
+        classicuo.resources.GUMPS_CORPSE_IS_EMPTY,
+        946,
+        .Regular,
+        3,
+    )
+}
+
+pub fn ses_grid_loot_open(mut s: Session, serial: u64) -> u64 {
+    let corpse32 = (serial & 0xFFFF_FFFF).to_u32()
+    if ses_grid_loot_find_gid(s, corpse32) is .Some(existing) {
+        ses_grid_loot_request_update(mut s, serial)
+        s.events.push(SessionEvent.GridLootOpened { serial, gump: existing })
+        return existing
+    }
+    let corpse_opt = ses_grid_loot_corpse(s, corpse32)
+    let .Some(corpse) = corpse_opt else {
+        s.events.push(SessionEvent.GridLootOpened { serial, gump: 0 })
+        return 0
+    }
+    let settings = ses_grid_loot_prepare_settings(s)
+    let state = classicuo.gumps.GridLootGump.new(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        corpse32,
+        .Some(corpse),
+        mut settings,
+    )
+    s.grid_loot_settings = settings
+    ses_grid_loot_consume_manual_opened(mut s, corpse32)
+    let gid = state.gump
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed || !state.valid {
+        if gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed {
+            s.p5.ui.dispose(gid)
+        }
+        if !state.valid {
+            ses_grid_loot_empty_message(mut s)
+        }
+        s.events.push(SessionEvent.GridLootOpened { serial, gump: 0 })
+        return 0
+    }
+    s.p5.ui.controls[gid].local_serial = corpse32
+    s.p5.ui.controls[gid].server_serial = 0
+    s.p5.ui.controls[gid].gump_type = .None
+    let _ = s.state.ui.grid_loot_gumps.insert(corpse32)
+    let _ = s.p5.register_gump(gid, .GridLootGump)
+    let _ = s.grid_loot_states.insert(gid, state)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .None,
+        local_serial: corpse32,
+        server_serial: 0,
+    })
+    s.events.push(SessionEvent.GridLootOpened { serial, gump: gid })
+    // Run one Update pass synchronously so the gump has its real bounds before
+    // the next packet or render snapshot observes it.
+    if s.grid_loot_states.get_cloned(gid) is .Some(state_base) {
+        let st = state_base
+        let fresh_corpse = ses_grid_loot_corpse(s, corpse32)
+        classicuo.gumps.grid_loot_update(mut s.p5.ui, mut st, fresh_corpse)
+        if st.valid && gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed {
+            let _ = s.grid_loot_states.insert(gid, st)
+        } else {
+            let _ = ses_grid_loot_drop_state(mut s, gid)
+            return 0
+        }
+    }
+    gid
+}
+
+priv fn ses_grid_loot_refresh_gid(mut s: Session, gid: u64) -> bool {
+    let .Some(state_base) = s.grid_loot_states.get_cloned(gid) else { return false }
+    let state = state_base
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        let _ = ses_grid_loot_drop_state(mut s, gid)
+        return false
+    }
+    let serial = state.corpse_serial
+    let corpse_opt = ses_grid_loot_corpse(s, serial)
+    if corpse_opt is .None {
+        classicuo.gumps.grid_loot_update(mut s.p5.ui, mut state, .None)
+        let _ = ses_grid_loot_drop_state(mut s, gid)
+        return false
+    }
+    let corpse = corpse_opt ?? classicuo.gumps.GridLootCorpse.new(serial, "")
+    classicuo.gumps.grid_loot_update_contents(mut s.p5.ui, mut state, corpse)
+    if !state.valid || gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        ses_grid_loot_empty_message(mut s)
+        let _ = ses_grid_loot_drop_state(mut s, gid)
+        return false
+    }
+    let fresh = ses_grid_loot_corpse(s, serial)
+    classicuo.gumps.grid_loot_update(mut s.p5.ui, mut state, fresh)
+    if state.valid && gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed {
+        let _ = s.grid_loot_states.insert(gid, state)
+        return true
+    }
+    let _ = ses_grid_loot_drop_state(mut s, gid)
+    false
+}
+
+pub fn ses_grid_loot_request_update(mut s: Session, serial: u64) {
+    let corpse32 = (serial & 0xFFFF_FFFF).to_u32()
+    if ses_grid_loot_find_gid(s, corpse32) is .Some(gid) {
+        let _ = ses_grid_loot_refresh_gid(mut s, gid)
+    }
+}
+
+pub fn ses_grid_loot_refresh(mut s: Session, serial: u64) -> bool {
+    let corpse32 = (serial & 0xFFFF_FFFF).to_u32()
+    let found = ses_grid_loot_find_gid(s, corpse32)
+    let alive = if found is .Some(gid) {
+        ses_grid_loot_refresh_gid(mut s, gid)
+    } else {
+        false
+    }
+    let event_gid = found ?? 0
+    s.events.push(SessionEvent.GridLootOpened {
+        serial,
+        gump: event_gid,
+    })
+    alive
+}
+
+pub fn ses_grid_loot_grab(mut s: Session, serial: u32, amount: u16) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let ctx = ses_action_context(s)
+    ctx.profile.grab_bag_serial = s.profile.grab_bag_serial.to_u64()
+    let item_container: u32 = if s.state.world.get_item(serial.to_u64()) is .Some(it) {
+        it.container
+    } else {
+        classicuo.world.WORLD_CONTAINER_NONE
+    }
+    let hold = s.state.cursor.item_hold
+    let result = classicuo.world.grab_item(
+        mut s.state.world,
+        mut hold,
+        serial.to_u64(),
+        amount,
+        0,
+        ctx,
+    )
+    s.state.cursor.item_hold = hold
+    s.p5.cursor.item_hold = hold
+    if result.events.len() > 0 {
+        ses_apply_game_events(mut s, result.events)
+    }
+    if classicuo.game.is_item(item_container) {
+        if ses_grid_loot_find_gid(s, item_container) is .Some(gid) {
+            let _ = ses_grid_loot_refresh_gid(mut s, gid)
+        }
+    }
+    result.ok
+}
+
+pub fn ses_grid_loot_handle_item(
+    mut s: Session,
+    gid: u64,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    let .Some(state) = s.grid_loot_states.get_cloned(gid) else { return false }
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        let _ = ses_grid_loot_drop_state(mut s, gid)
+        return false
+    }
+    let action = classicuo.gumps.grid_loot_item_mouse_up(s.p5.ui, state, target, button)
+    match action {
+        .Some(.GrabItem { serial, amount }) => ses_grid_loot_grab(mut s, serial, amount),
+        .Some(.TargetGrabBag) => {
+            ses_grid_loot_start_grab_bag_target(mut s)
+            true
+        }
+        .Some(.Print { message }) => {
+            ses2_message(mut s, "System", message, 946, .Regular, 3)
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn ses_grid_loot_start_grab_bag_target(mut s: Session) {
+    ses2_message(
+        mut s,
+        "System",
+        classicuo.resources.GUMPS_TARGET_CONTAINER_TO_GRAB_ITEMS_INTO,
+        946,
+        .Regular,
+        3,
+    )
+    let cancel = s.state.world.target.set_targeting(.SetGrabBag, 0, .Neutral)
+    if cancel is .Some(c) {
+        let len = s.net.packet_length(0x6C).to_i64()
+        let bytes = classicuo.network.build_target_cancel(
+            len,
+            classicuo.game.TargetType.code(c.target_type),
+            c.cursor_id,
+            classicuo.game.CursorTarget.code(c.state).to_u8(),
+        )
+        ses_queue_packet(mut s, 0x6C, bytes)
+    }
+    s.target = s.state.world.target
+    s.events.push(SessionEvent.TargetCursor {
+        state: .SetGrabBag,
+        cursor_id: 0,
+        target_type: .Neutral,
+    })
+}
+
+pub fn ses_grid_loot_item_owner(s: Session, source: u64) -> Option<u64> {
+    let keys = s.grid_loot_states.keys_view().to_vec()
+    for gid in keys {
+        let .Some(state) = s.grid_loot_states.get_cloned(gid) else { continue }
+        for ctrl in state.item_controls {
+            if ctrl == source {
+                return .Some(gid)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ses_grid_loot_button_owner(s: Session, source: u64) -> Option<(u64, i32)> {
+    let keys = s.grid_loot_states.keys_view().to_vec()
+    for gid in keys {
+        let .Some(state) = s.grid_loot_states.get_cloned(gid) else { continue }
+        if state.button_prev == source {
+            return .Some((gid, 0))
+        }
+        if source == state.button_next {
+            return .Some((gid, 1))
+        }
+        if source == state.set_lootbag {
+            return .Some((gid, 2))
+        }
+        if source < s.p5.ui.controls.len()
+            && s.p5.ui.controls[source].kind == .Button
+            && s.p5.ui.controls[source].parent == .Some(gid)
+        {
+            return .Some((gid, s.p5.ui.controls[source].button.button_id))
+        }
+    }
+    .None
+}
+
+pub fn ses_grid_loot_trigger_button(mut s: Session, source: u64) -> bool {
+    let .Some((gid, button_id)) = ses_grid_loot_button_owner(s, source) else {
+        return false
+    }
+    let .Some(state_base) = s.grid_loot_states.get_cloned(gid) else { return false }
+    let state = state_base
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        let _ = ses_grid_loot_drop_state(mut s, gid)
+        return false
+    }
+    let action = classicuo.gumps.grid_loot_on_button_click(
+        mut s.p5.ui,
+        mut state,
+        button_id,
+    )
+    if state.valid && gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed {
+        let _ = s.grid_loot_states.insert(gid, state)
+    } else {
+        let _ = ses_grid_loot_drop_state(mut s, gid)
+    }
+    s.events.push(SessionEvent.Ui {
+        kind: .ButtonClick,
+        target: gid,
+        code: button_id.to_i64(),
+    })
+    match action {
+        .Some(.TargetGrabBag) => {
+            ses_grid_loot_start_grab_bag_target(mut s)
+            true
+        }
+        .Some(.GrabItem { serial, amount }) => ses_grid_loot_grab(mut s, serial, amount),
+        .Some(.Print { message }) => {
+            ses2_message(mut s, "System", message, 946, .Regular, 3)
+            true
+        }
+        .None => true,
+    }
+}
+
+pub fn ses_target_set_grab_bag(mut s: Session, serial: u64) -> bool {
+    if !s.state.world.target.is_targeting
+        || s.state.world.target.targeting_state != .SetGrabBag
+    {
+        return false
+    }
+    if classicuo.game.is_item(serial.to_u32()) {
+        s.profile.grab_bag_serial = serial.to_u32()
+        let args: [str] = [ses_trade_u64_text(serial)]
+        let text = classicuo.resources.format(classicuo.resources.GENERAL_GRAB_BAG_SET0, args)
+        ses2_message(mut s, "System", text, 946, .Regular, 3)
+    }
+    classicuo.game.TargetState.clear_targeting_without_cancel(mut s.state.world.target)
+    s.target = s.state.world.target
+    true
+}
+
+pub fn ses_auto_open_corpses(mut s: Session) -> bool {
+    if !s.profile.auto_open_corpses {
+        return false
+    }
+    if s.state.world.player_serial is .None {
+        return false
+    }
+    let range = s.profile.auto_open_corpse_range.to_i32()
+    let keys = s.state.world.items.keys_view().to_vec()
+    let to_open: Vec<u64> = Vec.new()
+    for key in keys {
+        if s.state.world.get_item(key) is .Some(it) {
+            if it.is_destroyed || !it.is_corpse() || it.distance > range {
+                continue
+            }
+            let serial32 = it.serial.to_u32()
+            if s.grid_loot_settings.auto_opened_corpses.contains(serial32) {
+                continue
+            }
+            s.grid_loot_settings.auto_opened_corpses.push(serial32)
+            to_open.push(it.serial)
+        }
+    }
+    let opened: bool = to_open.len() > 0
+    for serial in to_open {
+        let _ = s.request_action(.DoubleClick { serial })
+    }
+    opened
+}
+
+pub fn ses_gump_cleanup_disposed(mut s: Session) {
+    let trade_keys = s.trading_states.keys_view().to_vec()
+    for gid in trade_keys {
+        let gone = gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed
+        if gone {
+            if s.trading_states.get_cloned(gid) is .Some(state) {
+                let _ = s.trading_states.remove(gid)
+                let _ = s.p5.gump_kinds.remove(gid)
+                let _ = s.request_action(.TradeCancel { serial: state.id1.to_u64() })
+            }
+        }
+    }
+    let grid_keys = s.grid_loot_states.keys_view().to_vec()
+    for gid in grid_keys {
+        let gone = gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed
+        if gone {
+            let _ = ses_grid_loot_drop_state(mut s, gid)
+        }
+    }
+}
+
+pub fn ses_trading_and_grid_update(mut s: Session, now: u64) {
+    let _ = now
+    ses_gump_cleanup_disposed(mut s)
+    let grid_keys = s.grid_loot_states.keys_view().to_vec()
+    for gid in grid_keys {
+        let .Some(state_base) = s.grid_loot_states.get_cloned(gid) else { continue }
+        let state = state_base
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = ses_grid_loot_drop_state(mut s, gid)
+            continue
+        }
+        let corpse = ses_grid_loot_corpse(s, state.corpse_serial)
+        classicuo.gumps.grid_loot_update(mut s.p5.ui, mut state, corpse)
+        if state.valid && gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed {
+            let _ = s.grid_loot_states.insert(gid, state)
+        } else {
+            let _ = ses_grid_loot_drop_state(mut s, gid)
+        }
+    }
+}
