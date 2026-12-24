@@ -1,6 +1,7 @@
 """Black-box tests against an actual offline Blood client."""
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,9 +12,9 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools/blooduo"
 sys.path.insert(0, str(TOOLS))
 from PIL import Image
 
-from client import Client, Error, launch, select
+from client import Client, Error, ROLES, launch, select
 from commands import compare, execute
-from fixtures import LAYOUT, fixture, gump
+from fixtures import FIXTURES, LAYOUT, fixture, gump
 from protocol import allowed
 from tape import dispatch
 
@@ -642,6 +643,47 @@ class Playtest(unittest.TestCase):
         )
         c.request("reset")
         self.assertIsNone(c.request()["held_item"])
+
+    def test_control_role_coverage(self):
+        types = (TOOLS.parents[1] / "blood/packages/ui/types.blood").read_text()
+        body = types.split("pub enum ControlKind {", 1)[1].split("}", 1)[0]
+        self.assertEqual(set(re.findall(r"^\s*(\w+)\s*$", body, re.M)), set(ROLES))
+        c = self.c
+        frame = fixture(c, "tabs")
+        tabs = select(frame, {"role": "tab"}, True)
+        self.assertEqual(
+            [(n["target_page"], n["current"]) for n in tabs], [(1, True), (2, False)]
+        )
+        for n in tabs:
+            self.assertIn("click", n["actions"])
+            self.assertEqual(n["legacy_key"], "gump.7.34.button.0")
+        compact = execute(c, "snapshot", {})
+        self.assertEqual(
+            [n["current"] for n in compact["nodes"] if n["role"] == "tab"],
+            [True, False],
+        )
+
+    def test_fixture_audit_is_isolated(self):
+        from fixture_audit import run
+        from commands import audit
+
+        c = self.c
+        before = execute(c, "fingerprint", {})
+        report = run()
+        self.assertEqual(set(report["fixtures"]), set(FIXTURES))
+        self.assertEqual(set(report["kinds"]), set(ROLES))
+        self.assertEqual(report["fixtures"]["tabs"]["roles"]["tab"], 2)
+        self.assertNotIn("unmapped kind", report["issues"])
+        self.assertEqual(before, execute(c, "fingerprint", {}))
+        obs = c.request()
+        submit = select(obs, "login.submit")
+        submit["actions"].remove("click")
+        missing = [
+            r
+            for r in audit(obs)
+            if r["issue"] == "unsupported actions" and r["ref"] == submit["ref"]
+        ]
+        self.assertEqual(missing[0]["missing_actions"], ["click"])
 
     def test_gump_handles(self):
         c = self.c

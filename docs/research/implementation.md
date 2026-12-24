@@ -24,7 +24,7 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 13. Normalize LoginUi, character creation, in-game UI and server gumps into one tree format.
 - [x] 14. Issue short session-scoped element references such as @e12.
 - [ ] 15. Assign stable semantic keys to known controls and scoped identities to dynamic entries.
-- [ ] 16. Map each control kind to a role, including windows, labels, lists, tabs, fields and items.
+- [x] 16. Map each control kind to a role, including windows, labels, lists, tabs, fields and items.
 - [ ] 17. Name unlabeled graphics using explicit metadata, associated labels or known asset mappings.
 - [x] 18. Report effective visibility, enablement, focus, hover, selection, checked state and safe values.
 - [x] 19. Expose local, screen and clipped bounds, scaling and an actionable point.
@@ -38,6 +38,7 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 27. Return additions, changes and removals since a snapshot revision.
 - [ ] 28. Link controls to package, file and constructor or server layout origin.
 - [ ] 29. Audit every control kind and fixture for missing names, unsupported actions and unreachable nodes.
+  - `blooduo audit --fixtures` checks all nine fixture trees. The report lists 11 of 25 control kinds under `unseen` that still need runtime coverage.
 - [x] 30. Reject stale references after disposal, replacement, slot reuse or scene changes.
 
 ## Phase 3 — Input

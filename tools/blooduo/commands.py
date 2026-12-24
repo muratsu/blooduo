@@ -158,6 +158,7 @@ def snapshot(obs, full=False, actionable=False):
     if full:
         return obs
     keys = ["ref", "key", "role", "name", "value", "checked", "focused", "actionable"]
+    keys.extend(["target_page", "current"])
     if actionable:
         keys.extend(["owner", "actions", "px", "py"])
     rows = [
@@ -167,7 +168,7 @@ def snapshot(obs, full=False, actionable=False):
             if k in n
             and (
                 n[k]
-                or k in ("actionable", "owner", "px", "py")
+                or k in ("actionable", "owner", "px", "py", "current")
                 or k == "checked"
                 and n["role"] in ("checkbox", "radio")
             )
@@ -874,6 +875,24 @@ def layout(obs, node):
     }
 
 
+# Minimum input surface for a reachable control of each interactive role.
+ROLE_ACTIONS = {
+    "button": {"click"},
+    "link": {"click"},
+    "row": {"click"},
+    "tab": {"click"},
+    "checkbox": {"check", "uncheck"},
+    "radio": {"check"},
+    "combobox": {"click"},
+    "list": {"scroll"},
+    "scrollbar": {"scroll", "drag"},
+    "slider": {"set"},
+    "item": {"drag"},
+    "textbox": {"focus", "fill", "clear"},
+    "password": {"focus", "fill", "clear"},
+}
+
+
 def audit(obs):
     for n in obs["nodes"]:
         issues = []
@@ -888,18 +907,32 @@ def audit(obs):
             or n["y"] + n["h"] <= 0
         ):
             issues.append("off screen")
-        if n["visible"] and n["mouse"]:
-            if not n["name"] or n.get("name_fallback"):
+        if n["role"] == "unknown":
+            issues.append("unmapped kind")
+        required = ROLE_ACTIONS.get(n["role"], set())
+        extra = {}
+        if n["visible"] and (n["mouse"] or required):
+            if not n["name"].strip() or n.get("name_fallback"):
                 issues.append("missing name")
-            if not n["actionable"] and not obs["read_only"]:
-                issues.append(n["reason"])
+            if not obs["read_only"] and n["enabled"]:
+                if not n["actionable"]:
+                    issues.append(n["reason"])
+                    extra["blockers"] = layout(obs, n)["blockers"]
+                else:
+                    missing = sorted(required.difference(n["actions"]))
+                    if missing:
+                        issues.append("unsupported actions")
+                        extra["missing_actions"] = missing
         for issue in issues:
             yield {
                 "ref": n["ref"],
                 "key": n["key"],
                 "name": n["name"],
                 "source": n["source"],
+                "kind": n["kind"],
+                "role": n["role"],
                 "issue": issue,
+                **extra,
             }
 
 

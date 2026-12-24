@@ -25,7 +25,7 @@ $uo stop
 
 Use `sessions` to discover clients and put `--session ID` before a command
 to choose one. Use `reset` between login, servers, characters, creation,
-world, paperdoll, container and gump fixtures. Re-query references after changing
+world, paperdoll, container, tabs and gump fixtures. Re-query references after changing
 screens. Use `why`, `pick X Y` and `audit` to investigate blocked input.
 
 ## Sliders, scrolling and direct activation
@@ -232,6 +232,29 @@ hidden controls. Pass a previous snapshot or observe revision to
 and removed refs. The client retains fingerprints for 16 recent UI revisions.
 After EXPIRED_REVISION, take a fresh snapshot. Plain `diff` still compares
 visible nodes, player and world against the previous plain diff.
+
+## Audit controls and switch pages
+
+Run `tools/blooduo/blooduo audit --fixtures` without a session selection.
+It creates a separate offline client, resets it between fixtures and stops
+it after the scan. The JSON report lists issues by fixture, default roles
+by Blood control kind, and kinds absent from the fixtures under `unseen`.
+Node counts include hidden controls. The audit checks visible controls
+for missing names, blocked input and missing actions. It inspects advertised
+actions without invoking them. Use `audit` alone to inspect the attached UI.
+
+Server buttons that switch to a numbered page expose the role `tab`.
+Their keys include the destination page, even when multiple buttons share
+the same button ID. Inspect `target_page` and `current` to see which tab
+is active. For example, in a fresh offline session run
+
+```sh
+uo=tools/blooduo/blooduo
+$uo fixture tabs
+$uo find --role tab
+$uo click gump.7.34.tab.2
+$uo expect --target gump.7.34.tab.2 --is '{"current":true}'
+```
 
 ## Local agent transport
 

@@ -199,8 +199,24 @@ ROLES = {
     "ClickableColorBox": "button",
     "DataBox": "group",
     "Base": "group",
+    "Line": "separator",
+    "ColorBox": "image",
+    "StaticPic": "image",
+    "ScissorControl": "group",
+    "AlphaBlendControl": "image",
+    "GumpPic": "image",
+    "GumpPicTiled": "image",
+    "GumpPicWithWidth": "image",
+    "ResizePic": "image",
+    "CheckerTrans": "image",
 }
 NAMES = {
+    "login.background.quit": "Quit",
+    "servers.list": "Server list",
+    "servers.entries": "Server entries",
+    "paperdoll.surface": "Paperdoll background",
+    "paperdoll.minimize": "Minimize paperdoll",
+    "paperdoll.virtues": "Virtues",
     "login.username": "Username",
     "login.password": "Password",
     "login.submit": "Login",
@@ -238,7 +254,22 @@ def enrich(obs, session):
             and n["hit"] == n["id"]
         ):
             key = {1: "login.quit", 2: "login.credits"}.get(n["button"], "")
-        if key == "login.password":
+        if obs["screen"] != "in-game" and not key:
+            if n["kind"] == "Button" and n["graphic"] == 0x1589 and n["button"] == 0:
+                key = "login.background.quit"
+            elif obs["screen"] == "server-selection":
+                if n["kind"] == "ScrollArea":
+                    key = "servers.list"
+                elif (
+                    n["kind"] == "DataBox"
+                    and nodes.get(n["parent"], {}).get("kind") == "ScrollArea"
+                ):
+                    key = "servers.entries"
+        if n.get("target_page") is None:
+            n.pop("target_page", None)
+        if "target_page" in n:
+            role = "tab"
+        elif key == "login.password":
             role = "password"
         elif n["editable"] or key in ("login.username", "creation.name"):
             role = "textbox"
@@ -249,7 +280,7 @@ def enrich(obs, session):
         ) and not key.endswith(".back"):
             role = "row"
         else:
-            role = ROLES.get(n["kind"], "image")
+            role = ROLES.get(n["kind"], "unknown")
         ancestor = n
         while ancestor["kind"] != "Gump" and ancestor["parent"] in nodes:
             ancestor = nodes[ancestor["parent"]]
@@ -257,6 +288,12 @@ def enrich(obs, session):
         if ancestor["gump_type"] == "PaperDoll":
             if role == "window":
                 key = "paperdoll"
+            elif n["kind"] == "GumpPic" and n["graphic"] in (0x07D0, 0x07D1):
+                key = "paperdoll.surface"
+            elif n["kind"] == "GumpPic" and n["graphic"] == 0x0071:
+                key = "paperdoll.virtues"
+            elif n["kind"] == "HitBox" and (n["local_x"], n["local_y"]) == (228, 260):
+                key = "paperdoll.minimize"
             elif n["kind"] == "Button" and 0 <= n["button"] <= 7:
                 key = (
                     "paperdoll."
@@ -275,6 +312,13 @@ def enrich(obs, session):
             stem = f"gump.{ancestor['serial']}.{ancestor['local']}"
             suffix = n["button"] if role == "button" else n["local"]
             key = stem if role == "window" else f"{stem}.{role}.{suffix}"
+            if role == "tab":
+                n["legacy_key"] = f"{stem}.button.{n['button']}"
+                key = f"{stem}.tab.{n['target_page']}"
+        if role == "tab":
+            n["current"] = ancestor["active"] == n["target_page"]
+            if not n["name"] and not n["tooltip"]:
+                n["name"] = f"Page {n['target_page']}"
         if ancestor["gump_type"] == "Container" and ancestor["serial"]:
             stem = f"container.{ancestor['serial']}"
             n["legacy_key"] = key
@@ -293,6 +337,8 @@ def enrich(obs, session):
             or n["tooltip"]
             or key.replace(".", " ").capitalize()
         )
+        if key.startswith("gump.") and not n["name"] and not n["tooltip"]:
+            n["name_fallback"] = True
         if not name and n["mouse"] and n["graphic"]:
             name = f"{role.title()} 0x{n['graphic']:04X}"
             n["name_fallback"] = True
