@@ -340,3 +340,292 @@ test "key routing mirrors plugin hotkey gate ignore text input and printscreen s
     assert print.take_screenshot && print.scene_key_up
     assert g.key_events_dispatched == 4u64
 }
+
+test "client bounds dpi scale screen scale cursor refresh and scale helper" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: false, initial_fps: 60, version: "1.0", dev_build: false })
+    // DpiScale = SDL display scale * ScreenScale.
+    assert g.dpi_scale(2.0f32) == 2.0f32
+    assert g.scale_with_dpi(200, 1.0f32, 2.0f32) == 400
+    let bounds = g.client_bounds(12, 34, 600, 300, 2.0f32)
+    assert bounds == ClientBounds { x: 12, y: 34, width: 300, height: 150 }
+    assert client_bounds_from_window(0, 0, 333, 221, 1.5f32)
+        == ClientBounds { x: 0, y: 0, width: 222, height: 147 }
+
+    assert g.initialize_display_scale(2.0f32) == 2.0f32
+    assert g.display_scale == 2.0f32
+
+    // Changing ScreenScale refreshes the cursor graphic with the new DpiScale.
+    assert g.set_screen_scale(1.5f32, 2.0f32)
+    assert g.screen_scale == 1.5f32
+    assert g.cursor_graphic_refreshes == 1u64
+    assert g.cursor_graphic_dpi == 3.0f32
+    assert g.dpi_scale(2.0f32) == 3.0f32
+    assert g.scale_with_dpi(10, 1.0f32, 2.0f32) == 30
+    let scaled_bounds = g.client_bounds(0, 0, 600, 300, 2.0f32)
+    assert scaled_bounds.width == 200 && scaled_bounds.height == 100
+
+    // Same scale is a no-op and does not recreate the cursor.
+    assert !g.set_screen_scale(1.5f32, 2.0f32)
+    assert g.cursor_graphic_refreshes == 1u64
+}
+
+test "display scale change scales client and minimum sizes from previous dpi" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: false, initial_fps: 60, version: "1.0", dev_build: false })
+    let _ = g.initialize_display_scale(2.0f32) // display_scale 2.0
+    // New display scale 1.0 -> half, using previous 2.0 and banker's rounding.
+    let change = g.on_display_scale_changed(1.0f32, 200, 150, 640, 480)
+    assert change.changed
+    assert change.previous_scale == 2.0f32 && change.new_scale == 1.0f32
+    assert change.width == 100 && change.height == 75
+    assert change.min_width == 320 && change.min_height == 240
+    assert g.display_scale == 1.0f32
+    assert g.window_width == 100 && g.window_height == 75
+
+    // Unchanged scale reports no change and leaves the window alone.
+    let same = g.on_display_scale_changed(1.0f32, 200, 150, 640, 480)
+    assert !same.changed
+    assert same.width == 200 && same.height == 150
+    assert same.min_width == 640 && same.min_height == 480
+
+    // Scale 0 means the initial SDL event arrived before initialization: ignore.
+    g.display_scale = 0.0f32
+    let before_init = g.on_display_scale_changed(2.0f32, 200, 150, 640, 480)
+    assert !before_init.changed
+    assert g.display_scale == 0.0f32
+}
+
+test "text input lifecycle starts on initialize and stops on shutdown" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: false, initial_fps: 60, version: "1.0", dev_build: false })
+    assert !g.text_input_active
+    g.mark_initialized()
+    assert g.text_input_active
+    assert g.text_input_starts == 1u64
+    assert !g.start_text_input()
+    assert g.text_input_starts == 1u64
+    assert g.stop_text_input()
+    assert !g.text_input_active
+    assert g.text_input_stops == 1u64
+    assert !g.stop_text_input()
+    assert g.start_text_input()
+    assert g.text_input_active && g.text_input_starts == 2u64
+    g.shutdown()
+    assert !g.text_input_active
+    assert g.text_input_stops == 2u64
+}
+
+test "mouse visibility separate thread capture and update routing" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: false, initial_fps: 60, version: "1.0", dev_build: false })
+    assert g.run_mouse_in_a_separate_thread && g.mouse_visible
+    g.set_run_mouse_in_a_separate_thread(false)
+    assert !g.run_mouse_in_a_separate_thread && !g.mouse_visible
+    g.set_run_mouse_in_a_separate_thread(true)
+    assert g.run_mouse_in_a_separate_thread && g.mouse_visible
+
+    // Button press/release drives SDL_CaptureMouse state.
+    let down = g.handle_sdl_event(SdlEvent.MouseButtonDown { button: .Left }, SdlEventHooks { now_ticks: 100 })
+    assert down.mouse_update && down.scene_mouse_down && down.ui_mouse_down
+    assert g.mouse_captured() && g.mouse_is_dragging()
+    let up = g.handle_sdl_event(SdlEvent.MouseButtonUp { button: .Left }, SdlEventHooks {})
+    assert up.mouse_update && up.scene_mouse_up && up.ui_mouse_up
+    assert !g.mouse_captured() && !g.mouse_is_dragging()
+
+    // Global vs window-relative clip/offset behaviour flows through MouseState.update.
+    let snapshot = classicuo.input.MouseUpdate {
+        mouse_x: 310.9f32,
+        mouse_y: 220.1f32,
+        window_x: 100,
+        window_y: 50,
+        preferred_back_buffer_width: 800,
+        preferred_back_buffer_height: 600,
+        client_bounds_width: 400,
+        client_bounds_height: 300,
+        dpi_scale: 1.0f32,
+    }
+    assert !g.mouse_in_window
+    let outside = g.update_mouse(snapshot)
+    assert outside == classicuo.input.Point.new(420, 340)
+    let enter = g.handle_sdl_event(SdlEvent.WindowMouseEnter, SdlEventHooks {})
+    assert enter.set_mouse_in_window && enter.mouse_in_window && g.mouse_in_window
+    let inside = g.update_mouse(snapshot)
+    assert inside == classicuo.input.Point.new(620, 440)
+    let leave = g.handle_sdl_event(SdlEvent.WindowMouseLeave, SdlEventHooks {})
+    assert leave.set_mouse_in_window && !leave.mouse_in_window && !g.mouse_in_window
+}
+
+test "sdl event filter routes plugin window audio focus and key text hooks" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: true, initial_fps: 60, version: "1.0", dev_build: false })
+    // Plugin SDL filter only runs once plugins are initialized.
+    let before_plugins = g.handle_sdl_event(
+        SdlEvent.MouseMotion,
+        SdlEventHooks { plugin_wnd_proc_handled: true },
+    )
+    assert !before_plugins.consumed_by_plugin && before_plugins.mouse_update
+    assert g.cursor_allow_draw_sdl_cursor
+
+    g.mark_content_loaded()
+    let consumed = g.handle_sdl_event(
+        SdlEvent.MouseMotion,
+        SdlEventHooks { plugin_wnd_proc_handled: true },
+    )
+    assert consumed.consumed_by_plugin
+    assert !consumed.mouse_update
+    assert !g.cursor_allow_draw_sdl_cursor
+    assert !consumed.cursor_allow_draw_sdl_cursor
+    // A later unhandled motion re-enables the SDL cursor and resets Graphic.
+    g.cursor_graphic = 0x2073u16
+    let restore = g.handle_sdl_event(SdlEvent.MouseMotion, SdlEventHooks {})
+    assert restore.mouse_update && restore.cursor_graphic_reset
+    assert restore.cursor_allow_draw_sdl_cursor && g.cursor_allow_draw_sdl_cursor
+    assert g.cursor_graphic == 0xFFFFu16
+
+    let added = g.handle_sdl_event(SdlEvent.AudioDeviceAdded { which: 7 }, SdlEventHooks {})
+    assert added.audio_device_kind == 1i8 && added.audio_device_which == 7
+    let removed = g.handle_sdl_event(SdlEvent.AudioDeviceRemoved { which: 9 }, SdlEventHooks {})
+    assert removed.audio_device_kind == -1i8 && removed.audio_device_which == 9
+
+    let gained = g.handle_sdl_event(SdlEvent.WindowFocusGained, SdlEventHooks {})
+    assert gained.plugin_focus_gained && !gained.plugin_focus_lost
+    let lost = g.handle_sdl_event(SdlEvent.WindowFocusLost, SdlEventHooks {})
+    assert lost.plugin_focus_lost && !lost.plugin_focus_gained
+
+    let key_down = g.handle_sdl_event(
+        SdlEvent.KeyDown { key: classicuo.input.KEY_F12, mods: 0u32 },
+        SdlEventHooks { plugin_hotkeys_handled: false },
+    )
+    assert key_down.has_key_down && !key_down.key_down.ui_key_down
+    assert key_down.key_down.ignore_next_text_input
+    let ignored = g.handle_sdl_event(SdlEvent.TextInput { text: "a" }, SdlEventHooks {})
+    assert ignored.has_text_input && ignored.text_input.ignored
+    let key_down2 = g.handle_sdl_event(
+        SdlEvent.KeyDown { key: classicuo.input.KEY_F12, mods: 0u32 },
+        SdlEventHooks { plugin_hotkeys_handled: true },
+    )
+    assert key_down2.key_down.ui_key_down && key_down2.key_down.scene_key_down
+    let text = g.handle_sdl_event(SdlEvent.TextInput { text: "hello" }, SdlEventHooks {})
+    assert text.has_text_input && text.text_input.ui_text_input && text.text_input.scene_text_input
+    let key_up = g.handle_sdl_event(
+        SdlEvent.KeyUp { key: classicuo.input.KEY_PRINTSCREEN, mods: 0u32 },
+        SdlEventHooks {},
+    )
+    assert key_up.has_key_up && key_up.key_up.release_hotkeys && key_up.key_up.take_screenshot
+}
+
+test "sdl event filter routes mouse drag wheel double click and display scale changes" {
+    let g = GameController.new(GameControllerOptions { plugin_host_attached: true, initial_fps: 60, version: "1.0", dev_build: false })
+    g.mark_content_loaded()
+
+    // Drag motion falls back from Scene to UIManager when Scene does not consume it.
+    let press = g.handle_sdl_event(
+        SdlEvent.MouseButtonDown { button: .Middle },
+        SdlEventHooks { now_ticks: 500 },
+    )
+    assert press.scene_mouse_down && press.ui_mouse_down
+    assert press.plugin_mouse && press.plugin_mouse_button == 2
+    let drag_scene = g.handle_sdl_event(
+        SdlEvent.MouseMotion,
+        SdlEventHooks { scene_mouse_drag_handled: false },
+    )
+    assert drag_scene.mouse_drag_scene && !drag_scene.mouse_drag_ui
+    let drag_ui = g.handle_sdl_event(
+        SdlEvent.MouseMotion,
+        SdlEventHooks { scene_mouse_drag_handled: true },
+    )
+    assert !drag_ui.mouse_drag_scene && drag_ui.mouse_drag_ui
+    let _ = g.handle_sdl_event(SdlEvent.MouseButtonUp { button: .Middle }, SdlEventHooks {})
+
+    // Wheel: plugin receives raw wheel delta; scene first, UI on fallback.
+    let wheel_scene = g.handle_sdl_event(
+        SdlEvent.MouseWheel { y: 3 },
+        SdlEventHooks { scene_mouse_wheel_handled: false },
+    )
+    assert wheel_scene.wheel_scrolled_up && wheel_scene.plugin_mouse
+    assert wheel_scene.plugin_mouse_button == 0 && wheel_scene.plugin_mouse_wheel == 3
+    assert wheel_scene.scene_mouse_wheel && !wheel_scene.ui_mouse_wheel
+    let wheel_ui = g.handle_sdl_event(
+        SdlEvent.MouseWheel { y: -2 },
+        SdlEventHooks { scene_mouse_wheel_handled: true },
+    )
+    assert !wheel_ui.wheel_scrolled_up && wheel_ui.ui_mouse_wheel && !wheel_ui.scene_mouse_wheel
+
+    // Double-click within 350ms: handled path marks sentinel and skips down/up routing.
+    let first = g.handle_sdl_event(
+        SdlEvent.MouseButtonDown { button: .Left },
+        SdlEventHooks { now_ticks: 1000 },
+    )
+    assert !first.mouse_double_click && first.scene_mouse_down
+    assert !first.plugin_mouse
+    assert g.mouse.last_left_button_click_time == 1000
+    let second = g.handle_sdl_event(
+        SdlEvent.MouseButtonDown { button: .Left },
+        SdlEventHooks {
+            now_ticks: 1200,
+            scene_mouse_double_click_handled: true,
+        },
+    )
+    assert second.mouse_double_click && second.mouse_double_click_handled
+    assert !second.scene_mouse_down && !second.ui_mouse_down
+    assert g.mouse.last_left_button_click_time == 0xFFFF_FFFFu32
+    let sentinel_up = g.handle_sdl_event(
+        SdlEvent.MouseButtonUp { button: .Left },
+        SdlEventHooks {},
+    )
+    assert !sentinel_up.scene_mouse_up && !sentinel_up.ui_mouse_up
+    assert !sentinel_up.mouse_double_click
+
+    // Unhandled double click falls through to mouse-down; scene handles suppress ui.
+    let d1 = g.handle_sdl_event(
+        SdlEvent.MouseButtonDown { button: .Right },
+        SdlEventHooks { now_ticks: 2000 },
+    )
+    assert d1.scene_mouse_down && d1.ui_mouse_down && !d1.plugin_mouse
+    let d2 = g.handle_sdl_event(
+        SdlEvent.MouseButtonDown { button: .Right },
+        SdlEventHooks {
+            now_ticks: 2200,
+            scene_mouse_down_handled: true,
+        },
+    )
+    assert d2.mouse_double_click && !d2.mouse_double_click_handled
+    assert !d2.scene_mouse_down && !d2.ui_mouse_down
+    assert g.mouse.last_right_button_click_time == 0u32
+
+    // Mouse up fallback: Scene handled plus a stuck UI control still gets UI up.
+    let _ = g.handle_sdl_event(
+        SdlEvent.MouseButtonDown { button: .Left },
+        SdlEventHooks { now_ticks: 3000, cancel_double_click: true },
+    )
+    assert g.mouse.last_left_button_click_time == 0u32
+    let ui_up = g.handle_sdl_event(
+        SdlEvent.MouseButtonUp { button: .Left },
+        SdlEventHooks {
+            scene_mouse_up_handled: true,
+            ui_last_control_mouse_down_present: true,
+        },
+    )
+    assert ui_up.scene_mouse_up && ui_up.ui_mouse_up
+    let no_ui_up = g.handle_sdl_event(
+        SdlEvent.MouseButtonUp { button: .Left },
+        SdlEventHooks { scene_mouse_up_handled: true },
+    )
+    assert no_ui_up.scene_mouse_up && !no_ui_up.ui_mouse_up
+
+    // Display scale changed event routes through the DPI resize model.
+    let _ = g.initialize_display_scale(2.0f32)
+    let scaled = g.handle_sdl_event(
+        SdlEvent.WindowDisplayScaleChanged {
+            window_display_scale: 1.0f32,
+            client_width: 320,
+            client_height: 240,
+            min_width: 640,
+            min_height: 480,
+        },
+        SdlEventHooks {},
+    )
+    let .Some(change) = scaled.display_scale_change else {
+        assert false
+        return
+    }
+    assert change.changed && change.width == 160 && change.height == 120
+    assert change.min_width == 320 && change.min_height == 240
+    assert g.display_scale == 1.0f32 && g.window_width == 160 && g.window_height == 120
+}
