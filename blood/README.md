@@ -31,6 +31,7 @@ blood lint          # finish gate
 | `packages/bootstrap` | `src/ClassicUO.Bootstrap` | Started: bootstrap plugin host, library loader adapters, internal plugin/reflection model, startup/crash flow |
 | `packages/embed` | `external/FileEmbed` | Started: file discovery/globbing, CUOEMB01 embed format read/write, diagnostics, source/byte-table emission, resource payload helpers |
 | `packages/graphics` | FNA/renderer backend | GPU command encoder, software rasterizer, headless audit backend, `pkg/ui` window backend, PNG smoke output |
+| `packages/ui_renderer` | UI draw layer | Renders `classicuo.ui.Ui` control trees to `Renderer`/software frames with real gump/art textures or fallbacks, labels/fonts, controls, clipping, caching |
 | `packages/uo_renderer` | classic game scene renderer | Real asset-driven isometric world renderer: land/statics/art/gumps/text/texmaps/lights/hues/multis via `UODataSet` + GPU/software backend |
 | `packages/asset_set` | full UO data loading | Unified `UODataSet.load` for all ported asset decoders with verdata/art.def/override/loose-file handling and diagnostics |
 | `packages/audio_engine` | audio playback backend | PCM/WAV decode+encode, mixer/voices/fades/streaming, AudioDevice adapters, WAV file backend, macOS CoreAudio AudioQueue backend |

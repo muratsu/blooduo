@@ -1,0 +1,225 @@
+// GPU texture cache for gump art, static art and rasterized fallback text.
+//
+// Decoded RGBA8 images come from a `UiTextureProvider` (`UODataSet` or an
+// in-memory provider) and are uploaded through `Renderer.create_texture`, so
+// the uploads ride the same `GpuBatcher2D` / `CommandEncoder` command stream
+// as every other draw. Texture ids are cached by asset id (or text key) and
+// reused across frames on the same renderer/software backend pair.
+
+namespace classicuo.ui_renderer
+
+@derive(Copy, Eq, Show)
+pub struct UiCachedTexture {
+    pub texture: classicuo.graphics.TextureId = classicuo.graphics.TextureId.none()
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+pub fn UiCachedTexture.empty() -> UiCachedTexture {
+    UiCachedTexture {}
+}
+
+pub fn UiCachedTexture.is_valid(t: UiCachedTexture) -> bool {
+    !t.texture.is_none() && t.width > 0 && t.height > 0
+}
+
+@derive(Eq, Show)
+pub struct UiTextureCacheStats {
+    pub entries: u64 = 0
+    pub gump_entries: u64 = 0
+    pub art_entries: u64 = 0
+    pub text_entries: u64 = 0
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub uploads: u64 = 0
+    pub text_hits: u64 = 0
+    pub text_misses: u64 = 0
+}
+
+pub struct UiTextureCache {
+    priv gumps: Map<u64, UiCachedTexture>
+    priv arts: Map<u64, UiCachedTexture>
+    priv texts: Map<str, UiCachedTexture>
+    priv solids: Map<u32, UiCachedTexture>
+    priv missing_gumps: Set<u64>
+    priv missing_arts: Set<u64>
+    priv hits: u64
+    priv misses: u64
+    priv uploads: u64
+    priv text_hits: u64
+    priv text_misses: u64
+}
+
+pub fn UiTextureCache.new() -> UiTextureCache {
+    UiTextureCache {
+        gumps: Map.new(),
+        arts: Map.new(),
+        texts: Map.new(),
+        solids: Map.new(),
+        missing_gumps: Set.new(),
+        missing_arts: Set.new(),
+        hits: 0,
+        misses: 0,
+        uploads: 0,
+        text_hits: 0,
+        text_misses: 0,
+    }
+}
+
+pub fn UiTextureCache.stats(c: UiTextureCache) -> UiTextureCacheStats {
+    UiTextureCacheStats {
+        entries: c.gumps.len() + c.arts.len() + c.texts.len(),
+        gump_entries: c.gumps.len(),
+        art_entries: c.arts.len(),
+        text_entries: c.texts.len(),
+        hits: c.hits,
+        misses: c.misses,
+        uploads: c.uploads,
+        text_hits: c.text_hits,
+        text_misses: c.text_misses,
+    }
+}
+
+pub fn UiTextureCache.clear(mut c: UiTextureCache) {
+    c.gumps.clear()
+    c.arts.clear()
+    c.texts.clear()
+    c.solids.clear()
+    c.missing_gumps.clear()
+    c.missing_arts.clear()
+    c.hits = 0
+    c.misses = 0
+    c.uploads = 0
+    c.text_hits = 0
+    c.text_misses = 0
+}
+
+priv fn uir_upload_image(
+    mut cache: UiTextureCache,
+    mut r: classicuo.renderer.Renderer,
+    move image: UiTextureImage,
+) -> Option<UiCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if image.width == 0 || image.height == 0 {
+        return .None
+    }
+    let expected = image.width.to_u64() * image.height.to_u64() * 4u64
+    if image.pixels.len() != expected {
+        return .None
+    }
+    let width = image.width
+    let height = image.height
+    let pixels = std.mem.take(mut image.pixels)
+    let tex = r.create_texture(width, height, move pixels)?
+    cache.uploads += 1
+    .Some(UiCachedTexture { texture: tex, width: width.to_i32(), height: height.to_i32() })
+}
+
+priv fn uir_cache_gump<P: UiTextureProvider>(
+    mut cache: UiTextureCache,
+    mut r: classicuo.renderer.Renderer,
+    provider: P,
+    id: u64,
+) -> Option<UiCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if cache.gumps.lookup(id) is .Some(found) {
+        cache.hits += 1
+        return .Some(found)
+    }
+    if cache.missing_gumps.contains(id) {
+        return .None
+    }
+    cache.misses += 1
+    let .Some(image) = provider.gump_image(id) else {
+        cache.missing_gumps.insert(id)
+        return .None
+    }
+    let cached = uir_upload_image(mut cache, mut r, move image)?
+    if cached is .Some(entry) {
+        cache.gumps.insert(id, entry)
+    } else {
+        cache.missing_gumps.insert(id)
+    }
+    cached
+}
+
+priv fn uir_cache_art<P: UiTextureProvider>(
+    mut cache: UiTextureCache,
+    mut r: classicuo.renderer.Renderer,
+    provider: P,
+    id: u64,
+) -> Option<UiCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if cache.arts.lookup(id) is .Some(found) {
+        cache.hits += 1
+        return .Some(found)
+    }
+    if cache.missing_arts.contains(id) {
+        return .None
+    }
+    cache.misses += 1
+    let .Some(image) = provider.art_image(id) else {
+        cache.missing_arts.insert(id)
+        return .None
+    }
+    let cached = uir_upload_image(mut cache, mut r, move image)?
+    if cached is .Some(entry) {
+        cache.arts.insert(id, entry)
+    } else {
+        cache.missing_arts.insert(id)
+    }
+    cached
+}
+
+/// Looks up a rasterized text texture by key, bumping text hit/miss counters.
+priv fn uir_cache_text_lookup(mut cache: UiTextureCache, key: str) -> Option<UiCachedTexture> {
+    if cache.texts.lookup(key) is .Some(found) {
+        cache.text_hits += 1
+        cache.hits += 1
+        return .Some(found)
+    }
+    cache.text_misses += 1
+    cache.misses += 1
+    .None
+}
+
+priv fn uir_cache_text_store(
+    mut cache: UiTextureCache,
+    mut r: classicuo.renderer.Renderer,
+    key: str,
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+) -> Option<UiCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    let expected = width.to_u64() * height.to_u64() * 4u64
+    if pixels.len() != expected {
+        return .None
+    }
+    let tex = r.create_texture(width, height, move pixels)?
+    cache.uploads += 1
+    let entry = UiCachedTexture { texture: tex, width: width.to_i32(), height: height.to_i32() }
+    cache.texts.insert(key.clone(), entry)
+    .Some(entry)
+}
+
+/// Cached 1x1 raw-RGBA8 texture for solid fills. Bypasses the linear `color.Rgba`
+/// conversion in `Renderer.fill_rectangle` so UI style bytes land verbatim.
+priv fn uir_cache_solid(
+    mut cache: UiTextureCache,
+    mut r: classicuo.renderer.Renderer,
+    key: u32,
+    rgba: [u8; 4],
+) -> Option<UiCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if cache.solids.lookup(key) is .Some(found) {
+        return .Some(found)
+    }
+    let pixels: Vec<u8> = []
+    pixels.push(rgba[0])
+    pixels.push(rgba[1])
+    pixels.push(rgba[2])
+    pixels.push(rgba[3])
+    let tex = r.create_texture(1, 1, move pixels)?
+    let entry = UiCachedTexture { texture: tex, width: 1, height: 1 }
+    cache.solids.insert(key, entry)
+    .Some(entry)
+}
