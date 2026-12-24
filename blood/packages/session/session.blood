@@ -62,6 +62,12 @@ pub struct Session {
     render_commands: Vec<RenderCommand>
     tick_count: u64
     now_ms: i64
+    clock_remainder_ms: f64
+    last_tick_elapsed_ms: f64
+    last_clock_gap_ms: f64
+    catch_up_dropped_ms: f64
+    presentation_alpha: f32
+    clock_resyncs: u64
     walk_sequence: u8
     ping_index: u8
     last_packet_id: u8
@@ -354,6 +360,12 @@ pub fn Session.with_version(
         render_commands: Vec.new(),
         tick_count: 0,
         now_ms: 0,
+        clock_remainder_ms: 0.0f64,
+        last_tick_elapsed_ms: 0.0f64,
+        last_clock_gap_ms: 0.0f64,
+        catch_up_dropped_ms: 0.0f64,
+        presentation_alpha: 1.0f32,
+        clock_resyncs: 0,
         walk_sequence: 0,
         ping_index: 0,
         last_packet_id: 0,
@@ -719,8 +731,101 @@ pub fn Session.request_action(mut s: Session, action: SessionRequest) -> bool {
 
 /// Advances the deterministic frame loop by `elapsed_ms`:
 /// poll input -> update scenes/UI/world -> collect render commands.
+///
+/// Fractional milliseconds carry across calls so repeated 1000/FPS steps keep
+/// game time aligned with the reference clock while explicit fixture ticks keep
+/// uncapped deterministic advancement.
 pub fn Session.tick(mut s: Session, elapsed_ms: f32) -> Vec<RenderCommand> {
-    ses_tick(mut s, elapsed_ms)
+    ses_tick(mut s, elapsed_ms.to_f64())
+}
+
+/// Maximum simulated time credited by one live monotonic tick. Longer gaps
+/// (GC pauses, debugger stops, system sleep) advance at most this much and drop
+/// the rest so resume cannot replay stale movement or ping bursts.
+pub const SESSION_MAX_CATCH_UP_MS: f64 = 250.0f64
+
+/// Advances the live frame loop using measured monotonic elapsed time in
+/// milliseconds. Unlike `Session.tick`, this clamps a stalled gap to
+/// `SESSION_MAX_CATCH_UP_MS` and records the dropped time.
+pub fn Session.tick_monotonic(mut s: Session, elapsed_ms: f64) -> Vec<RenderCommand> {
+    let raw = if elapsed_ms > 0.0f64 { elapsed_ms } else { 0.0f64 }
+    let step = if raw > SESSION_MAX_CATCH_UP_MS {
+        SESSION_MAX_CATCH_UP_MS
+    } else {
+        raw
+    }
+    s.last_clock_gap_ms = raw
+    s.catch_up_dropped_ms = raw - step
+    ses_tick(mut s, step)
+}
+
+/// Explicit sleep/resume or focus-restore resync: drops fractional carry and
+/// stale catch-up accounting so the next frame starts from a fresh anchor.
+pub fn Session.resync_clock(mut s: Session) {
+    s.clock_remainder_ms = 0.0f64
+    s.last_tick_elapsed_ms = 0.0f64
+    s.last_clock_gap_ms = 0.0f64
+    s.catch_up_dropped_ms = 0.0f64
+    s.clock_resyncs += 1u64
+}
+
+/// Clears held movement intent when the window loses focus or the host
+/// suspends, preventing stale walk commands on resume.
+pub fn Session.on_focus_lost(mut s: Session) {
+    s.game.walk_flags = [false, false, false, false, false]
+    s.macro_runtime.next_walk_ms = s.now_ms
+    s.input_queue.clear()
+}
+
+/// Restores the timing anchor after focus gain so inactive/sleep gaps cannot
+/// turn into a burst of catch-up ticks.
+pub fn Session.on_focus_gained(mut s: Session) {
+    s.resync_clock()
+}
+
+pub fn Session.presentation_alpha(s: Session) -> f32 {
+    s.presentation_alpha
+}
+
+pub fn Session.set_presentation_alpha(mut s: Session, alpha: f32) {
+    s.presentation_alpha = std.f32.clamp(alpha, 0.0f32, 1.0f32)
+}
+
+/// Interpolates a mobile/item render offset between the previously presented
+/// offset and the current simulation offset using `presentation_alpha`.
+/// Default alpha 1.0 returns the current offset unchanged.
+pub fn Session.interpolated_render_offset(
+    s: Session,
+    serial: u64,
+    previous: SessionRenderOffset,
+) -> SessionRenderOffset {
+    let target = s.render_offset(serial)
+    let a = s.presentation_alpha
+    SessionRenderOffset {
+        x: std.f32.lerp(previous.x.to_f32(), target.x.to_f32(), a).to_i8(),
+        y: std.f32.lerp(previous.y.to_f32(), target.y.to_f32(), a).to_i8(),
+        z: std.f32.lerp(previous.z.to_f32(), target.z.to_f32(), a).to_i8(),
+    }
+}
+
+pub fn Session.clock_remainder_ms(s: Session) -> f64 {
+    s.clock_remainder_ms
+}
+
+pub fn Session.last_tick_elapsed_ms(s: Session) -> f64 {
+    s.last_tick_elapsed_ms
+}
+
+pub fn Session.last_clock_gap_ms(s: Session) -> f64 {
+    s.last_clock_gap_ms
+}
+
+pub fn Session.catch_up_dropped_ms(s: Session) -> f64 {
+    s.catch_up_dropped_ms
+}
+
+pub fn Session.clock_resyncs(s: Session) -> u64 {
+    s.clock_resyncs
 }
 
 pub fn Session.drain_outgoing(mut s: Session) -> Vec<OutgoingPacket> {

@@ -1,0 +1,326 @@
+// Deterministic tests for monotonic session clock carry, catch-up capping,
+// focus-loss movement cleanup and FPS-independent timed replay.
+
+namespace classicuo.session
+
+priv fn timing_effect_packet(duration: u8) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_byte(2)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u16_be(0x1234)
+    body.push_u16_be(1002)
+    body.push_u16_be(1000)
+    body.push_byte(0)
+    body.push_u16_be(0)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_byte(1)
+    body.push_byte(duration)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body
+}
+
+priv struct TimingReplay {
+    now_ms: i64
+    walks: u64
+    max_walks_per_tick: u64
+    pings: u64
+    walk_checksum: u64
+    first_ping_ms: i64
+    second_ping_ms: i64
+    third_ping_ms: i64
+    effect_gone_ms: i64
+    dropped_ms: f64
+    remainder_ms: f64
+    focus_before_ms: i64
+    focus_after_ms: i64
+}
+
+priv fn timing_count_packet(packets: Vec<OutgoingPacket>, id: u8) -> u64 {
+    let count = 0u64
+    for pkt in packets {
+        if pkt.id == id {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn timing_replay(
+    fps: i64,
+    total_ms: i64,
+    stall_ms: i64,
+    include_focus: bool,
+) -> TimingReplay {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0x70, timing_effect_packet(20)) == 1
+    assert s.effects.len() == 1
+    assert s.set_auto_walk(1005, 1000, 0, 0)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let frame_ms = 1000.0f64 / fps.to_f64()
+    let frame_count = (total_ms * fps) / 1000i64
+    let elapsed_ref = 0.0f64
+    let frame = 0i64
+    let stall_done = false
+    let focus_done = false
+    let walks = 0u64
+    let max_walks_per_tick = 0u64
+    let walk_checksum = 0u64
+    let pings = 0u64
+    let first_ping_ms: i64 = 0
+    let second_ping_ms: i64 = 0
+    let third_ping_ms: i64 = 0
+    let effect_gone_ms: i64 = 0
+    let focus_before_ms: i64 = 0
+    let focus_after_ms: i64 = 0
+    let max_dropped_ms: f64 = 0.0f64
+
+    while frame < frame_count {
+        let step = frame_ms
+        elapsed_ref += step
+        frame += 1
+        if stall_ms > 0 && !stall_done && elapsed_ref >= 500.0f64 {
+            stall_done = true
+            let _ = s.tick_monotonic(stall_ms.to_f64())
+        } else if include_focus && !focus_done && elapsed_ref >= 900.0f64 {
+            focus_done = true
+            focus_before_ms = s.snapshot().now_ms
+            s.on_focus_lost()
+            // Suspended window: no ticks while unfocused, then restore resyncs
+            // with a zero-elapsed frame instead of replaying the gap.
+            s.on_focus_gained()
+            let _ = s.tick_monotonic(0.0f64)
+            focus_after_ms = s.snapshot().now_ms
+        } else {
+            let _ = s.tick_monotonic(step)
+        }
+        let now = s.snapshot().now_ms
+        if s.catch_up_dropped_ms() > max_dropped_ms {
+            max_dropped_ms = s.catch_up_dropped_ms()
+        }
+        let out = s.drain_outgoing()
+        let tick_walks = 0u64
+        let tick_ping = false
+        for pkt in out {
+            if pkt.id == 0x02 {
+                tick_walks += 1u64
+                if pkt.bytes.len() >= 3u64 {
+                    walk_checksum = walk_checksum * 31u64
+                        + pkt.bytes[1].to_u64() * 7u64
+                        + pkt.bytes[2].to_u64()
+                }
+            } else if pkt.id == 0x73 {
+                tick_ping = true
+            }
+        }
+        walks += tick_walks
+        if tick_walks > max_walks_per_tick {
+            max_walks_per_tick = tick_walks
+        }
+        if tick_ping {
+            pings += 1u64
+            if pings == 1u64 {
+                first_ping_ms = now
+            } else if pings == 2u64 {
+                second_ping_ms = now
+            } else if pings == 3u64 {
+                third_ping_ms = now
+            }
+        }
+        if effect_gone_ms == 0 && s.effects.len() == 0 {
+            effect_gone_ms = now
+        }
+    }
+    TimingReplay {
+        now_ms: s.snapshot().now_ms,
+        walks,
+        max_walks_per_tick,
+        pings,
+        walk_checksum,
+        first_ping_ms,
+        second_ping_ms,
+        third_ping_ms,
+        effect_gone_ms,
+        dropped_ms: max_dropped_ms,
+        remainder_ms: s.clock_remainder_ms(),
+        focus_before_ms,
+        focus_after_ms,
+    }
+}
+
+test "session_clock_fractional_carry_accumulates_across_ticks" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let _ = s.tick(0.5f32)
+    assert s.snapshot().now_ms == 0
+    assert s.clock_remainder_ms() == 0.5f64
+    let _ = s.tick(0.5f32)
+    assert s.snapshot().now_ms == 1
+    assert s.clock_remainder_ms() == 0.0f64
+    let _ = s.tick(10.75f32)
+    assert s.snapshot().now_ms == 11
+    assert s.clock_remainder_ms() > 0.74f64 && s.clock_remainder_ms() < 0.76f64
+    // Explicit deterministic tick remains uncapped and preserves fixture stepping.
+    let _ = s.tick(5000.0f32)
+    assert s.snapshot().now_ms == 5011
+    assert s.last_tick_elapsed_ms() == 5000.0f64
+
+    // 60 nominal 60 FPS steps keep reference clock time instead of 960 ms/s.
+    let s60 = Session.new(classicuo.configuration.Settings.new())
+    for _ in 0..60u64 {
+        let _ = s60.tick_monotonic(1000.0f64 / 60.0f64)
+    }
+    assert s60.snapshot().now_ms == 1000
+    assert s60.clock_remainder_ms() >= 0.0f64 && s60.clock_remainder_ms() < 1.0f64
+
+    // Legacy explicit f32 stepping at 30/60/120 FPS reaches the same 1s mark.
+    let s30 = Session.new(classicuo.configuration.Settings.new())
+    for _ in 0..30u64 {
+        let _ = s30.tick(1000.0f32 / 30.0f32)
+    }
+    assert s30.snapshot().now_ms == 1000
+    let s120 = Session.new(classicuo.configuration.Settings.new())
+    for _ in 0..120u64 {
+        let _ = s120.tick(1000.0f32 / 120.0f32)
+    }
+    assert s120.snapshot().now_ms == 1000
+}
+
+test "session_clock_catch_up_caps_stalls_and_resync_drops_carry" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let _ = s.tick_monotonic(5000.0f64)
+    assert s.snapshot().now_ms == SESSION_MAX_CATCH_UP_MS.to_i64()
+    assert s.last_clock_gap_ms() == 5000.0f64
+    assert s.catch_up_dropped_ms() == 4750.0f64
+    assert s.last_tick_elapsed_ms() == 250.0f64
+    let _ = s.tick_monotonic(16.0f64)
+    assert s.snapshot().now_ms == 266
+    assert s.catch_up_dropped_ms() == 0.0f64
+
+    // Negative/NaN-like nonpositive clock deltas do not rewind time.
+    let _ = s.tick_monotonic(-50.0f64)
+    assert s.snapshot().now_ms == 266
+    assert s.catch_up_dropped_ms() == 0.0f64
+
+    let _ = s.tick_monotonic(0.75f64)
+    assert s.clock_remainder_ms() == 0.75f64
+    s.on_focus_gained()
+    assert s.clock_remainder_ms() == 0.0f64
+    assert s.clock_resyncs() == 1u64
+}
+
+test "session_focus_loss_clears_stale_walk_intent_without_burst" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    s.game.walk_flags = [true, false, false, false, true]
+    let _ = s.request_action(.Input(.TextInput { code_point: 97u32 }))
+    assert !s.input_queue.is_empty()
+    s.on_focus_lost()
+    assert !s.game.walk_flags[0] && !s.game.walk_flags[4]
+    assert s.input_queue.is_empty()
+    // A single capped live tick after resume can request at most one walk.
+    let _ = s.request_action(.WalkTo { x: 1005, y: 1000, z: 0, distance: 0 })
+    let _ = s.tick_monotonic(5000.0f64)
+    let out = s.drain_outgoing()
+    assert timing_count_packet(out, 0x02) <= 1u64
+    assert s.catch_up_dropped_ms() == 4750.0f64
+}
+
+test "session_presentation_interpolation_alpha_defaults_and_clamps" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert s.presentation_alpha() == 1.0f32
+    let _ = s.render_offsets.insert(
+        0x1234u64,
+        SessionRenderOffset { x: 10i8, y: -10i8, z: 4i8 },
+    )
+    let previous = SessionRenderOffset { x: 0i8, y: 0i8, z: 0i8 }
+    let full = s.interpolated_render_offset(0x1234u64, previous)
+    assert full.x == 10i8 && full.y == -10i8 && full.z == 4i8
+    s.set_presentation_alpha(0.5f32)
+    let half = s.interpolated_render_offset(0x1234u64, previous)
+    assert half.x == 5i8 && half.y == -5i8 && half.z == 2i8
+    s.set_presentation_alpha(9.0f32)
+    assert s.presentation_alpha() == 1.0f32
+    s.set_presentation_alpha(-3.0f32)
+    assert s.presentation_alpha() == 0.0f32
+    let zero = s.interpolated_render_offset(0x1234u64, previous)
+    assert zero.x == 0i8 && zero.y == 0i8 && zero.z == 0i8
+}
+
+test "session_clock_replay_walk_effect_ping_matches_reference_at_30_60_120_fps" {
+    let r30 = timing_replay(30i64, 2500i64, 0i64, false)
+    let r60 = timing_replay(60i64, 2500i64, 0i64, false)
+    let r120 = timing_replay(120i64, 2500i64, 0i64, false)
+
+    assert r30.now_ms >= 2498 && r30.now_ms <= 2502
+    assert r60.now_ms >= 2498 && r60.now_ms <= 2502
+    assert r120.now_ms >= 2498 && r120.now_ms <= 2502
+
+    assert r30.walks == r60.walks && r60.walks == r120.walks
+    assert r30.walks == 5u64
+    assert r30.walk_checksum > 0u64
+    assert r30.walk_checksum == r60.walk_checksum && r60.walk_checksum == r120.walk_checksum
+    assert r30.max_walks_per_tick == 1u64
+    assert r60.max_walks_per_tick == 1u64
+    assert r120.max_walks_per_tick == 1u64
+
+    // Pings are scheduled once per simulated second, independent of FPS.
+    assert r30.pings == 3u64 && r60.pings == 3u64 && r120.pings == 3u64
+    assert r30.first_ping_ms >= 30 && r30.first_ping_ms <= 40
+    assert r60.first_ping_ms >= 16 && r60.first_ping_ms <= 20
+    assert r120.first_ping_ms >= 8 && r120.first_ping_ms <= 11
+    assert r30.second_ping_ms - r30.first_ping_ms >= 995
+        && r30.second_ping_ms - r30.first_ping_ms <= 1040
+    assert r60.second_ping_ms - r60.first_ping_ms >= 995
+        && r60.second_ping_ms - r60.first_ping_ms <= 1022
+    assert r120.second_ping_ms - r120.first_ping_ms >= 995
+        && r120.second_ping_ms - r120.first_ping_ms <= 1015
+    assert r30.third_ping_ms - r30.second_ping_ms >= 995
+        && r30.third_ping_ms - r30.second_ping_ms <= 1040
+    assert r60.third_ping_ms - r60.second_ping_ms >= 995
+        && r60.third_ping_ms - r60.second_ping_ms <= 1022
+    assert r120.third_ping_ms - r120.second_ping_ms >= 995
+        && r120.third_ping_ms - r120.second_ping_ms <= 1015
+
+    // Duration 20 * 50ms = 1000ms: present through 1000ms, gone next tick.
+    assert r30.effect_gone_ms > 1000 && r30.effect_gone_ms <= 1034
+    assert r60.effect_gone_ms > 1000 && r60.effect_gone_ms <= 1017
+    assert r120.effect_gone_ms > 1000 && r120.effect_gone_ms <= 1009
+}
+
+test "session_clock_stall_and_focus_resume_are_bounded_without_walk_burst" {
+    let base = timing_replay(60i64, 2500i64, 0i64, false)
+    let stalled = timing_replay(60i64, 2500i64, 5000i64, false)
+    assert stalled.dropped_ms == 4750.0f64
+    assert stalled.now_ms >= base.now_ms + 230 && stalled.now_ms <= base.now_ms + 251
+    assert stalled.max_walks_per_tick == 1u64
+    assert stalled.pings <= base.pings
+    assert stalled.walks <= 5u64
+
+    let focused30 = timing_replay(30i64, 2500i64, 0i64, true)
+    let focused60 = timing_replay(60i64, 2500i64, 0i64, true)
+    let focused120 = timing_replay(120i64, 2500i64, 0i64, true)
+    // The suspended focus interval is dropped by resync, not replayed.
+    assert focused30.focus_before_ms == focused30.focus_after_ms
+    assert focused60.focus_before_ms == focused60.focus_after_ms
+    assert focused120.focus_before_ms == focused120.focus_after_ms
+    // One zero-elapsed restore frame costs at most that frame's nominal step.
+    assert focused30.now_ms >= 2458 && focused30.now_ms <= 2470
+    assert focused60.now_ms >= 2475 && focused60.now_ms <= 2490
+    assert focused120.now_ms >= 2485 && focused120.now_ms <= 2498
+    assert focused30.max_walks_per_tick == 1u64
+    assert focused60.max_walks_per_tick == 1u64
+    assert focused120.max_walks_per_tick == 1u64
+    assert focused30.pings == 3u64
+    assert focused60.pings == 3u64
+    assert focused120.pings == 3u64
+}
