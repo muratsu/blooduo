@@ -1653,23 +1653,76 @@ pub struct SessionWorldHit {
     pub is_ground: bool = false
 }
 
-priv fn ses_world_iso_screen(
-    cam_x: i32,
-    cam_y: i32,
-    cam_z: i32,
-    view_w: i32,
-    view_h: i32,
-    x: i32,
-    y: i32,
-    z: i32,
-) -> (i32, i32) {
-    let dx = ((x - cam_x) - (y - cam_y)) * 22
-    let dy = ((x - cam_x) + (y - cam_y)) * 22 - (z - cam_z) * 4
-    (view_w / 2 + dx, view_h / 2 + dy)
+priv fn ses_pick_camera(s: Session) -> classicuo.uo_renderer.UorCamera {
+    let .Some(player) = s.state.world.player() else {
+        return classicuo.uo_renderer.UorCamera.new(0, 0, 0)
+    }
+    let map: u64 = if s.snapshot().map_index is .Some(index) && index >= 0 {
+        index.to_u64()
+    } else {
+        0u64
+    }
+    classicuo.uo_renderer.UorCamera.new(
+        player.x.to_i32(),
+        player.y.to_i32(),
+        player.z.to_i32(),
+    ).with_map(map)
 }
 
-/// Conservative screen-space hit test matching the isometric camera used by the
-/// live `UorWorldRenderer` (camera centered on the player, 44px tile rhombus).
+priv fn ses_pick_order(x: i32, y: i32, z: i32, seq: u64) -> i64 {
+    (((x + y).to_i64() * 100i64) + (z + 127).to_i64()) * 100000i64 + seq.to_i64()
+}
+
+priv fn ses_pick_pixel_opaque(p: u32) -> bool {
+    ((p >> 24) & 0xFFu32) != 0u32
+}
+
+priv fn ses_pick_art_hit(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+    camera: classicuo.uo_renderer.UorCamera,
+    vw: u32,
+    vh: u32,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    off_x: i32,
+    off_y: i32,
+    off_z: i32,
+    mobile: bool,
+    extra_y: i32,
+    screen_x: i32,
+    screen_y: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let info = set.art_static(graphic.to_u64())
+    if info.is_empty() || info.width() == 0u64 || info.height() == 0u64 {
+        return .None
+    }
+    let w = info.width().to_i32()
+    let h = info.height().to_i32()
+    let dest = if mobile {
+        classicuo.uo_renderer.mobile_dest(camera, vw, vh, tx, ty, tz, w, h)
+    } else {
+        classicuo.uo_renderer.static_dest(camera, vw, vh, tx, ty, tz, w, h)
+    }
+    let left = dest.0 + off_x
+    let top = dest.1 + extra_y + off_y - off_z
+    let px = screen_x - left
+    let py = screen_y - top
+    if px < 0 || py < 0 || px >= w || py >= h {
+        return .None
+    }
+    if info.pixel_at(px.to_u64(), py.to_u64()) is .Some(p) {
+        if !ses_pick_pixel_opaque(p) {
+            return .None
+        }
+    }
+    .Some((left, top, w, h))
+}
+
+/// Renderer-matched screen-space world hit test: same camera projection, sprite
+/// dimensions/offsets and back-to-front draw order as `UorWorldRenderer`, with
+/// sprite alpha rejection so overlapping characters/small items pick the visible one.
 pub fn Session.world_hit_test(s: Session, x: i32, y: i32) -> Option<SessionWorldHit> {
     if s.phase != .InGame {
         return .None
@@ -1682,78 +1735,230 @@ pub fn Session.world_hit_test(s: Session, x: i32, y: i32) -> Option<SessionWorld
     if vw <= 0 || vh <= 0 {
         return .None
     }
-    let cam_x = player.x.to_i32()
-    let cam_y = player.y.to_i32()
-    let cam_z = player.z.to_i32()
-    let best: Option<SessionWorldHit> = .None
-    let best_d: i64 = 0x7FFF_FFFFi64
-    for m in s.render_mobiles() {
-        let mx = m.x.to_i32()
-        let my = m.y.to_i32()
-        let mz = m.z.to_i32()
-        let (sx, sy) = ses_world_iso_screen(cam_x, cam_y, cam_z, vw, vh, mx, my, mz)
-        if x >= sx - 30 && x <= sx + 30 && y >= sy - 96 && y <= sy + 14 {
-            let dx = (x - sx).abs().to_i64()
-            let dy = (y - (sy - 38)).abs().to_i64()
-            let d = dx + dy - 12i64
-            if d < best_d {
-                best_d = d
-                best = .Some(SessionWorldHit {
-                    serial: m.serial,
-                    x: mx,
-                    y: my,
-                    z: m.z,
-                    is_mobile: true,
-                    is_item: false,
-                    is_ground: false,
-                })
-            }
-        }
-    }
+    let vw_u = vw.to_u32()
+    let vh_u = vh.to_u32()
+    let camera = ses_pick_camera(s)
+    let set_opt = s.dataset
+    let mut_best_order: i64 = -0x7FFF_FFFF_FFFF_FFFFi64
+    let mut_serial: u64 = 0u64
+    let mut_tx: i32 = 0
+    let mut_ty: i32 = 0
+    let mut_tz: i8 = 0i8
+    let mut_is_mobile = false
+    let mut_is_item = false
+    let mut_found = false
+
+    // Ground items first, mobiles after, matching entity collection order.
+    let seq: u64 = 0u64
     for it in s.render_items() {
+        seq += 1u64
         if it.is_multi {
             continue
         }
         let ix = it.x.to_i32()
         let iy = it.y.to_i32()
         let iz = it.z.to_i32()
-        let (sx, sy) = ses_world_iso_screen(cam_x, cam_y, cam_z, vw, vh, ix, iy, iz)
-        if x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20 {
-            let dx = (x - sx).abs().to_i64()
-            let dy = (y - (sy - 16)).abs().to_i64()
-            let d = dx + dy
-            if d < best_d {
-                best_d = d
-                best = .Some(SessionWorldHit {
-                    serial: it.serial,
-                    x: ix,
-                    y: iy,
-                    z: it.z,
-                    is_mobile: false,
-                    is_item: true,
-                    is_ground: false,
-                })
+        let order = ses_pick_order(ix, iy, iz, seq)
+        if order < mut_best_order {
+            continue
+        }
+        let mut_hit = false
+        if set_opt is .Some(set) {
+            let mut_graphic = it.graphic
+            for off in s.render_animated_static_offsets() {
+                if off.graphic == it.graphic {
+                    mut_graphic = ((it.graphic.to_i32() + off.offset.to_i32()) & 0xFFFF).to_u16()
+                }
             }
+            if ses_pick_art_hit(
+                set,
+                mut_graphic,
+                camera,
+                vw_u,
+                vh_u,
+                ix,
+                iy,
+                iz,
+                it.offset_x.to_i32(),
+                it.offset_y.to_i32(),
+                it.offset_z.to_i32(),
+                false,
+                0,
+                x,
+                y,
+            ) is .Some(_) {
+                mut_hit = true
+            } else if set.art_static(mut_graphic.to_u64()).is_empty() {
+                // No art dimensions available: keep conservative box fallback.
+                let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, ix, iy, iz)
+                mut_hit = x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20
+            }
+        } else {
+            let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, ix, iy, iz)
+            mut_hit = x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20
+        }
+        if mut_hit && order >= mut_best_order {
+            mut_best_order = order
+            mut_serial = it.serial
+            mut_tx = ix
+            mut_ty = iy
+            mut_tz = it.z
+            mut_is_mobile = false
+            mut_is_item = true
+            mut_found = true
         }
     }
-    if best is .Some(_) {
-        return best
+    for m in s.render_mobiles() {
+        seq += 1u64
+        let mx = m.x.to_i32()
+        let my = m.y.to_i32()
+        let mz = m.z.to_i32()
+        let order = ses_pick_order(mx, my, mz, seq)
+        if order < mut_best_order {
+            continue
+        }
+        let mut_hit = false
+        if set_opt is .Some(set) {
+            let mounted = false
+            let mut_mount_y: i32 = 0
+            for layer in m.layers {
+                if layer.layer == .Mount && layer.graphic != 0 && layer.graphic != 0xFFFF {
+                    mounted = true
+                    if classicuo.game.try_get(layer.graphic) is .Some(mi) {
+                        mut_mount_y = mi.offset_y.to_i32()
+                    }
+                }
+            }
+            let mut_action = m.anim_action
+            if mut_action == 0xFFu8 {
+                let is_war = m.in_war_mode || (m.flags & classicuo.game.FLAG_WAR_MODE) != 0
+                mut_action = classicuo.uo_renderer.uor_mobile_action_group(
+                    set,
+                    m.graphic,
+                    mounted,
+                    is_war,
+                    m.is_dead,
+                    false,
+                )
+            }
+            let (dir, mirror) = classicuo.uo_renderer.uor_anim_direction(m.direction)
+            let frames = classicuo.uo_renderer.uor_mobile_frames(
+                set,
+                m.graphic,
+                mut_action,
+                dir,
+                false,
+            )
+            if !frames.is_empty() {
+                let frame = frames[m.anim_index.to_u64() % frames.len()]
+                if !frame.is_empty() && frame.width() > 0 && frame.height() > 0 {
+                    let fw = frame.width().to_i32()
+                    let fh = frame.height().to_i32()
+                    let fcx = frame.center_x().to_i32()
+                    let fcy = frame.center_y().to_i32()
+                    let (cx, cy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, mx, my, mz)
+                    let dest_x = cx - if mirror { fw - fcx } else { fcx } + m.offset_x.to_i32()
+                    let dest_y = cy - 3 - fh - fcy + mut_mount_y
+                        + m.offset_y.to_i32() - m.offset_z.to_i32()
+                    let px = x - dest_x
+                    let py = y - dest_y
+                    if px >= 0 && py >= 0 && px < fw && py < fh {
+                        let mut_opaque = true
+                        let src_x = if mirror { fw - 1 - px } else { px }
+                        if frame.pixel_at(src_x.to_u64(), py.to_u64()) is .Some(p) {
+                            mut_opaque = ses_pick_pixel_opaque(p)
+                        }
+                        if mut_opaque {
+                            mut_hit = true
+                        }
+                    }
+                }
+            } else if ses_pick_art_hit(
+                set,
+                m.graphic,
+                camera,
+                vw_u,
+                vh_u,
+                mx,
+                my,
+                mz,
+                m.offset_x.to_i32(),
+                m.offset_y.to_i32(),
+                m.offset_z.to_i32(),
+                true,
+                mut_mount_y,
+                x,
+                y,
+            ) is .Some(_) {
+                mut_hit = true
+            } else if set.art_static(m.graphic.to_u64()).is_empty() {
+                let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, mx, my, mz)
+                mut_hit = x >= sx - 30 && x <= sx + 30 && y >= sy - 96 && y <= sy + 14
+            }
+        } else {
+            let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, mx, my, mz)
+            mut_hit = x >= sx - 30 && x <= sx + 30 && y >= sy - 96 && y <= sy + 14
+        }
+        if mut_hit && order >= mut_best_order {
+            mut_best_order = order
+            mut_serial = m.serial
+            mut_tx = mx
+            mut_ty = my
+            mut_tz = m.z
+            mut_is_mobile = true
+            mut_is_item = false
+            mut_found = true
+        }
     }
-    let rx = (x - vw / 2).to_f32() / 22.0f32
-    let ry = (y - vh / 2).to_f32() / 22.0f32
-    let tx_f = cam_x.to_f32() + (rx + ry) * 0.5f32
-    let ty_f = cam_y.to_f32() + (ry - rx) * 0.5f32
-    let mut_tx = std.f32.floor(tx_f + 0.5f32).to_i32()
-    let mut_ty = std.f32.floor(ty_f + 0.5f32).to_i32()
-    if mut_tx < 0 { mut_tx = 0 }
-    if mut_ty < 0 { mut_ty = 0 }
-    if mut_tx > 65535 { mut_tx = 65535 }
-    if mut_ty > 65535 { mut_ty = 65535 }
+    if mut_found {
+        return .Some(SessionWorldHit {
+            serial: mut_serial,
+            x: mut_tx,
+            y: mut_ty,
+            z: mut_tz,
+            is_mobile: mut_is_mobile,
+            is_item: mut_is_item,
+            is_ground: false,
+        })
+    }
+    // Inverse of tile_center, refined with the selected tile's land elevation.
+    let cam_x = camera.x
+    let cam_y = camera.y
+    let cam_z = camera.z
+    let mut_z = player.z.to_i32()
+    let mut_gx = cam_x
+    let mut_gy = cam_y
+    let pass = 0u64
+    while pass < 3u64 {
+        let rx = (x - vw / 2).to_f32() / 22.0f32
+        let ry = ((y - vh / 2) + (mut_z - cam_z) * 4).to_f32() / 22.0f32
+        let mut_tx = std.f32.floor(cam_x.to_f32() + (rx + ry) * 0.5f32 + 0.5f32).to_i32()
+        let mut_ty = std.f32.floor(cam_y.to_f32() + (ry - rx) * 0.5f32 + 0.5f32).to_i32()
+        if mut_tx < 0 { mut_tx = 0 }
+        if mut_ty < 0 { mut_ty = 0 }
+        if mut_tx > 65535 { mut_tx = 65535 }
+        if mut_ty > 65535 { mut_ty = 65535 }
+        mut_gx = mut_tx
+        mut_gy = mut_ty
+        let mut_nz = cam_z
+        if set_opt is .Some(set) {
+            if set.map_cell_at(camera.map, mut_tx.to_i64(), mut_ty.to_i64()) is .Some(cell) {
+                mut_nz = cell.z().to_i32()
+            }
+        }
+        if mut_nz == mut_z {
+            break
+        }
+        mut_z = mut_nz
+        pass += 1u64
+    }
+    if mut_z < -128 { mut_z = -128 }
+    if mut_z > 127 { mut_z = 127 }
     .Some(SessionWorldHit {
         serial: 0,
-        x: mut_tx,
-        y: mut_ty,
-        z: player.z,
+        x: mut_gx,
+        y: mut_gy,
+        z: mut_z.to_i8(),
         is_mobile: false,
         is_item: false,
         is_ground: true,
@@ -2063,6 +2268,16 @@ priv fn ui10_route_mouse_down(
     if ses_macro_input_mouse_down(mut s, x, y, button) {
         return
     }
+    if button == .Right {
+        s.ui10_right_world_press = false
+        s.ui10_right_world_steered = false
+        if s.phase == .InGame && s.p5.ui.hit_test(x, y) is .None && s.p5.ui.dragging is .None {
+            s.p5.ui.mouse_position = classicuo.renderer.Point.new(x, y)
+            if ses_scene_right_mouse_down(mut s, x, y) {
+                s.ui10_right_world_press = true
+            }
+        }
+    }
     s.ui10_fallback_press = .None
     if s.p5.ui.hit_test(x, y) is .None {
         s.p5.ui.clear_keyboard_focus()
@@ -2151,6 +2366,20 @@ priv fn ui10_route_mouse_up(
 ) {
     if ses_macro_input_mouse_up(mut s, x, y, button) {
         return
+    }
+    if button == .Right {
+        if s.phase == .InGame && (s.ui10_right_world_press || s.game.right_mouse_pressed) {
+            let _ = ses_scene_right_mouse_up(mut s, x, y)
+        }
+    }
+    let right_world_context = button == .Right
+        && s.phase == .InGame
+        && s.ui10_right_world_press
+        && !s.ui10_right_world_steered
+        && s.p5.ui.hit_test(x, y) is .None
+    if button == .Right {
+        s.ui10_right_world_press = false
+        s.ui10_right_world_steered = false
     }
     if button == .Left && s.state.cursor.item_hold.is_enabled() {
         s.p5.ui.mouse_position = classicuo.renderer.Point.new(x, y)
@@ -2297,7 +2526,7 @@ priv fn ui10_route_mouse_up(
         let _ = s.ui_click_control(id)
     } else if button == .Left && !had_ui_target && fallback is .None {
         ses_world_left_click(mut s, x, y)
-    } else if button == .Right && !had_ui_target && fallback is .None {
+    } else if button == .Right && !had_ui_target && fallback is .None && right_world_context {
         let _ = ses_dialogs_world_context(mut s, x, y)
     }
 }
@@ -2330,6 +2559,10 @@ priv fn ui10_route_mouse_double_click(
         ui10_flush_events_with_cache(mut s, cache)
         s.ui10_last_mouse_down_ui = false
         return handled
+    }
+    if button == .Right {
+        s.ui10_last_mouse_down_ui = false
+        return ses_scene_mouse_double_click(mut s, x, y, .Right)
     }
     if button != .Left {
         return false

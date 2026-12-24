@@ -968,3 +968,190 @@ test "container drag end persists override position and hitbox respects item hol
     let .Some(cg3) = s.container_states.get_cloned(gump) else { assert false; return }
     assert cg3.is_minimized
 }
+
+test "world right press steers continuously and release or focus loss stops it" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    s.game.scene.camera.bounds = classicuo.renderer.Rect.new(0, 0, 640, 480)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    assert s.request_action(.Input(.MouseMove { x: 520, y: 240 }))
+    assert s.request_action(.Input(.MouseDown { x: 520, y: 240, button: .Right }))
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if ses_find_outgoing(out, 0x02) is .Some(walk) {
+        // Right (0x01) running (0x80) because pointer is 200px from center.
+        assert walk.bytes[1] == 0x81u8
+    } else {
+        assert false
+    }
+    assert s.game.right_mouse_pressed
+
+    // Pointer moves left; steering reevaluates after the walker gate opens even
+    // without another mouse-down event.
+    let _ = s.tick(500.0f32)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.MouseMove { x: 220, y: 240 }))
+    let _ = s.tick(16.0f32)
+    let out2 = s.drain_outgoing()
+    if ses_find_outgoing(out2, 0x02) is .Some(walk) {
+        // Left is direction code 5; range 100px means walk, not run.
+        assert walk.bytes[1] == 0x05u8
+    } else {
+        assert false
+    }
+
+    // Release ends steering and does not open a context menu for a steering run.
+    let _ = s.drain_events()
+    assert s.request_action(.Input(.MouseUp { x: 220, y: 240, button: .Right }))
+    let _ = s.tick(16.0f32)
+    assert !s.game.right_mouse_pressed
+    let _ = s.tick(500.0f32)
+    let out3 = s.drain_outgoing()
+    assert ses_find_outgoing(out3, 0x02) is .None
+    assert ses_find_outgoing(out3, 0x09) is .None
+
+    // Focus loss clears held steering and prevents movement after resume.
+    assert s.request_action(.Input(.MouseDown { x: 520, y: 240, button: .Right }))
+    let _ = s.tick(16.0f32)
+    assert s.game.right_mouse_pressed
+    s.on_focus_lost()
+    assert !s.game.right_mouse_pressed && !s.game.continue_running
+    let _ = s.drain_outgoing()
+    let _ = s.tick(500.0f32)
+    let out4 = s.drain_outgoing()
+    assert ses_find_outgoing(out4, 0x02) is .None
+}
+
+test "right double click world uses scene pathfinding with shift gate" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    s.game.scene.camera.bounds = classicuo.renderer.Rect.new(0, 0, 640, 480)
+    s.profile.enable_pathfind = true
+    s.profile.use_shift_to_pathfind = true
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // Ground click away from the player; without Shift it is ignored.
+    assert s.request_action(.Input(.MouseMove { x: 430, y: 300 }))
+    assert s.request_action(.Input(.MouseDoubleClick { x: 430, y: 300, button: .Right }))
+    let _ = s.tick(16.0f32)
+    assert s.auto_walk_target() is .None
+
+    // Holding Shift allows the same right double click to start auto-walk.
+    assert s.request_action(.Input(.KeyDown { key: 0u32, mods: classicuo.input.MOD_SHIFT }))
+    let _ = s.tick(16.0f32)
+    assert s.request_action(.Input(.MouseDoubleClick { x: 430, y: 300, button: .Right }))
+    let _ = s.tick(16.0f32)
+    assert s.auto_walk_target() is .Some(_)
+}
+
+priv fn pick_test_land_raw(color: u16) -> Vec<u8> {
+    let out = Vec.with_capacity(classicuo.assets.ART_LAND_RAW_BYTES)
+    for _ in 0..1012u64 {
+        out.push_u16_le(color)
+    }
+    out
+}
+
+priv fn pick_test_static_full(width: u64, height: u64, color: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0)
+    out.push_u16_le(width.to_u16())
+    out.push_u16_le(height.to_u16())
+    let row_bytes = 4u64 + width * 2u64 + 4u64
+    let table_bytes = height * 2u64
+    let table = Vec.zeroed_u8(table_bytes + height * row_bytes)
+    let y: u64 = 0
+    while y < height {
+        table.put_u16_le(y * 2u64, (y * (row_bytes / 2u64)).to_u16())
+        let row = table_bytes + y * row_bytes
+        table.put_u16_le(row, 0)
+        table.put_u16_le(row + 2u64, width.to_u16())
+        let x: u64 = 0
+        while x < width {
+            table.put_u16_le(row + 4u64 + x * 2u64, color)
+            x += 1u64
+        }
+        table.put_u16_le(row + 4u64 + width * 2u64, 0)
+        table.put_u16_le(row + 6u64 + width * 2u64, 0)
+        y += 1u64
+    }
+    out.push_bytes(table)
+    out
+}
+
+priv fn pick_test_dataset() -> classicuo.asset_set.UODataSet needs { std.sys.Fs } {
+    let opts = classicuo.asset_set.AssetSetOptions.new()
+    opts.version = classicuo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    let mul: Vec<u8> = []
+    mul.push_bytes(pick_test_land_raw(0x03E0))
+    let blue_off = mul.len()
+    mul.push_bytes(pick_test_static_full(8u64, 8u64, 0x001F))
+    let idx = Vec.zeroed_u8((0x4000u64 + 16u64) * 12u64)
+    idx.put_u32_le(3 * 12, 0)
+    idx.put_u32_le(3 * 12 + 4, classicuo.assets.ART_LAND_RAW_BYTES.to_u32())
+    let blue = (0x4000u64 + 10u64) * 12u64
+    idx.put_u32_le(blue, blue_off.to_u32())
+    idx.put_u32_le(blue + 4u64, (4u64 + 4u64 + 8u64 * 2u64 + 8u64 * 20u64).to_u32())
+    opts.add_preload("art.mul", mul)
+    opts.add_preload("artidx.mul", idx)
+    classicuo.asset_set.UODataSet.load(opts)
+}
+
+test "world hit test matches renderer tile projection art bounds and movement offsets" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        s.set_dataset(pick_test_dataset())
+        s.resize(640, 480)
+        let item = s.state.world.ensure_item(0x4000_0010)
+        item.graphic = 10u16
+        item.x = 1002u16
+        item.y = 1000u16
+        item.z = 0i8
+        item.container = classicuo.world.WORLD_CONTAINER_NONE
+        let _ = s.state.world.items.insert(0x4000_0010u64, item)
+        let _ = s.drain_outgoing()
+        let _ = s.drain_events()
+
+        // Renderer tile_center(1002,1000,0) = (364,284); static_dest 8x8 -> (360,298..305).
+        let .Some(hit) = s.world_hit_test(362, 300) else {
+            assert false
+            return
+        }
+        assert hit.is_item && hit.serial == 0x4000_0010u64
+
+        // Just outside the 8x8 art but inside the old coarse 48x76 box: ground.
+        let .Some(miss) = s.world_hit_test(368, 300) else {
+            assert false
+            return
+        }
+        assert miss.is_ground && miss.serial == 0u64
+        let .Some(miss2) = s.world_hit_test(380, 240) else {
+            assert false
+            return
+        }
+        assert miss2.is_ground
+
+        // Render offset moves both rendered art and hit box together.
+        let _ = s.render_offsets.insert(
+            0x4000_0010u64,
+            SessionRenderOffset { x: 50i8, y: 0i8, z: 0i8 },
+        )
+        let .Some(shifted) = s.world_hit_test(362, 300) else {
+            assert false
+            return
+        }
+        assert shifted.is_ground
+        let .Some(hit2) = s.world_hit_test(412, 300) else {
+            assert false
+            return
+        }
+        assert hit2.is_item && hit2.serial == 0x4000_0010u64
+    }
+}

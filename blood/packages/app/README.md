@@ -19,8 +19,11 @@ transport encryption, `classicuo.session.Session` packet/login/game flows, and r
 - `--client-version VERSION` — ClassicUO client version (default `7.0.0`); selects packet table,
   protocol flags, and the version-calibrated encryption scheme.
 - `--no-encryption` — force the plaintext transport path (including legacy protocol-0 versions).
+- Default launch starts the live interactive client in a native Metal window (1280×800, no
+  implicit timeout). `--headless` forces offscreen runs; automation (`--debug-server`) stays
+  offscreen unless `--window` is explicit.
 - `--live`, `--connect HOST:PORT`, `--timeout SEC`, `--record PATH` — live TCP session, paced
-  frame loop, PNG recording, graceful shutdown.
+  frame loop, PNG recording, graceful shutdown. `--timeout 0` (default) has no session deadline.
 - `--interactive` — live client with the interactive login/server/character/creation and
   in-game server-gump UI (implies `--live`; use `--width 640 --height 480` or larger for the
   fixed 640x480 login gumps). The TCP socket connects immediately but `Session.connect` waits
