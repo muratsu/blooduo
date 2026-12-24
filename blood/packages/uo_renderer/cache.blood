@@ -1,11 +1,113 @@
 // Lazy asset decode and GPU texture cache for UO art, gumps, texmaps, lights and text.
 //
 // Decoded pixels come from `classicuo.assets` (through `UODataSet`), are converted
-// from ClassicUO's packed ABGR (`0xAABBGGRR`) layout to straight RGBA8, and uploaded
-// through `classicuo.renderer.GpuBatcher2D`/`GpuTextureManager` so every texture has
-// a normal `Command.CreateTexture` lifetime in the frame stream.
+// from ClassicUO's packed ABGR (`0xAABBGGRR`) layout to straight RGBA8, and packed
+// into per-category 1024x1024 aliasable atlas pages (art, gumps, texmaps, lights,
+// texts). Mobile animation frames and the darkness pixel use standalone textures.
+// Every upload is emitted through `classicuo.renderer.GpuBatcher2D` so each page or
+// standalone texture has normal CreateTexture/UpdateTexture commands in the stream.
 
 namespace classicuo.uo_renderer
+
+const UOR_ATLAS_SIZE: u32 = 1024u32
+
+@derive(Copy, Eq)
+priv struct UorAtlasPage {
+    texture: classicuo.graphics.TextureId
+    width: u32
+    height: u32
+}
+
+priv struct UorAtlas {
+    packer: classicuo.renderer.TextureAtlas
+    pages: Map<u64, UorAtlasPage>
+    width: u32
+    height: u32
+}
+
+priv fn UorAtlas.new(size: u32) -> UorAtlas {
+    UorAtlas {
+        packer: classicuo.renderer.TextureAtlas.new(size.to_i32(), size.to_i32()),
+        pages: Map.new(),
+        width: size,
+        height: size,
+    }
+}
+
+pub fn UorAtlas.page_count(a: UorAtlas) -> u64 {
+    a.pages.len()
+}
+
+/// Uploads one RGBA8 bitmap into the atlas (1px transparent border padding) or
+/// falls back to a standalone texture when it cannot fit. Returns the cache entry
+/// and the number of new GPU textures created.
+priv fn UorAtlas.upload(
+    mut a: UorAtlas,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    width: u32,
+    height: u32,
+    move rgba: Vec<u8>,
+) -> (Option<UorCachedTexture>, u64) fails { classicuo.graphics.GraphicsError } {
+    if width == 0 || height == 0 {
+        return (.None, 0u64)
+    }
+    let w = width.to_i32()
+    let h = height.to_i32()
+    if w + 2 <= a.width.to_i32() && h + 2 <= a.height.to_i32() {
+        let place_opt = a.packer.add_sprite(w + 2, h + 2)
+        if place_opt is .Some(place) {
+            let created: u64 = 0
+            if a.pages.lookup(place.texture) is .None {
+                let tex_id = b.create_texture_empty(a.width, a.height)?
+                a.pages.insert(
+                    place.texture,
+                    UorAtlasPage { texture: tex_id, width: a.width, height: a.height },
+                )
+                created = 1u64
+            }
+            let .Some(page) = a.pages.lookup(place.texture) else {
+                return (.None, created)
+            }
+            let px = (place.uv.x + 1).to_u32()
+            let py = (place.uv.y + 1).to_u32()
+            if px + width > page.width || py + height > page.height {
+                return (.None, created)
+            }
+            b.update_texture(page.texture, px, py, width, height, move rgba)?
+            let fw = page.width.to_f32()
+            let fh = page.height.to_f32()
+            let tex = UorCachedTexture {
+                texture: page.texture,
+                width,
+                height,
+                src_x: px.to_i32(),
+                src_y: py.to_i32(),
+                page_w: page.width,
+                page_h: page.height,
+                u0: px.to_f32() / fw,
+                v0: py.to_f32() / fh,
+                u1: (px + width).to_f32() / fw,
+                v1: (py + height).to_f32() / fh,
+            }
+            return (.Some(tex), created)
+        }
+    }
+    let tex_id = b.create_texture(width, height, move rgba)?
+    let tex = UorCachedTexture {
+        texture: tex_id,
+        width,
+        height,
+        src_x: 0,
+        src_y: 0,
+        page_w: width,
+        page_h: height,
+        u0: 0.0f32,
+        v0: 0.0f32,
+        u1: 1.0f32,
+        v1: 1.0f32,
+    }
+    (.Some(tex), 1u64)
+}
 
 pub struct UorAssetCache {
     priv art: Map<u64, UorCachedTexture>
@@ -15,7 +117,13 @@ pub struct UorAssetCache {
     priv texts: Map<str, UorCachedTexture>
     priv anims: Map<u64, Vec<UorMobileFrame>>
     priv missing_anims: Set<u64>
+    priv missing_texmaps: Set<u64>
     priv black_tex: Option<UorCachedTexture>
+    priv art_atlas: UorAtlas
+    priv gump_atlas: UorAtlas
+    priv texmap_atlas: UorAtlas
+    priv light_atlas: UorAtlas
+    priv text_atlas: UorAtlas
     priv hits: u64
     priv misses: u64
     priv textures_created: u64
@@ -36,7 +144,13 @@ pub fn UorAssetCache.new() -> UorAssetCache {
         texts: Map.new(),
         anims: Map.new(),
         missing_anims: Set.new(),
+        missing_texmaps: Set.new(),
         black_tex: .None,
+        art_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
+        gump_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
+        texmap_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
+        light_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
+        text_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
         hits: 0,
         misses: 0,
         textures_created: 0,
@@ -65,7 +179,11 @@ pub fn UorAssetCache.stats(c: UorAssetCache) -> UorCacheStats {
         lights_decoded: c.lights_decoded,
         texts_decoded: c.texts_decoded,
         animation_groups_decoded: c.animation_groups_decoded,
-        atlas_pages: 0,
+        atlas_pages: c.art_atlas.page_count()
+            + c.gump_atlas.page_count()
+            + c.texmap_atlas.page_count()
+            + c.light_atlas.page_count()
+            + c.text_atlas.page_count(),
     }
 }
 
@@ -77,6 +195,7 @@ pub fn UorAssetCache.clear(mut c: UorAssetCache) {
     c.texts.clear()
     c.anims.clear()
     c.missing_anims.clear()
+    c.missing_texmaps.clear()
     c.black_tex = .None
 }
 
@@ -93,7 +212,7 @@ pub fn pixels_to_rgba8(pixels: [u32]) -> Vec<u8> {
     out
 }
 
-priv fn uor_upload(
+priv fn uor_upload_standalone(
     mut c: UorAssetCache,
     mut b: classicuo.renderer.GpuBatcher2D,
     width: u64,
@@ -106,7 +225,93 @@ priv fn uor_upload(
     let rgba = pixels_to_rgba8(pixels.view_of())
     let tex = b.create_texture(width.to_u32(), height.to_u32(), move rgba)?
     c.textures_created += 1
-    .Some(UorCachedTexture { texture: tex, width: width.to_u32(), height: height.to_u32() })
+    .Some(UorCachedTexture {
+        texture: tex,
+        width: width.to_u32(),
+        height: height.to_u32(),
+        page_w: width.to_u32(),
+        page_h: height.to_u32(),
+    })
+}
+
+priv fn uor_art_upload(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    width: u64,
+    height: u64,
+    move pixels: Vec<u32>,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if width == 0 || height == 0 || pixels.is_empty() {
+        return .None
+    }
+    let rgba = pixels_to_rgba8(pixels.view_of())
+    let res = c.art_atlas.upload(mut b, width.to_u32(), height.to_u32(), move rgba)?
+    c.textures_created += res.1
+    res.0
+}
+
+priv fn uor_gump_upload(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    width: u64,
+    height: u64,
+    move pixels: Vec<u32>,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if width == 0 || height == 0 || pixels.is_empty() {
+        return .None
+    }
+    let rgba = pixels_to_rgba8(pixels.view_of())
+    let res = c.gump_atlas.upload(mut b, width.to_u32(), height.to_u32(), move rgba)?
+    c.textures_created += res.1
+    res.0
+}
+
+priv fn uor_texmap_upload(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    width: u64,
+    height: u64,
+    move pixels: Vec<u32>,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if width == 0 || height == 0 || pixels.is_empty() {
+        return .None
+    }
+    let rgba = pixels_to_rgba8(pixels.view_of())
+    let res = c.texmap_atlas.upload(mut b, width.to_u32(), height.to_u32(), move rgba)?
+    c.textures_created += res.1
+    res.0
+}
+
+priv fn uor_light_upload(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    width: u64,
+    height: u64,
+    move pixels: Vec<u32>,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if width == 0 || height == 0 || pixels.is_empty() {
+        return .None
+    }
+    let rgba = pixels_to_rgba8(pixels.view_of())
+    let res = c.light_atlas.upload(mut b, width.to_u32(), height.to_u32(), move rgba)?
+    c.textures_created += res.1
+    res.0
+}
+
+priv fn uor_text_upload(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    width: u64,
+    height: u64,
+    move pixels: Vec<u32>,
+) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
+    if width == 0 || height == 0 || pixels.is_empty() {
+        return .None
+    }
+    let rgba = pixels_to_rgba8(pixels.view_of())
+    let res = c.text_atlas.upload(mut b, width.to_u32(), height.to_u32(), move rgba)?
+    c.textures_created += res.1
+    res.0
 }
 
 /// Caches land art by land tile id (`art.mul`/`artidx.mul` or loose `Art/Land`).
@@ -129,7 +334,7 @@ pub fn UorAssetCache.art_land(
     let w = info.width()
     let h = info.height()
     let pixels = info.pixels().to_vec()
-    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let uploaded = uor_art_upload(mut c, mut b, w, h, move pixels)?
     let .Some(entry) = uploaded else {
         c.misses += 1
         return .None
@@ -159,7 +364,7 @@ pub fn UorAssetCache.art_static(
     let w = info.width()
     let h = info.height()
     let pixels = info.pixels().to_vec()
-    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let uploaded = uor_art_upload(mut c, mut b, w, h, move pixels)?
     let .Some(entry) = uploaded else {
         c.misses += 1
         return .None
@@ -191,7 +396,7 @@ pub fn UorAssetCache.gump(
     let w = info.width()
     let h = info.height()
     let pixels = info.pixels().to_vec()
-    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let uploaded = uor_gump_upload(mut c, mut b, w, h, move pixels)?
     let .Some(entry) = uploaded else {
         c.misses += 1
         return .None
@@ -212,15 +417,19 @@ pub fn UorAssetCache.texmap(
         c.hits += 1
         return .Some(found)
     }
+    if c.missing_texmaps.contains(id) {
+        return .None
+    }
     let info = set.texmap(id)
     if info.is_empty() {
+        c.missing_texmaps.insert(id)
         c.misses += 1
         return .None
     }
     let w = info.width()
     let h = info.height()
     let pixels = info.pixels().to_vec()
-    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let uploaded = uor_texmap_upload(mut c, mut b, w, h, move pixels)?
     let .Some(entry) = uploaded else {
         c.misses += 1
         return .None
@@ -249,7 +458,7 @@ pub fn UorAssetCache.light(
     let w = info.width()
     let h = info.height()
     let pixels = info.pixels().to_vec()
-    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let uploaded = uor_light_upload(mut c, mut b, w, h, move pixels)?
     let .Some(entry) = uploaded else {
         c.misses += 1
         return .None
@@ -259,7 +468,16 @@ pub fn UorAssetCache.light(
     .Some(entry)
 }
 
-/// Caches a rendered bitmap text run via `FontsLoader.generate_ascii` (hue baked in).
+priv fn align_code(a: classicuo.assets.TextAlignType) -> i32 {
+    match a {
+        .Left => 0,
+        .Center => 1,
+        .Right => 2,
+    }
+}
+
+/// Caches a rendered bitmap text run via `FontsLoader.generate_ascii` or
+/// `render_unicode_text` (hue baked in).
 pub fn UorAssetCache.text(
     mut c: UorAssetCache,
     mut b: classicuo.renderer.GpuBatcher2D,
@@ -270,8 +488,9 @@ pub fn UorAssetCache.text(
     flags: u16,
     width: i64,
     align: classicuo.assets.TextAlignType,
+    unicode_in: bool,
 ) -> Option<UorCachedTexture> fails { classicuo.graphics.GraphicsError } {
-    let key = "${font}|${hue}|${flags}|${width}|${text}"
+    let key = "${font}|${hue}|${flags}|${width}|${align_code(align)}|${unicode_in}|${text}"
     if c.texts.lookup(key) is .Some(found) {
         c.hits += 1
         return .Some(found)
@@ -284,7 +503,7 @@ pub fn UorAssetCache.text(
         .Some(loader) => loader,
         .None => classicuo.assets.HuesLoader.from_bytes([], []),
     }
-    let unicode = false
+    let unicode = unicode_in
     for i in 0..text.len() {
         if text.byte(i) >= 128u8 {
             unicode = true
@@ -302,7 +521,7 @@ pub fn UorAssetCache.text(
     let w = info.width().to_u64()
     let h = info.height().to_u64()
     let pixels = info.data().to_vec()
-    let uploaded = uor_upload(mut c, mut b, w, h, move pixels)?
+    let uploaded = uor_text_upload(mut c, mut b, w, h, move pixels)?
     let .Some(entry) = uploaded else {
         c.misses += 1
         return .None
@@ -311,7 +530,6 @@ pub fn UorAssetCache.text(
     c.texts_decoded += 1
     .Some(entry)
 }
-
 
 /// Caches and returns one decoded mobile animation frame for a graphic/action
 /// direction. Falls back to `.None` when that animation group is absent.
@@ -355,7 +573,7 @@ pub fn UorAssetCache.mobile_anim(
             continue
         }
         let pixels = info.pixels().to_vec()
-        let uploaded = uor_upload(mut c, mut b, w.to_u64(), h.to_u64(), move pixels)?
+        let uploaded = uor_upload_standalone(mut c, mut b, w.to_u64(), h.to_u64(), move pixels)?
         let .Some(tex) = uploaded else {
             frames.push(UorMobileFrame.empty())
             continue
@@ -382,7 +600,6 @@ pub fn UorAssetCache.mobile_anim(
     .Some(chosen)
 }
 
-
 /// 1x1 opaque black texture for the night/ambient darkness pass.
 pub fn UorAssetCache.black_texture(
     mut c: UorAssetCache,
@@ -392,7 +609,7 @@ pub fn UorAssetCache.black_texture(
         return .Some(found)
     }
     let pixels: Vec<u32> = [0xFF00_0000u32]
-    let uploaded = uor_upload(mut c, mut b, 1u64, 1u64, move pixels)?
+    let uploaded = uor_upload_standalone(mut c, mut b, 1u64, 1u64, move pixels)?
     if uploaded is .Some(tex) {
         c.black_tex = .Some(tex)
     }
