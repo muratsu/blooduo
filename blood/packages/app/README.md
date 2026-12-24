@@ -104,6 +104,20 @@ to `Session.request_action(.Input(...))`, gump button clicks send `0xB1` respons
 the gump, and arrow/WASD keys still send walk requests when no text field has focus. The
 recorded PNG and native window presentation use the final composited frame.
 
+Window focus drives `GameController` pacing: unfocused live loops use the 217 ms
+`ReduceFPSWhenInactive` interval when the profile enables it. Key down/up/text events
+are normalized through `KeyboardState` and routed by `GameController` so plugin hotkey
+gates, UI/scene key handlers and `PrintScreen` screenshots stay consistent across the
+synthetic and interactive paths. `PrintScreen` captures the current software frame (or
+Metal readback) and writes `Data/Client/Screenshots/screenshot_<timestamp>.png` with the
+shared `app5_write_png`/`screenshot_plan` helpers. Transport disconnects call
+`Session.on_transport_disconnected`: in-game reconnect switches to a reconnect LoginScene
+and re-dials a fresh login socket when the session reconnects, while non-reconnect
+disconnects open the session `MessageBoxGump` connection-lost dialog and route OK through
+`Session.on_connection_lost_message_box` instead of closing the app. Login rejection
+codes 13/14 localize cliloc 1161061/1161062 with the `0xFD` delay range (falling back to
+delay-inclusive text when the cliloc is absent) and surface through the login popup UI.
+
 ## Tests
 
 `blood test packages/app` covers CLI/config/asset inspection/self-check, synthetic
