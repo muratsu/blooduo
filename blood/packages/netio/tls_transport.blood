@@ -1,0 +1,301 @@
+// TLS layer over the non-blocking TcpTransport.
+//
+// `TlsTransport` owns the underlying TcpTransport and, when `start_tls` is
+// called, a native TLS session (SecureTransport on macOS, OpenSSL on Linux;
+// guarded stub elsewhere). The default verifies the peer certificate chain and
+// hostname against the OS trust store. `set_ca_der` installs a custom trust
+// anchor (used by deterministic loopback tests and private-CA servers), while
+// `set_verify(false)` is an explicit insecure override for local development.
+// Plain transports delegate every operation to TcpTransport unchanged.
+
+namespace classicuo.netio
+
+@derive(Copy, Eq)
+pub enum TlsHandshakeStep {
+    Pending
+    Complete
+    Failed
+}
+
+pub struct TlsTransport {
+    pub tcp: TcpTransport
+    priv handle: u64
+    priv tls_mode: bool
+    priv handshake_done: bool
+    priv handshake_pending: bool
+    priv verify: bool
+    priv ca_der: Vec<u8>
+    priv outbox: std.bytes.Bytes
+}
+
+pub fn TlsTransport.new() -> TlsTransport {
+    TlsTransport {
+        tcp: TcpTransport.new(),
+        handle: 0,
+        tls_mode: false,
+        handshake_done: false,
+        handshake_pending: false,
+        verify: true,
+        ca_der: Vec.new(),
+        outbox: std.bytes.Bytes.new(),
+    }
+}
+
+/// Enables or disables certificate-chain and hostname verification (default true).
+pub fn TlsTransport.set_verify(mut t: TlsTransport, verify: bool) {
+    t.verify = verify
+}
+
+pub fn TlsTransport.verify_enabled(t: TlsTransport) -> bool {
+    t.verify
+}
+
+/// Installs a DER-encoded trust anchor for this transport. When non-empty the
+/// native TLS session trusts only this anchor instead of the OS trust store.
+pub fn TlsTransport.set_ca_der(mut t: TlsTransport, der: [u8]) {
+    t.ca_der.clear()
+    for b in der {
+        t.ca_der.push(b)
+    }
+}
+
+pub fn TlsTransport.last_error(t: TlsTransport) -> i64 needs { NativeNet } {
+    if t.handle != 0 {
+        return NativeNet.uo_net_tls_last_error(t.handle)
+    }
+    NativeNet.uo_net_tls_last_global_error()
+}
+
+pub fn TlsTransport.is_tls(t: TlsTransport) -> bool {
+    t.tls_mode
+}
+
+pub fn TlsTransport.is_connected(t: TlsTransport) -> bool {
+    if t.tls_mode {
+        return t.handshake_done && t.tcp.is_connected()
+    }
+    t.tcp.is_connected()
+}
+
+pub fn TlsTransport.is_handshake_pending(t: TlsTransport) -> bool {
+    t.handshake_pending
+}
+
+pub fn TlsTransport.local_ip(t: TlsTransport) -> Option<u32> {
+    t.tcp.local_ip()
+}
+
+pub fn TlsTransport.pending_write_len(t: TlsTransport) -> u64 {
+    if t.tls_mode {
+        return t.outbox.len()
+    }
+    t.tcp.pending_write_len()
+}
+
+pub fn TlsTransport.wait_readable(
+    t: TlsTransport,
+    timeout_ns: u64,
+) -> bool needs { NativeNet, std.sys.Poll } {
+    if t.tls_mode && t.handle != 0 && NativeNet.uo_net_tls_pending(t.handle) > 0 {
+        return true
+    }
+    t.tcp.wait_readable(timeout_ns)
+}
+
+pub fn TlsTransport.wait_writable(
+    t: TlsTransport,
+    timeout_ns: u64,
+) -> bool needs { NativeNet, std.sys.Poll } {
+    if t.tls_mode && t.handle != 0 && NativeNet.uo_net_tls_io_dir(t.handle) == 1 {
+        return t.tcp.wait_readable(timeout_ns)
+    }
+    t.tcp.wait_writable(timeout_ns)
+}
+
+/// Starts a TLS client session over the already-dialed TCP socket. `host` is both
+/// the SNI name and the hostname verified against the peer certificate. Call
+/// `complete_handshake` (or `handshake_step`) to finish the TLS handshake before
+/// reading or writing application data.
+pub fn TlsTransport.start_tls(
+    mut t: TlsTransport,
+    host: str,
+) -> Option<classicuo.network.SocketErrorCode>
+    needs { NativeNet, std.sys.Net } {
+    if !t.tcp.is_connected() {
+        return Option.Some(.NotConnected)
+    }
+    if t.handle != 0 {
+        NativeNet.uo_net_tls_free(t.handle)
+        t.handle = 0
+    }
+    let host_bytes = std.bytes.of_str(host)
+    let verify_flag: u64 = if t.verify { 1 } else { 0 }
+    let h = NativeNet.uo_net_tls_client_new(
+        t.tcp.raw_fd(),
+        host_bytes.view_of(),
+        verify_flag,
+        t.ca_der.view_of(),
+    )
+    if h == 0 {
+        return Option.Some(.SocketError)
+    }
+    t.handle = h
+    t.tls_mode = true
+    t.handshake_done = false
+    t.handshake_pending = true
+    t.outbox.clear()
+    Option.None
+}
+
+pub fn TlsTransport.handshake_step(
+    mut t: TlsTransport,
+) -> TlsHandshakeStep needs { NativeNet } {
+    if !t.tls_mode {
+        return .Complete
+    }
+    if t.handle == 0 {
+        return .Failed
+    }
+    if t.handshake_done {
+        return .Complete
+    }
+    let st = NativeNet.uo_net_tls_handshake(t.handle)
+    if st == 0 {
+        t.handshake_done = true
+        t.handshake_pending = false
+        return .Complete
+    }
+    if st > 0 {
+        t.handshake_pending = true
+        return .Pending
+    }
+    t.handshake_pending = false
+    .Failed
+}
+
+/// Drives the non-blocking TLS handshake to completion using `timeout_ns` per I/O
+/// readiness wait. Returns `.None` when TLS is ready (or the transport is plain).
+pub fn TlsTransport.complete_handshake(
+    mut t: TlsTransport,
+    timeout_ns: u64,
+) -> Option<classicuo.network.SocketErrorCode>
+    needs { NativeNet, std.sys.Poll } {
+    if !t.tls_mode {
+        return Option.None
+    }
+    if t.handshake_done {
+        return Option.None
+    }
+    loop {
+        match t.handshake_step() {
+            .Complete => return Option.None,
+            .Failed => return Option.Some(.SocketError),
+            .Pending => {
+                if !t.wait_writable(timeout_ns) {
+                    return Option.Some(.SocketError)
+                }
+            }
+        }
+    }
+}
+
+pub fn TlsTransport.send(
+    mut t: TlsTransport,
+    data: [u8],
+) -> Option<classicuo.network.SocketErrorCode>
+    needs { NativeNet, std.sys.Net } {
+    if !t.tcp.is_connected() {
+        return Option.Some(.NotConnected)
+    }
+    if !t.tls_mode {
+        return t.tcp.send(data)
+    }
+    if t.handle == 0 || !t.handshake_done {
+        return Option.Some(.NotConnected)
+    }
+    if data.is_empty() {
+        return Option.None
+    }
+    t.outbox.push_bytes(data)
+    t.flush_writes()
+}
+
+pub fn TlsTransport.flush_writes(
+    mut t: TlsTransport,
+) -> Option<classicuo.network.SocketErrorCode>
+    needs { NativeNet, std.sys.Net } {
+    if !t.tcp.is_connected() {
+        return Option.Some(.NotConnected)
+    }
+    if !t.tls_mode {
+        return t.tcp.flush_writes()
+    }
+    if t.handle == 0 || !t.handshake_done {
+        return Option.Some(.NotConnected)
+    }
+    while t.outbox.len() > 0 {
+        let n = NativeNet.uo_net_tls_write(t.handle, t.outbox.view_of())
+        if n > 0 {
+            t.outbox.consume(n.to_u64())
+        } else if n == 0 {
+            return Option.None
+        } else {
+            return Option.Some(.ConnectionReset)
+        }
+    }
+    Option.None
+}
+
+pub fn TlsTransport.read(
+    mut t: TlsTransport,
+    mut buffer: [u8],
+) -> classicuo.network.SocketRead needs { NativeNet, std.sys.Net } {
+    if !t.tls_mode {
+        return t.tcp.read(mut buffer)
+    }
+    if t.handle == 0 || !t.handshake_done || !t.tcp.is_connected() {
+        return .Disconnected
+    }
+    if buffer.len() == 0 {
+        return .Empty
+    }
+    let n = NativeNet.uo_net_tls_read(t.handle, mut buffer)
+    if n > 0 {
+        return .Data(n.to_u64())
+    }
+    if n == 0 {
+        return .Empty
+    }
+    if n == -1 {
+        return .Disconnected
+    }
+    .Error(.SocketError)
+}
+
+pub fn TlsTransport.disconnect(
+    mut t: TlsTransport,
+) needs { NativeNet, std.sys.Net } {
+    if t.handle != 0 {
+        NativeNet.uo_net_tls_shutdown(t.handle)
+        NativeNet.uo_net_tls_free(t.handle)
+        t.handle = 0
+    }
+    t.handshake_done = false
+    t.handshake_pending = false
+    t.outbox.clear()
+    t.tcp.disconnect()
+}
+
+pub fn TlsTransport.dispose(
+    mut t: TlsTransport,
+) needs { NativeNet, std.sys.Net } {
+    if t.handle != 0 {
+        NativeNet.uo_net_tls_free(t.handle)
+        t.handle = 0
+    }
+    t.tls_mode = false
+    t.handshake_done = false
+    t.handshake_pending = false
+    t.outbox.clear()
+    t.tcp.dispose()
+}

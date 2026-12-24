@@ -11,9 +11,10 @@ namespace classicuo.netio
 pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 pub const WS_MAX_MESSAGE_SIZE: u64 = 1024 * 1024
 pub const WS_HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
+pub const WS_TLS_HANDSHAKE_TIMEOUT_NS: u64 = 15_000_000_000
 
 pub struct WebSocketTransport {
-    pub tcp: TcpTransport
+    pub tls: TlsTransport
     priv open: bool
     priv handshake_pending: bool
     priv handshake_expected: str
@@ -23,11 +24,13 @@ pub struct WebSocketTransport {
     priv message_active: bool
     priv peer_closed: bool
     priv mask_state: u64
+    priv secure: bool
+    priv pending_request: std.bytes.Bytes
 }
 
 pub fn WebSocketTransport.new() -> WebSocketTransport {
     WebSocketTransport {
-        tcp: TcpTransport.new(),
+        tls: TlsTransport.new(),
         open: false,
         handshake_pending: false,
         handshake_expected: "",
@@ -37,7 +40,27 @@ pub fn WebSocketTransport.new() -> WebSocketTransport {
         message_active: false,
         peer_closed: false,
         mask_state: 0x9E37_79B9_7F4A_7C15,
+        secure: false,
+        pending_request: std.bytes.Bytes.new(),
     }
+}
+
+/// Enables or disables TLS certificate/hostname verification for future wss connects.
+pub fn WebSocketTransport.set_tls_verify(mut w: WebSocketTransport, verify: bool) {
+    w.tls.set_verify(verify)
+}
+
+/// Installs a custom DER trust anchor used by future wss connects.
+pub fn WebSocketTransport.set_tls_ca_der(mut w: WebSocketTransport, der: [u8]) {
+    w.tls.set_ca_der(der)
+}
+
+pub fn WebSocketTransport.last_error(w: WebSocketTransport) -> i64 needs { NativeNet } {
+    w.tls.last_error()
+}
+
+pub fn WebSocketTransport.is_tls(w: WebSocketTransport) -> bool {
+    w.secure
 }
 
 pub fn WebSocketTransport.is_open(w: WebSocketTransport) -> bool {
@@ -49,19 +72,19 @@ pub fn WebSocketTransport.is_handshake_pending(w: WebSocketTransport) -> bool {
 }
 
 pub fn WebSocketTransport.local_ip(w: WebSocketTransport) -> Option<u32> {
-    w.tcp.local_ip()
+    w.tls.local_ip()
 }
 
 pub fn WebSocketTransport.pending_write_len(w: WebSocketTransport) -> u64 {
-    w.tcp.pending_write_len()
+    w.tls.pending_write_len()
 }
 
-pub fn WebSocketTransport.wait_readable(w: WebSocketTransport, timeout_ns: u64) -> bool needs { std.sys.Poll } {
-    w.tcp.wait_readable(timeout_ns)
+pub fn WebSocketTransport.wait_readable(w: WebSocketTransport, timeout_ns: u64) -> bool needs { NativeNet, std.sys.Poll } {
+    w.tls.wait_readable(timeout_ns)
 }
 
-pub fn WebSocketTransport.wait_writable(w: WebSocketTransport, timeout_ns: u64) -> bool needs { std.sys.Poll } {
-    w.tcp.wait_writable(timeout_ns)
+pub fn WebSocketTransport.wait_writable(w: WebSocketTransport, timeout_ns: u64) -> bool needs { NativeNet, std.sys.Poll } {
+    w.tls.wait_writable(timeout_ns)
 }
 
 /// Encodes one masked client frame (FIN=1) with `opcode` and a 32-bit mask key.
@@ -156,15 +179,37 @@ priv fn seed_from_nonce(nonce: [u8]) -> u64 {
     if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
 }
 
-/// Connects the TCP socket and sends the WebSocket HTTP Upgrade request. Pair with
-/// `finish_connect` after the server writes its 101 response (useful in single-threaded
-/// loopback tests).
+/// Connects the TCP socket and sends the WebSocket HTTP Upgrade request (plain ws://).
+/// Pair with `finish_connect` after the server writes its 101 response.
 pub fn WebSocketTransport.connect_start(
     mut w: WebSocketTransport,
     host: str,
     port: u16,
     path: str,
-) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+    w.connect_start_internal(host, port, path, false)
+}
+
+/// Connects wss://: dials TCP, starts the native TLS session (default certificate
+/// and hostname verification, SNI = host), emits the ClientHello and queues the
+/// HTTP Upgrade request to be sent once the TLS handshake completes in
+/// `finish_connect`.
+pub fn WebSocketTransport.connect_start_tls(
+    mut w: WebSocketTransport,
+    host: str,
+    port: u16,
+    path: str,
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+    w.connect_start_internal(host, port, path, true)
+}
+
+priv fn WebSocketTransport.connect_start_internal(
+    mut w: WebSocketTransport,
+    host: str,
+    port: u16,
+    path: str,
+    secure: bool,
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
     if w.open {
         return Option.None
     }
@@ -201,7 +246,7 @@ pub fn WebSocketTransport.connect_start(
     request.push_str(key)
     request.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
 
-    let dial_error = w.tcp.connect(host, port)
+    let dial_error = w.tls.tcp.connect(host, port)
     if dial_error is .Some(code) {
         return Option.Some(code)
     }
@@ -209,29 +254,51 @@ pub fn WebSocketTransport.connect_start(
     w.raw_in.clear()
     w.plain_in.clear()
     w.message.clear()
+    w.pending_request.clear()
     w.message_active = false
     w.peer_closed = false
     w.open = false
+    w.secure = secure
     w.handshake_pending = true
     w.handshake_expected = expected
     w.mask_state = seed_from_nonce(nonce.view_of())
 
-    let send_error = w.tcp.send(request.view_of())
+    if secure {
+        let tls_start_error = w.tls.start_tls(host)
+        if tls_start_error is .Some(code) {
+            w.handshake_pending = false
+            w.tls.dispose()
+            return Option.Some(code)
+        }
+        match w.tls.handshake_step() {
+            .Failed => {
+                w.handshake_pending = false
+                w.tls.dispose()
+                return Option.Some(.SocketError)
+            }
+            .Pending => {}
+            .Complete => {}
+        }
+        w.pending_request.push_bytes(request.view_of())
+        return Option.None
+    }
+
+    let send_error = w.tls.send(request.view_of())
     if send_error is .Some(code) {
         w.handshake_pending = false
-        w.tcp.dispose()
+        w.tls.dispose()
         return Option.Some(code)
     }
-    while w.tcp.pending_write_len() > 0 {
-        if !w.tcp.wait_writable(WS_HANDSHAKE_TIMEOUT_NS) {
+    while w.tls.pending_write_len() > 0 {
+        if !w.tls.wait_writable(WS_HANDSHAKE_TIMEOUT_NS) {
             w.handshake_pending = false
-            w.tcp.dispose()
+            w.tls.dispose()
             return Option.Some(.SocketError)
         }
-        let flushed = w.tcp.flush_writes()
+        let flushed = w.tls.flush_writes()
         if flushed is .Some(code) {
             w.handshake_pending = false
-            w.tcp.dispose()
+            w.tls.dispose()
             return Option.Some(code)
         }
     }
@@ -242,12 +309,43 @@ pub fn WebSocketTransport.connect_start(
 /// arrived after the header as the start of the WebSocket frame stream.
 pub fn WebSocketTransport.finish_connect(
     mut w: WebSocketTransport,
-) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net, std.sys.Poll } {
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Poll } {
     if w.open {
         return Option.None
     }
     if !w.handshake_pending {
         return Option.Some(.NotConnected)
+    }
+    if w.secure {
+        let tls_error = w.tls.complete_handshake(WS_TLS_HANDSHAKE_TIMEOUT_NS)
+        if tls_error is .Some(code) {
+            w.handshake_pending = false
+            w.pending_request.clear()
+            w.tls.dispose()
+            return Option.Some(code)
+        }
+        if w.pending_request.len() > 0 {
+            let send_error = w.tls.send(w.pending_request.view_of())
+            w.pending_request.clear()
+            if send_error is .Some(code) {
+                w.handshake_pending = false
+                w.tls.dispose()
+                return Option.Some(code)
+            }
+            while w.tls.pending_write_len() > 0 {
+                if !w.tls.wait_writable(WS_HANDSHAKE_TIMEOUT_NS) {
+                    w.handshake_pending = false
+                    w.tls.dispose()
+                    return Option.Some(.SocketError)
+                }
+                let flushed = w.tls.flush_writes()
+                if flushed is .Some(code) {
+                    w.handshake_pending = false
+                    w.tls.dispose()
+                    return Option.Some(code)
+                }
+            }
+        }
     }
     let header_end = loop {
         match find_header_end(w.raw_in.view_of()) {
@@ -256,16 +354,16 @@ pub fn WebSocketTransport.finish_connect(
         }
         if w.raw_in.len() > 32768 {
             w.handshake_pending = false
-            w.tcp.dispose()
+            w.tls.dispose()
             return Option.Some(.SocketError)
         }
-        if !w.tcp.wait_readable(WS_HANDSHAKE_TIMEOUT_NS) {
+        if !w.tls.wait_readable(WS_HANDSHAKE_TIMEOUT_NS) {
             w.handshake_pending = false
-            w.tcp.dispose()
+            w.tls.dispose()
             return Option.Some(.SocketError)
         }
         let scratch = Vec.zeroed_u8(4096)
-        let rr = w.tcp.read(mut scratch)
+        let rr = w.tls.read(mut scratch)
         match rr {
             .Data(n) => {
                 if n > 0 {
@@ -275,12 +373,12 @@ pub fn WebSocketTransport.finish_connect(
             .Empty => {}
             .Disconnected => {
                 w.handshake_pending = false
-                w.tcp.dispose()
+                w.tls.dispose()
                 return Option.Some(.ConnectionReset)
             }
             .Error(code) => {
                 w.handshake_pending = false
-                w.tcp.dispose()
+                w.tls.dispose()
                 return Option.Some(code)
             }
         }
@@ -291,14 +389,14 @@ pub fn WebSocketTransport.finish_connect(
     } catch {
         std.Malformed { .. } => {
             w.handshake_pending = false
-            w.tcp.dispose()
+            w.tls.dispose()
             return Option.Some(.SocketError)
         }
     }
     w.raw_in.consume(header_end)
     if !validate_handshake(header_text, w.handshake_expected) {
         w.handshake_pending = false
-        w.tcp.dispose()
+        w.tls.dispose()
         return Option.Some(.SocketError)
     }
     w.handshake_pending = false
@@ -313,8 +411,22 @@ pub fn WebSocketTransport.connect(
     host: str,
     port: u16,
     path: str,
-) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
     let started = w.connect_start(host, port, path)
+    if started is .Some(code) {
+        return Option.Some(code)
+    }
+    w.finish_connect()
+}
+
+/// Combined wss:// handshake (`connect_start_tls` then `finish_connect`).
+pub fn WebSocketTransport.connect_tls(
+    mut w: WebSocketTransport,
+    host: str,
+    port: u16,
+    path: str,
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll } {
+    let started = w.connect_start_tls(host, port, path)
     if started is .Some(code) {
         return Option.Some(code)
     }
@@ -325,18 +437,18 @@ priv fn WebSocketTransport.send_frame(
     mut w: WebSocketTransport,
     opcode: u8,
     payload: [u8],
-) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net } {
     w.mask_state = std.rand.splitmix_mix(w.mask_state.wrapping_add(0x9E37_79B9_7F4A_7C15))
     let mask: u32 = (w.mask_state & 0xFFFF_FFFF).to_u32()
     let frame = encode_websocket_frame(payload, opcode, mask)
-    w.tcp.send(frame.view_of())
+    w.tls.send(frame.view_of())
 }
 
 /// Sends a binary WebSocket message (masked client frame).
 pub fn WebSocketTransport.send(
     mut w: WebSocketTransport,
     data: [u8],
-) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net } {
     if !w.open {
         return Option.Some(.NotConnected)
     }
@@ -345,13 +457,13 @@ pub fn WebSocketTransport.send(
 
 pub fn WebSocketTransport.flush_writes(
     mut w: WebSocketTransport,
-) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
-    w.tcp.flush_writes()
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net } {
+    w.tls.flush_writes()
 }
 
 priv fn WebSocketTransport.process_frames(
     mut w: WebSocketTransport,
-) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+) -> Option<classicuo.network.SocketErrorCode> needs { NativeNet, std.sys.Net } {
     loop {
         if w.raw_in.len() < 2 {
             return Option.None
@@ -458,7 +570,7 @@ priv fn WebSocketTransport.process_frames(
 pub fn WebSocketTransport.read(
     mut w: WebSocketTransport,
     mut buffer: [u8],
-) -> classicuo.network.SocketRead needs { std.sys.Net } {
+) -> classicuo.network.SocketRead needs { NativeNet, std.sys.Net } {
     if buffer.len() == 0 {
         return .Empty
     }
@@ -483,7 +595,7 @@ pub fn WebSocketTransport.read(
         if frame_error is .Some(code) {
             w.open = false
             w.peer_closed = true
-            w.tcp.dispose()
+            w.tls.dispose()
             return .Error(code)
         }
         if w.plain_in.len() > 0 {
@@ -500,7 +612,7 @@ pub fn WebSocketTransport.read(
             return .Disconnected
         }
         let scratch = Vec.zeroed_u8(4096)
-        let rr = w.tcp.read(mut scratch)
+        let rr = w.tls.read(mut scratch)
         match rr {
             .Data(n) => {
                 if n > 0 {
@@ -516,14 +628,14 @@ pub fn WebSocketTransport.read(
             .Error(code) => {
                 w.open = false
                 w.peer_closed = true
-                w.tcp.dispose()
+                w.tls.dispose()
                 return .Error(code)
             }
         }
     }
 }
 
-pub fn WebSocketTransport.disconnect(mut w: WebSocketTransport) needs { std.sys.Net } {
+pub fn WebSocketTransport.disconnect(mut w: WebSocketTransport) needs { NativeNet, std.sys.Net } {
     if w.open {
         let ignored = w.send_frame(8, b"\x03\xE8")
         match ignored {
@@ -532,11 +644,13 @@ pub fn WebSocketTransport.disconnect(mut w: WebSocketTransport) needs { std.sys.
         }
         w.open = false
     }
-    w.tcp.disconnect()
+    w.tls.disconnect()
 }
 
-pub fn WebSocketTransport.dispose(mut w: WebSocketTransport) needs { std.sys.Net } {
+pub fn WebSocketTransport.dispose(mut w: WebSocketTransport) needs { NativeNet, std.sys.Net } {
     w.open = false
     w.handshake_pending = false
-    w.tcp.dispose()
+    w.secure = false
+    w.pending_request.clear()
+    w.tls.dispose()
 }
