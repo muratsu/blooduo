@@ -204,6 +204,203 @@ priv fn path_test_map_with_wall() -> Vec<u8> {
     map
 }
 
+test "auto_walk_step_state_detects_dead_gm_flying_and_sea_horse" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let ps = 0x1122_3344
+    let .Some(player0) = s.state.world.player() else {
+        assert false
+        return
+    }
+    assert ses_path_step_state(s, player0) is .Normal
+
+    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+        p.is_dead = true
+        let _ = s.state.world.mobiles.insert(ps, p)
+    }
+    let .Some(dead_player) = s.state.world.player() else {
+        assert false
+        return
+    }
+    assert ses_path_step_state(s, dead_player) is .DeadOrGm
+
+    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+        p.is_dead = false
+        p.graphic = 0x03DB
+        let _ = s.state.world.mobiles.insert(ps, p)
+    }
+    let .Some(gm_player) = s.state.world.player() else {
+        assert false
+        return
+    }
+    assert ses_path_step_state(s, gm_player) is .DeadOrGm
+
+    // Gargoyle body + flying flag (only on CV_7000+) selects PSS_FLYING.
+    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+        p.graphic = 0x029B
+        p.flags = classicuo.game.FLAG_FLYING
+        let _ = s.state.world.mobiles.insert(ps, p)
+    }
+    let .Some(flying_player) = s.state.world.player() else {
+        assert false
+        return
+    }
+    assert ses_path_step_state(s, flying_player) is .Flying
+
+    // Non-gargoyle flying is still normal movement.
+    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+        p.graphic = 0x0190
+        p.flags = classicuo.game.FLAG_FLYING
+        let _ = s.state.world.mobiles.insert(ps, p)
+    }
+    let .Some(normal_flying) = s.state.world.player() else {
+        assert false
+        return
+    }
+    assert ses_path_step_state(s, normal_flying) is .Normal
+
+    // A 0x3EB3 mount item switches to PSS_ON_SEA_HORSE.
+    let mount_serial: u64 = 0x4000_0100
+    let mount = classicuo.world.WorldItem.new(mount_serial)
+    mount.graphic = 0x3EB3
+    mount.layer = .Mount
+    let _ = s.state.world.add_item(mount)
+    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+        p.graphic = 0x0190
+        p.flags = 0
+        p.children.push(mount_serial)
+        let _ = s.state.world.mobiles.insert(ps, p)
+    }
+    let .Some(sea_player) = s.state.world.player() else {
+        assert false
+        return
+    }
+    assert ses_path_step_state(s, sea_player) is .OnSeaHorse
+}
+
+test "auto_walk_retains_path_queue_between_ticks_and_cancels" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    path_test_move_player(mut s, 1, 1)
+
+    let grid = classicuo.game.PathGrid.new(10, 5)
+    s.set_path_grid(grid)
+    assert s.set_auto_walk(6, 1, 0, 0)
+    let path = s.auto_walk_path()
+    assert path.len() == 5
+    assert s.snapshot().auto_walk_path_steps == 5
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if path_test_find_outgoing(out, 0x02) is .Some(walk) {
+        assert (walk.bytes[1] & 0x07) == 2
+    } else {
+        assert false
+    }
+    assert s.snapshot().auto_walk_path_steps == 4
+    // The second tick continues the queued route from the predicted end position
+    // instead of recomputing it.
+    let _ = s.tick(600.0f32)
+    let out2 = s.drain_outgoing()
+    if path_test_find_outgoing(out2, 0x02) is .Some(walk2) {
+        assert (walk2.bytes[1] & 0x07) == 2
+    } else {
+        assert false
+    }
+    assert s.snapshot().auto_walk_path_steps == 3
+    assert s.auto_walk_path().len() == 5
+    assert s.auto_walk_path()[4].x == 6 && s.auto_walk_path()[4].y == 1
+    s.cancel_auto_walk()
+    assert s.auto_walk_path().len() == 0
+    assert s.snapshot().auto_walk_path_steps == 0
+}
+
+priv fn path_test_add_follower(mut s: Session, serial: u64, x: u16, y: u16, distance: i32) {
+    let follower = classicuo.world.WorldMobile.new(serial)
+    follower.x = x
+    follower.y = y
+    follower.graphic = 0x0190
+    follower.distance = distance
+    let _ = s.state.world.add_mobile(follower)
+}
+
+test "follow_retains_path_queue_and_recomputes_after_displacement" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    path_test_move_player(mut s, 1, 2)
+
+    let grid = classicuo.game.PathGrid.new(12, 5)
+    s.set_path_grid(grid)
+    path_test_add_follower(mut s, 0x0000_0022, 10, 2, 9)
+    s.game.start_following(0x0000_0022)
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if path_test_find_outgoing(out, 0x02) is .Some(walk) {
+        assert (walk.bytes[1] & 0x07) == 2
+    } else {
+        assert false
+    }
+    assert s.follow_path_terrain()
+    let path = s.follow_path()
+    assert path.len() == 6
+    assert s.follow_path_index() == 1
+    assert s.snapshot().follow_path_steps == 5
+    assert s.snapshot().follow_path_terrain
+
+    // Next tick walks the second queued step without rebuilding the queue.
+    let _ = s.tick(600.0f32)
+    let out2 = s.drain_outgoing()
+    if path_test_find_outgoing(out2, 0x02) is .Some(walk2) {
+        assert (walk2.bytes[1] & 0x07) == 2
+    } else {
+        assert false
+    }
+    assert s.follow_path_index() == 2
+    assert s.snapshot().follow_path_steps == 4
+    let path2 = s.follow_path()
+    assert path2.len() == path.len()
+    assert path2[0].x == path[0].x && path2[0].y == path[0].y
+    assert path2[5].x == path[5].x && path2[5].y == path[5].y
+
+    // Manual movement cancels the cached follow queue.
+    assert s.request_action(.Walk { direction: .North, run: false })
+    assert s.follow_path().len() == 0
+    assert s.snapshot().follow_path_steps == 0
+
+    // Relocating the player invalidates the queue and replans from the new tile.
+    s.game.stop_following()
+    let _ = s.tick(16.0f32)
+    s.state.walker.reset()
+    let _ = s.drain_outgoing()
+    path_test_move_player(mut s, 1, 2)
+    s.game.start_following(0x0000_0022)
+    let _ = s.tick(16.0f32)
+    assert s.follow_path().len() == 6
+    assert s.follow_path_index() == 1
+    let deny: Vec<u8> = []
+    deny.push_byte(0)
+    deny.push_u16_be(1)
+    deny.push_u16_be(4)
+    deny.push_byte(2)
+    deny.push_byte(0)
+    assert ses_inject(mut s, 0x21, deny) == 1
+    assert s.snapshot().player_x == 1 && s.snapshot().player_y == 4
+    let _ = s.drain_outgoing()
+    let _ = s.tick(16.0f32)
+    let replanned = s.follow_path()
+    assert replanned.len() > 0
+    assert (replanned[0].x - 1).abs() <= 1 && (replanned[0].y - 4).abs() <= 1
+    assert s.follow_path_index() == 1
+    assert s.follow_path_terrain()
+    assert path_test_find_outgoing(s.drain_outgoing(), 0x02) is .Some(_)
+    s.game.stop_following()
+    let _ = s.tick(16.0f32)
+    assert s.follow_path().len() == 0
+}
+
 test "auto_walk_dataset_grid_uses_terrain_flags_and_statics" {
     provide { std.sys.MemFs } {
         let opts = classicuo.asset_set.AssetSetOptions.new()
@@ -240,5 +437,94 @@ test "auto_walk_dataset_grid_uses_terrain_flags_and_statics" {
         } else {
             assert false
         }
+    }
+}
+
+priv fn path_test_static_heavy_tiledata() -> Vec<u8> {
+    let land_bytes = 512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE
+    // Land bytes + static groups 0..=8 (tile 0x100/0x101 live in group 8).
+    let data = Vec.zeroed_u8(land_bytes + 9u64 * classicuo.assets.OLD_STATIC_GROUP_SIZE)
+    let group = land_bytes + 8u64 * classicuo.assets.OLD_STATIC_GROUP_SIZE
+    // Static 0x100: impassable wall, height 20, weight 255.
+    let wall = group + 4u64
+    data.put_u32_le(wall, classicuo.assets.TILE_FLAG_IMPASSABLE.to_u32())
+    data[wall + 4u64] = 255
+    data[wall + 16u64] = 20
+    // Static 0x101: closed door (impassable + door, height 20), no surface.
+    let door = wall + classicuo.assets.OLD_STATIC_GROUP_SIZE / 32u64
+    data.put_u32_le(
+        door,
+        (classicuo.assets.TILE_FLAG_IMPASSABLE | classicuo.assets.TILE_FLAG_DOOR).to_u32(),
+    )
+    data[door + 4u64] = 255
+    data[door + 16u64] = 20
+    data
+}
+
+priv fn path_test_statics_with_wall_and_door() -> (Vec<u8>, Vec<u8>) {
+    let staidx = Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE)
+    staidx.put_u32_le(0, 0)
+    staidx.put_u32_le(4, 21)
+    let statics: Vec<u8> = []
+    // Wall at (3,1), door at (3,2), wall at (3,3).
+    statics.push_u16_le(0x0100)
+    statics.push_byte(3)
+    statics.push_byte(1)
+    statics.push_byte(0)
+    statics.push_u16_le(0)
+    statics.push_u16_le(0x0101)
+    statics.push_byte(3)
+    statics.push_byte(2)
+    statics.push_byte(0)
+    statics.push_u16_le(0)
+    statics.push_u16_le(0x0100)
+    statics.push_byte(3)
+    statics.push_byte(3)
+    statics.push_byte(0)
+    statics.push_u16_le(0)
+    (staidx, statics)
+}
+
+test "auto_walk_dataset_grid_blocks_statics_and_smooth_doors" {
+    provide { std.sys.MemFs } {
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.version = classicuo.utility.CV_6000
+        opts.maps_layouts = "64,32"
+        opts.add_preload("tiledata.mul", path_test_static_heavy_tiledata())
+        opts.add_preload("map0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE))
+        let (staidx, statics) = path_test_statics_with_wall_and_door()
+        opts.add_preload("staidx0.mul", staidx)
+        opts.add_preload("statics0.mul", statics)
+        let set = classicuo.asset_set.UODataSet.load(opts)
+        assert set.maps_loaded() && set.tiledata_loaded()
+
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let _ = s.drain_outgoing()
+        let _ = s.drain_events()
+        s.set_dataset(set)
+        path_test_move_player(mut s, 1, 2)
+        s.profile.smooth_doors = false
+        assert s.set_auto_walk(5, 2, 0, 0)
+        assert s.auto_walk_terrain()
+        let closed_path = s.auto_walk_path()
+        assert closed_path.len() > 4
+        for step in closed_path {
+            assert !(step.x == 3 && step.y >= 1 && step.y <= 3)
+        }
+
+        // Smooth doors drop the door blocker so the straight route reopens.
+        s.profile.smooth_doors = true
+        let _ = s.drain_outgoing()
+        assert s.set_auto_walk(5, 2, 0, 0)
+        let open_path = s.auto_walk_path()
+        assert open_path.len() == 4
+        let passed_door = false
+        for step in open_path {
+            if step.x == 3 && step.y == 2 {
+                passed_door = true
+            }
+        }
+        assert passed_door
     }
 }

@@ -41,6 +41,7 @@ pub fn Session.set_path_grid_at(
     s.auto_walk_path = Vec.new()
     s.auto_walk_path_index = 0
     s.auto_walk_terrain = false
+    ses_clear_follow_path(mut s)
 }
 
 pub fn Session.clear_path_grid(mut s: Session) {
@@ -50,6 +51,7 @@ pub fn Session.clear_path_grid(mut s: Session) {
     s.auto_walk_path = Vec.new()
     s.auto_walk_path_index = 0
     s.auto_walk_terrain = false
+    ses_clear_follow_path(mut s)
 }
 
 pub fn Session.has_terrain_pathfinding(s: Session) -> bool {
@@ -77,6 +79,32 @@ pub fn ses_auto_walk_remaining(s: Session) -> u64 {
     s.auto_walk_path.len() - s.auto_walk_path_index
 }
 
+pub fn Session.follow_path(s: Session) -> Vec<classicuo.game.PathStep> {
+    s.follow_path.clone()
+}
+
+pub fn Session.follow_path_index(s: Session) -> u64 {
+    s.follow_path_index
+}
+
+pub fn Session.follow_path_terrain(s: Session) -> bool {
+    s.follow_path_terrain
+}
+
+pub fn ses_follow_path_remaining(s: Session) -> u64 {
+    if s.follow_path_index >= s.follow_path.len() {
+        return 0
+    }
+    s.follow_path.len() - s.follow_path_index
+}
+
+priv fn ses_clear_follow_path(mut s: Session) {
+    s.follow_path = Vec.new()
+    s.follow_path_index = 0
+    s.follow_path_terrain = false
+    s.follow_path_target = 0
+}
+
 pub fn Session.set_auto_walk(mut s: Session, x: u16, y: u16, z: i8, distance: i32) -> bool {
     if s.phase != .InGame || s.state.world.player() is .None {
         return false
@@ -91,6 +119,7 @@ pub fn Session.set_auto_walk(mut s: Session, x: u16, y: u16, z: i8, distance: i3
     s.auto_walk_path = Vec.new()
     s.auto_walk_path_index = 0
     s.auto_walk_terrain = false
+    ses_clear_follow_path(mut s)
     s.state_actions.auto_walk = SessionAutoWalkState.new()
     match ses_plan_auto_walk_path(mut s, target) {
         .Impossible => {
@@ -111,6 +140,7 @@ pub fn Session.cancel_auto_walk(mut s: Session) {
     s.auto_walk_path = Vec.new()
     s.auto_walk_path_index = 0
     s.auto_walk_terrain = false
+    ses_clear_follow_path(mut s)
     ses_auto_walk_sync_state(mut s)
     if was_active {
         s.events.push(SessionEvent.AutoWalk {
@@ -216,6 +246,31 @@ priv fn ses_walk_ready(s: Session) -> bool {
         && s.state.walker.last_step_request_time <= s.now_ms
 }
 
+/// Mirrors `PlayerMobile.GetEndPosition` for the x/y of the last queued walker step.
+priv fn ses_predicted_player_position(
+    s: Session,
+    player: classicuo.world.WorldMobile,
+) -> (i32, i32) {
+    if s.state.walker.steps_count > 0 {
+        let idx = (s.state.walker.steps_count - 1).to_u64()
+        if idx < s.state.walker.step_infos.len() {
+            let step = s.state.walker.step_infos[idx]
+            return (step.x.to_i32(), step.y.to_i32())
+        }
+    }
+    (player.x.to_i32(), player.y.to_i32())
+}
+
+priv fn ses_path_step_valid(step: classicuo.game.PathStep, px: i32, py: i32) -> bool {
+    if (step.x - px).abs() > 1 || (step.y - py).abs() > 1 {
+        return false
+    }
+    let .Some(dir_code) = classicuo.game.direction_between(px, py, step.x, step.y) else {
+        return false
+    }
+    dir_code == step.direction
+}
+
 priv fn ses_should_run(s: Session, player: classicuo.world.WorldMobile) -> bool {
     let hidden = (player.flags & classicuo.game.FLAG_HIDDEN) != 0
     s.profile.always_run && !(s.profile.always_run_unless_hidden && hidden)
@@ -244,9 +299,95 @@ priv fn ses_step_toward(
     ses_request_walk(mut s, direction, run)
 }
 
+priv fn ses_static_tile_info(
+    ds: classicuo.asset_set.UODataSet,
+    graphic: u16,
+) -> classicuo.game.TileDataInfo {
+    let data = classicuo.game.TileDataInfo.new()
+    if ds.static_tile(graphic.to_u64()) is .Some(tile) {
+        data.height = tile.height().to_i32()
+        data.weight = tile.weight()
+        data.layer = tile.layer()
+        data.anim_id = tile.anim_id()
+        data.light_index = tile.light_index()
+        data.is_animated = tile.is_animated()
+        data.is_bridge = tile.is_bridge()
+        data.is_impassable = tile.is_impassable()
+        data.is_surface = tile.is_surface()
+        data.is_wearable = tile.is_wearable()
+        data.is_internal = tile.is_internal()
+        data.is_background = tile.is_background()
+        data.is_no_diagonal = tile.is_no_diagonal()
+        data.is_wet = tile.is_wet()
+        data.is_foliage = tile.is_foliage()
+        data.is_roof = tile.is_roof()
+        data.is_translucent = tile.is_translucent()
+        data.is_partial_hue = tile.is_partial_hue()
+        data.is_stackable = tile.is_stackable()
+        data.is_container = tile.is_container()
+        data.is_door = tile.is_door()
+        data.is_wall = tile.is_wall()
+        data.is_light = tile.is_light()
+    }
+    data
+}
+
+priv fn ses_player_stamina(s: Session, serial: u64) -> (u16, u16) {
+    let mut_stamina = s.state.player_stats.stamina
+    let mut_stamina_max = s.state.player_stats.stamina_max
+    if s.ctx2.mobile_stamina.get_view(serial) is .Some(v) {
+        mut_stamina = v.value
+        mut_stamina_max = v.max
+    }
+    (mut_stamina, mut_stamina_max)
+}
+
+pub fn ses_path_step_state(
+    s: Session,
+    player: classicuo.world.WorldMobile,
+) -> classicuo.game.PathStepState {
+    if player.is_dead || player.graphic == 0x03DB {
+        return .DeadOrGm
+    }
+    let version_ge_7000 = s.version >= classicuo.utility.CV_7000
+    let is_gargoyle = (version_ge_7000 && player.graphic == 0x029A)
+        || player.graphic == 0x029B
+    let is_flying = version_ge_7000
+        && (player.flags & classicuo.game.FLAG_FLYING) != 0
+    if is_gargoyle && is_flying {
+        return .Flying
+    }
+    let mut_mount_graphic: u16 = 0xFFFF
+    for child in player.children {
+        if s.state.world.items.get_cloned(child) is .Some(it) {
+            if !it.is_destroyed && it.layer is .Mount {
+                mut_mount_graphic = it.graphic
+                break
+            }
+        }
+    }
+    if mut_mount_graphic == 0x3EB3 {
+        return .OnSeaHorse
+    }
+    .Normal
+}
+
+priv fn ses_custom_house_bounds(s: Session) -> Option<classicuo.game.HouseRect> {
+    if s.house_customization_open {
+        if s.house_customization_state is .Some(hc) {
+            if hc.bounds.width > 0 || hc.bounds.height > 0 {
+                return .Some(hc.bounds)
+            }
+        }
+    }
+    .None
+}
+
 /// Builds a bounded local grid around the start/target from loaded map/tiledata.
-/// Returns `.None` when the route exceeds the supported local terrain window.
+/// Each cell gets the C#-style PathObject list (stretched land, statics, items,
+/// house components and blocking mobiles) plus the player's step state.
 priv fn ses_build_dataset_grid(
+    s: Session,
     ds: classicuo.asset_set.UODataSet,
     map: u64,
     ox: i32,
@@ -255,40 +396,239 @@ priv fn ses_build_dataset_grid(
     height: i32,
 ) -> classicuo.game.PathGrid {
     let grid = classicuo.game.PathGrid.new(width, height)
+    let step_state = if s.state.world.player() is .Some(player) {
+        ses_path_step_state(s, player)
+    } else {
+        classicuo.game.PathStepState.Normal
+    }
+    let player_z = if s.state.world.player() is .Some(player) {
+        player.z.to_i32()
+    } else {
+        0
+    }
+    let is_gm = if s.state.world.player() is .Some(player) {
+        player.graphic == 0x03DB
+    } else {
+        false
+    }
+    let player_ignore_characters = if s.state.world.player() is .Some(player) {
+        (player.flags & classicuo.game.FLAG_IGNORE_MOBILES) != 0
+    } else {
+        false
+    }
+    let map_index_i32 = s.state.world.map_index ?? 0
+    let (player_stamina, player_stamina_max) = if s.state.world.player() is .Some(player) {
+        ses_player_stamina(s, player.serial)
+    } else {
+        (0u16, 0u16)
+    }
+    grid.set_step_state(step_state)
+    grid.set_custom_house(
+        s.house_customization_open,
+        ses_custom_house_bounds(s),
+        player_z,
+    )
+
     for iy in 0..height.to_u64() {
         let wy = oy + iy.to_i32()
         for ix in 0..width.to_u64() {
             let wx = ox + ix.to_i32()
             let cell_opt = ds.map_cell_at(map, wx.to_i64(), wy.to_i64())
-            let walkable = false
-            let z: i32 = 0
+            let mut_walkable = false
+            let mut_z: i32 = 0
             if cell_opt is .Some(cell) {
-                z = cell.z().to_i32()
-                if ds.land_tile(cell.tile_id().to_u64()) is .Some(land) {
-                    walkable = !land.is_impassable()
-                }
-                if walkable {
-                    let statics = ds.map_statics_at(
-                        map,
-                        (wx >> 3).to_i64(),
-                        (wy >> 3).to_i64(),
+                mut_z = cell.z().to_i32()
+                let tile_id = cell.tile_id()
+                if ds.land_tile(tile_id.to_u64()) is .Some(land) {
+                    mut_walkable = !land.is_impassable()
+                    let tex_id = land.tex_id()
+                    let mut_tex_valid = false
+                    if ds.texmaps_loaded()
+                        && ds.texmap_entry(tex_id.to_u64()) is .Some(entry)
+                    {
+                        mut_tex_valid = entry.length > 0
+                            && classicuo.io.UOFileIndex.is_valid(entry)
+                    }
+                    let land_state = classicuo.game.LandState.create(
+                        tile_id,
+                        tex_id,
+                        land.is_wet(),
                     )
-                    let local_x = wx & 7
-                    let local_y = wy & 7
-                    for st in statics {
-                        if st.x().to_i32() == local_x && st.y().to_i32() == local_y {
-                            if ds.static_tile(st.color().to_u64()) is .Some(tile) {
-                                if tile.is_impassable() && !tile.is_door() {
-                                    walkable = false
-                                    break
-                                }
+                    land_state.apply_stretch(
+                        wx,
+                        wy,
+                        cell.z(),
+                        mut_tex_valid,
+                        { nx, ny => if ds.map_cell_at(map, nx.to_i64(), ny.to_i64()) is .Some(nc) {
+                            nc.z()
+                        } else {
+                            0i8
+                        } },
+                    )
+                    let land_flags = classicuo.game.path_land_flags(
+                        tile_id,
+                        land.is_wet(),
+                        land.is_impassable(),
+                        land.is_no_diagonal(),
+                        step_state,
+                    )
+                    if land_flags != 0 {
+                        grid.add_object(
+                            ix.to_i32(),
+                            iy.to_i32(),
+                            classicuo.game.PathObject.land(
+                                land_flags,
+                                land_state.min_z.to_i32(),
+                                land_state.average_z.to_i32(),
+                                land_state.is_stretched,
+                                land_state.y_offsets.top,
+                                land_state.y_offsets.right,
+                                land_state.y_offsets.bottom,
+                                land_state.y_offsets.left,
+                            ),
+                        )
+                    }
+                }
+                let statics = ds.map_statics_at(
+                    map,
+                    (wx >> 3).to_i64(),
+                    (wy >> 3).to_i64(),
+                )
+                let local_x = wx & 7
+                let local_y = wy & 7
+                for st in statics {
+                    if st.x().to_i32() == local_x && st.y().to_i32() == local_y {
+                        let graphic = st.color()
+                        if ds.static_tile(graphic.to_u64()) is .Some(tile) {
+                            let data = ses_static_tile_info(ds, graphic)
+                            let drop = classicuo.game.path_static_drop_flags(
+                                graphic,
+                                tile.is_door(),
+                                tile.weight(),
+                                false,
+                                is_gm,
+                                step_state,
+                                s.profile.smooth_doors,
+                            )
+                            if classicuo.game.path_static_object(
+                                data,
+                                graphic,
+                                st.z().to_i32(),
+                                step_state,
+                                drop,
+                            ) is .Some(obj) {
+                                grid.add_object(ix.to_i32(), iy.to_i32(), obj)
                             }
                         }
                     }
                 }
             }
-            grid.set_walkable(ix.to_i32(), iy.to_i32(), walkable)
-            grid.set_z(ix.to_i32(), iy.to_i32(), z)
+            grid.set_walkable(ix.to_i32(), iy.to_i32(), mut_walkable)
+            grid.set_z(ix.to_i32(), iy.to_i32(), mut_z)
+        }
+    }
+
+    // World items on the ground (doors, multis, movable blockers).
+    let item_keys = s.state.world.items.keys_view().to_vec()
+    for key in item_keys {
+        if s.state.world.items.get_cloned(key) is .Some(it) {
+            if it.is_destroyed || !it.on_ground() {
+                continue
+            }
+            let lx = it.x.to_i32() - ox
+            let ly = it.y.to_i32() - oy
+            if lx >= 0 && ly >= 0 && lx < width && ly < height {
+                let graphic = it.graphic
+                if ds.static_tile(graphic.to_u64()) is .Some(tile) {
+                    let data = ses_static_tile_info(ds, graphic)
+                    let drop = classicuo.game.path_static_drop_flags(
+                        graphic,
+                        tile.is_door(),
+                        it.weight,
+                        it.is_locked,
+                        is_gm,
+                        step_state,
+                        s.profile.smooth_doors,
+                    )
+                    if classicuo.game.path_static_object(
+                        data,
+                        graphic,
+                        it.z.to_i32(),
+                        step_state,
+                        drop,
+                    ) is .Some(obj) {
+                        grid.add_object(lx, ly, obj)
+                    }
+                }
+            }
+        }
+    }
+
+    // House/multi components tracked by custom-house packets.
+    let house_keys = s.house_states.keys_view().to_vec()
+    for hk in house_keys {
+        if s.house_states.get_cloned(hk) is .Some(house) {
+            for comp in house.components {
+                if comp.base.is_destroyed {
+                    continue
+                }
+                let lx = comp.base.x.to_i32() - ox
+                let ly = comp.base.y.to_i32() - oy
+                if lx >= 0 && ly >= 0 && lx < width && ly < height {
+                    if s.house_customization_open
+                        && comp.is_custom
+                        && (comp.state & classicuo.game.CHMOF_GENERIC_INTERNAL) == 0
+                    {
+                        continue
+                    }
+                    if comp.is_house_preview {
+                        continue
+                    }
+                    let base_drop =
+                        (comp.state & classicuo.game.CHMOF_IGNORE_IN_RENDER) != 0
+                    let graphic = comp.base.graphic
+                    if ds.static_tile(graphic.to_u64()) is .Some(_tile) {
+                        let data = ses_static_tile_info(ds, graphic)
+                        if classicuo.game.path_static_object(
+                            data,
+                            graphic,
+                            comp.base.z.to_i32(),
+                            step_state,
+                            base_drop,
+                        ) is .Some(obj) {
+                            grid.add_object(lx, ly, obj)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Blocking mobiles (stamina/dead/GM/ignore rules mirror CreateItemList).
+    let mobile_keys = s.state.world.mobiles.keys_view().to_vec()
+    for key in mobile_keys {
+        if s.state.world.mobiles.get_cloned(key) is .Some(m) {
+            if m.is_destroyed || s.state.world.player_serial == .Some(key) {
+                continue
+            }
+            let lx = m.x.to_i32() - ox
+            let ly = m.y.to_i32() - oy
+            if lx >= 0 && ly >= 0 && lx < width && ly < height {
+                let blocks = classicuo.game.path_mobile_blocks(
+                    step_state,
+                    s.profile.ignore_stamina_check,
+                    is_gm,
+                    player_ignore_characters,
+                    player_stamina,
+                    player_stamina_max,
+                    map_index_i32,
+                    m.is_dead,
+                    (m.flags & classicuo.game.FLAG_IGNORE_MOBILES) != 0,
+                )
+                if blocks {
+                    grid.add_object(lx, ly, classicuo.game.path_mobile_object(m.z.to_i32()))
+                }
+            }
         }
     }
     grid
@@ -333,6 +673,7 @@ priv fn ses_terrain_grid_for(
             return .None
         }
         let grid = ses_build_dataset_grid(
+            s,
             ds,
             map_index.to_u64(),
             mut_min_x,
@@ -409,14 +750,8 @@ priv fn ses_auto_walk_path_valid(
     if s.auto_walk_path_index >= s.auto_walk_path.len() {
         return classicuo.utility.distance(px, py, tx, ty) <= target.distance
     }
-    let step = s.auto_walk_path[s.auto_walk_path_index]
-    if (step.x - px).abs() > 1 || (step.y - py).abs() > 1 {
-        return false
-    }
-    let .Some(dir_code) = classicuo.game.direction_between(px, py, step.x, step.y) else {
-        return false
-    }
-    dir_code == step.direction
+    let (pred_x, pred_y) = ses_predicted_player_position(s, player)
+    ses_path_step_valid(s.auto_walk_path[s.auto_walk_path_index], pred_x, pred_y)
 }
 
 priv fn ses_follow_step_toward(
@@ -432,8 +767,35 @@ priv fn ses_follow_step_toward(
     let px = player.x.to_i32()
     let py = player.y.to_i32()
     if classicuo.utility.distance(px, py, target_x, target_y) <= stop_distance {
+        ses_clear_follow_path(mut s)
         return false
     }
+    let target_serial = s.game.following_target
+    let mut_have_queue = s.follow_path.len() > 0
+        && s.follow_path_index < s.follow_path.len()
+        && s.follow_path_terrain
+        && s.follow_path_target == target_serial
+    if mut_have_queue {
+        let (pred_x, pred_y) = ses_predicted_player_position(s, player)
+        let step = s.follow_path[s.follow_path_index]
+        if !ses_path_step_valid(step, pred_x, pred_y) {
+            ses_clear_follow_path(mut s)
+            mut_have_queue = false
+        }
+    }
+    if mut_have_queue {
+        let step = s.follow_path[s.follow_path_index]
+        let direction = classicuo.game.Direction.from_code(step.direction) ?? .North
+        let dist = classicuo.utility.distance(px, py, target_x, target_y)
+        let run = ses_should_run(s, player) || dist > 14
+        if ses_request_walk(mut s, direction, run) {
+            s.follow_path_index += 1
+            return true
+        }
+        ses_clear_follow_path(mut s)
+        return false
+    }
+
     let terrain = ses_terrain_grid_for(s, px, py, target_x, target_y)
     if terrain is .Some(plan) {
         let grid = plan.0
@@ -449,16 +811,26 @@ priv fn ses_follow_step_toward(
         )
         if found is .Some(steps) {
             if steps.len() == 0 {
+                ses_clear_follow_path(mut s)
                 return false
             }
-            let first = steps[0]
+            let translated = ses_translate_steps(steps, ox, oy)
+            let first = translated[0]
             let direction = classicuo.game.Direction.from_code(first.direction) ?? .North
             let dist = classicuo.utility.distance(px, py, target_x, target_y)
             let run = ses_should_run(s, player) || dist > 14
-            return ses_request_walk(mut s, direction, run)
+            if ses_request_walk(mut s, direction, run) {
+                s.follow_path = translated
+                s.follow_path_index = 1
+                s.follow_path_terrain = true
+                s.follow_path_target = target_serial
+                return true
+            }
         }
+        ses_clear_follow_path(mut s)
         return false
     }
+    ses_clear_follow_path(mut s)
     let .Some(dir_code) = classicuo.game.direction_between(px, py, target_x, target_y) else {
         return false
     }
@@ -471,10 +843,15 @@ priv fn ses_follow_step_toward(
 /// requested or following stopped.
 pub fn ses_process_following(mut s: Session) -> bool {
     if s.phase != .InGame {
+        ses_clear_follow_path(mut s)
         return false
     }
     if !s.game.following_mode {
+        ses_clear_follow_path(mut s)
         return false
+    }
+    if s.follow_path.len() > 0 && s.follow_path_target != s.game.following_target {
+        ses_clear_follow_path(mut s)
     }
     let target_opt = s.state.world.mobiles.get_cloned(s.game.following_target.to_u64())
     let follow: Option<classicuo.scenes.FollowTarget> = if target_opt is .Some(m) {
@@ -510,6 +887,7 @@ pub fn ses_process_following(mut s: Session) -> bool {
         s.state.world.view_range.to_i32(),
     )
     if update.stop_following {
+        ses_clear_follow_path(mut s)
         s.events.push(SessionEvent.Log { message: "Stopped following.." })
         return true
     }
