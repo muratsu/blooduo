@@ -1143,3 +1143,146 @@ test "interactive focus pacing and printscreen capture composited frame png" {
         assert !finished.recorded
     }
 }
+
+test "interactive in-game disconnect reconnects through login scene and new socket" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+        classicuo.audio_engine.NativeCoreAudio,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.client_version = "7.0.60.0"
+        settings.reconnect = true
+        settings.reconnect_time = 1
+        let profile = classicuo.configuration.Profile.new()
+        let live_settings = settings.clone()
+        let live_profile = profile.clone()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app11_live_start(
+            version,
+            protocol,
+            live_settings,
+            live_profile,
+            "127.0.0.1",
+            server.port(),
+            640u32,
+            480u32,
+            5u64,
+            .None,
+        )?
+        let peer = server.accept()?
+        assert surf_stage_in_game(mut rt.session, 0x1122_3344)
+        let _ = rt.session.drain_outgoing()
+        let _ = rt.session.drain_events()
+        assert rt.session.snapshot().in_game
+
+        // Peer closes: GameScene forces a reconnect-enabled LoginScene, no close.
+        std.sys.Net.close_quiet(move peer)
+        let _ = app11_test_frame(mut rt)?
+        assert rt.disconnect_count == 1u64
+        assert rt.reconnect_count == 0u64
+        assert !rt.should_close
+        assert !rt.connected
+        let snap = rt.session.snapshot()
+        assert snap.phase == .Login && !snap.connected
+        assert rt.session.login.reconnect
+
+        // Expire the reconnect delay; LoginScene emits Connect, session reconnects,
+        // and the live loop dials a fresh socket for the new login stream.
+        rt.session.login.reconnect_time = -1
+        let _ = app11_test_frame(mut rt)?
+        assert rt.session.snapshot().connected
+        assert !rt.connected
+        let _ = app11_test_frame(mut rt)?
+        assert rt.connected
+        assert rt.reconnect_count == 1u64
+        assert rt.disconnect_count == 1u64
+        assert !rt.should_close
+        let peer2 = server.accept()?
+        std.sys.Net.close_quiet(move peer2)
+        let finished = app8_live_finish(mut rt)
+        assert !finished.recorded
+    }
+}
+
+test "interactive in-game connection lost message box returns to login without closing" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+        classicuo.audio_engine.NativeCoreAudio,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.client_version = "7.0.60.0"
+        settings.reconnect = false
+        let profile = classicuo.configuration.Profile.new()
+        let live_settings = settings.clone()
+        let live_profile = profile.clone()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app11_live_start(
+            version,
+            protocol,
+            live_settings,
+            live_profile,
+            "127.0.0.1",
+            server.port(),
+            640u32,
+            480u32,
+            5u64,
+            .None,
+        )?
+        let peer = server.accept()?
+        assert surf_stage_in_game(mut rt.session, 0x1122_3344)
+        let _ = rt.session.drain_outgoing()
+        let _ = rt.session.drain_events()
+        std.sys.Net.close_quiet(move peer)
+        let _ = app11_test_frame(mut rt)?
+        assert rt.disconnect_count == 1u64
+        assert !rt.should_close
+        assert !rt.connected
+        let box_opt = rt.connection_lost_box
+        let .Some(box) = box_opt else {
+            assert false
+            return
+        }
+        assert rt.session.snapshot().in_game
+        // Accepting the structured MessageBoxGump OK returns to a fresh LoginScene.
+        let snap = rt.session.ui_snapshot()
+        let ok_button = 0u64
+        for i in 0..snap.controls.len() {
+            let c = snap.controls[i]
+            if c.parent is .Some(box) && c.kind == .Button && c.button_id == 0 {
+                ok_button = c.id
+                break
+            }
+        }
+        assert ok_button != 0u64
+        assert rt.session.ui_click_control(ok_button)
+        let _ = app11_test_frame(mut rt)?
+        assert rt.connection_lost_box is .None
+        let after = rt.session.snapshot()
+        assert after.phase == .Login && after.scene == .Login && !after.connected
+        assert !rt.should_close
+        let finished = app8_live_finish(mut rt)
+        assert !finished.recorded
+    }
+}

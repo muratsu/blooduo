@@ -74,6 +74,10 @@ priv struct App8LiveRuntime {
     last_screenshot_path: str
     screenshot_error: str
     hide_screenshot_message: bool
+    disconnect_count: u64
+    reconnect_count: u64
+    disconnect_error_name: str
+    connection_lost_box: Option<u64>
     audio: AudioEngineAdapter
     encryption: classicuo.network.EncryptionType
     compression_enabled: bool
@@ -552,6 +556,10 @@ priv fn app11_live_start_core(
         last_screenshot_path: "",
         screenshot_error: "",
         hide_screenshot_message: profile.hide_screenshot_stored_in_message,
+        disconnect_count: 0,
+        reconnect_count: 0,
+        disconnect_error_name: "",
+        connection_lost_box: .None,
         audio,
         encryption,
         compression_enabled: false,
@@ -880,6 +888,86 @@ priv fn app9_consume_session_events(
     relay_info
 }
 
+priv fn app9_socket_error_name(code: classicuo.network.SocketErrorCode) -> str {
+    match code {
+        .Success | .ConnectionReset => "ConnectionReset",
+        .NotConnected => "NotConnected",
+        .MessageSize => "MessageSize",
+        .SocketError => "SocketError",
+    }
+}
+
+priv fn app9_live_open_login_socket(mut rt: App8LiveRuntime) -> bool
+    needs { std.sys.Net, std.sys.Dns } {
+    if rt.net.is_connected() {
+        return true
+    }
+    let next_net = classicuo.netio.TcpNetClient.new()
+    let _ = next_net.load(rt.version, rt.encryption)
+    let connected = try {
+        let _ = next_net.connect(rt.host, rt.port)?
+        true
+    } catch {
+        classicuo.network.NetClientError.EmptyAddress
+        | classicuo.network.NetClientError.InvalidUri => false,
+    }
+    if !connected {
+        return false
+    }
+    rt.net.dispose()
+    rt.net = next_net
+    if !(rt.encryption is .None) {
+        rt.net.initialize_encryption(true, APP9_SESSION_LOCAL_IP)
+    }
+    rt.connected = true
+    rt.peer_closed = false
+    rt.should_close = false
+    rt.compression_enabled = false
+    rt.seed_packets_sent = 0
+    rt.reconnect_count += 1
+    true
+}
+
+/// Routes a transport disconnect through the active scene callback
+/// (`Session.on_transport_disconnected`) instead of unconditionally closing the app.
+priv fn app9_live_handle_disconnect(mut rt: App8LiveRuntime) {
+    let error_name = if rt.disconnect_error_name.is_empty() {
+        "ConnectionReset"
+    } else {
+        rt.disconnect_error_name.clone()
+    }
+    rt.disconnect_error_name = ""
+    rt.connected = false
+    rt.disconnect_count += 1
+    let actions = rt.session.on_transport_disconnected(1, error_name)
+    for action in move actions {
+        match action {
+            .ShowConnectionLost { message } => {
+                let box = rt.session.show_message_box(message, false, .Ok)
+                rt.connection_lost_box = .Some(box)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Resolves the connection-lost message box through `on_connection_lost_message_box`
+/// once the user accepts it in the session UI.
+priv fn app9_live_poll_connection_lost(mut rt: App8LiveRuntime) {
+    let box_opt = rt.connection_lost_box
+    let .Some(box) = box_opt else { return }
+    let closed = match rt.session.ui_control(box) {
+        .Some(control) => control.is_disposed,
+        .None => true,
+    }
+    if !closed {
+        return
+    }
+    let accepted = rt.session.last_message_box_result() == .Some(true)
+    rt.connection_lost_box = .None
+    let _ = rt.session.on_connection_lost_message_box(accepted)
+}
+
 priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs } {
     if !rt.connected {
         return
@@ -923,9 +1011,19 @@ priv fn app8_live_pump_net(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys
         }
     }
     let _ = rt.net.flush(rt.tick_count.to_u32())
+    let net_events = rt.net.client.take_events()
+    let disconnect_name = ""
+    for net_event in net_events {
+        if net_event is .Disconnected(code) {
+            disconnect_name = app9_socket_error_name(code)
+        }
+    }
     if !rt.net.is_connected() {
         rt.connected = false
         rt.peer_closed = true
+        if !disconnect_name.is_empty() {
+            rt.disconnect_error_name = disconnect_name
+        }
     }
 }
 
@@ -1400,6 +1498,9 @@ priv fn app8_live_prepare(mut rt: App8LiveRuntime)
         return
     }
     app9_sync_session_audio(mut rt)
+    if !rt.automation.offline && !rt.connected && rt.session.snapshot().connected {
+        let _ = app9_live_open_login_socket(mut rt)
+    }
     if rt.automation.offline {
         let outgoing = rt.session.drain_outgoing()
         for packet in outgoing {
@@ -1413,10 +1514,8 @@ priv fn app8_live_prepare(mut rt: App8LiveRuntime)
         app8_live_pump_net(mut rt)
     }
     if rt.peer_closed {
-        let snap = rt.session.snapshot()
-        if rt.interactive is .None || snap.connected || snap.in_game || snap.phase != .Disconnected {
-            rt.should_close = true
-        }
+        rt.peer_closed = false
+        app9_live_handle_disconnect(mut rt)
     }
     rt.session.plugin_tick()
     rt.tick_count += 1
@@ -1426,6 +1525,7 @@ priv fn app8_live_prepare(mut rt: App8LiveRuntime)
         app11_interactive_pre_tick(mut rt)
     }
     let _ = rt.session.tick(dt)
+    app9_live_poll_connection_lost(mut rt)
     if rt.interactive is .Some(_) {
         app11_interactive_post_tick(mut rt)
     }
