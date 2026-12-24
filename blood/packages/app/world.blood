@@ -20,6 +20,8 @@ pub struct App9WorldStage {
     pub last_map_index: Option<i32>
     pub last_ultima_live_active: bool
     pub last_map_patches: i64
+    pub last_map_destroyed: bool
+    priv last_map_data_revision: u64
     priv camera: Option<(i32, i32, i32)>
     priv last_season: Option<classicuo.game.Season>
     priv season_from: classicuo.game.Season
@@ -49,6 +51,8 @@ pub fn App9WorldStage.new(
         last_map_index: .None,
         last_ultima_live_active: false,
         last_map_patches: 0,
+        last_map_destroyed: false,
+        last_map_data_revision: u64.MAX,
         camera: .None,
         last_season: .None,
         season_from: .Spring,
@@ -63,6 +67,42 @@ pub fn App9WorldStage.new(
         let _ = stage.renderer.set_hue_lut(stage.dataset)
     }
     stage
+}
+
+/// Applies a session map-change event to the stage's tracked map index.
+pub fn App9WorldStage.apply_session_event(mut s: App9WorldStage, event: classicuo.session.SessionEvent) {
+    match event {
+        .MapChanged { map_index } => {
+            s.last_map_index = .Some(map_index)
+            s.last_map_destroyed = false
+        },
+        .MapDestroyed => {
+            s.last_map_index = .None
+            s.last_map_destroyed = true
+        },
+        _ => {},
+    }
+}
+
+/// Synchronizes the stage dataset with the session's current map loader, map
+/// patch payloads and UltimaLive live chunk bytes whenever the revision advances,
+/// and mirrors map index/live counters from the snapshot.
+pub fn App9WorldStage.sync_from_session(mut s: App9WorldStage, session: classicuo.session.Session) {
+    let snap = session.snapshot()
+    s.last_map_index = snap.map_index
+    if snap.map_index is .Some(_) {
+        s.last_map_destroyed = false
+    }
+    s.last_ultima_live_active = snap.ultima_live_active
+    s.last_map_patches = snap.map_patches
+    let rev = session.map_data_revision()
+    if rev != s.last_map_data_revision {
+        let ds_opt = session.dataset_snapshot()
+        if ds_opt is .Some(ds) {
+            s.dataset = ds.clone()
+        }
+        s.last_map_data_revision = rev
+    }
 }
 
 priv fn app9_stage_set_camera(mut s: App9WorldStage, x: i32, y: i32, z: i32) {
@@ -142,6 +182,7 @@ priv fn App9WorldStage.next_session_scene(
 ) -> classicuo.uo_renderer.UorScene {
     let snap = session.snapshot()
     app9_stage_record_session_map(mut s, snap)
+    s.sync_from_session(session)
     let season = session.render_season()
     let now_ms = snap.now_ms
     if s.last_season is .None {
@@ -484,6 +525,142 @@ priv fn app9_add_world_text(
     })
 }
 
+priv fn app9_strip_html(text: str) -> str {
+    let chars: Vec<u32> = []
+    for c: u32 in text.chars() {
+        chars.push(c)
+    }
+    let out = ""
+    let i: u64 = 0
+    let n = chars.len()
+    while i < n {
+        let c = chars[i]
+        if c == '<' {
+            let start = i + 1u64
+            let name = ""
+            let j0 = start
+            while j0 < n && chars[j0] != '>' {
+                if name.len() < 12u64
+                    && chars[j0] >= 32
+                    && chars[j0] <= 126
+                    && chars[j0] != ' '
+                {
+                    name.push_scalar(chars[j0])
+                }
+                j0 += 1u64
+            }
+            let lower = std.text.lower(name)
+            if lower == "br" || lower == "br/" || lower == "p" || lower == "/p" {
+                out.push("\n")
+            }
+            i = if j0 < n { j0 + 1u64 } else { n }
+            continue
+        }
+        if c == '&' {
+            let j = i + 1u64
+            let name = ""
+            while j < n && chars[j] != ';' && j < i + 8u64 {
+                if chars[j] >= 32 && chars[j] <= 126 {
+                    name.push_scalar(chars[j])
+                }
+                j += 1u64
+            }
+            if j < n && chars[j] == ';' {
+                if name == "amp" {
+                    out.push_scalar('&')
+                } else if name == "lt" {
+                    out.push_scalar('<')
+                } else if name == "gt" {
+                    out.push_scalar('>')
+                } else if name == "quot" {
+                    out.push_scalar('"')
+                } else if name == "apos" || name == "#39" {
+                    out.push_scalar('\'')
+                } else if name == "nbsp" {
+                    out.push_scalar(' ')
+                } else {
+                    out.push_scalar('&')
+                    out.push(name)
+                    out.push_scalar(';')
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_scalar(c)
+        i += 1u64
+    }
+    out
+}
+
+priv fn app9_apply_session_tooltip(
+    set: classicuo.asset_set.UODataSet,
+    mut scene: classicuo.uo_renderer.UorScene,
+    session: classicuo.session.Session,
+) {
+    let .Some(tip) = session.tooltip_snapshot() else {
+        return
+    }
+    if !tip.visible {
+        return
+    }
+    let .Some(layout) = tip.layout else {
+        return
+    }
+    if layout.bg.width <= 0 || layout.bg.height <= 0 {
+        return
+    }
+    let text = if !tip.text.is_empty() {
+        tip.text.clone()
+    } else {
+        app9_strip_html(tip.html.clone())
+    }
+    if text.is_empty() {
+        return
+    }
+    let style = session.tooltip_style()
+    let font = style.font
+    let unicode = set.unicode_font(font) is .Some(_)
+    if font == 0xFFu8 {
+        font = 1u8
+    }
+    // Prefer the dataset unicode font when present; otherwise fall back to ASCII.
+    if !unicode {
+        let ascii_ok = set.ascii_font(font.to_u64()) is .Some(info) && !info.is_empty()
+        if !ascii_ok {
+            for candidate in [1u8, 0u8, 3u8] {
+                if set.ascii_font(candidate.to_u64()) is .Some(info) && !info.is_empty() {
+                    font = candidate
+                    break
+                }
+            }
+        }
+    }
+    let text_width = layout.z_width - 8
+    if text_width < 0 {
+        text_width = 0
+    }
+    let overlay = classicuo.uo_renderer.UorTooltip {
+        visible: true,
+        text: text,
+        html: tip.html.clone(),
+        bg: layout.bg,
+        text_x: layout.text_x,
+        text_y: layout.text_y,
+        text_width,
+        font,
+        hue: style.hue,
+        background_alpha: style.background_opacity.to_f32() / 100.0f32,
+        border: true,
+        zoom: style.zoom,
+        unicode,
+        flags: classicuo.assets.UOFONT_BLACK_BORDER,
+        center: true,
+        use_html_fallback: true,
+    }
+    scene.set_tooltip(move overlay)
+}
+
 priv fn app9_world_scene_for_session(
     set: classicuo.asset_set.UODataSet,
     camera_override: Option<(i32, i32, i32)>,
@@ -498,7 +675,15 @@ priv fn app9_world_scene_for_session(
 ) -> classicuo.uo_renderer.UorScene {
     let snap = session.snapshot()
     if camera_override is .Some(cam) {
-        return app9_world_scene_at(set, cam.0, cam.1, cam.2, 0u64)
+        let scene = app9_world_scene_at(set, cam.0, cam.1, cam.2, 0u64)
+        scene.clear_animated_static_offsets()
+        for off in session.render_animated_static_offsets() {
+            scene.set_animated_static_offset(off.graphic, off.offset)
+        }
+        if snap.in_game {
+            app9_apply_session_tooltip(set, mut scene, session)
+        }
+        return scene
     }
     let map: u64 = if snap.map_index is .Some(index) && index >= 0 {
         index.to_u64()
@@ -551,6 +736,11 @@ priv fn app9_world_scene_for_session(
     scene.draw_lights = set.lights_loaded() && scene.use_lights
     let bright = (opts.terrain_shadows_level.to_f32() * 0.1f32)
     scene.brightlight = if bright > 1.0f32 { 1.0f32 } else if bright < 0.0f32 { 0.0f32 } else { bright }
+    // Animated statics offsets from the session manager (`graphic + offset`).
+    scene.clear_animated_static_offsets()
+    for off in session.render_animated_static_offsets() {
+        scene.set_animated_static_offset(off.graphic, off.offset)
+    }
     if !snap.in_game {
         return scene
     }
@@ -781,6 +971,7 @@ priv fn app9_world_scene_for_session(
             idx += 1i64
         }
     }
+    app9_apply_session_tooltip(set, mut scene, session)
     scene
 }
 

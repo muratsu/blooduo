@@ -54,6 +54,8 @@ priv fn uor_test_tiledata() -> Vec<u8> {
     // Land tile 4: wet surface with texmap 1.
     data.put_u32_le(4 + 4 * 26, (classicuo.assets.TILE_FLAG_SURFACE | classicuo.assets.TILE_FLAG_WET).to_u32())
     data.put_u16_le(4 + 4 * 26 + 4, 1)
+    // Land tile 5: grass surface, white art for patch/live override tests.
+    data.put_u32_le(4 + 5 * 26, classicuo.assets.TILE_FLAG_SURFACE.to_u32())
     // Static tile 10: solid item art.
     let sbase = 512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE + 4 + 10 * 37
     data[sbase + 16] = 9
@@ -62,6 +64,7 @@ priv fn uor_test_tiledata() -> Vec<u8> {
 
 priv fn uor_test_art_archive() -> (Vec<u8>, Vec<u8>) {
     let land = uor_test_land_raw(0x03E0)
+    let white_land = uor_test_land_raw(0x7FFF)
     let blue_runs = uor_test_static_runs(8, 8, 0x001F)
     let red_runs = uor_test_static_runs(4, 4, 0x7C00)
     let white_runs = uor_test_static_runs(4, 4, 0x7FFF)
@@ -71,16 +74,20 @@ priv fn uor_test_art_archive() -> (Vec<u8>, Vec<u8>) {
 
     let mul: Vec<u8> = []
     mul.push_bytes(land)
+    let white_off = mul.len()
+    mul.push_bytes(white_land)
     let blue_off = mul.len()
     mul.push_bytes(blue_full)
     let red_off = mul.len()
     mul.push_bytes(red_full)
-    let white_off = mul.len()
+    let white_full_off = mul.len()
     mul.push_bytes(white_full)
 
     let idx = Vec.zeroed_u8((0x4000u64 + 16u64) * 12u64)
     idx.put_u32_le(3 * 12, 0)
     idx.put_u32_le(3 * 12 + 4, land.len().to_u32())
+    idx.put_u32_le(5 * 12, white_off.to_u32())
+    idx.put_u32_le(5 * 12 + 4, white_land.len().to_u32())
     let blue_base = (0x4000u64 + 10u64) * 12u64
     idx.put_u32_le(blue_base, blue_off.to_u32())
     idx.put_u32_le(blue_base + 4u64, blue_runs.len().to_u32())
@@ -88,7 +95,7 @@ priv fn uor_test_art_archive() -> (Vec<u8>, Vec<u8>) {
     idx.put_u32_le(red_base, red_off.to_u32())
     idx.put_u32_le(red_base + 4u64, red_runs.len().to_u32())
     let white_base = (0x4000u64 + 12u64) * 12u64
-    idx.put_u32_le(white_base, white_off.to_u32())
+    idx.put_u32_le(white_base, white_full_off.to_u32())
     idx.put_u32_le(white_base + 4u64, white_runs.len().to_u32())
     (mul, idx)
 }
@@ -555,5 +562,218 @@ test "weather particles render rain lines and snow pixels" {
             mut software2,
         )?
         assert stats2.weather_drawn == 0
+    }
+}
+
+test "map patches and live ultima files render updated land and statics" {
+    provide { std.sys.MemFs } {
+        let set = uor_test_dataset()
+
+        // Map patch payloads: block 0 cell (3,3) -> white land 5, static block 0 -> red art 11.
+        let map_difl: Vec<u8> = []
+        map_difl.push_u32_le(0)
+        let map_dif = Vec.zeroed_u8(classicuo.assets.MAP_BLOCK_SIZE)
+        map_dif.put_u16_le(4 + (3u64 * 8u64 + 3u64) * 3u64, 5u16)
+        let sta_difl: Vec<u8> = []
+        sta_difl.push_u32_le(0)
+        let sta_difi = Vec.zeroed_u8(classicuo.assets.STAIDX_BLOCK_SIZE)
+        sta_difi.put_u32_le(0, 0u32)
+        sta_difi.put_u32_le(4, 7u32)
+        let sta_dif = Vec.zeroed_u8(classicuo.assets.STATICS_BLOCK_SIZE)
+        sta_dif.put_u16_le(0, 11u16)
+        sta_dif[2] = 3
+        sta_dif[3] = 3
+        sta_dif[4] = 0
+        sta_dif.put_u16_le(5, 0u16)
+        let files = classicuo.assets.MapPatchFiles.new(map_difl, map_dif, sta_difl, sta_difi, sta_dif)
+        let loader = set.maps_loader() ?? {
+            assert false
+            return
+        }
+        let packet: Vec<u8> = []
+        packet.push_u32_be(1)
+        packet.push_u32_be(1)
+        packet.push_u32_be(1)
+        let reader = classicuo.io.StackDataReader.new(packet)
+        assert loader.apply_patches(mut reader, [files.clone()])
+        let patched = set.clone().with_map_patches(loader, [files])
+        if patched.map_block(0, 0) is .Some(block) {
+            if block.cell_at(27u64) is .Some(cell) {
+                assert cell.tile_id() == 5u16
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        let pstatics = patched.map_statics(0, 0)
+        assert pstatics.len() == 1 && pstatics[0].color() == 11u16
+
+        let scene = UorScene.new(UorCamera.new(3, 3, 0))
+        scene.clear = color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let batcher = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache = UorAssetCache.new()
+        let software = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame, stats) = render_scene_to_software(
+            patched,
+            mut batcher,
+            mut cache,
+            scene,
+            color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+            mut software,
+        )?
+        assert stats.statics_drawn == 1
+        assert uor_test_pixel_is(frame, 70, 60, [255, 255, 255])
+        assert uor_test_pixel_is(frame, 80, 78, [255, 0, 0])
+
+        // UltimaLive in-memory chunk overrides use the same render path.
+        let live_map = Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE)
+        live_map.put_u16_le(4 + (3u64 * 8u64 + 3u64) * 3u64, 5u16)
+        let live_staidx = Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE)
+        live_staidx.put_u32_le(0, 0u32)
+        live_staidx.put_u32_le(4, 7u32)
+        let live_statics = Vec.zeroed_u8(classicuo.assets.STATICS_BLOCK_SIZE)
+        live_statics.put_u16_le(0, 11u16)
+        live_statics[2] = 3
+        live_statics[3] = 3
+        live_statics[4] = 0
+        live_statics.put_u16_le(5, 0u16)
+        let live = set.clone().with_live_map_files(
+            0u64,
+            live_map.view_of(),
+            live_staidx.view_of(),
+            live_statics.view_of(),
+        )
+        assert live.has_live_map_files(0u64)
+        if live.map_cell_at(0, 3, 3) is .Some(cell) {
+            assert cell.tile_id() == 5u16
+        } else {
+            assert false
+        }
+        let lstatics = live.map_statics_at(0, 0, 0)
+        assert lstatics.len() == 1 && lstatics[0].color() == 11u16
+        let scene2 = UorScene.new(UorCamera.new(3, 3, 0))
+        let batcher2 = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache2 = UorAssetCache.new()
+        let software2 = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame2, _) = render_scene_to_software(
+            live,
+            mut batcher2,
+            mut cache2,
+            scene2,
+            color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+            mut software2,
+        )?
+        assert uor_test_pixel_is(frame2, 70, 60, [255, 255, 255])
+        assert uor_test_pixel_is(frame2, 80, 78, [255, 0, 0])
+    }
+}
+
+test "animated static offsets reroute static art lookup" {
+    provide { std.sys.MemFs } {
+        let set = uor_test_dataset()
+        let scene = UorScene.new(UorCamera.new(3, 3, 0))
+        scene.clear = color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        scene.set_animated_static_offset(10u16, 1i8)
+        assert scene.animated_static_offset(10u16) == 1i8
+        let batcher = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache = UorAssetCache.new()
+        let software = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame, stats) = render_scene_to_software(
+            set,
+            mut batcher,
+            mut cache,
+            scene,
+            color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+            mut software,
+        )?
+        assert stats.statics_drawn == 1
+        // Static 10 (blue 8x8) now draws art 11 (red 4x4) at the same tile.
+        assert uor_test_pixel_is(frame, 80, 78, [255, 0, 0])
+    }
+}
+
+test "tooltip overlay renders background border text and html fallback" {
+    provide { std.sys.MemFs } {
+        let set = uor_test_dataset()
+        let scene = UorScene.new(UorCamera.new(3, 3, 0))
+        scene.draw_entities = false
+        scene.draw_gumps = false
+        scene.draw_texts = false
+        scene.draw_land = false
+        scene.draw_map_statics = false
+        scene.clear = color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let tip = UorTooltip {
+            visible: true,
+            text: "AB".clone(),
+            bg: classicuo.renderer.Rect.new(20, 20, 60, 30),
+            text_x: 23,
+            text_y: 23,
+            text_width: 50,
+            font: 0,
+            hue: 0xFFFF,
+            background_alpha: 1.0f32,
+            border: true,
+            zoom: 1.0f32,
+            unicode: false,
+            flags: classicuo.assets.UOFONT_BLACK_BORDER,
+            center: false,
+            use_html_fallback: true,
+        }
+        scene.set_tooltip(tip)
+        let batcher = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache = UorAssetCache.new()
+        let software = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame, stats) = render_scene_to_software(
+            set.clone(),
+            mut batcher,
+            mut cache,
+            scene,
+            color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+            mut software,
+        )?
+        assert stats.tooltips_drawn == 1
+        assert uor_test_pixel_is(frame, 30, 40, [0, 0, 0])
+        assert uor_test_pixel_is(frame, 20, 20, [128, 128, 128])
+        assert uor_test_pixel_is(frame, 23, 23, [255, 255, 255])
+
+        let scene2 = UorScene.new(UorCamera.new(3, 3, 0))
+        scene2.draw_entities = false
+        scene2.draw_gumps = false
+        scene2.draw_texts = false
+        scene2.draw_land = false
+        scene2.draw_map_statics = false
+        let tip2 = UorTooltip {
+            visible: true,
+            text: "",
+            html: "<basefont color=\"yellow\">Sword</basefont><br>Magic".clone(),
+            bg: classicuo.renderer.Rect.new(20, 20, 60, 30),
+            text_x: 23,
+            text_y: 23,
+            text_width: 50,
+            font: 0,
+            hue: 0xFFFF,
+            background_alpha: 1.0f32,
+            border: true,
+            zoom: 1.0f32,
+            unicode: false,
+            flags: classicuo.assets.UOFONT_BLACK_BORDER,
+            center: false,
+            use_html_fallback: true,
+        }
+        scene2.set_tooltip(tip2)
+        let batcher2 = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache2 = UorAssetCache.new()
+        let software2 = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame2, stats2) = render_scene_to_software(
+            set,
+            mut batcher2,
+            mut cache2,
+            scene2,
+            color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+            mut software2,
+        )?
+        assert stats2.tooltips_drawn == 1
+        assert uor_test_pixel_is(frame2, 23, 23, [255, 255, 255])
     }
 }

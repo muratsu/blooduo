@@ -51,7 +51,12 @@ Public entry points:
 
 `UorScene` switches: `season`/`season_foliage`/`use_seasonal_graphics`, `prefer_texmaps`,
 `draw_land`, `draw_map_statics`, `draw_entities`, `draw_gumps`, `draw_texts`, `draw_lights`,
-`brightlight`, `clear`.
+`brightlight`, `clear`. Runtime overlays: `scene.set_tooltip(UorTooltip { ... })` draws the
+session tooltip snapshot/layout (black background, gray outline, text/HTML-strip fallback)
+after world/UI text; `scene.set_animated_static_offset(graphic, offset)` applies the session
+`AnimatedStaticsManager` art offset to statics/multis/items. `UODataSet.with_map_patches` and
+`with_live_map_files` make map-patch (`mapdif`/`stadif`) and UltimaLive chunk overrides visible
+to `map_block*`/`map_cell_at`/`map_statics*` and the world renderer.
 
 ## Asset coverage
 
@@ -111,8 +116,10 @@ Public entry points:
 - **Lights**: no ambient darkness/light map render target or alt-light blend, only additive light
   sprites; `SoftwareBackend` does not yet implement colored `SHADER_LIGHTS` palette sampling.
 - **HUD/UI integration**: gumps/texts are direct atlas-less quads here (no `UIManager` control tree,
-  tooltips, scroll areas, HTML text, click/drag hit testing, scissor clipping or render-target
-  compositing). Text is baked with `generate_ascii` (ASCII only; HTML/Unicode layout is not wired).
+  scroll areas, click/drag hit testing, scissor clipping or render-target compositing). The world
+  tooltip overlay is rendered from a prebuilt `UorTooltip`; full UI trees still draw through
+  `classicuo.ui_renderer`. Text is baked with `generate_ascii`/Unicode fonts; tooltip HTML tags are
+  stripped before glyph layout (per-tag HTML colors are not composed).
 - **GPU/backend**: no native Metal/Vulkan/D3D shader backend; renderer emits the existing
   `classicuo.graphics` command stream and relies on `SoftwareBackend`/`AuditBackend`.
 - **Atlas packing**: each art/gump/texmap/light/text gets its own texture instead of packing into
