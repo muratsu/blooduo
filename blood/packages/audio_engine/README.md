@@ -15,12 +15,13 @@ decoding or playback, so it is intentionally not a dependency.
 | `pcm.blood` | `PcmClip` normalized `f32` buffer, exact PCM16 LE round-trip (`/32768` decode, rounded `*32768` encode clamped to `[-32768,32767]`), PCM16 byte conversion, helpers. |
 | `wav.blood` | RIFF/WAVE decoder (PCM 8/16/24/32 and IEEE float32, mono/stereo), WAV encoder, `classicuo.assets.read_wave_samples` UO fast path (`decode_uo_wave`), raw PCM `UOSound.wave_buffer` decoding (`decode_uosound_wave`). |
 | `music.blood` | `decode_music_bytes`/`decode_music_file`: auto-detects WAV or MP3 (`classicuo.mp3`/MP3Sharp) and returns a `PcmClip` for music playback. |
+| `streaming.blood` | `UOMusicPump`: concrete UOMusic-style 0x8000-byte chunk pump over `PcmMusicStream`/`MusicStreamFeeder` with repeat-on-EOF, `pump_until` queue targets and clean close. |
 | `mixer.blood` | `Mixer`: clip registry, generation-tagged voice slots, spam guard, priority/voice stealing, per-clip instance cap, distance/pan/volume/fade envelopes, looping clips, streaming buffers with underrun tracking, `mix_frames`/`mix_samples`/`mix_into`. |
 | `backend.blood` | Pure `AudioBackend` trait, `MemoryAudioBackend` (deterministic sink + write-limit fault injection), `WavFileBackend` (WAV render/save), `AudioEngine<B>` pump + backend-underun stats, `mix_to_wav`, `render_wav_file`. |
-| `device.blood` | `classicuo.io` adapters: `MixerAudioDevice` (`AudioDevice`), `WavMusicStream` and `PcmMusicStream` (`MusicStream`), `MusicStreamFeeder<S>`, `add_uosound_clip` / `play_uosound`. |
-| `native.blood` | Extern service `NativeCoreAudio`, `CoreAudioBackend` (inherent guarded API), `CoreAudioEngine`, platform probe/error helpers. |
-| `native/aud_coreaudio.c` | C shim: macOS AudioQueue output over 16-bit signed LE PCM with a C-only callback draining a ring buffer; guarded stubs elsewhere. |
-| `audio_engine_tests.blood` | 29 deterministic tests: WAV formats/errors, volume/pan/distance/master, clamping/resampling, spam/priority/instances, looping, fades, pause/resume/stop/stale ids, streaming underrun/loop/feed, WAV file render/save, UOSound/UOMusic integration, CoreAudio guard. |
+| `device.blood` | `classicuo.io` adapters: `MixerAudioDevice` (`AudioDevice`), `WavMusicStream` and `PcmMusicStream` (`MusicStream`), `MusicStreamFeeder<S>` (`pump`, `pump_until`, `close`), `add_uosound_clip` / `play_uosound`. |
+| `native.blood` | Extern service `NativeCoreAudio`, `CoreAudioBackend` (inherent guarded API), `CoreAudioEngine`, platform probe/error helpers, `native_backend_name` (`coreaudio`/`alsa`). |
+| `native/aud_coreaudio.c` | C shim: macOS AudioQueue output over 16-bit signed LE PCM with a C-only callback draining a ring buffer; Linux ALSA `default` PCM with non-blocking S16_LE writes and `snd_pcm_recover`; guarded stubs elsewhere. |
+| `audio_engine_tests.blood` | 33 deterministic tests: WAV formats/errors, volume/pan/distance/master, clamping/resampling, spam/priority/instances, looping, fades, pause/resume/stop/stale ids, streaming underrun/loop/feed, `UOMusicPump` chunk/loop/eof, backend lifecycle/engine controls, WAV file render/save, UOSound/UOMusic integration, CoreAudio guard. |
 
 ## API summary
 
@@ -50,7 +51,8 @@ decoding or playback, so it is intentionally not a dependency.
   `Mixer` (submitted buffers become a streaming voice; `peek_mix(frames)` renders a read-only
   deterministic preview, `mix_frames` mutates); `WavMusicStream` / `PcmMusicStream` implement
   `classicuo.io.MusicStream`; `MusicStreamFeeder<S>` pumps any `MusicStream` into a stream voice
-  with optional repeat-on-EOF rewinding.
+  with optional repeat-on-EOF rewinding; `UOMusicPump` wraps a concrete `PcmMusicStream` feeder
+  with `start`/`pump`/`stop`/`close` and chunk/eof/bytes counters.
 
 ## Mixing semantics
 
@@ -96,17 +98,18 @@ decoding or playback, so it is intentionally not a dependency.
   contract as inherent `open_native`/`write_native`/`close_native` methods carrying
   `needs { NativeCoreAudio }`, plus `CoreAudioEngine` mirroring `AudioEngine` for native output.
   `AudioEngine<B>` + `MemoryAudioBackend`/`WavFileBackend` stay service-free for tests/headless.
-- **Linux/ALSA next steps (not implemented; stubs compile):** add an `#elif defined(__linux__)`
-  branch in `native/aud_coreaudio.c` including `<alsa/asoundlib.h>`/`<alsa/pcm.h>`, open
-  `"default"` with `snd_pcm_open(..., SND_PCM_STREAM_PLAYBACK, 0)`, configure
-  `snd_pcm_set_params` to `SND_PCM_FORMAT_S16_LE` at the requested rate/channels with
-  `snd_pcm_access_rw_interleaved`, replace the ring buffer with `snd_pcm_writei` + `snd_pcm_recover`
-  on `-EPIPE` (underrun: count frames and resume), and `snd_pcm_drain`/`snd_pcm_close` on close;
-  add `libs: ["asound"]` to the manifest `linux: Link`. Keep the same `aud_native_*` symbols and
-  set `aud_native_available()` to 1 only when the library/device opens, so the guard behavior
-  stays identical. WASM/other targets can keep the stub or use `WavFileBackend`.
+- **Linux ALSA (implemented; stubs compile elsewhere):** `native/aud_coreaudio.c` has an
+  `#elif defined(__linux__)` branch using `<alsa/asoundlib.h>`, opening `"default"` with
+  `snd_pcm_open(..., SND_PCM_STREAM_PLAYBACK, 0)`, configuring `snd_pcm_set_params` to
+  `SND_PCM_FORMAT_S16_LE` interleaved at the requested rate/channels, non-blocking writes via
+  `snd_pcm_writei` with availability clamping and `snd_pcm_recover` on underrun (counting
+  underrun frames), `snd_pcm_delay` for queued bytes, and `snd_pcm_drain`/`snd_pcm_close` on
+  close. The manifest `linux: Link` links `libs: ["asound"]`. Open failures return 0 with the
+  ALSA error in `aud_native_last_error()` so `CoreAudioBackend` reports `.Failed` and the app
+  falls back to memory safely. WASM/other targets keep the guarded stub or use
+  `WavFileBackend`; Linux can select the native path with `--audio-backend alsa|native|auto`.
 
 ## Verification
 
 From the workspace copy: `blood check packages/audio_engine`, `blood test packages/audio_engine`
-(29 passed), `blood lint packages/audio_engine` (0 findings).
+(33 passed), `blood lint packages/audio_engine` (0 findings).

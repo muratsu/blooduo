@@ -778,7 +778,7 @@ test "music stream feeder rejects missing paths and empty streams" {
 test "coreaudio backend is guarded and pumps when a device is available" {
     provide { NativeCoreAudio } {
         let supported = native_platform_supported()
-        if std.os.target() is .MacOs {
+        if std.os.target() is .MacOs || std.os.target() is .Linux {
             assert supported
         } else {
             assert !supported
@@ -895,4 +895,129 @@ test "mixer cancel fade out and zero fade stops immediately" {
     assert m.fade_out(v, 0.0f32)
     assert m.voice_state(v) is .Some(.Stopped)
     assert aud_test_i16_at(m.mix_frames(1), 0) == 0
+}
+
+test "uomusic pump streams chunks loops and resumes after underrun" {
+    let data = aud_test_pcm16([16384, 8192])
+    let pump = UOMusicPump.new("Music/loop.pcm", data, PcmFormat.mono(1000), 4u64)
+    assert !pump.is_started()
+    assert pump.path() == "Music/loop.pcm"
+    assert pump.format().sample_rate == 1000
+    assert pump.chunk_bytes() == 4
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let v = aud_test_voice(pump.start(mut m, VoiceParams { pan: -1.0f32 }, true))
+    assert pump.is_started()
+    assert pump.is_open()
+    assert pump.is_repeat()
+    assert pump.chunks_read() == 1
+    assert pump.bytes_read() == 4
+    if pump.voice() is .Some(id) {
+        assert id == v
+    } else {
+        assert false
+    }
+    // Queue is 4 bytes; pump_until target 8 pulls exactly one more chunk.
+    let pushed = pump.pump(mut m, 8u64, 4u64)
+    assert pushed == 4
+    assert pump.chunks_read() == 2
+    assert m.voice_stream_queued_bytes(v) == 8
+    let pcm = m.mix_frames(2)
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 2) == 8192
+    // Consume the rest and starve the voice deterministically.
+    let under = m.mix_frames(4)
+    assert aud_test_i16_at(under, 0) == 16384
+    assert aud_test_i16_at(under, 2) == 8192
+    assert aud_test_i16_at(under, 4) == 0
+    assert m.voice_underrun_events(v) is .Some(1)
+    assert m.voice_underrun_frames(v) == .Some(2)
+    assert m.stream_underruns() == 1
+    assert m.voice_underrun_active(v)
+    let refilled = pump.pump(mut m, 8u64, 4u64)
+    assert refilled > 0
+    assert !m.voice_underrun_active(v)
+    let resumed = m.mix_frames(2)
+    assert aud_test_i16_at(resumed, 0) == 16384
+    assert aud_test_i16_at(resumed, 2) == 8192
+    assert m.voice_state(v) is .Some(.Playing)
+    assert m.stream_underruns() == 1
+    pump.stop(mut m)
+    assert !pump.is_started()
+    assert !pump.is_open()
+    assert m.voice_state(v) is .Some(.Stopped)
+}
+
+test "uomusic pump non looping reaches eof and finishes voice" {
+    let data = aud_test_pcm16([16384, 8192])
+    let pump = UOMusicPump.new("Music/once.pcm", data, PcmFormat.mono(1000), 4u64)
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let v = aud_test_voice(pump.start(mut m, VoiceParams { pan: -1.0f32 }, false))
+    assert !pump.is_repeat()
+    assert !pump.is_eof()
+    assert pump.pump(mut m, 8u64, 4u64) == 0
+    assert pump.is_eof()
+    let pcm = m.mix_frames(3)
+    assert aud_test_i16_at(pcm, 0) == 16384
+    assert aud_test_i16_at(pcm, 2) == 8192
+    assert aud_test_i16_at(pcm, 4) == 0
+    assert m.voice_state(v) is .Some(.Finished)
+    pump.close()
+    assert !pump.is_open()
+}
+
+test "memory backend lifecycle status and engine pause volume fade controls" {
+    let b = MemoryAudioBackend.new()
+    assert b.backend_status() is .Closed
+    assert !b.is_ready()
+    assert !b.open_format(PcmFormat.mono(0))
+    assert b.backend_status() is .Failed
+    assert b.write_pcm(aud_test_pcm16([16384])) == 0
+    assert b.rejected_bytes() == 2
+    assert b.open_format(PcmFormat.stereo(1000))
+    assert b.is_ready()
+    assert b.write_pcm(aud_test_pcm16([16384])) == 2
+    b.flush_backend()
+    assert b.flush_calls() == 1
+    b.close_backend()
+    assert b.backend_status() is .Closed
+    assert b.write_pcm(aud_test_pcm16([16384])) == 0
+    assert b.open_format(PcmFormat.stereo(1000))
+
+    let backend = MemoryAudioBackend.new()
+    let engine = AudioEngine.new(move backend, PcmFormat.stereo(1000))
+    let clip = engine.mixer.add_clip(aud_test_clip(1000, .Mono, [16384]))
+    let v = aud_test_voice(engine.mixer.play_clip(clip, VoiceParams { looping: true, pan: -1.0f32 }))
+    engine.set_master_volume(0.5f32)
+    assert aud_test_near(engine.master_volume(), 0.5f32, 0.0001f32)
+    engine.pause_all()
+    assert engine.mixer.voice_state(v) is .Some(.Paused)
+    assert engine.process(1) == 4
+    assert aud_test_i16_at(engine.backend.pcm_bytes(), 0) == 0
+    engine.resume_all()
+    assert engine.process(1) == 4
+    assert aud_test_i16_at(engine.backend.pcm_bytes(), 2) == 8192
+    assert engine.fade_out(v, 2.0f32)
+    assert engine.process(2) == 8
+    let faded = engine.backend.pcm_bytes()
+    assert aud_test_i16_at(faded, 4) == 8192
+    assert aud_test_i16_at(faded, 6) == 4096
+    assert engine.mixer.voice_state(v) is .Some(.Finished)
+    assert engine.mixer.voice_is_active(v) == false
+    engine.close()
+    assert engine.backend_status() is .Closed
+}
+
+test "music stream feeder pump until respects target queue" {
+    let data = aud_test_pcm16([16384, 8192, 0, 4096])
+    let stream = PcmMusicStream.new("t.pcm", data, 1000, .Mono)
+    let feeder = MusicStreamFeeder.new(move stream, "t.pcm", .Mono, 2)
+    let m = Mixer.new(PcmFormat.stereo(1000))
+    let v = aud_test_voice(feeder.start(mut m, VoiceParams { pan: -1.0f32 }, true))
+    assert m.voice_stream_queued_bytes(v) == 2
+    assert feeder.pump_until(mut m, v, 8u64, 8u64) == 6
+    assert m.voice_stream_queued_bytes(v) == 8
+    assert feeder.chunks_read() == 4
+    assert feeder.pump_until(mut m, v, 8u64, 0u64) == 0
+    feeder.close()
+    assert !feeder.opened()
 }
