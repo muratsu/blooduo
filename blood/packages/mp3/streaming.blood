@@ -1,0 +1,200 @@
+// Incremental (frame-at-a-time) MPEG Layer III stream decoder.
+//
+// `decode` materializes the whole PCM image up front. `StreamDecoder` instead
+// keeps only the current decoded frame's PCM pending and pulls the next frame
+// from `FrameScanner`/`Layer3Decoder` when the caller exhausts it. This lets
+// `UOMusic`-style pumps stream MP3 files in chunks without a full-buffer
+// decode pass, while producing the exact same PCM16 bytes as `decode`.
+
+namespace classicuo.mp3
+
+/// Pull-based frame decoder over an MP3 byte image.
+pub struct StreamDecoder {
+    priv source: Vec<u8>
+    priv scanner: FrameScanner
+    priv layer3: Layer3Decoder
+    priv pending: Vec<u8>
+    priv pending_offset: u64
+    priv sample_rate_value: u32
+    priv source_channels_value: u32
+    priv frames_decoded: u64
+    priv saw_frame: bool
+    priv finished: bool
+    priv failed: bool
+    priv error_value: Option<Error>
+    priv position_value: u64
+}
+
+/// Creates a lazy decoder over `raw` with no frames decoded yet.
+pub fn StreamDecoder.new(raw: [u8]) -> StreamDecoder {
+    StreamDecoder {
+        source: raw.to_vec(),
+        scanner: FrameScanner.new(raw.len()),
+        layer3: Layer3Decoder.new(),
+        pending: [],
+        pending_offset: 0,
+        sample_rate_value: 0,
+        source_channels_value: 2,
+        frames_decoded: 0,
+        saw_frame: false,
+        finished: false,
+        failed: false,
+        error_value: .None,
+        position_value: 0,
+    }
+}
+
+/// Creates a decoder and primes the first frame so invalid/truncated-at-start
+/// inputs fail immediately like `decode`. Only the first frame is decoded.
+pub fn StreamDecoder.open(raw: [u8]) -> Option<StreamDecoder> {
+    let decoder = StreamDecoder.new(raw)
+    if decoder.prepare() { .Some(decoder) } else { .None }
+}
+
+pub fn StreamDecoder.open_file(path: str) -> Option<StreamDecoder> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    StreamDecoder.open(raw)
+}
+
+pub fn StreamDecoder.sample_rate(s: StreamDecoder) -> u32 {
+    s.sample_rate_value
+}
+
+pub fn StreamDecoder.source_channel_count(s: StreamDecoder) -> u32 {
+    s.source_channels_value
+}
+
+pub fn StreamDecoder.output_channels(s: StreamDecoder) -> classicuo.io.AudioChannels {
+    .Stereo
+}
+
+/// Number of MPEG frames decoded so far (advances lazily as bytes are read).
+pub fn StreamDecoder.decoded_frames(s: StreamDecoder) -> u64 {
+    s.frames_decoded
+}
+
+/// Total PCM bytes handed out by `read`.
+pub fn StreamDecoder.position(s: StreamDecoder) -> u64 {
+    s.position_value
+}
+
+/// True once the scanner reached the end (or a truncated trailing frame) and
+/// all pending PCM bytes from the last decoded frame were consumed.
+pub fn StreamDecoder.is_eof(s: StreamDecoder) -> bool {
+    (s.finished || s.failed) && s.pending_offset >= s.pending.len()
+}
+
+pub fn StreamDecoder.error(s: StreamDecoder) -> Option<Error> {
+    s.error_value
+}
+
+/// Decodes frames until pending PCM is available, EOF, or failure.
+/// Returns false when the input could not produce any valid frame.
+priv fn StreamDecoder.prepare(mut s: StreamDecoder) -> bool {
+    s.fill_pending()
+    !s.failed
+}
+
+priv fn StreamDecoder.fill_pending(mut s: StreamDecoder) {
+    while s.pending_offset >= s.pending.len() && !s.finished && !s.failed {
+        s.pending.clear()
+        s.pending_offset = 0
+        s.decode_one()
+    }
+}
+
+priv fn StreamDecoder.decode_one(mut s: StreamDecoder) {
+    if s.scanner.next(s.source) is .Some(loc) {
+        if !loc.complete {
+            if !s.saw_frame {
+                s.failed = true
+                s.error_value = .Some(.Truncated)
+            }
+            s.finished = true
+            return
+        }
+        let header = loc.header
+        if !s.saw_frame {
+            s.sample_rate_value = header.sample_rate
+            s.source_channels_value = header.channels
+        }
+        let samples = s.layer3.decode_frame(s.source, header)
+        s.frames_decoded += 1u64
+        s.saw_frame = true
+        if samples > 0u64 {
+            let sample_total = samples * 2u64
+            let i: u64 = 0
+            while i < sample_total {
+                let s16 = s.layer3.frame_pcm[i]
+                let bits = s16.to_u16()
+                s.pending.push((bits & 255u16).to_u8())
+                s.pending.push(((bits >> 8u16) & 255u16).to_u8())
+                i += 1u64
+            }
+        }
+    } else {
+        if !s.saw_frame {
+            s.failed = true
+            s.error_value = .Some(if s.source.len() == 0u64 { .Empty } else { .NoFrame })
+        }
+        s.finished = true
+    }
+}
+
+/// Reads up to `count` PCM16 bytes into `out[offset..]`, decoding at most one
+/// new MPEG frame whenever the pending frame buffer is exhausted.
+pub fn StreamDecoder.read(mut s: StreamDecoder, mut out: [u8], offset: u64, count: u64) -> u64 {
+    if offset >= out.len() || count == 0u64 {
+        return 0u64
+    }
+    let written: u64 = 0
+    while written < count && offset + written < out.len() {
+        s.fill_pending()
+        if s.pending_offset >= s.pending.len() {
+            break
+        }
+        let available_source = s.pending.len() - s.pending_offset
+        let available_dest = out.len() - offset - written
+        let want = count - written
+        let n = if want < available_source { want } else { available_source }
+        let n2 = if n < available_dest { n } else { available_dest }
+        let i: u64 = 0
+        while i < n2 {
+            out[offset + written + i] = s.pending[s.pending_offset + i]
+            i += 1u64
+        }
+        s.pending_offset += n2
+        s.position_value += n2
+        written += n2
+    }
+    written
+}
+
+/// Resets decode state to the start of the source (`MP3Stream.Position = 0`).
+/// Sample-rate/channel metadata and position reset; frames are decoded lazily.
+pub fn StreamDecoder.rewind(mut s: StreamDecoder) {
+    s.scanner = FrameScanner.new(s.source.len())
+    s.layer3 = Layer3Decoder.new()
+    s.pending.clear()
+    s.pending_offset = 0
+    s.frames_decoded = 0
+    s.saw_frame = false
+    s.finished = false
+    s.failed = false
+    s.error_value = .None
+    s.position_value = 0
+}
+
+/// Ensures at least one pending PCM byte is available, decoding the next frame
+/// when needed. Returns false at EOF or on failure.
+pub fn StreamDecoder.decode_next(mut s: StreamDecoder) -> bool {
+    if s.pending_offset < s.pending.len() {
+        return true
+    }
+    s.fill_pending()
+    s.pending_offset < s.pending.len()
+}

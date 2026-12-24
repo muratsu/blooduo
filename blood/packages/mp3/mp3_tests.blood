@@ -259,3 +259,136 @@ test "malformed and truncated input fails cleanly or returns decoded prefix" {
         assert try_decode(junk).is_none()
     }
 }
+
+priv fn mp3_test_stream_all(raw: [u8], chunk: u64) -> Option<Vec<u8>> {
+    if StreamDecoder.open(raw) is .Some(decoder) {
+        let out: Vec<u8> = []
+        let buf = Vec.zeroed_u8(chunk)
+        let n = decoder.read(mut buf, 0u64, chunk)
+        while n > 0u64 {
+            out.push_bytes(buf[0..n])
+            n = decoder.read(mut buf, 0u64, chunk)
+        }
+        if decoder.is_eof() {
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+test "incremental stream decoder matches full decode lazily across chunk sizes" {
+    provide { std.sys.Host } {
+        let names = ["stereo_44100", "mono_22050", "mono_8000", "reference_excerpt"]
+        for name in names {
+            let raw = std.sys.Fs.read("packages/mp3/fixtures/$name.mp3")?
+            let audio = decode(raw)?
+            let expected = audio.pcm16().to_vec()
+            let chunks = [13u64, 4096u64, 32768u64]
+            for chunk in chunks {
+                if mp3_test_stream_all(raw, chunk) is .Some(out) {
+                    assert out.len() == expected.len()
+                    assert std.bytes.eq(out, expected)
+                } else {
+                    assert false
+                }
+            }
+        }
+
+        // Frame decoding advances only when pending PCM is exhausted.
+        let raw = std.sys.Fs.read("packages/mp3/fixtures/stereo_44100.mp3")?
+        let audio = decode(raw)?
+        if StreamDecoder.open(raw) is .Some(decoder) {
+            assert decoder.sample_rate() == 44100u32
+            assert decoder.source_channel_count() == 2u32
+            assert decoder.decoded_frames() == 1u64
+            let small = Vec.zeroed_u8(16)
+            assert decoder.read(mut small, 0u64, 16u64) == 16u64
+            assert decoder.decoded_frames() == 1u64
+            assert std.bytes.eq(small, audio.pcm16()[0..16])
+            decoder.rewind()
+            assert decoder.position() == 0u64
+            assert decoder.decoded_frames() == 0u64
+            assert decoder.sample_rate() == 44100u32
+            assert !decoder.is_eof()
+            assert decoder.read(mut small, 0u64, 16u64) == 16u64
+            assert std.bytes.eq(small, audio.pcm16()[0..16])
+        } else {
+            assert false
+        }
+    }
+}
+
+test "incremental stream decoder handles invalid truncated and partial inputs" {
+    provide { std.sys.Host } {
+        assert StreamDecoder.open([]).is_none()
+        assert StreamDecoder.open(b"not an mp3 file at all").is_none()
+        assert StreamDecoder.open(b"\xff\xfb\x90\x64").is_none()
+        let raw = std.sys.Fs.read("packages/mp3/fixtures/stereo_44100.mp3")?
+        assert StreamDecoder.open(raw[0..100]).is_none()
+
+        // Two complete frames then a truncated third decode as the same prefix.
+        let cut = raw[0..929].to_vec()
+        if StreamDecoder.open(cut) is .Some(decoder) {
+            let out: Vec<u8> = []
+            let buf = Vec.zeroed_u8(2048)
+            let n = decoder.read(mut buf, 0u64, 2048u64)
+            while n > 0u64 {
+                out.push_bytes(buf[0..n])
+                n = decoder.read(mut buf, 0u64, 2048u64)
+            }
+            assert out.len() == 9216u64
+            assert decoder.decoded_frames() == 2u64
+            assert decoder.is_eof()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "streaming mp3 music stream serves chunks lazily and matches full PCM" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("packages/mp3/fixtures/stereo_44100.mp3")?
+        let audio = decode(raw)?
+        let expected = audio.pcm16().to_vec()
+        let m = Mp3StreamingMusicStream.new("Music/theme.mp3", raw)
+        assert !m.is_open()
+        assert !m.open("Music/other.mp3")
+        assert m.open_calls() == 1u64
+        assert !m.is_open()
+        assert m.open("Music/theme.mp3")
+        assert m.open_calls() == 2u64
+        assert m.is_open()
+        assert m.frequency() == 44100
+        assert m.source_channel_count() == 2u32
+        assert m.decoded_frames() == 1u64
+        let buf = Vec.zeroed_u8(1024)
+        assert m.read(mut buf, 0u64, 1024u64) == 1024u64
+        assert m.decoded_frames() == 1u64
+        assert std.bytes.eq(buf[0..1024], expected[0..1024])
+        m.rewind()
+        assert m.position() == 0u64
+        let all = Vec.zeroed_u8(32768)
+        assert m.read(mut all, 0u64, 32768u64) == 32256u64
+        assert std.bytes.eq(all[0..32256], expected)
+        assert m.is_eof()
+        assert m.read(mut all, 0u64, 32768u64) == 0u64
+        m.rewind()
+        assert m.read(mut buf, 0u64, 16u64) == 16u64
+        assert std.bytes.eq(buf[0..16], expected[0..16])
+        m.close()
+        assert !m.is_open()
+        assert m.position() == 0u64
+
+        if open_streaming_file("packages/mp3/fixtures/mono_22050.mp3") is .Some(file_stream) {
+            assert file_stream.is_open()
+            assert file_stream.frequency() == 22050
+            assert file_stream.source_channel_count() == 1u32
+            let chunk = Vec.zeroed_u8(512)
+            assert file_stream.read(mut chunk, 0u64, 512u64) == 512u64
+            file_stream.close()
+        } else {
+            assert false
+        }
+        assert open_streaming_file("packages/mp3/fixtures/does_not_exist.mp3").is_none()
+    }
+}
