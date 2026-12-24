@@ -1,0 +1,566 @@
+// Pure performance instrumentation for the classicuo.app live runtime.
+//
+// The recorder is independent of the clock and window backend: callers pass
+// monotonic timestamps and observe per-frame counters, which keeps deterministic
+// tests (fixed/fake clocks) possible. `PerfSummary` is the stable report/JSON
+// shape used by `App8LiveReport`, automation `DebugObservation` and `--perf-json`.
+//
+// Counter semantics and known approximations:
+// - Frame intervals are measured presentation/completion to presentation/completion.
+// - `active_*` is frame begin to frame completion; `sleep_*` is completion to the
+//   next frame begin (pacing sleep).
+// - `draw_calls`, `texture_uploads`, `bytes_uploaded` and `gpu_readbacks` are summed
+//   over recorded frames; `cache_hits`/`cache_misses` are the latest cumulative cache
+//   counters (or latest UI text texture counters when there is no world dataset).
+// - `visible_objects` is the maximum per-frame count observed.
+// - The Blood host exposes no allocator or resident-set API to this package.
+//   `allocations` is an approximation: decoded asset/cache events + texture
+//   creations observed in the world cache (or software upload events in the
+//   synthetic path). `heap_bytes`/`resident_bytes` are a documented lower bound
+//   over tracked buffers (framebuffer, overlay, uploaded bytes and retained audio
+//   queue bytes); `resident_approx`/`allocations_approx`/`bytes_uploaded_partial`
+//   flag those approximations in the exported summary.
+// - `audio_queue_depth` is native queued bytes or retained memory-sink bytes;
+//   `audio_underruns` counts partial-write underruns and
+//   `audio_callback_underruns` counts native callback underrun frames; rejected
+//   writes are reported as bytes.
+namespace classicuo.app
+
+pub const PERF_HIST_BINS: u64 = 6001
+pub const PERF_HIST_BUCKET_NS: u64 = 100_000
+pub const PERF_OVER_33MS_NS: u64 = 33_000_000
+
+@derive(Default, Copy, Eq, std.Json)
+pub struct PerfSummary {
+    pub frames: u64 = 0
+    pub interval_median_ns: u64 = 0
+    pub interval_p95_ns: u64 = 0
+    pub interval_p99_ns: u64 = 0
+    pub interval_worst_ns: u64 = 0
+    pub frames_over_33ms: u64 = 0
+    pub active_total_ns: u64 = 0
+    pub active_avg_ns: u64 = 0
+    pub sleep_total_ns: u64 = 0
+    pub sleep_avg_ns: u64 = 0
+    pub draw_calls: u64 = 0
+    pub visible_objects: u64 = 0
+    pub texture_uploads: u64 = 0
+    pub bytes_uploaded: u64 = 0
+    pub cache_hits: u64 = 0
+    pub cache_misses: u64 = 0
+    pub allocations: u64 = 0
+    pub heap_bytes: u64 = 0
+    pub resident_bytes: u64 = 0
+    pub gpu_readbacks: u64 = 0
+    pub audio_queue_depth: u64 = 0
+    pub audio_underruns: u64 = 0
+    pub audio_callback_underruns: u64 = 0
+    pub audio_rejected_bytes: u64 = 0
+    pub input_events: u64 = 0
+    pub input_latency_samples: u64 = 0
+    pub input_latency_last_ns: u64 = 0
+    pub input_latency_max_ns: u64 = 0
+    pub input_latency_avg_ns: u64 = 0
+    pub resident_approx: bool = true
+    pub allocations_approx: bool = true
+    pub bytes_uploaded_partial: bool = true
+}
+
+@derive(Default, Copy, Eq)
+pub struct PerfFrameObservation {
+    pub draw_calls: u64 = 0
+    pub visible_objects: u64 = 0
+    pub texture_uploads: u64 = 0
+    pub bytes_uploaded: u64 = 0
+    pub cache_hits: u64 = 0
+    pub cache_misses: u64 = 0
+    pub allocations: u64 = 0
+    pub heap_bytes: u64 = 0
+    pub resident_bytes: u64 = 0
+    pub gpu_readbacks: u64 = 0
+    pub audio_queue_depth: u64 = 0
+    pub audio_underruns: u64 = 0
+    pub audio_callback_underruns: u64 = 0
+    pub audio_rejected_bytes: u64 = 0
+}
+
+pub struct PerfRecorder {
+    priv hist: Vec<u64>
+    priv frames: u64
+    priv frames_over_33ms: u64
+    priv worst_ns: u64
+    priv active_total_ns: u64
+    priv sleep_total_ns: u64
+    priv frame_start_ns: u64
+    priv last_frame_end_ns: u64
+    priv have_frame_start: bool
+    priv have_last_end: bool
+    priv pending_sleep_ns: u64
+    priv has_pending_input: bool
+    priv pending_input_ns: u64
+    priv input_events: u64
+    priv input_latency_samples: u64
+    priv input_latency_last_ns: u64
+    priv input_latency_max_ns: u64
+    priv input_latency_total_ns: u64
+    priv draw_calls: u64
+    priv visible_objects: u64
+    priv texture_uploads: u64
+    priv bytes_uploaded: u64
+    priv cache_hits: u64
+    priv cache_misses: u64
+    priv allocations: u64
+    priv heap_bytes: u64
+    priv resident_bytes: u64
+    priv gpu_readbacks: u64
+    priv audio_queue_depth: u64
+    priv audio_underruns: u64
+    priv audio_callback_underruns: u64
+    priv audio_rejected_bytes: u64
+}
+
+pub fn PerfRecorder.new() -> PerfRecorder {
+    PerfRecorder {
+        hist: Vec.filled(PERF_HIST_BINS, 0u64),
+        frames: 0,
+        frames_over_33ms: 0,
+        worst_ns: 0,
+        active_total_ns: 0,
+        sleep_total_ns: 0,
+        frame_start_ns: 0,
+        last_frame_end_ns: 0,
+        have_frame_start: false,
+        have_last_end: false,
+        pending_sleep_ns: 0,
+        has_pending_input: false,
+        pending_input_ns: 0,
+        input_events: 0,
+        input_latency_samples: 0,
+        input_latency_last_ns: 0,
+        input_latency_max_ns: 0,
+        input_latency_total_ns: 0,
+        draw_calls: 0,
+        visible_objects: 0,
+        texture_uploads: 0,
+        bytes_uploaded: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        allocations: 0,
+        heap_bytes: 0,
+        resident_bytes: 0,
+        gpu_readbacks: 0,
+        audio_queue_depth: 0,
+        audio_underruns: 0,
+        audio_callback_underruns: 0,
+        audio_rejected_bytes: 0,
+    }
+}
+
+/// Marks the start of active frame work. Time since the previous completion is
+/// remembered as pacing sleep and committed when the frame completes.
+pub fn perf_frame_begin(mut p: PerfRecorder, now_ns: u64) {
+    if p.have_last_end && now_ns >= p.last_frame_end_ns {
+        p.pending_sleep_ns = now_ns - p.last_frame_end_ns
+    } else {
+        p.pending_sleep_ns = 0
+    }
+    p.frame_start_ns = now_ns
+    p.have_frame_start = true
+}
+
+pub fn perf_note_input(mut p: PerfRecorder, now_ns: u64) {
+    p.input_events += 1
+    // A zero timestamp means the live loop has not sampled its clock yet (for
+    // example an automation request before the first frame); do not turn that
+    // into a bogus multi-second latency.
+    if now_ns == 0u64 {
+        return
+    }
+    if !p.has_pending_input || now_ns < p.pending_input_ns {
+        p.pending_input_ns = now_ns
+    }
+    p.has_pending_input = true
+}
+
+/// Completes the current frame: records interval, active work, pacing sleep,
+/// input-to-frame latency and observed render/audio/memory counters.
+pub fn perf_frame_end(mut p: PerfRecorder, now_ns: u64, obs: PerfFrameObservation) {
+    let active_ns = if p.have_frame_start && now_ns >= p.frame_start_ns {
+        now_ns - p.frame_start_ns
+    } else {
+        0u64
+    }
+    let interval_ns = if p.have_last_end && now_ns >= p.last_frame_end_ns {
+        now_ns - p.last_frame_end_ns
+    } else {
+        active_ns
+    }
+    let sleep_ns = if p.have_last_end { p.pending_sleep_ns } else { 0u64 }
+    let bin = interval_ns / PERF_HIST_BUCKET_NS
+    let idx = if bin >= PERF_HIST_BINS - 1u64 { PERF_HIST_BINS - 1u64 } else { bin }
+    p.hist[idx] += 1
+    p.frames += 1
+    if interval_ns > PERF_OVER_33MS_NS {
+        p.frames_over_33ms += 1
+    }
+    if interval_ns > p.worst_ns {
+        p.worst_ns = interval_ns
+    }
+    p.active_total_ns += active_ns
+    p.sleep_total_ns += sleep_ns
+    if p.has_pending_input && now_ns >= p.pending_input_ns {
+        let latency = now_ns - p.pending_input_ns
+        p.input_latency_samples += 1
+        p.input_latency_last_ns = latency
+        p.input_latency_total_ns += latency
+        if latency > p.input_latency_max_ns {
+            p.input_latency_max_ns = latency
+        }
+        p.has_pending_input = false
+    }
+    p.draw_calls += obs.draw_calls
+    if obs.visible_objects > p.visible_objects {
+        p.visible_objects = obs.visible_objects
+    }
+    p.texture_uploads += obs.texture_uploads
+    p.bytes_uploaded += obs.bytes_uploaded
+    p.cache_hits = obs.cache_hits
+    p.cache_misses = obs.cache_misses
+    p.allocations += obs.allocations
+    p.heap_bytes = obs.heap_bytes
+    p.resident_bytes = obs.resident_bytes
+    p.gpu_readbacks += obs.gpu_readbacks
+    p.audio_queue_depth = obs.audio_queue_depth
+    p.audio_underruns = obs.audio_underruns
+    p.audio_callback_underruns = obs.audio_callback_underruns
+    p.audio_rejected_bytes = obs.audio_rejected_bytes
+    p.last_frame_end_ns = now_ns
+    p.have_last_end = true
+    p.have_frame_start = false
+    p.pending_sleep_ns = 0
+}
+
+priv fn perf_quantile_ns(p: PerfRecorder, numerator: u64) -> u64 {
+    if p.frames == 0u64 {
+        return 0u64
+    }
+    let rank = (p.frames * numerator + 99u64) / 100u64
+    let target = if rank < 1u64 { 1u64 } else { rank }
+    let mut_seen = 0u64
+    let i: u64 = 0
+    while i < p.hist.len() {
+        mut_seen += p.hist[i]
+        if mut_seen >= target {
+            return i * PERF_HIST_BUCKET_NS
+        }
+        i += 1u64
+    }
+    p.worst_ns
+}
+
+pub fn perf_summary(p: PerfRecorder) -> PerfSummary {
+    let frames = p.frames
+    let active_avg = if frames > 0u64 { p.active_total_ns / frames } else { 0u64 }
+    let sleep_avg = if frames > 0u64 { p.sleep_total_ns / frames } else { 0u64 }
+    let latency_avg = if p.input_latency_samples > 0u64 {
+        p.input_latency_total_ns / p.input_latency_samples
+    } else {
+        0u64
+    }
+    PerfSummary {
+        frames,
+        interval_median_ns: perf_quantile_ns(p, 50u64),
+        interval_p95_ns: perf_quantile_ns(p, 95u64),
+        interval_p99_ns: perf_quantile_ns(p, 99u64),
+        interval_worst_ns: p.worst_ns,
+        frames_over_33ms: p.frames_over_33ms,
+        active_total_ns: p.active_total_ns,
+        active_avg_ns: active_avg,
+        sleep_total_ns: p.sleep_total_ns,
+        sleep_avg_ns: sleep_avg,
+        draw_calls: p.draw_calls,
+        visible_objects: p.visible_objects,
+        texture_uploads: p.texture_uploads,
+        bytes_uploaded: p.bytes_uploaded,
+        cache_hits: p.cache_hits,
+        cache_misses: p.cache_misses,
+        allocations: p.allocations,
+        heap_bytes: p.heap_bytes,
+        resident_bytes: p.resident_bytes,
+        gpu_readbacks: p.gpu_readbacks,
+        audio_queue_depth: p.audio_queue_depth,
+        audio_underruns: p.audio_underruns,
+        audio_callback_underruns: p.audio_callback_underruns,
+        audio_rejected_bytes: p.audio_rejected_bytes,
+        input_events: p.input_events,
+        input_latency_samples: p.input_latency_samples,
+        input_latency_last_ns: p.input_latency_last_ns,
+        input_latency_max_ns: p.input_latency_max_ns,
+        input_latency_avg_ns: latency_avg,
+        resident_approx: true,
+        allocations_approx: true,
+        bytes_uploaded_partial: true,
+    }
+}
+
+@derive(Default, std.Json)
+pub struct PerfExport {
+    pub version: u64 = 1
+    pub frames: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: i64 = 0
+    pub audio_backend: str = ""
+    pub overlay: bool = false
+    pub metrics: PerfSummary = PerfSummary {}
+}
+
+pub fn perf_build_export(
+    width: u32,
+    height: u32,
+    fps: i64,
+    audio_backend: str,
+    overlay: bool,
+    metrics: PerfSummary,
+) -> PerfExport {
+    PerfExport {
+        version: 1u64,
+        frames: metrics.frames,
+        width,
+        height,
+        fps,
+        audio_backend: audio_backend.clone(),
+        overlay,
+        metrics,
+    }
+}
+
+pub fn perf_export_json(export: PerfExport) -> str {
+    std.json.encode(export)
+}
+
+pub fn perf_ms_text(ns: u64) -> str {
+    let tenths = (ns + 50_000u64) / 100_000u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn perf_mb_text(bytes: u64) -> str {
+    let tenths = (bytes * 10u64 + 524_288u64) / 1_048_576u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+pub fn perf_overlay_lines(summary: PerfSummary) -> Vec<str> {
+    let lines: Vec<str> = []
+    let median = perf_ms_text(summary.interval_median_ns)
+    let p95 = perf_ms_text(summary.interval_p95_ns)
+    let p99 = perf_ms_text(summary.interval_p99_ns)
+    let worst = perf_ms_text(summary.interval_worst_ns)
+    lines.push(
+        "FR ${summary.frames} P50 $median P95 $p95 P99 $p99 MAX $worst >33 ${summary.frames_over_33ms}",
+    )
+    let work = perf_ms_text(summary.active_avg_ns)
+    let sleep = perf_ms_text(summary.sleep_avg_ns)
+    lines.push(
+        "WORK $work SLEEP $sleep DRAW ${summary.draw_calls} VIS ${summary.visible_objects}",
+    )
+    let mem = perf_mb_text(summary.resident_bytes)
+    lines.push(
+        "TEX ${summary.texture_uploads} UPLOAD ${summary.bytes_uploaded} HIT ${summary.cache_hits} MISS ${summary.cache_misses}",
+    )
+    lines.push(
+        "ALLOC ${summary.allocations} MEM $mem MB GPU-RD ${summary.gpu_readbacks}",
+    )
+    let lat = perf_ms_text(summary.input_latency_last_ns)
+    lines.push(
+        "AUDIO Q ${summary.audio_queue_depth} UNDER ${summary.audio_underruns}/${summary.audio_callback_underruns} REJ ${summary.audio_rejected_bytes} LAT $lat",
+    )
+    lines
+}
+
+/// 3x5 compact uppercase glyph rows (bit 2 = leftmost pixel).
+priv fn perf_glyph(c: u32) -> [u8; 5] {
+    match c {
+        48u32 => [7u8, 5u8, 5u8, 5u8, 7u8],
+        49u32 => [2u8, 6u8, 2u8, 2u8, 7u8],
+        50u32 => [7u8, 1u8, 7u8, 4u8, 7u8],
+        51u32 => [7u8, 1u8, 7u8, 1u8, 7u8],
+        52u32 => [5u8, 5u8, 7u8, 1u8, 1u8],
+        53u32 => [7u8, 4u8, 7u8, 1u8, 7u8],
+        54u32 => [7u8, 4u8, 7u8, 5u8, 7u8],
+        55u32 => [7u8, 1u8, 1u8, 1u8, 1u8],
+        56u32 => [7u8, 5u8, 7u8, 5u8, 7u8],
+        57u32 => [7u8, 5u8, 7u8, 1u8, 7u8],
+        65u32 => [2u8, 5u8, 7u8, 5u8, 5u8],
+        66u32 => [6u8, 5u8, 6u8, 5u8, 6u8],
+        67u32 => [3u8, 4u8, 4u8, 4u8, 3u8],
+        68u32 => [6u8, 5u8, 5u8, 5u8, 6u8],
+        69u32 => [7u8, 4u8, 6u8, 4u8, 7u8],
+        70u32 => [7u8, 4u8, 6u8, 4u8, 4u8],
+        71u32 => [3u8, 4u8, 5u8, 5u8, 3u8],
+        72u32 => [5u8, 5u8, 7u8, 5u8, 5u8],
+        73u32 => [7u8, 2u8, 2u8, 2u8, 7u8],
+        74u32 => [1u8, 1u8, 1u8, 5u8, 2u8],
+        75u32 => [5u8, 5u8, 6u8, 5u8, 5u8],
+        76u32 => [4u8, 4u8, 4u8, 4u8, 7u8],
+        77u32 => [5u8, 7u8, 7u8, 5u8, 5u8],
+        78u32 => [5u8, 7u8, 7u8, 7u8, 5u8],
+        79u32 => [7u8, 5u8, 5u8, 5u8, 7u8],
+        80u32 => [6u8, 5u8, 6u8, 4u8, 4u8],
+        81u32 => [7u8, 5u8, 5u8, 7u8, 1u8],
+        82u32 => [6u8, 5u8, 6u8, 5u8, 5u8],
+        83u32 => [3u8, 4u8, 2u8, 1u8, 6u8],
+        84u32 => [7u8, 2u8, 2u8, 2u8, 2u8],
+        85u32 => [5u8, 5u8, 5u8, 5u8, 7u8],
+        86u32 => [5u8, 5u8, 5u8, 5u8, 2u8],
+        87u32 => [5u8, 5u8, 7u8, 7u8, 5u8],
+        88u32 => [5u8, 5u8, 2u8, 5u8, 5u8],
+        89u32 => [5u8, 5u8, 2u8, 2u8, 2u8],
+        90u32 => [7u8, 1u8, 2u8, 4u8, 7u8],
+        46u32 => [0u8, 0u8, 0u8, 0u8, 2u8],
+        44u32 => [0u8, 0u8, 0u8, 2u8, 4u8],
+        58u32 => [0u8, 2u8, 0u8, 2u8, 0u8],
+        47u32 => [1u8, 1u8, 2u8, 4u8, 4u8],
+        43u32 => [0u8, 2u8, 7u8, 2u8, 0u8],
+        45u32 => [0u8, 0u8, 7u8, 0u8, 0u8],
+        37u32 => [5u8, 1u8, 2u8, 4u8, 5u8],
+        62u32 => [4u8, 2u8, 1u8, 2u8, 4u8],
+        60u32 => [1u8, 2u8, 4u8, 2u8, 1u8],
+        61u32 => [0u8, 7u8, 0u8, 7u8, 0u8],
+        95u32 => [0u8, 0u8, 0u8, 0u8, 7u8],
+        124u32 => [2u8, 2u8, 2u8, 2u8, 2u8],
+        63u32 => [7u8, 1u8, 3u8, 0u8, 2u8],
+        33u32 => [2u8, 2u8, 2u8, 0u8, 2u8],
+        35u32 => [5u8, 7u8, 5u8, 7u8, 5u8],
+        40u32 => [2u8, 4u8, 4u8, 4u8, 2u8],
+        41u32 => [2u8, 1u8, 1u8, 1u8, 2u8],
+        _ => [0u8, 0u8, 0u8, 0u8, 0u8],
+    }
+}
+
+priv fn perf_blend_pixel(
+    mut frame: classicuo.graphics.SoftwareFrame,
+    x: i32,
+    y: i32,
+    red: u8,
+    green: u8,
+    blue: u8,
+    alpha: u8,
+) {
+    if x < 0 || y < 0 || x >= frame.width.to_i32() || y >= frame.height.to_i32() {
+        return
+    }
+    let at = (y.to_u64() * frame.width.to_u64() + x.to_u64()) * 4u64
+    if at + 3u64 >= frame.pixels.len() {
+        return
+    }
+    let a = alpha.to_u64()
+    let da = frame.pixels[at + 3u64].to_u64()
+    let inv = 255u64 - a
+    let out_a = a + da * inv / 255u64
+    if out_a == 0u64 {
+        return
+    }
+    let sr = red.to_u64()
+    let sg = green.to_u64()
+    let sb = blue.to_u64()
+    let dr = frame.pixels[at].to_u64()
+    let dg = frame.pixels[at + 1u64].to_u64()
+    let db = frame.pixels[at + 2u64].to_u64()
+    let out_r = (sr * a + dr * da * inv / 255u64) / out_a
+    let out_g = (sg * a + dg * da * inv / 255u64) / out_a
+    let out_b = (sb * a + db * da * inv / 255u64) / out_a
+    let cap_a = if out_a > 255u64 { 255u64 } else { out_a }
+    frame.pixels[at] = if out_r > 255u64 { 255u8 } else { out_r.to_u8() }
+    frame.pixels[at + 1u64] = if out_g > 255u64 { 255u8 } else { out_g.to_u8() }
+    frame.pixels[at + 2u64] = if out_b > 255u64 { 255u8 } else { out_b.to_u8() }
+    frame.pixels[at + 3u64] = cap_a.to_u8()
+}
+
+priv fn perf_fill_rect(
+    mut frame: classicuo.graphics.SoftwareFrame,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    red: u8,
+    green: u8,
+    blue: u8,
+    alpha: u8,
+) {
+    let yy = 0i32
+    while yy < h {
+        let xx = 0i32
+        while xx < w {
+            perf_blend_pixel(mut frame, x0 + xx, y0 + yy, red, green, blue, alpha)
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+/// Draws a compact metrics panel onto `frame` when `enabled`; leaves pixels
+/// untouched and returns false otherwise. Works on opaque CPU frames and on
+/// transparent GPU overlay frames.
+pub fn perf_draw_overlay(
+    mut frame: classicuo.graphics.SoftwareFrame,
+    summary: PerfSummary,
+    enabled: bool,
+) -> bool {
+    if !enabled || frame.width == 0u32 || frame.height == 0u32 {
+        return false
+    }
+    let lines = perf_overlay_lines(summary)
+    let scale: i32 = if frame.width >= 480u32 && frame.height >= 320u32 { 2 } else { 1 }
+    let mut_max: u64 = 0
+    for i in 0..lines.len() {
+        let n = lines[i].len()
+        if n > mut_max {
+            mut_max = n
+        }
+    }
+    let char_w = 4i32 * scale
+    let line_h = 7i32 * scale
+    let pad = 3i32 * scale
+    let panel_w = min_i32(frame.width.to_i32(), pad * 2 + mut_max.to_i32() * char_w)
+    let panel_h = min_i32(
+        frame.height.to_i32(),
+        pad * 2 + lines.len().to_i32() * line_h,
+    )
+    perf_fill_rect(mut frame, 0, 0, panel_w, panel_h, 8, 12, 20, 210)
+    perf_fill_rect(mut frame, 0, 0, panel_w, scale, 80, 150, 220, 255)
+    perf_fill_rect(mut frame, 0, panel_h - scale, panel_w, scale, 80, 150, 220, 255)
+    let line_y = pad
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let glyph_x = pad
+        for c: u32 in line.chars() {
+            let glyph = perf_glyph(c)
+            let row: u64 = 0
+            while row < 5u64 {
+                let bits = glyph[row]
+                let col: u64 = 0
+                while col < 3u64 {
+                    let bit = 4u64 >> col
+                    if bits.to_u64() & bit != 0u64 {
+                        let px = glyph_x + (col.to_i32() * scale)
+                        let py = line_y + (row.to_i32() * scale)
+                        perf_fill_rect(mut frame, px, py, scale, scale, 232, 240, 224, 255)
+                    }
+                    col += 1u64
+                }
+                row += 1u64
+            }
+            glyph_x += char_w
+        }
+        line_y += line_h
+    }
+    true
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}

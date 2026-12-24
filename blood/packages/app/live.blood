@@ -112,6 +112,18 @@ priv struct App8LiveRuntime {
     last_window_title: str
     window_title_applied: bool
     window_runtime: AppWindowRuntime
+    perf: PerfRecorder
+    perf_overlay: bool
+    perf_json_path: Option<str>
+    perf_now_ns: u64
+    perf_window_active: bool
+    perf_prev_draws: u64
+    perf_prev_uploads: u64
+    perf_prev_textures: u64
+    perf_prev_allocations: u64
+    perf_gpu_readbacks_pending: u64
+    perf_json_written: bool
+    perf_json_error: str
 }
 
 @derive(Eq)
@@ -234,6 +246,11 @@ priv struct App8LiveReport {
     packet_log_pending: u64
     packet_log_closed: bool
     packet_log_error: str
+    perf: PerfSummary
+    perf_json_written: bool
+    perf_json_path: str
+    perf_json_error: str
+    perf_overlay: bool
 }
 
 /// Parses `HOST:PORT` (IPv6 literals may be bracketed as `[addr]:port`).
@@ -659,6 +676,18 @@ priv fn app11_live_start_core(
         last_window_title: "",
         window_title_applied: false,
         window_runtime: AppWindowRuntime.new(w.to_i32(), h.to_i32()),
+        perf: PerfRecorder.new(),
+        perf_overlay: app8_perf_env_overlay(),
+        perf_json_path: app8_perf_env_json(),
+        perf_now_ns: 0u64,
+        perf_window_active: false,
+        perf_prev_draws: 0u64,
+        perf_prev_uploads: 0u64,
+        perf_prev_textures: 0u64,
+        perf_prev_allocations: 0u64,
+        perf_gpu_readbacks_pending: 0u64,
+        perf_json_written: false,
+        perf_json_error: "",
     }
 }
 
@@ -1279,6 +1308,10 @@ priv fn app9_direction_for_scalar(scalar: u32) -> Option<classicuo.game.Directio
 }
 
 priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
+    match ev {
+        .None | .Quit | .Close => {},
+        _ => perf_note_input(mut rt.perf, rt.perf_now_ns),
+    }
     if rt.session.plugin_process_sdl_event(app5_input_sdl_code(ev)) != 0 {
         rt.events_applied += 1
         return
@@ -1923,14 +1956,19 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
     if rt.render_failed {
         return .None
     }
-    app8_live_prepare(mut rt, std.sys.Clock.now())
+    rt.perf_now_ns = std.sys.Clock.now()
+    perf_frame_begin(mut rt.perf, rt.perf_now_ns)
+    app8_live_prepare(mut rt, rt.perf_now_ns)
     if !rt.automation.dir.is_empty() && rt.automation.layer != "world" {
         // The fixed-canvas login screen replaces the world entirely.
         if app11_interactive_login_overlay(mut rt)? is .Some(login_frame) {
+            let shown = app8_perf_overlay_frame(mut rt, move login_frame)
+            let upload = app8_perf_cpu_upload_bytes(rt, shown)
             rt.frames_rendered += 1
-            rt.last_frame = .Some(login_frame.clone())
+            rt.last_frame = .Some(shown.clone())
             app8_live_flush_screenshots(mut rt)
-            return .Some(login_frame)
+            app8_perf_frame_done(mut rt, upload)
+            return .Some(shown)
         }
     }
     let maybe = app8_live_render_frame(mut rt)?
@@ -1938,18 +1976,174 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
         if rt.automation.layer == "world" {
             rt.automation.world = .Some(base.clone())
         }
-        let frame = if rt.interactive is .Some(_) {
-            let overlaid = app11_interactive_overlay(mut rt, base)?
-            overlaid
+        let overlaid = if rt.interactive is .Some(_) {
+            app11_interactive_overlay(mut rt, base)?
         } else {
             base
         }
+        let frame = app8_perf_overlay_frame(mut rt, move overlaid)
+        let upload = app8_perf_cpu_upload_bytes(rt, frame)
         rt.frames_rendered += 1
         rt.last_frame = .Some(frame.clone())
         app8_live_flush_screenshots(mut rt)
+        app8_perf_frame_done(mut rt, upload)
         return .Some(frame)
     }
     .None
+}
+
+priv fn app8_perf_env_overlay() -> bool needs { std.sys.Env } {
+    for name in ["CLASSICUO_PERF_OVERLAY", "BLOODUO_PERF_OVERLAY"] {
+        if std.sys.Env.var(name) is .Some(value) {
+            let lower = std.text.lower(value.trim())
+            if lower == "1" || lower == "true" || lower == "on" || lower == "yes" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn app8_perf_env_json() -> Option<str> needs { std.sys.Env } {
+    for name in ["CLASSICUO_PERF_JSON", "BLOODUO_PERF_JSON"] {
+        if std.sys.Env.var(name) is .Some(value) {
+            if !value.trim().is_empty() {
+                return .Some(value.trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn app8_perf_cpu_upload_bytes(rt: App8LiveRuntime, frame: classicuo.graphics.SoftwareFrame) -> u64 {
+    if rt.perf_window_active {
+        frame.width.to_u64() * frame.height.to_u64() * 4u64
+    } else {
+        0u64
+    }
+}
+
+priv fn app8_perf_overlay_frame(
+    mut rt: App8LiveRuntime,
+    move frame: classicuo.graphics.SoftwareFrame,
+) -> classicuo.graphics.SoftwareFrame {
+    if rt.perf_overlay {
+        let _ = perf_draw_overlay(mut frame, perf_summary(rt.perf), true)
+    }
+    frame
+}
+
+priv fn app8_perf_overlay_option(
+    mut rt: App8LiveRuntime,
+    move overlay: Option<classicuo.graphics.SoftwareFrame>,
+    width: u32,
+    height: u32,
+) -> Option<classicuo.graphics.SoftwareFrame> {
+    if !rt.perf_overlay {
+        return overlay
+    }
+    let mut_frame = match move overlay {
+        .Some(frame) => frame,
+        .None => classicuo.graphics.SoftwareFrame.new(width, height, [0u8, 0u8, 0u8, 0u8]),
+    }
+    let _ = perf_draw_overlay(mut mut_frame, perf_summary(rt.perf), true)
+    .Some(mut_frame)
+}
+
+priv fn app8_perf_collect(
+    mut rt: App8LiveRuntime,
+    upload_bytes: u64,
+) -> PerfFrameObservation {
+    let snap = rt.session.snapshot()
+    let mut_obs = PerfFrameObservation {
+        bytes_uploaded: upload_bytes,
+        audio_queue_depth: rt.audio.queued_bytes(),
+        audio_underruns: rt.audio.backend_underruns(),
+        audio_callback_underruns: rt.audio.callback_underrun_frames(),
+        audio_rejected_bytes: rt.audio.dropped_bytes(),
+        gpu_readbacks: rt.perf_gpu_readbacks_pending,
+    }
+    rt.perf_gpu_readbacks_pending = 0
+    if rt.world is .Some(stage) {
+        let ws = stage.last_stats
+        let cache = stage.renderer.cache_stats()
+        let draws = ws.land_drawn + ws.statics_drawn + ws.multi_parts_drawn
+            + ws.mobiles_drawn + ws.items_drawn + ws.effects_drawn
+            + ws.gumps_drawn + ws.texts_drawn + ws.lights_drawn
+        let visible = if ws.sprites_total > 0u64 {
+            ws.sprites_total
+        } else {
+            ws.land_drawn + ws.statics_drawn + ws.mobiles_drawn + ws.items_drawn + ws.effects_drawn
+        }
+        let tex_total = cache.textures_created
+        let tex_delta = if tex_total >= rt.perf_prev_textures {
+            tex_total - rt.perf_prev_textures
+        } else {
+            tex_total
+        }
+        rt.perf_prev_textures = tex_total
+        let alloc_total = cache.art_decoded + cache.gumps_decoded + cache.texmaps_decoded
+            + cache.lights_decoded + cache.texts_decoded + cache.animation_groups_decoded
+            + cache.textures_created
+        let alloc_delta = if alloc_total >= rt.perf_prev_allocations {
+            alloc_total - rt.perf_prev_allocations
+        } else {
+            alloc_total
+        }
+        rt.perf_prev_allocations = alloc_total
+        mut_obs.draw_calls = draws
+        mut_obs.visible_objects = visible
+        mut_obs.texture_uploads = tex_delta
+        mut_obs.allocations = alloc_delta
+        mut_obs.cache_hits = cache.hits
+        mut_obs.cache_misses = cache.misses
+    } else {
+        let stats = rt.render.renderer.software_stats()
+        let draws = if stats.draw_calls >= rt.perf_prev_draws {
+            stats.draw_calls - rt.perf_prev_draws
+        } else {
+            stats.draw_calls
+        }
+        rt.perf_prev_draws = stats.draw_calls
+        let uploads = if stats.uploads >= rt.perf_prev_uploads {
+            stats.uploads - rt.perf_prev_uploads
+        } else {
+            stats.uploads
+        }
+        rt.perf_prev_uploads = stats.uploads
+        mut_obs.draw_calls = draws
+        mut_obs.texture_uploads = uploads
+        mut_obs.allocations = uploads
+        let mut_visible = snap.mobiles + snap.items
+        if rt.interactive is .Some(a) {
+            mut_obs.draw_calls += a.last_stats.draw_calls
+            mut_visible += a.last_stats.nodes_drawn
+            mut_obs.cache_hits = a.last_stats.text_texture_hits
+            mut_obs.cache_misses = a.last_stats.text_texture_misses
+        }
+        mut_obs.visible_objects = mut_visible
+    }
+    if upload_bytes > 0u64 {
+        mut_obs.texture_uploads += 1u64
+    }
+    let frame_bytes = rt.width.to_u64() * rt.height.to_u64() * 4u64
+    let overlay_bytes = if rt.perf_overlay { frame_bytes } else { 0u64 }
+    let resident = frame_bytes + overlay_bytes + upload_bytes + rt.audio.queued_bytes()
+    mut_obs.resident_bytes = resident
+    mut_obs.heap_bytes = resident
+    mut_obs
+}
+
+priv fn app8_perf_frame_done(mut rt: App8LiveRuntime, upload_bytes: u64)
+    needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let obs = app8_perf_collect(mut rt, upload_bytes)
+    perf_frame_end(mut rt.perf, now, obs)
+    rt.perf_now_ns = now
+}
+
+priv fn app8_perf_note_readback(mut rt: App8LiveRuntime) {
+    rt.perf_gpu_readbacks_pending += 1u64
 }
 
 priv fn app9_live_enable_gpu(
@@ -2021,7 +2215,9 @@ priv fn app8_live_gpu_window_frame(
     if rt.render_failed {
         return (true, false, last_surface, false)
     }
-    app8_live_prepare(mut rt, std.sys.Clock.now())
+    rt.perf_now_ns = std.sys.Clock.now()
+    perf_frame_begin(mut rt.perf, rt.perf_now_ns)
+    app8_live_prepare(mut rt, rt.perf_now_ns)
     app8_live_sync_window_environment(mut rt, mut win)
     rt.window_runtime.apply_backend(mut win)
     if rt.should_close || rt.render_failed {
@@ -2044,13 +2240,16 @@ priv fn app8_live_gpu_window_frame(
                 [2u8, 3u8, 5u8, 255u8],
             ),
         }
+        let shown = app8_perf_overlay_frame(mut rt, move frame)
+        let upload = shown.width.to_u64() * shown.height.to_u64() * 4u64
         rt.frames_rendered += 1
-        rt.last_frame = .Some(frame.clone())
-        let ok = win.present_frame(frame)
+        rt.last_frame = .Some(shown.clone())
+        let ok = win.present_frame(shown)
         if !ok {
             let _ = write_line("gpu: login present_frame failed")
             rt.render_failed = true
         }
+        app8_perf_frame_done(mut rt, upload)
         return (true, ok, last_surface, true)
     }
     let stage_opt = std.mem.take(mut rt.world)
@@ -2075,6 +2274,7 @@ priv fn app8_live_gpu_window_frame(
                         if rt.screenshot_requests > rt.screenshots_written {
                             if stage.renderer.debug_readback() is .Some(readback) {
                                 rt.last_frame = .Some(readback)
+                                app8_perf_note_readback(mut rt)
                             }
                         }
                         let surface = stage.gpu_surface()
@@ -2092,7 +2292,7 @@ priv fn app8_live_gpu_window_frame(
                             let _ = write_line("gpu: external surface bind failed (surface=${surface}), falling back")
                         }
                         if mut_gpu_ok && surface != 0u64 {
-                            let overlay: Option<classicuo.graphics.SoftwareFrame> = if rt.interactive is .Some(_) {
+                            let overlay_base: Option<classicuo.graphics.SoftwareFrame> = if rt.interactive is .Some(_) {
                                 match app11_interactive_overlay_only(mut rt)? {
                                     .Some(pair) => .Some(pair.0),
                                     .None => .None,
@@ -2100,12 +2300,19 @@ priv fn app8_live_gpu_window_frame(
                             } else {
                                 .None
                             }
+                            let overlay = app8_perf_overlay_option(mut rt, move overlay_base, rt.width, rt.height)
+                            let upload = if overlay is .Some(_) {
+                                rt.width.to_u64() * rt.height.to_u64() * 4u64
+                            } else {
+                                0u64
+                            }
                             rt.frames_rendered += 1
                             if !rt.automation.dir.is_empty() { rt.automation.last_metal = true }
                             if !rt.automation.layer.is_empty() {
                                 rt.automation.metal = true
                                 if rt.world is .Some(active) {
                                     rt.automation.world = active.renderer.debug_readback()
+                                    app8_perf_note_readback(mut rt)
                                 }
                                 rt.automation.overlay = overlay.clone()
                             }
@@ -2114,22 +2321,26 @@ priv fn app8_live_gpu_window_frame(
                                 let _ = write_line("gpu: present_world_overlay failed")
                                 rt.render_failed = true
                             }
+                            app8_perf_frame_done(mut rt, upload)
                             return (true, ok, bound_surface, mut_gpu_ok)
                         }
                         // Binding failed (e.g. resize): fall through to CPU for this frame.
                         let maybe = app8_live_render_frame(mut rt)?
                         if maybe is .Some(base) {
-                            let frame = if rt.interactive is .Some(_) {
+                            let overlaid = if rt.interactive is .Some(_) {
                                 app11_interactive_overlay(mut rt, base)?
                             } else {
                                 base
                             }
+                            let frame = app8_perf_overlay_frame(mut rt, move overlaid)
+                            let upload = frame.width.to_u64() * frame.height.to_u64() * 4u64
                             rt.frames_rendered += 1
                             rt.last_frame = .Some(frame.clone())
                             if !win.present_frame(frame) {
                                 let _ = write_line("gpu: fallback present_frame failed")
                                 rt.render_failed = true
                             }
+                            app8_perf_frame_done(mut rt, upload)
                             return (true, false, bound_surface, false)
                         }
                         return (true, false, bound_surface, false)
@@ -2149,16 +2360,19 @@ priv fn app8_live_gpu_window_frame(
     // Metal backend unavailable/disabled: render this frame on CPU.
     let maybe = app8_live_render_frame(mut rt)?
     if maybe is .Some(base) {
-        let frame = if rt.interactive is .Some(_) {
+        let overlaid = if rt.interactive is .Some(_) {
             app11_interactive_overlay(mut rt, base)?
         } else {
             base
         }
+        let frame = app8_perf_overlay_frame(mut rt, move overlaid)
+        let upload = frame.width.to_u64() * frame.height.to_u64() * 4u64
         rt.frames_rendered += 1
         rt.last_frame = .Some(frame.clone())
         if !win.present_frame(frame) {
             rt.render_failed = true
         }
+        app8_perf_frame_done(mut rt, upload)
         return (true, false, last_surface, false)
     }
     (true, false, last_surface, false)
@@ -2196,6 +2410,31 @@ priv fn app8_live_finish(mut rt: App8LiveRuntime) -> App8FinishResult
                 result.recorded = true
                 result.png_bytes = bytes
             }
+        }
+    }
+    let json_path = rt.perf_json_path.clone()
+    if json_path is .Some(path) {
+        let export = perf_build_export(
+            rt.width,
+            rt.height,
+            rt.fps,
+            rt.audio.backend_name(),
+            rt.perf_overlay,
+            perf_summary(rt.perf),
+        )
+        let json = perf_export_json(export)
+        let wrote = try {
+            std.sys.write_text(path, json)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                rt.perf_json_error = "failed to write '$path' ($kind)"
+                false
+            }
+        }
+        if wrote {
+            rt.perf_json_written = true
+            rt.perf_json_error = ""
         }
     }
     app8_live_shutdown(mut rt)
@@ -2374,6 +2613,11 @@ priv fn app8_live_report(rt: App8LiveRuntime, finished: App8FinishResult) -> App
         packet_log_pending: rt.session.packet_log_pending(),
         packet_log_closed: rt.session.packet_log_closed(),
         packet_log_error: rt.session.packet_log_error(),
+        perf: perf_summary(rt.perf),
+        perf_json_written: rt.perf_json_written,
+        perf_json_path: match rt.perf_json_path.clone() { .Some(path) => path, .None => "" },
+        perf_json_error: rt.perf_json_error.clone(),
+        perf_overlay: rt.perf_overlay,
     }
 }
 
@@ -2434,6 +2678,23 @@ priv fn app8_print_live_report(report: App8LiveReport, finished: App8FinishResul
         line.push(", packet_log_error=${report.packet_log_error}")
     }
     let _ = write_line(line)
+    let perf = report.perf
+    let perf_line = "perf: frames=${perf.frames}, p50_ns=${perf.interval_median_ns}, "
+    perf_line.push("p95_ns=${perf.interval_p95_ns}, p99_ns=${perf.interval_p99_ns}, worst_ns=${perf.interval_worst_ns}, ")
+    perf_line.push("over_33ms=${perf.frames_over_33ms}, active_avg_ns=${perf.active_avg_ns}, sleep_avg_ns=${perf.sleep_avg_ns}, ")
+    perf_line.push("draw_calls=${perf.draw_calls}, visible_objects=${perf.visible_objects}, texture_uploads=${perf.texture_uploads}, ")
+    perf_line.push("bytes_uploaded=${perf.bytes_uploaded}, cache_hits=${perf.cache_hits}, cache_misses=${perf.cache_misses}, ")
+    perf_line.push("allocations=${perf.allocations}, heap_bytes=${perf.heap_bytes}, resident_bytes=${perf.resident_bytes}, gpu_readbacks=${perf.gpu_readbacks}, ")
+    perf_line.push("audio_queue_depth=${perf.audio_queue_depth}, audio_underruns=${perf.audio_underruns}, ")
+    perf_line.push("audio_callback_underruns=${perf.audio_callback_underruns}, audio_rejected_bytes=${perf.audio_rejected_bytes}, ")
+    perf_line.push("input_events=${perf.input_events}, input_latency_last_ns=${perf.input_latency_last_ns}, ")
+    perf_line.push("input_latency_max_ns=${perf.input_latency_max_ns}, input_latency_avg_ns=${perf.input_latency_avg_ns}, ")
+    perf_line.push("overlay=${report.perf_overlay}, resident_approx=${perf.resident_approx}, allocations_approx=${perf.allocations_approx}, bytes_uploaded_partial=${perf.bytes_uploaded_partial}, ")
+    perf_line.push("json_written=${report.perf_json_written}, json_path=${report.perf_json_path}")
+    if !report.perf_json_error.is_empty() {
+        perf_line.push(", json_error=${report.perf_json_error}")
+    }
+    let _ = write_line(perf_line)
     if !finished.write_error.is_empty() {
         let _ = write_line("error: ${finished.write_error}")
     }
@@ -2541,6 +2802,15 @@ priv fn app8_live_flush_screenshots(mut rt: App8LiveRuntime)
     }
 }
 
+priv fn app8_live_apply_perf_options(mut rt: App8LiveRuntime, options: AppOptions) {
+    if options.perf_overlay {
+        rt.perf_overlay = true
+    }
+    if options.perf_json is .Some(path) {
+        rt.perf_json_path = .Some(path.clone())
+    }
+}
+
 priv fn app8_live_run_headless(
     options: AppOptions,
     version: u32,
@@ -2592,6 +2862,7 @@ priv fn app8_live_run_headless(
             options.create_profession,
         )
     }
+    app8_live_apply_perf_options(mut rt, options)
     if !rt.connected {
         let _ = write_line("error: could not connect to $host:$port")
         let finished = app8_live_finish(mut rt)
@@ -2677,7 +2948,9 @@ priv fn app8_live_sync_window_title(
 priv fn app8_live_sync_window(
     mut rt: App8LiveRuntime,
     mut win: classicuo.graphics.UiWindowBackend,
-) needs { ui.WindowHost } {
+) needs { ui.WindowHost, std.sys.Clock } {
+    rt.perf_now_ns = std.sys.Clock.now()
+    rt.perf_window_active = true
     app8_live_sync_window_environment(mut rt, mut win)
     app8_live_sync_window_title(mut rt, mut win)
     rt.window_runtime.apply_backend(mut win)
@@ -2737,6 +3010,7 @@ priv fn app8_live_run_window(
             options.create_profession,
         )
     }
+    app8_live_apply_perf_options(mut rt, options)
     if !rt.connected {
         let _ = write_line("error: could not connect to $host:$port")
         let finished = app8_live_finish(mut rt)

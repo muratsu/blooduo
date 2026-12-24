@@ -1,0 +1,290 @@
+// Deterministic tests for classicuo.app performance instrumentation, overlay
+// rendering, JSON export and live runtime/report wiring.
+
+namespace classicuo.app
+
+test "perf recorder separates active work sleep quantiles and input latency" {
+    let p = PerfRecorder.new()
+    let begin: u64 = 0
+    let end_prev: u64 = 0
+    for i in 0..100 {
+        let interval = if i == 99u64 {
+            50_000_000u64
+        } else if i < 50u64 {
+            10_000_000u64
+        } else {
+            20_000_000u64
+        }
+        if i > 0u64 {
+            begin = end_prev + (interval - 10_000_000u64)
+        }
+        perf_frame_begin(mut p, begin)
+        if i == 7u64 {
+            perf_note_input(mut p, begin + 2_000_000u64)
+        }
+        let end = begin + 10_000_000u64
+        let obs = PerfFrameObservation {
+            draw_calls: 4u64,
+            visible_objects: if i == 0u64 { 3u64 } else { 2u64 },
+            texture_uploads: if i == 0u64 { 1u64 } else { 0u64 },
+            bytes_uploaded: 100u64,
+            cache_hits: i + 1u64,
+            cache_misses: 2u64,
+            allocations: 1u64,
+            resident_bytes: 4096u64 + i,
+            heap_bytes: 4096u64 + i,
+            gpu_readbacks: if i == 0u64 { 1u64 } else { 0u64 },
+            audio_queue_depth: 512u64 + i,
+            audio_underruns: 1u64,
+            audio_callback_underruns: 2u64,
+            audio_rejected_bytes: 7u64,
+        }
+        perf_frame_end(mut p, end, obs)
+        end_prev = end
+    }
+    let s = perf_summary(p)
+    assert s.frames == 100u64
+    assert s.interval_median_ns == 10_000_000u64
+    assert s.interval_p95_ns == 20_000_000u64
+    assert s.interval_p99_ns == 20_000_000u64
+    assert s.interval_worst_ns == 50_000_000u64
+    assert s.frames_over_33ms == 1u64
+    assert s.active_total_ns == 1_000_000_000u64
+    assert s.sleep_total_ns == 530_000_000u64
+    assert s.active_avg_ns == 10_000_000u64
+    assert s.sleep_avg_ns == 5_300_000u64
+    assert s.input_events == 1u64 && s.input_latency_samples == 1u64
+    assert s.input_latency_last_ns == 8_000_000u64
+    assert s.input_latency_max_ns == 8_000_000u64
+    assert s.input_latency_avg_ns == 8_000_000u64
+    assert s.draw_calls == 400u64
+    assert s.visible_objects == 3u64
+    assert s.texture_uploads == 1u64
+    assert s.bytes_uploaded == 10_000u64
+    assert s.cache_hits == 100u64 && s.cache_misses == 2u64
+    assert s.allocations == 100u64
+    assert s.resident_bytes == 4195u64
+    assert s.gpu_readbacks == 1u64
+    assert s.audio_queue_depth == 611u64
+    assert s.audio_underruns == 1u64 && s.audio_callback_underruns == 2u64
+    assert s.audio_rejected_bytes == 7u64
+    assert s.resident_approx && s.allocations_approx && s.bytes_uploaded_partial
+}
+
+test "perf overlay lines and pixels are deterministic and toggleable" {
+    let summary = PerfSummary {
+        frames: 120u64,
+        interval_median_ns: 16_600_000u64,
+        interval_p95_ns: 20_000_000u64,
+        interval_p99_ns: 33_000_000u64,
+        interval_worst_ns: 45_000_000u64,
+        frames_over_33ms: 2u64,
+        active_avg_ns: 4_200_000u64,
+        sleep_avg_ns: 12_400_000u64,
+        draw_calls: 420u64,
+        visible_objects: 17u64,
+        texture_uploads: 5u64,
+        bytes_uploaded: 1_200_000u64,
+        cache_hits: 99u64,
+        cache_misses: 3u64,
+        allocations: 7u64,
+        resident_bytes: 12_582_912u64,
+        gpu_readbacks: 1u64,
+        audio_queue_depth: 2048u64,
+        audio_underruns: 0u64,
+        audio_callback_underruns: 0u64,
+        audio_rejected_bytes: 0u64,
+        input_latency_last_ns: 3_500_000u64,
+        input_latency_max_ns: 8_000_000u64,
+    }
+    let lines = perf_overlay_lines(summary)
+    assert lines.len() == 5u64
+    assert lines[0].contains("P50 16.6")
+    assert lines[0].contains("P95 20.0")
+    assert lines[0].contains("P99 33.0")
+    assert lines[0].contains("MAX 45.0")
+    assert lines[0].contains(">33 2")
+    assert lines[1].contains("DRAW 420")
+    assert lines[1].contains("VIS 17")
+    assert lines[2].contains("TEX 5")
+    assert lines[3].contains("GPU-RD 1")
+    assert lines[4].contains("AUDIO Q 2048")
+    assert lines[4].contains("LAT 3.5")
+
+    let frame = classicuo.graphics.SoftwareFrame.new(320u32, 240u32, [0u8, 0u8, 0u8, 255u8])
+    let changed = perf_draw_overlay(mut frame, summary, false)
+    assert !changed
+    if frame.pixel(2u32, 2u32) is .Some(pixel) {
+        assert pixel[0] == 0u8 && pixel[1] == 0u8 && pixel[2] == 0u8 && pixel[3] == 255u8
+    } else {
+        assert false
+    }
+    let drawn = perf_draw_overlay(mut frame, summary, true)
+    assert drawn
+    if frame.pixel(2u32, 2u32) is .Some(pixel) {
+        assert pixel != [0u8, 0u8, 0u8, 255u8]
+        assert pixel[3] == 255u8
+    } else {
+        assert false
+    }
+    // The panel/text must touch more than a single pixel and stay deterministic.
+    let changed_pixels: u64 = 0
+    for y in 0u32..32u32 {
+        for x in 0u32..200u32 {
+            if frame.pixel(x, y) is .Some(px) {
+                if px != [0u8, 0u8, 0u8, 255u8] {
+                    changed_pixels += 1u64
+                }
+            }
+        }
+    }
+    assert changed_pixels > 100u64
+
+    let transparent = classicuo.graphics.SoftwareFrame.new(320u32, 240u32, [0u8, 0u8, 0u8, 0u8])
+    let overlay_drawn = perf_draw_overlay(mut transparent, summary, true)
+    assert overlay_drawn
+    if transparent.pixel(2u32, 2u32) is .Some(px) {
+        assert px[3] > 0u8
+    } else {
+        assert false
+    }
+    let opaque_text_pixels: u64 = 0
+    for y in 0u32..40u32 {
+        for x in 0u32..200u32 {
+            if transparent.pixel(x, y) is .Some(text_px) {
+                if text_px[3] == 255u8 {
+                    opaque_text_pixels += 1u64
+                }
+            }
+        }
+    }
+    assert opaque_text_pixels > 10u64
+}
+
+test "perf CLI flags parse default off and reject missing json path" {
+    let plain = default_options()
+    assert !plain.perf_overlay && plain.perf_json is .None
+
+    let opts = try {
+        parse_args(["--perf-overlay", "--perf-json", "/tmp/perf.json"])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert opts.perf_overlay
+    assert opts.perf_json is .Some(path) && path == "/tmp/perf.json"
+
+    let missing = try {
+        let _ = parse_args(["--perf-json"])?
+        false
+    } catch {
+        CliError { flag, .. } => flag == "--perf-json",
+    }
+    assert missing
+
+    let empty = try {
+        let _ = parse_args(["--perf-json", "  "])?
+        false
+    } catch {
+        CliError { flag, .. } => flag == "--perf-json",
+    }
+    assert empty
+}
+
+test "perf export json round trips metrics and metadata" {
+    let summary = PerfSummary {
+        frames: 3u64,
+        interval_median_ns: 16_000_000u64,
+        interval_p95_ns: 32_000_000u64,
+        interval_p99_ns: 45_000_000u64,
+        interval_worst_ns: 45_000_000u64,
+        frames_over_33ms: 1u64,
+        draw_calls: 9u64,
+        audio_underruns: 2u64,
+    }
+    let export = perf_build_export(320u32, 240u32, 60i64, "memory", true, summary)
+    let text = perf_export_json(export)
+    assert text.contains("\"version\":1")
+    assert text.contains("\"fps\":60")
+    assert text.contains("\"audio_backend\":\"memory\"")
+    assert text.contains("\"frames\":3")
+    assert text.contains("\"interval_p95_ns\":32000000")
+    assert text.contains("\"audio_underruns\":2")
+    let decoded = std.json.decode<PerfExport>(text)?
+    assert decoded.width == 320u32 && decoded.height == 240u32
+    assert decoded.fps == 60i64 && decoded.overlay
+    assert decoded.metrics.frames == 3u64
+    assert decoded.metrics.interval_p95_ns == 32_000_000u64
+    assert decoded.metrics.audio_underruns == 2u64
+}
+
+test "live runtime records perf report debug observation and perf-json export" {
+    provide {
+        classicuo.netio.NativeNet,
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+        classicuo.audio_engine.NativeCoreAudio,
+    } {
+        let rt = app11_live_start(
+            classicuo.utility.CV_706000,
+            0u32,
+            classicuo.configuration.Settings.new(),
+            classicuo.configuration.Profile.new(),
+            "offline",
+            0u16,
+            640u32,
+            480u32,
+            60u64,
+            .None,
+        )?
+        assert !rt.perf_overlay
+        rt.perf_json_path = .Some("/perf_export.json")
+        let _ = app8_live_frame(mut rt)?
+        let _ = app8_live_prepare(mut rt)
+        let _ = app8_live_frame(mut rt)?
+        let obs = debug_observe(rt)
+        assert obs.perf.frames == 2u64
+        assert obs.perf.bytes_uploaded_partial && obs.perf.resident_approx
+        let encoded = std.json.encode(obs)
+        assert encoded.contains("\"perf\":{")
+        assert encoded.contains("\"frames\":2")
+        assert encoded.contains("\"interval_p95_ns\":")
+        // Toggling the overlay changes CPU pixels and yields a transparent overlay frame.
+        let before = app8_live_frame(mut rt)?
+        rt.perf_overlay = true
+        let with_overlay = app8_live_frame(mut rt)?
+        if before is .Some(b) && with_overlay is .Some(a) {
+            if b.pixel(2u32, 2u32) is .Some(bp) && a.pixel(2u32, 2u32) is .Some(ap) {
+                assert bp != ap
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        let overlay = app8_perf_overlay_option(mut rt, .None, 320u32, 240u32)
+        if overlay is .Some(ov) {
+            if ov.pixel(2u32, 2u32) is .Some(px) {
+                assert px[3] > 0u8
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        let finished = app8_live_finish(mut rt)
+        assert rt.perf_json_written && rt.perf_json_error.is_empty()
+        let text = std.sys.Fs.read_text("/perf_export.json")?
+        let export = std.json.decode<PerfExport>(text)?
+        assert export.version == 1u64
+        assert export.width == 640u32 && export.height == 480u32
+        assert export.fps == 60i64 && export.audio_backend == "memory"
+        assert export.overlay
+        assert export.frames == 4u64 && export.metrics.frames == 4u64
+        let _ = finished
+    }
+}
