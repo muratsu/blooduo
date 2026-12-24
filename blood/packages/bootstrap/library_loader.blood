@@ -168,3 +168,190 @@ impl LibraryLoader for MemoryLibraryLoader {
         l.free_result
     }
 }
+
+/// Platform loader symbols implemented by `native/loader_shim.c`.
+pub extern service NativePlatformLoader {
+    fn cuo_native_loader_load(name: [u8]) -> u64 = "cuo_native_loader_load"
+    fn cuo_native_loader_symbol(handle: u64, name: [u8]) -> u64 = "cuo_native_loader_symbol"
+    fn cuo_native_loader_free(handle: u64) -> i32 = "cuo_native_loader_free"
+    fn cuo_native_loader_last_error() -> i32 = "cuo_native_loader_last_error"
+    fn cuo_native_loader_last_error_copy(mut out: [u8]) -> u64 = "cuo_native_loader_last_error_copy"
+    fn cuo_native_loader_available() -> i32 = "cuo_native_loader_available"
+}
+
+/// True when the linked platform shim has a real loader (false on guarded stubs).
+pub fn native_loader_available() -> bool needs { NativePlatformLoader } {
+    NativePlatformLoader.cuo_native_loader_available() != 0
+}
+
+/// Native platform loader backed by `dlopen`/`dlsym`/`dlclose` (Unix) or
+/// `LoadLibraryExW`/`GetProcAddress`/`FreeLibrary` (Windows).
+///
+/// Blood traits are pure, so the `LibraryLoader` impl reads from the same handle table
+/// populated by the FFI-backed inherent methods (`load_library`, `get_process_address`,
+/// `free_library`). Callers with `NativePlatformLoader` in scope get the real platform
+/// calls; `run_startup` can then consume the populated loader through `LibraryLoader`.
+pub struct NativeLibraryLoader {
+    priv libraries: Vec<(str, u64)>
+    priv symbols: Vec<(u64, str, u64)>
+    priv free_result: i32
+    priv last_error: i32
+}
+
+pub fn NativeLibraryLoader.new() -> NativeLibraryLoader {
+    NativeLibraryLoader {
+        libraries: [],
+        symbols: [],
+        free_result: 0,
+        last_error: 0,
+    }
+}
+
+/// Seeds the pure handle table (used by deterministic tests and callers that opened
+/// handles through an external adapter).
+pub fn NativeLibraryLoader.with_library(
+    move l: NativeLibraryLoader,
+    name: str,
+    handle: u64,
+) -> NativeLibraryLoader {
+    l.libraries.push((name.clone(), handle))
+    l
+}
+
+pub fn NativeLibraryLoader.with_symbol(
+    move l: NativeLibraryLoader,
+    module: u64,
+    name: str,
+    address: u64,
+) -> NativeLibraryLoader {
+    l.symbols.push((module, name.clone(), address))
+    l
+}
+
+pub fn NativeLibraryLoader.library_count(l: NativeLibraryLoader) -> u64 {
+    l.libraries.len()
+}
+
+pub fn NativeLibraryLoader.symbol_count(l: NativeLibraryLoader) -> u64 {
+    l.symbols.len()
+}
+
+pub fn NativeLibraryLoader.last_error_code(l: NativeLibraryLoader) -> i32 {
+    l.last_error
+}
+
+pub fn NativeLibraryLoader.cached_library(l: NativeLibraryLoader, name: str) -> u64 {
+    nl6_find_library(l, name)
+}
+
+pub fn NativeLibraryLoader.cached_symbol(l: NativeLibraryLoader, module: u64, name: str) -> u64 {
+    nl6_find_symbol(l, module, name)
+}
+
+priv fn nl6_find_library(l: NativeLibraryLoader, name: str) -> u64 {
+    for entry in l.libraries {
+        if entry.0 == name {
+            return entry.1
+        }
+    }
+    0
+}
+
+priv fn nl6_find_symbol(l: NativeLibraryLoader, module: u64, name: str) -> u64 {
+    for entry in l.symbols {
+        if entry.0 == module && entry.1 == name {
+            return entry.2
+        }
+    }
+    0
+}
+
+/// Real `dlopen(name, RTLD_NOW)` / `LoadLibraryExW(name, NULL, altered search path)`;
+/// records the handle in the loader's table so the pure `LibraryLoader` impl resolves it.
+pub fn NativeLibraryLoader.load_library(mut l: NativeLibraryLoader, name: str) -> u64 needs { NativePlatformLoader } {
+    let name_bytes = std.bytes.of_str(name)
+    let handle = NativePlatformLoader.cuo_native_loader_load(name_bytes)
+    if handle == 0u64 {
+        l.last_error = NativePlatformLoader.cuo_native_loader_last_error()
+    } else {
+        l.last_error = 0
+        let existing = false
+        for i in 0..l.libraries.len() {
+            if l.libraries[i].0 == name {
+                l.libraries[i].1 = handle
+                existing = true
+                break
+            }
+        }
+        if !existing {
+            l.libraries.push((name.clone(), handle))
+        }
+    }
+    handle
+}
+
+/// Real `dlsym(handle, name)` / `GetProcAddress(handle, name)`.
+pub fn NativeLibraryLoader.get_process_address(
+    mut l: NativeLibraryLoader,
+    module: u64,
+    name: str,
+) -> u64 needs { NativePlatformLoader } {
+    let name_bytes = std.bytes.of_str(name)
+    let address = NativePlatformLoader.cuo_native_loader_symbol(module, name_bytes)
+    if address == 0u64 {
+        l.last_error = NativePlatformLoader.cuo_native_loader_last_error()
+    } else {
+        l.last_error = 0
+        let existing = false
+        for i in 0..l.symbols.len() {
+            if l.symbols[i].0 == module && l.symbols[i].1 == name {
+                l.symbols[i].2 = address
+                existing = true
+                break
+            }
+        }
+        if !existing {
+            l.symbols.push((module, name.clone(), address))
+        }
+    }
+    address
+}
+
+/// Real `dlclose(handle)` / `FreeLibrary(handle)`.
+pub fn NativeLibraryLoader.free_library(
+    mut l: NativeLibraryLoader,
+    module: u64,
+) -> i32 needs { NativePlatformLoader } {
+    let rc = NativePlatformLoader.cuo_native_loader_free(module)
+    l.free_result = rc
+    if rc != 0 {
+        l.last_error = NativePlatformLoader.cuo_native_loader_last_error()
+    } else {
+        l.last_error = 0
+    }
+    rc
+}
+
+/// Copies the last platform loader diagnostic into `out`; returns bytes written.
+pub fn NativeLibraryLoader.last_error_message(
+    l: NativeLibraryLoader,
+    mut out: [u8],
+) -> u64 needs { NativePlatformLoader } {
+    let _ = l
+    NativePlatformLoader.cuo_native_loader_last_error_copy(mut out)
+}
+
+impl LibraryLoader for NativeLibraryLoader {
+    fn load_library(l: NativeLibraryLoader, name: str) -> u64 {
+        nl6_find_library(l, name)
+    }
+
+    fn get_process_address(l: NativeLibraryLoader, module: u64, name: str) -> u64 {
+        nl6_find_symbol(l, module, name)
+    }
+
+    fn free_library(l: NativeLibraryLoader, module: u64) -> i32 {
+        let _ = module
+        l.free_result
+    }
+}
