@@ -93,6 +93,7 @@ to `map_block*`/`map_cell_at`/`map_statics*` and the world renderer.
 | `GameScene.GetViewPort` (`winDrawOffsetX/Y`, tile/pixel ranges) + `GameObject.UpdateRealScreenPosition` | `UorCamera` + `tile_center`/`tile_screen`/`cull_tile_range`; `iso_base` matches `chunk_base_position`. |
 | `LandView.Draw` (`GetLand`, `SHADER_NONE`/`SHADER_HUED`, stretched `SHADER_LAND*`, texmap `DrawStretchedLand`) | `uor_draw_land_layer` with land art or texmap stretched quad, seasonal land graphic and foliage skip. |
 | `View.DrawStatic` / `StaticView.Draw` / `ItemView.Draw` (`GetArt`, `GetHueVector`, `DrawStaticAnimated` base quad) | `UorAssetCache.art_static` + `static_dest` + `hue_params`; items/statics/effects use static art placement. |
+| `GameEffectView.Draw` / `LightningEffectView.Draw` blend states | `UorEntity.effect_blend` + `uor_effect_blend_mode` map Normal/ScreenRed to alpha, Screen/ScreenMore to additive, and Multiply/ScreenLess/NormalHalfTransparent/ShadowBlue to the matching `classicuo.graphics` blend states; lightning is forced additive. |
 | `MultiView.Draw` (`Multi` components from `multi.mul`) | `UorEntityKind.Multi` expansion into `.MultiPart` sprites. |
 | `MobileView.Draw` base body quad / `Animations.GetAnimationDimensions` anchor | `mobile_dest` + mobile art fallback (see gaps for layered animation). |
 | `GameScene.PrepareLightsRendering` light quads + additive blend | `uor_draw_lights` with cached `light.mul` textures, additive blend, `SHADER_LIGHTS`/`SHADER_HUED`. |
