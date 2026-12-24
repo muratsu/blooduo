@@ -1,0 +1,148 @@
+// Deterministic tests for Session packet logging: buffered file output, redaction,
+// plugin send/recv hook order and disconnect/reconnect persistence.
+
+namespace classicuo.session
+
+fn plt_send_append(input: Vec<u8>) -> classicuo.network.PluginPacketResult {
+    let out: Vec<u8> = []
+    for b in input {
+        out.push(b)
+    }
+    out.push(0xEEu8)
+    classicuo.network.PluginPacketResult.new(true, move out)
+}
+
+fn plt_send_drop(input: Vec<u8>) -> classicuo.network.PluginPacketResult {
+    classicuo.network.PluginPacketResult.new(false, input.clone())
+}
+
+fn plt_recv_drop(input: Vec<u8>) -> classicuo.network.PluginPacketResult {
+    classicuo.network.PluginPacketResult.new(false, input.clone())
+}
+
+test "session packet log writes client and server packets and closes" {
+    provide { std.sys.MemFs } {
+        let settings = classicuo.configuration.Settings.new()
+        settings.client_version = "7.0.60.0"
+        let s = Session.new(settings)
+        assert !s.packet_log_enabled()
+        s.enable_packet_log("/logs/packets.log")
+        assert s.open_packet_log("/logs/packets.log")
+        assert s.packet_log_enabled()
+        assert s.packet_log_path() == "/logs/packets.log"
+        assert std.sys.Fs.exists("/logs/packets.log")?
+        assert s.packet_log_records() == 0 && s.packet_log_pending() == 0
+
+        // Incoming 0x73 ping is logged Server -> Client.
+        assert s.feed_bytes(b"\x73\x2A") == 1
+        assert s.packet_log_pending() == 1
+        // Outgoing ping from Session.request_action is logged Client -> Server.
+        assert s.request_action(.Ping)
+        let out = s.drain_outgoing()
+        assert out.len() == 1
+        assert s.packet_log_pending() == 2
+        assert s.packet_log_records() == 2
+
+        // File is buffered until flush.
+        assert std.sys.Fs.read_text("/logs/packets.log")? == ""
+        assert s.flush_packet_log() == 2
+        let text = std.sys.Fs.read_text("/logs/packets.log")?
+        assert text.contains("Client -> Server |  ID: 73   Length: 2")
+        assert text.contains("Server -> Client |  ID: 73   Length: 2")
+        assert text.contains("0  1  2  3  4  5  6  7   8  9  A  B  C  D  E  F")
+
+        assert s.feed_bytes(b"\x73\x2B") == 1
+        assert s.close_packet_log() == 1
+        assert s.packet_log_closed()
+        assert s.packet_log_pending() == 0
+        let text2 = std.sys.Fs.read_text("/logs/packets.log")?
+        assert text2.contains("Server -> Client |  ID: 73   Length: 2")
+        assert !s.packet_log_error().is_empty() == false
+    }
+}
+
+test "session packet log redacts login credentials" {
+    provide { std.sys.MemFs } {
+        let settings = classicuo.configuration.Settings.new()
+        settings.client_version = "7.0.60.0"
+        let s = Session.new(settings)
+        assert s.open_packet_log("/logs/secure.log")
+        assert s.connect("alice", "secret")
+        let packets = s.drain_outgoing()
+        assert packets.len() >= 2
+        assert s.flush_packet_log() >= 2
+        let text = std.sys.Fs.read_text("/logs/secure.log")?
+        assert text.contains("Client -> Server |  ID: 80   Length:")
+        assert text.contains("[ACCOUNT CREDENTIALS HIDDEN]")
+        assert !text.contains("alice") && !text.contains("secret")
+        let _ = s.close_packet_log()
+    }
+}
+
+test "session packet log uses plugin send hook final bytes and logs pre-recv packets" {
+    provide { std.sys.MemFs } {
+        let settings = classicuo.configuration.Settings.new()
+        settings.client_version = "7.0.60.0"
+        let s = Session.new(settings)
+        assert s.open_packet_log("/logs/plugins.log")
+        assert s.register_plugin(
+            classicuo.network.Plugin.new("hooked.dll")
+                .with_send(plt_send_append)
+                .with_recv(plt_recv_drop),
+        )
+        // Incoming packet is logged before the receive hook drops it.
+        assert s.feed_bytes(b"\x73\x2A") == 0
+        let r = s.plugin_bridge_report()
+        assert r.packets_in == 1 && r.packets_in_dropped == 1
+        // Outgoing is logged after the send hook appends 0xEE.
+        assert s.request_action(.Ping)
+        let out = s.drain_outgoing()
+        assert out.len() == 1 && out[0].bytes.len() == 3
+        assert s.plugin_bridge_report().packets_out == 1
+        assert s.flush_packet_log() == 2
+        let text = std.sys.Fs.read_text("/logs/plugins.log")?
+        assert text.contains("Client -> Server |  ID: 73   Length: 3")
+        assert text.contains("EE")
+        assert !text.contains("Client -> Server |  ID: 73   Length: 2")
+        let _ = s.close_packet_log()
+
+        // Dropped outgoing packets are not logged.
+        let settings2 = classicuo.configuration.Settings.new()
+        settings2.client_version = "7.0.60.0"
+        let s2 = Session.new(settings2)
+        assert s2.open_packet_log("/logs/drop.log")
+        assert s2.register_plugin(
+            classicuo.network.Plugin.new("drop.dll").with_send(plt_send_drop),
+        )
+        assert s2.request_action(.Ping)
+        assert s2.drain_outgoing().len() == 0
+        assert s2.packet_log_records() == 0
+        assert s2.flush_packet_log() == 0
+        assert std.sys.Fs.read_text("/logs/drop.log")? == ""
+    }
+}
+
+test "session packet log stays open across disconnect and reconnect" {
+    provide { std.sys.MemFs } {
+        let settings = classicuo.configuration.Settings.new()
+        settings.client_version = "7.0.60.0"
+        let s = Session.new(settings)
+        assert s.open_packet_log("/logs/reconnect.log")
+        assert s.connect("alice", "secret")
+        let _ = s.drain_outgoing()
+        let before = s.packet_log_records()
+        assert before >= 2
+        let _ = s.on_transport_disconnected(1, "ConnectionReset")
+        assert !s.packet_log_closed()
+        let _ = s.flush_packet_log()
+        assert s.packet_log_records() == before
+        // Logging continues without truncating/recreating the sink.
+        assert s.feed_bytes(b"\x73\x2A") == 1
+        assert s.flush_packet_log() == 1
+        let text = std.sys.Fs.read_text("/logs/reconnect.log")?
+        assert text.contains("Client -> Server |  ID: 80")
+        assert text.contains("Server -> Client |  ID: 73")
+        assert !text.contains("alice") && !text.contains("secret")
+        let _ = s.close_packet_log()
+    }
+}

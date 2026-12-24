@@ -1,0 +1,117 @@
+// Session packet logging state and filesystem flush/close helpers.
+//
+// `feed_bytes` and `drain_outgoing` stay capability-free: they format complete
+// packets through `PacketLogger` and queue records in a buffered
+// `PacketLogFileSink`. The live runtime flushes through `std.sys.Fs` after each
+// pump and closes on shutdown. Incoming packets are logged before plugin receive
+// hooks; outgoing packets are logged after plugin send hooks and before transport
+// encryption, matching C# `PacketHandlers` and `NetClient.TrySend`.
+
+namespace classicuo.session
+
+/// Enables packet logging to `path` and creates the file/directories.
+/// Returns false and records the error when the file cannot be opened.
+pub fn Session.open_packet_log(mut s: Session, path: str) -> bool needs { std.sys.Fs } {
+    s.packet_logger.enabled = true
+    s.packet_log_error = ""
+    let created: Option<classicuo.network.PacketLogFileSink> = try {
+        Option.Some(classicuo.network.PacketLogFileSink.create(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.packet_log_error = "failed to create packet log '$path' ($kind)"
+            s.packet_log_sink = classicuo.network.PacketLogFileSink.new(path)
+            .None
+        },
+    }
+    if created is .Some(sink) {
+        s.packet_log_sink = sink
+        true
+    } else {
+        false
+    }
+}
+
+/// Enables logging without touching the filesystem (the sink is created lazily on
+/// first successful flush through `std.sys.Fs`).
+pub fn Session.enable_packet_log(mut s: Session, path: str) {
+    s.packet_logger.enabled = true
+    s.packet_log_sink = classicuo.network.PacketLogFileSink.new(path)
+    s.packet_log_error = ""
+}
+
+pub fn Session.disable_packet_log(mut s: Session) {
+    s.packet_logger.enabled = false
+}
+
+pub fn Session.packet_log_enabled(s: Session) -> bool {
+    s.packet_logger.enabled
+}
+
+pub fn Session.packet_log_path(s: Session) -> str {
+    s.packet_log_sink.path()
+}
+
+pub fn Session.packet_log_pending(s: Session) -> u64 {
+    s.packet_log_sink.pending_len()
+}
+
+pub fn Session.packet_log_records(s: Session) -> u64 {
+    s.packet_log_sink.writes()
+}
+
+pub fn Session.packet_log_closed(s: Session) -> bool {
+    s.packet_log_sink.is_closed()
+}
+
+pub fn Session.packet_log_error(s: Session) -> str {
+    s.packet_log_error.clone()
+}
+
+pub fn Session.set_packet_log_error(mut s: Session, message: str) {
+    s.packet_log_error = message.clone()
+}
+
+priv fn ses_packet_log_tick(s: Session) -> u32 {
+    if s.now_ms <= 0 {
+        0u32
+    } else {
+        s.now_ms.to_u32()
+    }
+}
+
+/// Formats and queues one packet record when logging is enabled and open.
+pub fn ses_packet_log_packet(mut s: Session, message: [u8], to_server: bool) {
+    if !s.packet_logger.enabled || s.packet_log_sink.is_closed() {
+        return
+    }
+    if s.packet_logger.log(ses_packet_log_tick(s), message, to_server) is .Some(record) {
+        s.packet_log_sink.push_record(record)
+    }
+}
+
+/// Appends queued records to the runtime packet log file.
+pub fn Session.flush_packet_log(mut s: Session) -> u64 needs { std.sys.Fs } {
+    if !s.packet_logger.enabled {
+        return 0
+    }
+    let written = try {
+        s.packet_log_sink.flush()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if s.packet_log_error.is_empty() {
+                s.packet_log_error = "packet log write failed ($kind)"
+            }
+            0u64
+        },
+    }
+    written
+}
+
+/// Flushes and closes the packet log sink (called on live runtime shutdown).
+pub fn Session.close_packet_log(mut s: Session) -> u64 needs { std.sys.Fs } {
+    let written = s.flush_packet_log()
+    if !s.packet_log_sink.is_closed() {
+        let _ = s.packet_log_sink.close()
+    }
+    written
+}

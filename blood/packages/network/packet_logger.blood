@@ -35,6 +35,105 @@ pub trait PacketLogSink {
     fn write_packet(mut s: Self, record: str)
 }
 
+/// Buffered file sink used by the live runtime. Records are queued by
+/// `write_packet` (so pure session packet paths stay effect-free) and appended to
+/// `path` on `flush`/`close` through `std.sys.Fs` (MemFs in tests).
+pub struct PacketLogFileSink {
+    priv path: str
+    priv pending: Vec<str>
+    priv closed: bool
+    priv writes: u64
+}
+
+pub fn PacketLogFileSink.new(path: str) -> PacketLogFileSink {
+    PacketLogFileSink {
+        path: path.clone(),
+        pending: Vec.new(),
+        closed: false,
+        writes: 0,
+    }
+}
+
+pub fn PacketLogFileSink.path(s: PacketLogFileSink) -> str {
+    s.path.clone()
+}
+
+pub fn PacketLogFileSink.pending_len(s: PacketLogFileSink) -> u64 {
+    s.pending.len()
+}
+
+pub fn PacketLogFileSink.is_closed(s: PacketLogFileSink) -> bool {
+    s.closed
+}
+
+pub fn PacketLogFileSink.writes(s: PacketLogFileSink) -> u64 {
+    s.writes
+}
+
+pub fn PacketLogFileSink.push_record(mut s: PacketLogFileSink, record: str) {
+    if s.closed {
+        return
+    }
+    s.pending.push(record.clone())
+    s.writes += 1
+}
+
+impl PacketLogSink for PacketLogFileSink {
+    fn write_packet(mut s: PacketLogFileSink, record: str) {
+        s.push_record(record)
+    }
+}
+
+/// Creates the parent directories and the log file before any packet is logged
+/// (C# `PacketLogger.CreateFile` + `FileSystemHelper.CreateFolderIfNotExists`).
+pub fn PacketLogFileSink.create(path: str) -> PacketLogFileSink
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch {
+        NotFound { .. } => ".",
+    }
+    if parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
+    std.sys.Fs.close_quiet(move fd)
+    PacketLogFileSink.new(path)
+}
+
+/// Creates `<executable>/Logs/Network/packets.log`.
+pub fn PacketLogFileSink.create_for_executable(executable_path: str) -> PacketLogFileSink
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    PacketLogFileSink.create(packet_log_filepath(executable_path))?
+}
+
+/// Appends queued records (one extra newline per record, matching `LogFile.Write`).
+/// Returns the number of records written.
+pub fn PacketLogFileSink.flush(mut s: PacketLogFileSink) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.closed || s.pending.is_empty() {
+        return 0
+    }
+    let fd = std.sys.Fs.open(s.path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let records = std.mem.take(mut s.pending)
+    let count = records.len()
+    for record in move records {
+        std.sys.Fs.write_all(fd, record)?
+        std.sys.Fs.write_all(fd, "\n")?
+    }
+    count
+}
+
+/// Flushes any queued records and stops accepting new ones.
+pub fn PacketLogFileSink.close(mut s: PacketLogFileSink) -> u64 needs { std.sys.Fs } {
+    let written = try {
+        s.flush()?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    s.closed = true
+    written
+}
+
 priv fn n10_hex_digit_upper(n: u8) -> u8 {
     if n < 10 {
         '0' + n

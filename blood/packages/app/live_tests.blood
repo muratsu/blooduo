@@ -763,3 +763,130 @@ test "live synthetic renderer draws death screen overlay without world dataset" 
         assert report.world == false && report.world_frames == 0u64
     }
 }
+
+test "live runtime writes packet log redacts credentials and survives relay reconnect" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+        classicuo.audio_engine.NativeCoreAudio,
+    } {
+        let version = classicuo.utility.CV_706000
+        let protocol = classicuo.client.compute_protocol_flags(version)
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.packet_log = true
+        settings.packet_log_path = "/runtime_packets.log"
+        let live_settings = settings.clone()
+        let profile = classicuo.configuration.Profile.new()
+        let server = classicuo.netio.LoopbackServer.start()?
+        defer server.stop()
+        let rt = app8_live_start(
+            version,
+            protocol,
+            live_settings,
+            profile,
+            "127.0.0.1",
+            server.port(),
+            APP8_FRAME_WIDTH,
+            APP8_FRAME_HEIGHT,
+            5u64,
+            .None,
+        )?
+        assert std.sys.Fs.exists("/runtime_packets.log")?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+
+        // Frame 1: login seed (0xEF) + first login (0x80, redacted).
+        let _ = app8_live_frame(mut rt)?
+        let p_ef = app8_test_read_packet(peer, version)?
+        let p_80 = app8_test_read_packet(peer, version)?
+        assert p_ef.len() >= 1u64 && p_ef[0u64] == 0xEFu8
+        assert p_80.len() >= 4u64 && p_80[0u64] == 0x80u8
+
+        // Server list arrives from the login socket.
+        let list: Vec<u8> = []
+        list.push_byte(0)
+        list.push_u16_be(1)
+        list.push_u16_be(0)
+        app8_test_pad_ascii(mut list, "Atlantic", 32u64)
+        list.push_byte(50)
+        list.push_byte(1)
+        list.push_u32_be(0x0102_0304)
+        let list_packet = app8_test_packet(version, 0xA8, list)
+        classicuo.netio.loopback_write_all(peer, list_packet.view_of())?
+        let _ = app8_live_frame(mut rt)?
+        let _p_a0 = app8_test_read_packet(peer, version)?
+
+        // Relay (0x8C) forces a transport reconnect and sends raw seed + 0x91.
+        let relay: Vec<u8> = []
+        relay.push_u32_le(0x0100_007F)
+        relay.push_u16_be(server.port())
+        relay.push_u32_be(0xDEAD_BEEF)
+        let relay_packet = app8_test_packet(version, 0x8C, relay)
+        classicuo.netio.loopback_write_all(peer, relay_packet.view_of())?
+        let _ = app8_live_frame(mut rt)?
+        let relay_peer = server.accept()?
+        defer std.sys.Net.close_quiet(move relay_peer)
+        let relay_seed = classicuo.netio.loopback_read_exact(relay_peer, 4u64)?
+        assert relay_seed.len() == 4u64 && relay_seed[0u64] == 0xDEu8
+        let p_91 = app8_test_read_packet(relay_peer, version)?
+        assert p_91.len() >= 1u64 && p_91[0u64] == 0x91u8
+
+        // Game stream after reconnect: character list, enter world, login complete.
+        let chars: Vec<u8> = []
+        chars.push_byte(1)
+        app8_test_pad_ascii(mut chars, "Hero", 30u64)
+        for _ in 0..30 {
+            chars.push_byte(0)
+        }
+        chars.push_byte(0)
+        chars.push_u32_be(0)
+        let chars_packet = app8_test_packet(version, 0xA9, chars)
+        app8_test_send_compressed(relay_peer, chars_packet.view_of())?
+        let _ = app8_live_frame(mut rt)?
+        let _p_5d = app8_test_read_packet(relay_peer, version)?
+
+        let enter: Vec<u8> = []
+        enter.push_u32_be(0x1122_3344)
+        enter.push_u32_be(0)
+        enter.push_u16_be(0x0190)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(1000)
+        enter.push_u16_be(0)
+        enter.push_byte(0)
+        let enter_packet = app8_test_packet(version, 0x1B, enter)
+        let complete_packet = app8_test_packet(version, 0x55, Vec.new())
+        let enter_chunk: Vec<u8> = []
+        enter_chunk.push_bytes(enter_packet)
+        enter_chunk.push_bytes(complete_packet)
+        app8_test_send_compressed(relay_peer, enter_chunk.view_of())?
+        let _ = app8_live_frame(mut rt)?
+        assert rt.session.snapshot().in_game
+
+        let finished = app8_live_finish(mut rt)
+        let report = app8_live_report(rt, finished)
+        assert report.packet_log
+        assert report.packet_log_path == "/runtime_packets.log"
+        assert report.packet_log_records > 0u64
+        assert report.packet_log_pending == 0u64
+        assert report.packet_log_closed
+        assert report.packet_log_error.is_empty()
+
+        let log = std.sys.Fs.read_text("/runtime_packets.log")?
+        assert log.contains("Client -> Server |  ID: 80   Length:")
+        assert log.contains("Client -> Server |  ID: 91   Length:")
+        assert log.contains("[ACCOUNT CREDENTIALS HIDDEN]")
+        assert log.contains("Server -> Client |  ID: A8   Length:")
+        assert log.contains("Server -> Client |  ID: A9   Length:")
+        assert log.contains("Server -> Client |  ID: 1B   Length:")
+        assert log.contains("Server -> Client |  ID: 55   Length:")
+        assert log.contains("Client -> Server |  ID: 5D   Length:")
+        assert !log.contains("alice") && !log.contains("secret")
+    }
+}
