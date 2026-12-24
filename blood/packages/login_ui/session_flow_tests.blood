@@ -1,0 +1,241 @@
+// End-to-end tests driving `LoginUi` input into a live headless `Session`.
+
+namespace classicuo.login_ui
+
+priv fn lui_sess_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn lui_sess_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn lui_sess_inject(
+    mut s: classicuo.session.Session,
+    version: u32,
+    id: u8,
+    body: Vec<u8>,
+) -> u64 {
+    let bytes = lui_sess_packet(version, id, body)
+    s.feed_bytes(bytes.view_of())
+}
+
+priv fn lui_sess_has_outgoing(packets: Vec<classicuo.session.OutgoingPacket>, id: u8) -> bool {
+    for packet in packets {
+        if packet.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lui_sess_pad_name(mut out: Vec<u8>, name: str) {
+    lui_sess_pad_ascii(mut out, name, 30)
+    for _ in 0..30 {
+        out.push_byte(0)
+    }
+}
+
+test "LoginUi dispatch drives full session login creation deletion selection flow" {
+    let settings = lui_base_settings()
+    let version = classicuo.utility.CV_7000
+    let s = classicuo.session.Session.with_version(settings, version)
+    let m = LoginUi.new(settings, version, "0.1.0", "machine")
+
+    // 1. Login screen: type credentials and submit through the real controls.
+    assert lui_click(mut m, m.login_model.account_field)
+    lui_type(mut m, "alice")
+    assert lui_click(mut m, m.login_model.password_field)
+    lui_type(mut m, "secret")
+    assert lui_click(mut m, m.login_model.next_arrow)
+    assert m.has_actions()
+    assert m.dispatch(mut s)
+    assert s.snapshot().connected
+    assert s.snapshot().login_step == .VerifyingAccount
+    assert m.screen == .Login
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // 2. Server list packet -> ServerSelection; UI server list + snapshot sync.
+    let list: Vec<u8> = []
+    list.push_byte(0)
+    list.push_u16_be(1)
+    list.push_u16_be(3)
+    lui_sess_pad_ascii(mut list, "Atlantic", 32)
+    list.push_byte(50)
+    list.push_byte(1)
+    list.push_u32_be(0x0102_0304)
+    assert lui_sess_inject(mut s, version, 0xA8, list) == 1
+    assert s.snapshot().login_step == .ServerSelection
+    let servers = Vec.new<classicuo.gumps.ServerListEntry>()
+    servers.push(classicuo.gumps.ServerListEntry.new(3, "Atlantic", 50, 1, 0x0102_0304))
+    m.set_servers(servers)
+    m.sync_session(s)
+    assert m.screen == .ServerSelection
+    assert m.server_model.entries.len() == 1
+    assert m.ui.controls[m.server_model.entries[0].name_label].label.text == " Atlantic"
+
+    // Click the server entry and dispatch SelectServer(3).
+    assert lui_click(mut m, m.server_model.entries[0].control)
+    assert lui_has_select_server(m, 3)
+    assert m.dispatch(mut s)
+    assert s.snapshot().login_step == .LoginInToServer
+    assert m.screen == .Login
+    let out_select = s.drain_outgoing()
+    assert lui_sess_has_outgoing(out_select, 0xA0)
+    let _ = s.drain_events()
+
+    // 3. Relay + character list -> CharacterSelection; sync copies session slots.
+    let relay: Vec<u8> = []
+    relay.push_u32_le(0x0102_0304)
+    relay.push_u16_be(2593)
+    relay.push_u32_be(0xDEAD_BEEF)
+    assert lui_sess_inject(mut s, version, 0x8C, relay) == 1
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let chars: Vec<u8> = []
+    chars.push_byte(2)
+    lui_sess_pad_name(mut chars, "Hero")
+    lui_sess_pad_name(mut chars, "")
+    assert lui_sess_inject(mut s, version, 0xA9, chars) == 1
+    assert s.snapshot().login_step == .CharacterSelection
+    m.sync_session(s)
+    assert m.screen == .CharacterSelection
+    assert m.characters.len() == 2
+    assert m.characters[0] == "Hero"
+    assert m.characters[1].is_empty()
+    assert m.character_model.entries.len() == 1
+    assert m.character_model.can_create_char
+
+    // 4. New button -> StartCharacterCreation -> justice creation UI flow.
+    let new_btn = m.character_model.new_button ?? 0
+    assert new_btn != 0
+    assert lui_click(mut m, new_btn)
+    assert lui_has_action(m, "start")
+    assert m.screen == .CharacterCreation
+    assert m.creation_step is .Name
+    assert m.ui.keyboard_focus == .Some(m.creation.name_field)
+    assert m.dispatch(mut s)
+    assert s.snapshot().login_step == .CharacterCreation
+    assert m.screen == .CharacterCreation
+
+    lui_type(mut m, "Newbie")
+    assert m.character_name == "Newbie"
+    assert lui_click(mut m, m.creation.name_next)
+    assert m.creation_step is .Profession
+    assert lui_click(mut m, m.creation.profession_entries[2])
+    assert m.creation_step is .City
+    assert m.profession == 2
+    assert lui_click(mut m, m.creation.city_entries[1])
+    assert m.city_index == 1
+    assert lui_click(mut m, m.creation.city_create)
+    assert lui_has_create_character(m, "Newbie", 1, 2)
+    assert m.dispatch(mut s)
+    assert s.snapshot().login_step == .CharacterCreationDone
+    let out_create = s.drain_outgoing()
+    assert lui_sess_has_outgoing(out_create, 0x00)
+    let events = s.drain_events()
+    let saw_create = false
+    for ev in events {
+        if ev is .CharacterCreateRequested { name, slot } {
+            if name == "Newbie" && slot == 1 {
+                saw_create = true
+            }
+        }
+    }
+    assert saw_create
+
+    // 5. Server character-list update delivers the new character.
+    let update: Vec<u8> = []
+    update.push_byte(2)
+    lui_sess_pad_name(mut update, "Hero")
+    lui_sess_pad_name(mut update, "Newbie")
+    assert lui_sess_inject(mut s, version, 0x86, update) == 1
+    m.sync_session(s)
+    assert m.screen == .CharacterSelection
+    assert m.characters.len() == 2
+    assert m.characters[1] == "Newbie"
+    assert m.character_model.entries.len() == 2
+
+    // 6. Select Newbie, delete via dialog OK, dispatch DeleteCharacter(1).
+    let newbie_control = lui_find_char_button(m, 1)
+    assert newbie_control != 0
+    assert lui_click(mut m, newbie_control)
+    assert m.selected_character == 1
+    assert lui_click(mut m, m.character_model.delete_button)
+    let dlg = m.character_model.delete_dialog_gump ?? 0
+    assert dlg != 0
+    let ok_btn = lui_find_dialog_ok(m, dlg)
+    assert ok_btn != 0
+    assert lui_click(mut m, ok_btn)
+    assert lui_has_delete_character(m, 1)
+    assert m.dispatch(mut s)
+    assert s.snapshot().login_step == .CharacterSelection
+    let out_delete = s.drain_outgoing()
+    assert lui_sess_has_outgoing(out_delete, 0x83)
+    let delete_events = s.drain_events()
+    let saw_delete = false
+    for ev in delete_events {
+        if ev is .CharacterDeleteRequested { index } {
+            if index == 1 {
+                saw_delete = true
+            }
+        }
+    }
+    assert saw_delete
+
+    // 7. Select Hero and enter the world.
+    let hero_control = lui_find_char_button(m, 0)
+    assert hero_control != 0
+    assert lui_click(mut m, hero_control)
+    assert m.selected_character == 0
+    assert lui_click(mut m, m.character_model.next_button)
+    assert lui_has_select_character(m, 0)
+    assert m.dispatch(mut s)
+    assert s.snapshot().login_step == .EnteringBritania
+    let out_enter = s.drain_outgoing()
+    assert lui_sess_has_outgoing(out_enter, 0x5D)
+}
+
+test "LoginUi method apply_action forwards a single action and syncs" {
+    let settings = lui_base_settings()
+    let version = classicuo.utility.CV_7000
+    let s = classicuo.session.Session.with_version(settings, version)
+    let m = LoginUi.new(settings, version, "0.1.0", "machine")
+    assert m.apply_action(mut s, .Connect { username: "bob", password: "pw" })
+    assert s.snapshot().connected
+    assert s.snapshot().login_step == .VerifyingAccount
+    assert m.screen == .Login
+    // Pure UI actions are not sent to the session.
+    assert !m.apply_action(mut s, .Back)
+    assert !m.apply_action(mut s, .Quit)
+    assert !m.apply_action(mut s, .SaveSettings { save_account: true, auto_login: false })
+    assert !m.apply_action(mut s, .DismissPopup)
+}

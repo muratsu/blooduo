@@ -39,6 +39,7 @@ blood lint          # finish gate
 | `packages/session` | end-to-end client session | Unified dispatch for all 5 packet handler parts, UIManager/UODataSet hooks, login/character/container/party/chat/target/house/trade flows, UI tree snapshots/input/gump responses, frame tick, outgoing bytes/render commands |
 | `packages/app` | runnable integration | CLI app: `--self-check`, `--render-demo`/`--world-demo`, `--window`, `--live --connect HOST:PORT` with real TCP + UO encryption/Huffman session, UODataSet + `uo_renderer` scene rendering, and audio engine adapter |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
+| `packages/login_ui` | login/server/character/creation screens | Interactive `classicuo.ui` control-tree login flow: account/password, server list, character selection/delete, character creation, popup dialog, session action dispatch |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
 | `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core + GPU pipeline over `classicuo.graphics` (textures, batch2d, sprite fonts, mesh layer, renderer frame/present APIs) |
 | `packages/textedit` | `src/ClassicUO.Utility/StbTextedit` + book/text controls | Started: text editing state machine, BookDocument/BookPages, StbTextBox, LongTextBox |
