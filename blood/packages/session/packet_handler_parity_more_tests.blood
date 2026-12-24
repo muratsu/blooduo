@@ -1,0 +1,541 @@
+// Deterministic tests for additional packet-handler/session parity fixes:
+// target cancel wire order, UpdateObject created branch, SellList repeat,
+// LoginComplete queue, DisableItemHold/EndDraggingItem, healthbar statuses,
+// paperdoll refresh/screen, DyeData reopen, UnicodeTalk and party actions.
+
+namespace classicuo.session
+
+priv fn pmp_unicode_talk_body(
+    serial: u32,
+    msg_type: u8,
+    name: str,
+    text: str,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(serial)
+    b.push_u16_be(0x0190)
+    b.push_byte(msg_type)
+    b.push_u16_be(0x1234)
+    b.push_u16_be(0xFFFF)
+    b.push_str("ENU")
+    b.push_byte(0)
+    b.push_str(name)
+    b.push_byte(0)
+    while b.len() < 47 {
+        b.push_byte(0)
+    }
+    for c in text.chars() {
+        b.push_u16_be(c.to_u16())
+    }
+    b.push_u16_be(0)
+    b.view_of().to_vec()
+}
+
+priv fn pmp_has_message(events: [SessionEvent], mtype: classicuo.game.MessageType) -> bool {
+    for ev in events {
+        if ev is .Message { message_type, .. } {
+            if message_type == mtype {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "packet_more target cancel sends C# byte order and TargetCancel action" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let start: Vec<u8> = Vec.new()
+    start.push_byte(0)
+    start.push_u32_be(0x1122_3344)
+    start.push_byte(0)
+    assert ses_inject(mut s, 0x6C, start) == 1
+    assert s.state.world.target.is_targeting
+    let _ = s.drain_outgoing()
+
+    let cancel: Vec<u8> = Vec.new()
+    cancel.push_byte(0)
+    cancel.push_u32_be(0x5566_7788)
+    cancel.push_byte(3)
+    assert ses_inject(mut s, 0x6C, cancel) == 1
+    let out = s.drain_outgoing()
+    let pkt = ses_find_outgoing(out, 0x6C) ?? {
+        assert false
+        return
+    }
+    let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+    assert r.read_u8() == 0x6C
+    assert r.read_u8() == 0
+    assert r.read_u32_be() == 0x1122_3344
+    assert r.read_u8() == 3
+    let events = s.drain_events()
+    let saw_cursor = false
+    for ev in events {
+        if ev is .TargetCursor { state, cursor_id, target_type } {
+            if state is .Object && cursor_id == 0x1122_3344 && target_type is .Cancel {
+                saw_cursor = true
+            }
+        }
+    }
+    assert saw_cursor
+}
+
+test "packet_more update object new mobile created branch uses packet position" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let serial: u32 = 0x33
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(serial)
+    body.push_u16_be(0x0190)
+    body.push_u16_be(100)
+    body.push_u16_be(200)
+    body.push_byte(5)
+    body.push_byte(2)
+    body.push_u16_be(0x0444)
+    body.push_byte(0x40)
+    body.push_byte(6)
+    body.push_u32_be(0)
+    assert ses_inject(mut s, 0x78, body) == 1
+    if s.state.world.get_mobile(serial.to_u64()) is .Some(m) {
+        assert m.x == 100 && m.y == 200 && m.z == 5
+        assert m.graphic == 0x0190
+        assert m.hits_request is .Pending
+    } else {
+        assert false
+    }
+    if s.p5.mobile_extras.get_cloned(serial.to_u64()) is .Some(extra) {
+        assert extra.steps.is_empty()
+    }
+    let _ = s.drain_events()
+}
+
+test "packet_more sell list repeated vendor keeps new shop items" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let vendor: u32 = 0x1122_3360
+    let mob = classicuo.world.WorldMobile.new(vendor.to_u64())
+    mob.name = "Vendor"
+    mob.x = 1000
+    mob.y = 1000
+    let _ = s.state.world.add_mobile(mob)
+
+    let sell: Vec<u8> = Vec.new()
+    sell.push_u32_be(vendor)
+    sell.push_u16_be(1)
+    sell.push_u32_be(0x4000_0500)
+    sell.push_u16_be(0x0E21)
+    sell.push_u16_be(5)
+    sell.push_u16_be(4)
+    sell.push_u16_be(15)
+    sell.push_u16_be(10)
+    sell.push_str("Red Potion")
+    assert ses_inject(mut s, 0x9E, sell) == 1
+    let _ = s.tick(16.0f32)
+    assert s.ctx2.ui.shops.get_cloned(vendor.to_u64()) is .Some(shop1) && shop1.items.len() == 1
+
+    assert ses_inject(mut s, 0x9E, sell) == 1
+    let _ = s.tick(16.0f32)
+    if s.ctx2.ui.shops.get_cloned(vendor.to_u64()) is .Some(shop2) {
+        assert shop2.items.len() == 1
+        assert shop2.items[0].serial == 0x4000_0500
+    } else {
+        assert false
+    }
+    let shop_gid = ses_shop_find_by_vendor(s, vendor)
+    assert shop_gid != 0u64
+    if s.shop_states.get_cloned(shop_gid) is .Some(g) {
+        assert g.shop_items.len() == 1
+        assert g.shop_items[0].name == "Red Potion"
+    } else {
+        assert false
+    }
+}
+
+priv fn ses_shop_find_by_vendor(s: Session, vendor: u32) -> u64 {
+    let keys = s.shop_states.keys_view().to_vec()
+    for key in keys {
+        if s.shop_states.get_cloned(key) is .Some(g) {
+            if g.serial == vendor && key < s.p5.ui.controls.len() && !s.p5.ui.controls[key].is_disposed {
+                return key
+            }
+        }
+    }
+    0u64
+}
+
+test "packet_more login complete queues player delayed double click" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let actions = s.game.use_item_queue.actions_view()
+    let found = false
+    for a in actions {
+        if a == 0x1122_3344u32 {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "packet_more death screen timer does not mark mobile dead" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    s.profile.enable_death_screen = true
+    let body: Vec<u8> = Vec.new()
+    body.push_byte(0)
+    assert ses_inject(mut s, 0x2C, body) == 1
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        assert !p.is_dead
+    } else {
+        assert false
+    }
+    assert s.ctx2.death_screen_timer != 0
+}
+
+test "packet_more disable hold and end drag preserve fields" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    let item_serial: u32 = 0x4000_0400
+    let item = classicuo.world.WorldItem.new(item_serial.to_u64())
+    item.graphic = 0x0EED
+    item.container = 0x1122_3344
+    item.layer = .Invalid
+    let _ = s.state.world.items.insert(item_serial.to_u64(), item)
+
+    let state_hold = s.state.cursor.item_hold
+    state_hold.serial = item_serial
+    state_hold.graphic = 0x0EED
+    state_hold.container = 0x1122_3344
+    state_hold.x = 12
+    state_hold.y = 34
+    state_hold.is_fixed_position = true
+    state_hold.fixed_x = 5
+    state_hold.fixed_y = 6
+    state_hold.set_enabled(true)
+    s.state.cursor.item_hold = state_hold
+    s.p5.cursor.item_hold = state_hold
+
+    let del: Vec<u8> = Vec.new()
+    del.push_u32_be(item_serial)
+    assert ses_inject(mut s, 0x1D, del) == 1
+    let sh = s.state.cursor.item_hold
+    assert !sh.is_enabled()
+    assert sh.serial == item_serial && sh.graphic == 0x0EED
+    assert sh.container == 0x1122_3344 && sh.x == 12 && sh.y == 34
+    assert sh.fixed_x == 0 && sh.fixed_y == 0
+    let ph = s.p5.cursor.item_hold
+    assert !ph.is_enabled()
+    assert ph.serial == item_serial && ph.graphic == 0x0EED
+
+    // EndDraggingItem clears both copies of enabled/dropped.
+    let hold2 = classicuo.game.ItemHold.new()
+    hold2.serial = 0x4000_0401
+    hold2.graphic = 0x0E21
+    hold2.set_enabled(true)
+    hold2.dropped = true
+    s.state.cursor.item_hold = hold2
+    s.p5.cursor.item_hold = hold2
+    let end_body: Vec<u8> = Vec.new()
+    assert ses_inject(mut s, 0x28, end_body) == 1
+    assert !s.state.cursor.item_hold.is_enabled() && !s.state.cursor.item_hold.dropped
+    assert !s.p5.cursor.item_hold.is_enabled() && !s.p5.cursor.item_hold.dropped
+}
+
+test "packet_more healthbar ignores status type 3 and keeps existing bar" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let first: Vec<u8> = Vec.new()
+    first.push_u32_be(0x1122_3344)
+    first.push_u16_be(1)
+    first.push_u16_be(1)
+    first.push_byte(1)
+    assert ses_inject(mut s, 0x16, first) == 1
+    assert s.health_bar(0x1122_3344) is .Some(_)
+    let _ = s.drain_events()
+
+    let ignored: Vec<u8> = Vec.new()
+    ignored.push_u32_be(0x1122_3344)
+    ignored.push_u16_be(1)
+    ignored.push_u16_be(3)
+    ignored.push_byte(0)
+    assert ses_inject(mut s, 0x16, ignored) == 1
+    assert s.health_bar(0x1122_3344) is .Some(_)
+    let events = s.drain_events()
+    let saw_bar = false
+    for ev in events {
+        if ev is .HealthBar { status_type, .. } {
+            if status_type == 3 {
+                saw_bar = true
+            }
+        }
+    }
+    assert !saw_bar
+}
+
+test "packet_more paperdoll update gates refresh and moves in screen" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let pd: Vec<u8> = Vec.new()
+    pd.push_u32_be(0x1122_3344)
+    ses_pad_ascii(mut pd, "Hero", 60)
+    pd.push_byte(0x02)
+    assert ses_inject(mut s, 0x88, pd.clone()) == 1
+    let mut_gid: u64 = 0
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && s.p5.ui.controls[i].gump_type == .PaperDoll
+            && !s.p5.ui.controls[i].is_disposed
+        {
+            mut_gid = i
+        }
+    }
+    assert mut_gid != 0u64
+    s.p5.ui.controls[mut_gid].x = -500
+    s.p5.ui.controls[mut_gid].y = -500
+    s.p5.ui.controls[mut_gid].invalidate_contents = false
+    assert ses_inject(mut s, 0x88, pd) == 1
+    assert s.p5.ui.controls[mut_gid].x == 0 && s.p5.ui.controls[mut_gid].y == 0
+    assert !s.p5.ui.controls[mut_gid].invalidate_contents
+}
+
+test "packet_more dye data reopens picker after ok closes it" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    s.ctx2.gump_sizes.insert(0x0906, classicuo.packets.PacketSize { width: 250, height: 180 })
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let dye: Vec<u8> = Vec.new()
+    dye.push_u32_be(0x4000_0030)
+    dye.push_u16_be(0)
+    dye.push_u16_be(0x0EED)
+    assert ses_inject(mut s, 0x95, dye) == 1
+    let picker = s.color_picker_state(0x4000_0030) ?? {
+        assert false
+        return
+    }
+    assert s.ui_click_control(picker.ok_button)
+    assert s.color_picker_state(0x4000_0030) is .None
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0x95, dye) == 1
+    assert s.color_picker_state(0x4000_0030) is .Some(_)
+}
+
+test "packet_more unicode talk empty label and guild ignore" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let mob = classicuo.world.WorldMobile.new(0x35)
+    mob.graphic = 0x0190
+    mob.name = ""
+    let _ = s.state.world.add_mobile(mob)
+
+    // Empty text updates the entity name but emits no Message.
+    let empty_body = pmp_unicode_talk_body(0x35, 0, "Speaker", "")
+    assert ses_inject(mut s, 0xAE, empty_body) == 1
+    let events0 = s.drain_events()
+    let saw_msg = false
+    for ev in events0 {
+        if ev is .Message { .. } {
+            saw_msg = true
+        }
+    }
+    assert !saw_msg
+    assert (s.state.world.get_mobile(0x35) ?? classicuo.world.WorldMobile.new(0)).name == "Speaker"
+
+    // Label message type is preserved (raw 6, not coerced to System).
+    let label_body = pmp_unicode_talk_body(0x35, 6, "Speaker", "Labeled")
+    assert ses_inject(mut s, 0xAE, label_body) == 1
+    let events1 = s.drain_events()
+    assert pmp_has_message(events1, .Label)
+
+    // Guild messages are dropped when profile.ignore_guild_messages is set.
+    s.profile.ignore_guild_messages = true
+    let guild_body = pmp_unicode_talk_body(0x35, 13, "Speaker", "Guilded")
+    assert ses_inject(mut s, 0xAE, guild_body) == 1
+    let events2 = s.drain_events()
+    assert !pmp_has_message(events2, .Guild)
+}
+
+test "packet_more party messages use guild ally and invite no gump is silent" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let m = classicuo.world.WorldMobile.new(0x10)
+    m.name = "Alice"
+    let _ = s.state.world.add_mobile(m)
+    let add: Vec<u8> = Vec.new()
+    add.push_u16_be(6)
+    add.push_byte(1)
+    add.push_byte(2)
+    add.push_u32_be(0x10)
+    add.push_u32_be(0x1122_3344)
+    assert ses_inject(mut s, 0xBF, add) == 1
+    let _ = s.drain_events()
+
+    let msg: Vec<u8> = Vec.new()
+    msg.push_u16_be(6)
+    msg.push_byte(3)
+    msg.push_u32_be(0x10)
+    for c in "hello".chars() {
+        msg.push_u16_be(c.to_u16())
+    }
+    msg.push_u16_be(0)
+    assert ses_inject(mut s, 0xBF, msg) == 1
+    let events = s.drain_events()
+    let saw_guild = false
+    for ev in events {
+        if ev is .JournalEntry { text_type, .. } {
+            if text_type is .GuildAlly {
+                saw_guild = true
+            }
+        }
+    }
+    assert saw_guild
+
+    s.profile.party_invite_gump = false
+    let invite: Vec<u8> = Vec.new()
+    invite.push_u16_be(6)
+    invite.push_byte(7)
+    invite.push_u32_be(0x30)
+    assert ses_inject(mut s, 0xBF, invite) == 1
+    let invite_events = s.drain_events()
+    let saw_invite = false
+    let saw_message = false
+    for ev in invite_events {
+        if ev is .PartyInvite { inviter, .. } {
+            if inviter == 0x30 {
+                saw_invite = true
+            }
+        }
+        if ev is .Message { .. } {
+            saw_message = true
+        }
+    }
+    assert saw_invite && !saw_message
+    assert s.ctx3.party.inviter == 0x30
+    assert s.party_invite_gump_id() is .None
+}
+
+test "packet_more 0x57 is not handled while 0xC8 updates view range" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let before = s.state.world.view_range
+    let view: Vec<u8> = Vec.new()
+    view.push_byte(19)
+    let pkt57 = ses_packet(s.version, 0x57, view)
+    let r57 = dispatch_packet(mut s, pkt57.view_of(), 1)
+    assert !r57.handled
+    assert s.state.world.view_range == before
+    let pktc8 = ses_packet(s.version, 0xC8, view)
+    let rc8 = dispatch_packet(mut s, pktc8.view_of(), 1)
+    assert rc8.handled
+    assert s.state.world.view_range == 19
+}
+
+test "packet_more mobile graphic recomputes dead/human and preserves explicit flag" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let serial: u32 = 0x44
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(serial)
+    body.push_u16_be(0x0192)
+    body.push_u16_be(10)
+    body.push_u16_be(10)
+    body.push_byte(0)
+    body.push_byte(2)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_u32_be(0)
+    assert ses_inject(mut s, 0x78, body) == 1
+    if s.state.world.get_mobile(serial.to_u64()) is .Some(m) {
+        assert m.is_dead && m.is_human
+    } else {
+        assert false
+    }
+
+    let alive_body: Vec<u8> = Vec.new()
+    alive_body.push_u32_be(serial)
+    alive_body.push_u16_be(0x0190)
+    alive_body.push_u16_be(10)
+    alive_body.push_u16_be(10)
+    alive_body.push_byte(0)
+    alive_body.push_byte(2)
+    alive_body.push_u16_be(0)
+    alive_body.push_byte(0)
+    alive_body.push_byte(0)
+    alive_body.push_u32_be(0)
+    assert ses_inject(mut s, 0x78, alive_body) == 1
+    if s.state.world.get_mobile(serial.to_u64()) is .Some(m) {
+        assert !m.is_dead && m.is_human
+    } else {
+        assert false
+    }
+
+    let dead_cmd: Vec<u8> = Vec.new()
+    dead_cmd.push_u16_be(0x19)
+    dead_cmd.push_byte(0)
+    dead_cmd.push_u32_be(serial)
+    dead_cmd.push_byte(1)
+    assert ses_inject(mut s, 0xBF, dead_cmd) == 1
+    assert ses_inject(mut s, 0x78, alive_body) == 1
+    if s.state.world.get_mobile(serial.to_u64()) is .Some(m) {
+        assert m.is_dead
+    } else {
+        assert false
+    }
+}
+
+test "packet_more city descriptions resolve from session clilocs" {
+    let settings = classicuo.configuration.Settings.new()
+    let s = Session.with_version(settings, classicuo.utility.CV_70130)
+    assert s.connect("alice", "secret")
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    s.clilocs = php_cliloc_loader([(3000010, "City of Moonglow")])
+    let body: Vec<u8> = Vec.new()
+    body.push_byte(1)
+    ses_pad_ascii(mut body, "Hero", 30)
+    for _ in 0..30 {
+        body.push_byte(0)
+    }
+    body.push_byte(1)
+    body.push_byte(9)
+    ses_pad_ascii(mut body, "Moonglow", 32)
+    ses_pad_ascii(mut body, "Lyceum", 32)
+    body.push_u32_be(100)
+    body.push_u32_be(200)
+    body.push_u32_be(0)
+    body.push_u32_be(3)
+    body.push_u32_be(3000010)
+    for _ in 0..4 {
+        body.push_byte(0)
+    }
+    body.push_u32_be(0)
+    assert ses_inject(mut s, 0xA9, body) == 1
+    let cities = s.cities()
+    assert cities.len() == 1
+    assert cities[0].city == "Moonglow"
+    assert cities[0].description == "City of Moonglow"
+}

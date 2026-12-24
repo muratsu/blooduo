@@ -57,20 +57,27 @@ priv fn ses_sync_all(mut s: Session) {
     s.ctx3.last_mouse_x = s.extras.delayed_click.last_mouse_x
     s.ctx3.last_mouse_y = s.extras.delayed_click.last_mouse_y
     s.ctx3.spell_buttons.clear()
-    let sb_keys = s.misc_spell_buttons.keys_view().to_vec()
-    for key in sb_keys {
-        if key < s.p5.ui.controls.len()
-            && !s.p5.ui.controls[key].is_disposed
-            && s.p5.ui.controls[key].is_visible
+    for key in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[key].kind != .Gump
+            || s.p5.ui.controls[key].is_disposed
+            || !s.p5.ui.controls[key].is_visible
+            || s.p5.ui.controls[key].gump_type != .SpellButton
         {
-            if s.misc_spell_buttons.get_cloned(key) is .Some(btn) {
-                let spell_id = classicuo.gumps.UseSpellButtonGump.spell_id(btn)
-                if spell_id >= 0 && spell_id <= 0xFFFF {
-                    let spell_code = spell_id.to_u16()
-                    if !s.ctx3.spell_buttons.contains(spell_code) {
-                        s.ctx3.spell_buttons.push(spell_code)
-                    }
-                }
+            continue
+        }
+        let spell_id: i32 = if s.p5.ui.controls[key].tag >= 0
+            && s.p5.ui.controls[key].tag <= 0xFFFF
+        {
+            s.p5.ui.controls[key].tag.to_i32()
+        } else if s.misc_spell_buttons.get_cloned(key) is .Some(btn) {
+            classicuo.gumps.UseSpellButtonGump.spell_id(btn)
+        } else {
+            -1
+        }
+        if spell_id >= 0 && spell_id <= 0xFFFF {
+            let spell_code = spell_id.to_u16()
+            if !s.ctx3.spell_buttons.contains(spell_code) {
+                s.ctx3.spell_buttons.push(spell_code)
             }
         }
     }
@@ -359,6 +366,7 @@ priv fn ses_apply_game_object(
     unk: i32,
     kind: u8,
     unk_2: u16,
+    force_create: bool = false,
 ) {
     s.p5.world = s.state.world.clone()
     s.p5.profile = s.profile.clone()
@@ -377,6 +385,7 @@ priv fn ses_apply_game_object(
         unk,
         kind,
         unk_2,
+        force_create,
     )
     s.state.world = s.p5.world.clone()
     ses_apply_packet5_actions(mut s, actions)
@@ -1364,9 +1373,8 @@ priv fn ses_apply_packet_action(
                     text: text.clone(),
                     expires_ms,
                 })
-                if !already_exists {
-                    ses_buff_refresh_gump(mut s)
-                }
+                let _ = already_exists
+                ses_buff_refresh_gump(mut s)
                 s.events.push(SessionEvent.Buff {
                     icon_raw,
                     graphic,
@@ -1888,7 +1896,16 @@ priv fn ses_apply_packet1_actions(
                 )
             },
             .HandleMessage { parent, text, name, hue, message_type, font, text_type, cliloc } => {
-                let _ = cliloc
+                let resolved = if cliloc > 0 {
+                    let localized = s.cliloc_text(cliloc)
+                    if localized.starts_with("MegaCliloc: missing") {
+                        text.clone()
+                    } else {
+                        localized
+                    }
+                } else {
+                    text.clone()
+                }
                 let parent64: Option<u64> = match parent {
                     .Some(v) => .Some(v.to_u64()),
                     .None => .None,
@@ -1896,7 +1913,7 @@ priv fn ses_apply_packet1_actions(
                 ses2_message_meta(
                     mut s,
                     name.clone(),
-                    text.clone(),
+                    resolved.clone(),
                     hue,
                     message_type,
                     font,
@@ -1907,7 +1924,7 @@ priv fn ses_apply_packet1_actions(
                 ses_overheads_on_text_message(
                     mut s,
                     parent64,
-                    text,
+                    resolved,
                     name,
                     hue,
                     message_type,
@@ -2028,6 +2045,7 @@ priv fn ses_apply_packet1_actions(
                 let container_serial = if s.state.world.get_item(serial.to_u64()) is .Some(it) { it.container } else { 0u32 }
                 let _ = s.state.world.remove_item(serial.to_u64(), force)
                 let _ = s.p5.item_extras.remove(serial.to_u64())
+                s.state.item_extras.remove(serial)
                 if classicuo.game.is_item(container_serial) {
                     ses_container_refresh(mut s, container_serial)
                 }
@@ -2036,8 +2054,17 @@ priv fn ses_apply_packet1_actions(
                 let _ = ses_corpse_remove_object(mut s, serial)
                 let _ = s.state.world.remove_mobile(serial.to_u64(), true)
                 let _ = s.p5.mobile_extras.remove(serial.to_u64())
+                s.state.mobile_extras.remove(serial)
             },
             .TargetCancel { state, cursor_id, target_type } => {
+                let len = s.net.packet_length(0x6C).to_i64()
+                let bytes = classicuo.network.build_target_cancel(
+                    len,
+                    classicuo.game.CursorTarget.code(state).to_u8(),
+                    cursor_id,
+                    classicuo.game.TargetType.code(target_type),
+                )
+                ses_queue_packet(mut s, 0x6C, bytes)
                 s.target = s.state.world.target
                 s.events.push(SessionEvent.TargetCursor { state, cursor_id, target_type })
             },
@@ -2115,8 +2142,12 @@ priv fn ses_apply_packet1_actions(
                 ses_state_send_plugins_all_spells(mut s)
             },
             .DisableItemHold => {
-                s.state.cursor.item_hold.clear()
-                s.p5.cursor.item_hold.clear()
+                let state_hold = s.state.cursor.item_hold
+                state_hold.set_enabled(false)
+                s.state.cursor.item_hold = state_hold
+                let p5_hold = s.p5.cursor.item_hold
+                p5_hold.set_enabled(false)
+                s.p5.cursor.item_hold = p5_hold
             },
             .ClearItemHold => {
                 s.state.cursor.item_hold.clear()
@@ -2232,6 +2263,11 @@ priv fn ses_apply_packet1_actions(
                 }
             },
             .EndDraggingItem => {
+                let hold = s.state.cursor.item_hold
+                hold.set_enabled(false)
+                hold.dropped = false
+                s.state.cursor.item_hold = hold
+                s.p5.cursor.item_hold = hold
                 s.state.cursor.is_dragging_cursor_forced = false
             },
             .DropItemAccepted => {
@@ -2351,6 +2387,7 @@ priv fn ses_apply_packet2_actions(
                 unk,
                 kind,
                 unk2,
+                force_create,
             } => {
                 ses_apply_game_object(
                     mut s,
@@ -2367,6 +2404,7 @@ priv fn ses_apply_packet2_actions(
                     unk,
                     kind,
                     unk2,
+                    force_create,
                 )
             },
             .ClearContainerAndRemoveItems { container, remove_unequipped } => {
@@ -2407,9 +2445,7 @@ priv fn ses_apply_packet2_actions(
                 ses_queue_packet(mut s, 0xBF, bytes)
             },
             .DoubleClickDelayed { serial } => {
-                if s.state.world.player_serial != .Some(serial) {
-                    s.game.double_click_delayed(serial.to_u32())
-                }
+                s.game.double_click_delayed(serial.to_u32())
             },
             .SendClientType => {
                 let len = s.net.packet_length(0xBF)
@@ -2428,12 +2464,12 @@ priv fn ses_apply_packet2_actions(
             },
             .SendTargetCancel { state, cursor_id, target_type } => {
                 let len = s.net.packet_length(0x6C).to_i64()
-                let cursor_type = classicuo.game.CursorTarget.code(state).to_u8()
+                let cursor_target = classicuo.game.CursorTarget.code(state).to_u8()
                 let bytes = classicuo.network.build_target_cancel(
                     len,
-                    classicuo.game.TargetType.code(target_type),
+                    cursor_target,
                     cursor_id,
-                    cursor_type,
+                    classicuo.game.TargetType.code(target_type),
                 )
                 ses_queue_packet(mut s, 0x6C, bytes)
             },
@@ -2462,13 +2498,7 @@ priv fn ses_apply_packet2_actions(
             } => {
                 let _ = packet_font
                 let _ = language
-                let mtype = match message_type_raw {
-                    0 => classicuo.game.MessageType.Regular,
-                    1 => classicuo.game.MessageType.System,
-                    2 => classicuo.game.MessageType.Emote,
-                    6 => classicuo.game.MessageType.System,
-                    _ => classicuo.game.MessageType.Regular,
-                }
+                let mtype = classicuo.game.MessageType.from_code(message_type_raw) ?? classicuo.game.MessageType.Regular
                 let serial: Option<u32> = match parent {
                     .Some(v) => .Some(v.to_u32()),
                     .None => .None,
@@ -2511,15 +2541,6 @@ priv fn ses_apply_packet2_actions(
                             }
                             let _ = s.shop_states.remove(gid);
                         }
-                    }
-                }
-                let _ = s.ctx2.ui.shops.remove(serial);
-                let idx: u64 = 0
-                while idx < s.ctx2.ui.shop_order.len() {
-                    if s.ctx2.ui.shop_order[idx] == serial {
-                        let _ = s.ctx2.ui.shop_order.try_remove(idx)
-                    } else {
-                        idx += 1
                     }
                 }
             },
@@ -2596,11 +2617,8 @@ priv fn ses_apply_packet2_actions(
                 ses_audio_stop_war_music(mut s)
             },
             .SetDeathScreenTimer { serial, timer } => {
+                let _ = serial
                 s.ctx2.death_screen_timer = timer
-                if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
-                    m.is_dead = true
-                    let _ = s.state.world.mobiles.insert(serial, m)
-                }
             },
             .SignalUoAssist { signal } => {
                 s.events.push(SessionEvent.UoAssist { signal })
@@ -2648,6 +2666,7 @@ priv fn ses_apply_packet2_actions(
                 s.events.push(SessionEvent.SkillsLoaded { count })
             },
             .ShopItemAdded {
+                vendor,
                 serial,
                 graphic,
                 hue,
@@ -2656,40 +2675,26 @@ priv fn ses_apply_packet2_actions(
                 name,
                 from_cliloc,
             } => {
-                let shop_keys = s.ctx2.ui.shop_order.clone()
-                if shop_keys.len() > 0 {
-                    let vendor = shop_keys[0]
-                    s.events.push(SessionEvent.ShopItem {
-                        vendor,
-                        serial,
-                        graphic,
-                        hue,
-                        amount,
-                        price,
-                        name: name.clone(),
-                    })
-                    ses_shop_add_item(
-                        mut s,
-                        vendor.to_u32(),
-                        serial.to_u32(),
-                        graphic,
-                        hue,
-                        amount,
-                        price,
-                        name.clone(),
-                        from_cliloc,
-                    )
-                } else {
-                    s.events.push(SessionEvent.ShopItem {
-                        vendor: 0,
-                        serial,
-                        graphic,
-                        hue,
-                        amount,
-                        price,
-                        name,
-                    })
-                }
+                s.events.push(SessionEvent.ShopItem {
+                    vendor,
+                    serial,
+                    graphic,
+                    hue,
+                    amount,
+                    price,
+                    name: name.clone(),
+                })
+                ses_shop_add_item(
+                    mut s,
+                    vendor.to_u32(),
+                    serial.to_u32(),
+                    graphic,
+                    hue,
+                    amount,
+                    price,
+                    name.clone(),
+                    from_cliloc,
+                )
             },
             .SetPersonalLight { real, personal } => {
                 ses_state_personal_light(mut s, real, personal)
@@ -3063,7 +3068,6 @@ priv fn ses_apply_packet2_actions(
                 )
             },
             .UpdatePaperdoll { serial, can_lift, title, request_contents } => {
-                let _ = request_contents
                 let mut_x: i32 = 100
                 let mut_y: i32 = 100
                 if s.ctx2.ui.paperdolls.get_cloned(serial) is .Some(p) {
@@ -3073,14 +3077,36 @@ priv fn ses_apply_packet2_actions(
                     mut_y = p.y
                     let _ = s.ctx2.ui.paperdolls.insert(serial, p)
                 }
-                if ses_find_gump(s.p5.ui, .PaperDoll, serial.to_u32()) is .None {
-                    let _ = ses_paperdoll_open_gump(mut s, serial, can_lift, mut_x, mut_y)
+                let gid_opt = ses_find_gump(s.p5.ui, .PaperDoll, serial.to_u32())
+                let gid: u64 = if gid_opt is .Some(g) {
+                    g
+                } else {
+                    ses_paperdoll_open_gump(mut s, serial, can_lift, mut_x, mut_y)
                 }
-                ses_paperdoll_refresh(mut s, serial.to_u32())
+                if gid != 0u64 && gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed {
+                    if request_contents {
+                        ses_paperdoll_refresh(mut s, serial.to_u32())
+                    }
+                    s.p5.ui.gump_set_in_screen(
+                        gid,
+                        0,
+                        0,
+                        s.p5.ui.client_width,
+                        s.p5.ui.client_height,
+                    )
+                    s.p5.ui.bring_on_top(gid)
+                }
                 s.events.push(SessionEvent.Paperdoll { serial, open: true, title })
             },
             .FocusPaperdoll { serial } => {
                 if ses_find_gump(s.p5.ui, .PaperDoll, serial.to_u32()) is .Some(gid) {
+                    s.p5.ui.gump_set_in_screen(
+                        gid,
+                        0,
+                        0,
+                        s.p5.ui.client_width,
+                        s.p5.ui.client_height,
+                    )
                     s.p5.ui.bring_on_top(gid)
                 }
                 s.events.push(SessionEvent.Paperdoll { serial, open: true, title: "" })
@@ -3115,9 +3141,9 @@ priv fn ses_apply_packet2_actions(
                     let len = s.net.packet_length(0x6C).to_i64()
                     let bytes = classicuo.network.build_target_cancel(
                         len,
-                        classicuo.game.TargetType.code(c.target_type),
-                        c.cursor_id,
                         classicuo.game.CursorTarget.code(c.state).to_u8(),
+                        c.cursor_id,
+                        classicuo.game.TargetType.code(c.target_type),
                     )
                     ses_queue_packet(mut s, 0x6C, bytes)
                 }
