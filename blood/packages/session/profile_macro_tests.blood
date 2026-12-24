@@ -1,0 +1,302 @@
+// Deterministic tests for session profile persistence, macro execution, hotkeys and input routing.
+
+namespace classicuo.session
+
+priv fn pmt_has_log(events: [SessionEvent], message: str) -> bool {
+    for ev in events {
+        if ev is .Log { message: m } {
+            if m == message {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pmt_count_outgoing(packets: [OutgoingPacket], id: u8) -> u64 {
+    let count: u64 = 0
+    for p in packets {
+        if p.id == id {
+            count += 1
+        }
+    }
+    count
+}
+
+test "session profiles load from profiles dir persist profile global macros gumps and last character" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/profiles")?
+        std.sys.write_text("/profiles/globalprofile.json", "{\"max_journal_files\":7}")?
+        std.sys.write_text(
+            "/profiles/default.json",
+            "{\"enable_sound\":false,\"sound_volume\":42,\"use_x_b_r\":false}",
+        )?
+        let s = Session.new(classicuo.configuration.Settings.new())
+        s.configure_profile_storage("/game", "/profiles")
+        assert s.load_profiles("/game", "/profiles", "Shard", "alice", "Hero")
+        assert !s.profile.enable_sound && s.profile.sound_volume == 42 && !s.profile.use_xbr
+        assert s.profile.username == "alice" && s.profile.server_name == "Shard"
+        assert s.profile.character_name == "Hero"
+        assert s.global_profile().max_journal_files == 7
+        assert s.extras.global_profile.max_journal_files == 7
+        assert s.profile_directory() == "/profiles/alice/Shard/Hero"
+        assert std.sys.Fs.exists("/profiles/alice/Shard/Hero/macros.xml")?
+        assert s.login.last_characters.get_last_character("alice", "Shard") == "Hero"
+
+        s.profile.sound_volume = 15
+        s.mark_profile_dirty()
+        s.profile_storage.gumps_dirty = true
+        assert s.flush_profile_persistence(.None)
+        let raw = std.sys.Fs.read_text("/profiles/alice/Shard/Hero/profile.json")?
+        assert raw.contains("\"sound_volume\": 15")
+        let glob = std.sys.Fs.read_text("/profiles/globalprofile.json")?
+        assert glob.contains("\"max_journal_files\": 7")
+        let gumps = std.sys.Fs.read_text("/profiles/alice/Shard/Hero/gumps.xml")?
+        assert gumps.starts_with("<gumps>")
+
+        let macros = classicuo.game.MacroManager.new()
+        let m = classicuo.game.Macro.new("Persist")
+        m.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "hi & bye"))
+        macros.add(m)
+        ses_profile_store_macros(mut s, macros)
+        assert s.save_macros()
+        let macro_xml = std.sys.Fs.read_text("/profiles/alice/Shard/Hero/macros.xml")?
+        assert macro_xml.contains("Persist")
+        assert macro_xml.contains("hi &amp; bye")
+
+        // A fresh session reads the character profile, global, macros and last character.
+        let s2 = Session.new(classicuo.configuration.Settings.new())
+        assert s2.load_last_characters("/game", "/profiles")
+        assert s2.login.last_characters.get_last_character("alice", "Shard") == "Hero"
+        assert s2.load_profiles("/game", "/profiles", "Shard", "alice", "Hero")
+        assert s2.profile.sound_volume == 15
+        assert s2.global_profile().max_journal_files == 7
+        assert s2.macros().find_by_name("Persist") is .Some(_)
+        assert s2.macros().macros[s2.macros().find_by_name("Persist") ?? 0].actions[0].text == "hi & bye"
+
+        // Updating the last character saves into lastcharacter.json.
+        s.login.last_characters.save("alice", "Shard", "Hero2")
+        s.mark_last_character_dirty()
+        assert s.save_last_characters()
+        let last_json = std.sys.Fs.read_text("/profiles/lastcharacter.json")?
+        assert last_json.contains("Hero2")
+        assert s.save_settings(.None)
+        assert std.sys.Fs.exists("/game/settings.json")?
+    }
+}
+
+test "session options apply and set default flush profile and macros files" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert s.load_profiles("/game", "/profiles", "Shard", "alice", "Hero")
+        s.resize(1024, 768)
+        let _ = s.drain_events()
+        let gid = ses_options_open_gump(mut s, 0)
+        assert gid != 0u64
+        let highlight = s.options_control_id(.HighlightObjects) ?? 0
+        assert s.ui_click_control(highlight)
+        assert s.options_apply()
+        assert s.profile.highlight_game_objects
+        assert s.profile_dirty()
+        let ev = s.drain_events()
+        assert pmt_has_log(ev, "profile_saved")
+        assert pmt_has_log(ev, "macros_saved")
+        assert s.flush_profile_persistence(.None)
+        let raw = std.sys.Fs.read_text("/profiles/alice/Shard/Hero/profile.json")?
+        assert raw.contains("\"highlight_game_objects\": true")
+        assert std.sys.Fs.exists("/profiles/alice/Shard/Hero/macros.xml")?
+        assert std.sys.Fs.exists("/profiles/alice/Shard/Hero/gumps.xml")?
+
+        // SetAsNewDefault action marks and writes default.json + globalprofile.json.
+        s.profile.sound_volume = 31
+        assert s.handle_options_action(.SetAsNewDefault)
+        assert s.flush_profile_persistence(.None)
+        let def = std.sys.Fs.read_text("/profiles/default.json")?
+        assert def.contains("\"sound_volume\": 31")
+        assert std.sys.Fs.exists("/profiles/globalprofile.json")?
+    }
+}
+
+test "session macro execution runs action sequence delay wait target and use item" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let m = classicuo.game.Macro.new("Combo")
+    m.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "hello"))
+    m.push_action(classicuo.game.MacroObject.new(.CastSpell, .Heal))
+    m.push_action(classicuo.game.MacroObject.new(.UseSkill, .Anatomy))
+    m.push_action(classicuo.game.MacroObject.new(.Walk, .Nw))
+    m.push_action(classicuo.game.MacroObject.with_text(.Delay, .MscNone, "250"))
+    m.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "later"))
+    s.add_macro(m)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("Combo")
+    let out = s.drain_outgoing()
+    assert pmt_count_outgoing(out, 0xAD) == 1
+    assert pmt_count_outgoing(out, 0xBF) == 1
+    assert pmt_count_outgoing(out, 0x12) == 1
+    assert pmt_count_outgoing(out, 0x02) == 1
+    assert s.macro_is_running()
+
+    let _ = s.tick(100.0f32)
+    let out2 = s.drain_outgoing()
+    assert pmt_count_outgoing(out2, 0xAD) == 0
+    let _ = s.tick(200.0f32)
+    let out3 = s.drain_outgoing()
+    assert pmt_count_outgoing(out3, 0xAD) == 1
+    assert !s.macro_is_running()
+    let ev = s.drain_events()
+    assert pmt_has_log(ev, "macro_executed")
+
+    // WaitForTarget pauses until targeting or the 5s timeout, then continues.
+    let wt = classicuo.game.Macro.new("WaitTarget")
+    wt.push_action(classicuo.game.MacroObject.new(.WaitForTarget, .MscNone))
+    wt.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "after wait"))
+    s.add_macro(wt)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("WaitTarget")
+    assert pmt_count_outgoing(s.drain_outgoing(), 0xAD) == 0
+    assert s.macro_is_running()
+    let _ = s.tick(5000.0f32)
+    assert pmt_count_outgoing(s.drain_outgoing(), 0xAD) == 1
+    assert !s.macro_is_running()
+
+    // TargetSelf sends the 0x6C target packet while targeting.
+    let mut_t = s.state.world.target
+    let cancel = mut_t.set_targeting(.Object, classicuo.game.TARGET_CURSOR_TYPE_TARGET, .Neutral)
+    assert cancel.is_none()
+    mut_t.target_cursor_id = classicuo.game.TARGET_CURSOR_TYPE_TARGET
+    s.state.world.target = mut_t
+    s.target = mut_t
+    let ts = classicuo.game.Macro.new("TargetSelf")
+    ts.push_action(classicuo.game.MacroObject.new(.TargetSelf, .MscNone))
+    s.add_macro(ts)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("TargetSelf")
+    assert pmt_count_outgoing(s.drain_outgoing(), 0x6C) == 1
+    assert !s.state.world.target.is_targeting
+
+    // Potion item in the player's pack is double-clicked by UsePotion.
+    let potion = classicuo.world.WorldItem.new(0x4000_0100)
+    potion.graphic = 0x0F0C
+    potion.container = 0x1122_3344
+    potion.root_container = 0x1122_3344
+    let _ = s.state.world.items.insert(0x4000_0100, potion)
+    let up = classicuo.game.Macro.new("Drink")
+    up.push_action(classicuo.game.MacroObject.new(.UsePotion, .HealPotion))
+    s.add_macro(up)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("Drink")
+    let pot_out = s.drain_outgoing()
+    assert pmt_count_outgoing(pot_out, 0x06) == 1
+}
+
+test "session input executes macro keys mouse wheel hotkeys and one click macro buttons" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // Key macro executes the whole action list, not only the first action.
+    let key_macro = classicuo.game.Macro.with_key(
+        "KeyMacro",
+        classicuo.input.KEY_F1,
+        classicuo.game.MacroModifiers { alt: false, ctrl: false, shift: false },
+    )
+    key_macro.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "via key"))
+    key_macro.push_action(classicuo.game.MacroObject.new(.CastSpell, .Heal))
+    s.add_macro(key_macro)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.KeyDown { key: classicuo.input.KEY_F1, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    assert pmt_count_outgoing(out, 0xAD) == 1
+    assert pmt_count_outgoing(out, 0xBF) == 1
+    assert s.request_action(.Input(.KeyUp { key: classicuo.input.KEY_F1, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+
+    // Bound hotkey executes its cast action.
+    let _ = s.drain_outgoing()
+    assert s.bind_hotkey(.CastHeal, classicuo.input.KEY_F2, 0u32)
+    assert s.hotkey_action(classicuo.input.KEY_F2, 0u32) == .Some(.CastHeal)
+    assert s.request_action(.Input(.KeyDown { key: classicuo.input.KEY_F2, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+    assert pmt_count_outgoing(s.drain_outgoing(), 0xBF) == 1
+    assert s.request_action(.Input(.KeyUp { key: classicuo.input.KEY_F2, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+
+    // Middle mouse macro executes on mouse down; wheel macro executes on wheel up.
+    let mouse_macro = classicuo.game.Macro.with_mouse(
+        "MiddleMacro",
+        classicuo.input.MouseButtonType.Middle.code().to_i32(),
+        classicuo.game.MacroModifiers { alt: false, ctrl: false, shift: false },
+    )
+    mouse_macro.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "via mouse"))
+    s.add_macro(mouse_macro)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.MouseDown {
+        x: 50,
+        y: 50,
+        button: .Middle,
+    }))
+    let _ = s.tick(16.0f32)
+    assert pmt_count_outgoing(s.drain_outgoing(), 0xAD) == 1
+
+    let wheel_macro = classicuo.game.Macro.with_wheel(
+        "WheelMacro",
+        true,
+        classicuo.game.MacroModifiers { alt: false, ctrl: false, shift: false },
+    )
+    wheel_macro.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "via wheel"))
+    s.add_macro(wheel_macro)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.MouseWheel {
+        x: 50,
+        y: 50,
+        delta: .WheelScrollUp,
+    }))
+    let _ = s.tick(16.0f32)
+    assert pmt_count_outgoing(s.drain_outgoing(), 0xAD) == 1
+
+    // Left-click macro button executes when CastSpellsByOneClick is enabled (full macro).
+    s.profile.cast_spells_by_one_click = true
+    let click_macro = classicuo.game.Macro.new("OneClick")
+    click_macro.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "one click"))
+    click_macro.push_action(classicuo.game.MacroObject.new(.UseSkill, .Anatomy))
+    s.add_macro(click_macro)
+    let bid = s.add_macro_button("OneClick", 200, 150)
+    let bx = s.p5.ui.controls[bid].x + 5
+    let by = s.p5.ui.controls[bid].y + 5
+    s.ui_mouse_move(bx, by)
+    let _ = s.drain_outgoing()
+    s.ui_mouse_down(bx, by, .Left)
+    s.ui_mouse_up(bx, by, .Left)
+    let click_out = s.drain_outgoing()
+    assert pmt_count_outgoing(click_out, 0xAD) == 1
+    assert pmt_count_outgoing(click_out, 0x12) == 1
+}
+
+test "session walk macro key starts movement and key up completes" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let walk = classicuo.game.Macro.with_key(
+        "WalkNW",
+        classicuo.input.KEY_F3,
+        classicuo.game.MacroModifiers { alt: false, ctrl: false, shift: false },
+    )
+    walk.push_action(classicuo.game.MacroObject.new(.Walk, .Nw))
+    s.add_macro(walk)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.KeyDown { key: classicuo.input.KEY_F3, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+    assert s.game.walk_flags[4] && s.game.walk_flags[0]
+    assert pmt_count_outgoing(s.drain_outgoing(), 0x02) == 1
+    assert s.request_action(.Input(.KeyUp { key: classicuo.input.KEY_F3, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+    assert !s.game.walk_flags[4] && !s.game.walk_flags[0]
+    assert pmt_count_outgoing(s.drain_outgoing(), 0x02) == 1
+}

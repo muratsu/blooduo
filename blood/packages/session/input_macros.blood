@@ -1,0 +1,328 @@
+// Routes session keyboard/mouse events through the ported GameSceneInputHandler so
+// macro bindings, look-at-mouse, walk flags, wheel macros and zoom behave like C#, then
+// executes the returned macro/hotkey actions on the Session.
+
+namespace classicuo.session
+
+priv fn ses_macro_input_context(s: Session) -> classicuo.scenes.InputContext {
+    let ctx = classicuo.scenes.InputContext {}
+    ctx.profile = s.profile.clone()
+    ctx.macros = s.misc_macros.clone()
+    ctx.keyboard = classicuo.input.KeyboardState.new()
+    ctx.keyboard.alt = s.p5.ui.alt_down
+    ctx.keyboard.ctrl = s.p5.ui.ctrl_down
+    ctx.keyboard.shift = s.p5.ui.shift_down
+    ctx.mouse = classicuo.input.MouseState.new()
+    ctx.mouse.position = classicuo.input.Point.new(
+        s.p5.ui.mouse_position.x,
+        s.p5.ui.mouse_position.y,
+    )
+    ctx.mouse.l_button_pressed = s.p5.ui.left_pressed
+    ctx.mouse.r_button_pressed = s.p5.ui.right_pressed
+    ctx.mouse.mouse_in_window = true
+    ctx.world = classicuo.scenes.InputWorld {
+        in_game: s.state.world.in_game(),
+        player_serial: (s.state.world.player_serial ?? 0).to_u32(),
+        player_in_war_mode: false,
+        player_is_driving_boat: false,
+        player_direction: .North,
+        player_is_dead: false,
+        player_z: 0,
+        client_view_range: s.state.world.view_range.to_i32(),
+        auto_walking: s.auto_walking(),
+        pathfinding_can_be_cancelled: false,
+        is_targeting: s.state.world.target.is_targeting,
+        targeting_state: s.state.world.target.targeting_state,
+        custom_house_present: s.house_customization_open,
+        custom_house_selected_graphic: 0,
+        custom_house_erasing: false,
+        custom_house_seek_tile: false,
+        delayed_click_enabled: s.extras.delayed_click.is_enabled,
+        now_ticks: s.now_ms.to_u32(),
+        cursor_is_dragging_forced: s.state.cursor.is_dragging_cursor_forced,
+    }
+    if s.state.world.player() is .Some(p) {
+        ctx.world.player_in_war_mode = p.in_war_mode
+        ctx.world.player_direction = p.direction
+        ctx.world.player_is_dead = p.is_dead
+        ctx.world.player_z = p.z.to_i32()
+    }
+    let focus = s.p5.ui.keyboard_focus
+    let system_chat_focus = false
+    let focus_allows_macro = focus is .None
+    if focus is .Some(id) {
+        if s.system_chat.clone() is .Some(c) && c.textbox_ui == id {
+            system_chat_focus = true
+        }
+    }
+    let chat_active = false
+    let chat_text_empty = true
+    let chat_focused = false
+    let mode_ok = true
+    if s.system_chat.clone() is .Some(c) {
+        chat_active = c.is_active
+        chat_focused = focus is .Some(id) && id == c.textbox_ui
+        chat_text_empty = classicuo.textedit.StbTextBox.text(c.textbox).is_empty()
+        mode_ok = c.mode != .Prompt
+    }
+    if system_chat_focus {
+        focus_allows_macro = true
+    }
+    let mouse_x = s.p5.ui.mouse_position.x
+    let mouse_y = s.p5.ui.mouse_position.y
+    ctx.ui = classicuo.scenes.InputUi {
+        mouse_over_world: s.p5.ui.hit_test(mouse_x, mouse_y) is .None,
+        popup_menu_bounds: .None,
+        is_dragging: s.p5.ui.dragging is .Some(_),
+        keyboard_focus_is_system_chat: focus_allows_macro,
+        system_chat_is_focused: chat_focused,
+        system_chat_is_active: chat_active,
+        system_chat_is_composing: false,
+        system_chat_text_is_empty: chat_text_empty,
+        system_chat_mode_ge_default: mode_ok,
+    }
+    let hold = s.state.cursor.item_hold
+    ctx.item_hold = classicuo.scenes.InputItemHold {
+        enabled: hold.enabled,
+        is_fixed_position: hold.is_fixed_position,
+        ignore_fixed_position: hold.ignore_fixed_position,
+        graphic: hold.graphic,
+        serial: hold.serial,
+    }
+    ctx
+}
+
+priv fn ses_macro_apply_actions(
+    mut s: Session,
+    actions: Vec<classicuo.scenes.GameInputAction>,
+) -> bool {
+    let consumed = actions.len() > 0
+    for action in actions {
+        match action {
+            .ExecuteMacro { macro_index, .. } => {
+                let _ = Session.execute_macro_by_index(mut s, macro_index)
+            },
+            .Walk { direction, run } => {
+                let _ = s.request_action(.Walk { direction, run })
+            },
+            .WalkTo { x, y, z } => {
+                let _ = s.set_auto_walk(x.to_u16(), y.to_u16(), z, 0)
+            },
+            .DoubleClick(serial) => {
+                let _ = s.request_action(.DoubleClick { serial })
+            },
+            .OpenCorpse(serial) => {
+                let _ = s.request_action(.DoubleClick { serial })
+            },
+            .Attack(serial) => {
+                let _ = s.request_action(.Attack { serial })
+            },
+            .SendWarMode(war) => {
+                let _ = s.request_action(.ChangeWarMode { war })
+            },
+            .ToggleWarMode => {
+                if s.state.world.player() is .Some(p) {
+                    let _ = s.request_action(.ChangeWarMode { war: !p.in_war_mode })
+                }
+            },
+            .CancelTarget => {
+                let mut_t = s.state.world.target
+                let cancel = mut_t.cancel_target()
+                s.state.world.target = mut_t
+                s.target = mut_t
+                if cancel is .Some(c) {
+                    let len = s.net.packet_length(0x6C).to_i64()
+                    let bytes = classicuo.network.build_target_cancel(
+                        len,
+                        classicuo.game.TargetType.code(c.target_type),
+                        c.cursor_id,
+                        classicuo.game.CursorTarget.code(c.state).to_u8(),
+                    )
+                    ses_queue_packet(mut s, 0x6C, bytes)
+                }
+            },
+            .StopAutoWalk => {
+                s.stop_auto_walk()
+            },
+            .ClearLastObject => {
+                s.state.world.last_object = 0u64
+            },
+            .ZoomIn => {
+                classicuo.renderer.Camera.zoom_in(mut s.game.scene.camera)
+            },
+            .ZoomOut => {
+                classicuo.renderer.Camera.zoom_out(mut s.game.scene.camera)
+            },
+            .FocusSystemChat => {
+                let _ = Session.focus_system_chat(mut s)
+            },
+            .ClearKeyboardFocus => {
+                s.p5.ui.clear_keyboard_focus()
+            },
+            .DisposeDelayedClick => {
+                s.extras.delayed_click.clear()
+            },
+            .ActivateSystemChat => {
+                Session.set_system_chat_active(mut s, true)
+            },
+            .ToggleChatVisibility => {
+                Session.system_chat_toggle_visibility(mut s)
+            },
+            .SetCameraPeek { .. } => {
+                // Camera state is mutated directly by GameSceneInputHandler.
+            },
+            _ => {},
+        }
+    }
+    consumed
+}
+
+pub fn ses_macro_input_key_down(
+    mut s: Session,
+    key: u32,
+    mods: u32,
+    repeat: bool,
+) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let ctx = ses_macro_input_context(s)
+    let actions = classicuo.scenes.GameScene.on_key_down(
+        mut s.game,
+        key,
+        repeat,
+        ctx,
+    )
+    let had_actions = actions.len() > 0
+    let applied = ses_macro_apply_actions(mut s, actions)
+    let mods_v = classicuo.game.MacroModifiers {
+        alt: s.p5.ui.alt_down,
+        ctrl: s.p5.ui.ctrl_down,
+        shift: s.p5.ui.shift_down,
+    }
+    let macro_bound = classicuo.game.MacroManager.find_by_key(s.misc_macros, key, mods_v) is .Some(_)
+    if macro_bound || had_actions || applied {
+        return true
+    }
+    if s.game.walk_flags[4] {
+        return true
+    }
+    if key != classicuo.input.KEY_UNKNOWN && Session.try_execute_hotkey(mut s, key, mods) {
+        return true
+    }
+    false
+}
+
+pub fn ses_macro_input_key_up(mut s: Session, key: u32, mods: u32) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let _ = mods
+    let ctx = ses_macro_input_context(s)
+    let actions = classicuo.scenes.GameScene.on_key_up(mut s.game, key, ctx)
+    let had_actions = actions.len() > 0
+    let applied = ses_macro_apply_actions(mut s, actions)
+    had_actions || applied
+}
+
+pub fn ses_macro_input_mouse_down(
+    mut s: Session,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    if button == .Left || button == .Right || button == .None || button == .Size {
+        return false
+    }
+    let ctx = ses_macro_input_context(s)
+    ctx.mouse.position = classicuo.input.Point.new(x, y)
+    ctx.ui.mouse_over_world = s.p5.ui.hit_test(x, y) is .None
+    let result = classicuo.scenes.GameScene.on_mouse_down(mut s.game, button, ctx)
+    if !result.handled {
+        return false
+    }
+    let _ = ses_macro_apply_actions(mut s, result.actions)
+    true
+}
+
+pub fn ses_macro_input_mouse_up(
+    mut s: Session,
+    x: i32,
+    y: i32,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    if button == .Left || button == .Right || button == .None || button == .Size {
+        return false
+    }
+    let ctx = ses_macro_input_context(s)
+    ctx.mouse.position = classicuo.input.Point.new(x, y)
+    ctx.ui.mouse_over_world = s.p5.ui.hit_test(x, y) is .None
+    let result = classicuo.scenes.GameScene.on_mouse_up(mut s.game, button, ctx)
+    if !result.handled {
+        return false
+    }
+    let _ = ses_macro_apply_actions(mut s, result.actions)
+    true
+}
+
+pub fn ses_macro_input_mouse_wheel(
+    mut s: Session,
+    x: i32,
+    y: i32,
+    up: bool,
+) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let ctx = ses_macro_input_context(s)
+    ctx.mouse.position = classicuo.input.Point.new(x, y)
+    ctx.ui.mouse_over_world = s.p5.ui.hit_test(x, y) is .None
+    let result = classicuo.scenes.GameScene.on_mouse_wheel(mut s.game, up, ctx)
+    if !result.handled {
+        return false
+    }
+    let _ = ses_macro_apply_actions(mut s, result.actions)
+    true
+}
+
+/// Handles held macro-walk keys while the player is in game. Arrow-key movement is
+/// processed by the app host, so only the macro held flag (`walk_flags[4]`) is ticked
+/// here to keep existing input behavior stable.
+pub fn ses_macro_process_walk_flags(mut s: Session) {
+    if s.phase != .InGame || !s.game.walk_flags[4] || s.auto_walking() {
+        return
+    }
+    if s.macro_runtime.next_walk_ms > s.now_ms {
+        return
+    }
+    let f = s.game.walk_flags
+    let dir: Option<classicuo.game.Direction> = if f[0] && f[3] {
+        .Some(.North)
+    } else if f[0] && f[1] {
+        .Some(.West)
+    } else if f[3] && f[2] {
+        .Some(.East)
+    } else if f[1] && f[2] {
+        .Some(.South)
+    } else if f[0] {
+        .Some(.Up)
+    } else if f[3] {
+        .Some(.Right)
+    } else if f[2] {
+        .Some(.Down)
+    } else if f[1] {
+        .Some(.Left)
+    } else {
+        .None
+    }
+    if dir is .Some(d) {
+        s.macro_runtime.next_walk_ms = s.now_ms + 400
+        let _ = s.request_action(.Walk { direction: d, run: false })
+    }
+}

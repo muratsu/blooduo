@@ -1,0 +1,704 @@
+// Profile management and persistence wiring for the headless session.
+//
+// Mirrors the runtime profile path used by ProfileManager / GameScene / OptionsGump:
+// character profiles live under `<profiles_root>/<account>/<server>/<character>/`,
+// carry macros.xml and gumps.xml, globalprofile.json lives at the profiles root and
+// lastcharacter.json is shared under the root. Explicit `--profile` files are saved
+// back to their original path. All file operations are explicit `needs std.sys.Fs`
+// entry points so deterministic session ticks remain effect-free.
+
+namespace classicuo.session
+
+pub struct SessionProfileStorage {
+    pub configured: bool = false
+    pub executable_path: str = "."
+    pub profiles_setting: str = ""
+    pub root_path: str = ""
+    pub profile_path: str = ""
+    pub profile_file: str = ""
+    pub character_loaded: bool = false
+    pub profile_dirty: bool = false
+    pub default_dirty: bool = false
+    pub macros_dirty: bool = false
+    pub gumps_dirty: bool = false
+    pub last_character_dirty: bool = false
+    pub settings_dirty: bool = false
+    pub gumps_pending_restore: bool = false
+}
+
+pub fn SessionProfileStorage.new() -> SessionProfileStorage {
+    SessionProfileStorage {}
+}
+
+/// Computes the profile root exactly like `ProfileManager.new(...).root_path()` and
+/// marks storage configured. Does not touch the filesystem.
+pub fn Session.configure_profile_storage(
+    mut s: Session,
+    executable_path: str,
+    profiles_path: str,
+) {
+    let manager = classicuo.configuration.ProfileManager.new(executable_path, profiles_path)
+    s.profile_storage.configured = true
+    s.profile_storage.executable_path = executable_path.clone()
+    s.profile_storage.profiles_setting = profiles_path.clone()
+    s.profile_storage.root_path = manager.root_path()
+}
+
+priv fn ses_prof_storage_root(mut s: Session) -> str {
+    if !s.profile_storage.configured {
+        Session.configure_profile_storage(
+            mut s,
+            ".",
+            s.settings.profiles_path.clone(),
+        )
+    }
+    s.profile_storage.root_path.clone()
+}
+
+/// Loads the global profile from the configured root (or a fresh default when absent).
+pub fn Session.load_global_profile(mut s: Session, executable_path: str, profiles_path: str) -> bool
+    needs { std.sys.Fs } {
+    Session.configure_profile_storage(mut s, executable_path, profiles_path)
+    let manager = classicuo.configuration.ProfileManager.new(executable_path, profiles_path)
+    let result = try {
+        let global = manager.load_global()?
+        s.extras.global_profile = global
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    result
+}
+
+pub fn Session.set_global_profile(mut s: Session, global: classicuo.configuration.GlobalProfile) {
+    s.extras.global_profile = global
+}
+
+pub fn Session.global_profile(s: Session) -> classicuo.configuration.GlobalProfile {
+    s.extras.global_profile
+}
+
+/// Adopts an already-decoded profile/global profile (CLI `--profile` path or runtime
+/// setup) without filesystem effects. `profile_path` is the directory used for
+/// macros.xml/gumps.xml; `profile_file` is the JSON profile destination.
+pub fn Session.adopt_profile_storage(
+    mut s: Session,
+    executable_path: str,
+    profiles_path: str,
+    profile_path: str,
+    profile_file: str,
+    profile: classicuo.configuration.Profile,
+    global: classicuo.configuration.GlobalProfile,
+) {
+    Session.configure_profile_storage(mut s, executable_path, profiles_path)
+    s.profile_storage.profile_path = profile_path.clone()
+    s.profile_storage.profile_file = profile_file.clone()
+    s.profile_storage.character_loaded = true
+    s.extras.global_profile = global
+    s.profile = profile.clone()
+    s.profile_storage.profile_dirty = false
+    s.profile_storage.gumps_dirty = false
+    ses_sync_all(mut s)
+}
+
+/// Sets up profile storage for an already loaded profile without requiring files.
+pub fn Session.set_profile_storage_paths(
+    mut s: Session,
+    executable_path: str,
+    profiles_path: str,
+    profile_path: str,
+    profile_file: str,
+) {
+    Session.configure_profile_storage(mut s, executable_path, profiles_path)
+    s.profile_storage.profile_path = profile_path.clone()
+    s.profile_storage.profile_file = profile_file.clone()
+}
+
+/// Loads global + character profile via `ProfileManager.Load`, updates login identity /
+/// last-character settings and restores macros.xml + gumps.xml from the profile folder.
+pub fn Session.load_profiles(
+    mut s: Session,
+    executable_path: str,
+    profiles_path: str,
+    server: str,
+    account: str,
+    character: str,
+) -> bool needs { std.sys.Fs } {
+    Session.configure_profile_storage(mut s, executable_path, profiles_path)
+    let manager = classicuo.configuration.ProfileManager.new(executable_path, profiles_path)
+    let result = try {
+        manager.load(server.clone(), account.clone(), character.clone())?
+        let profile = manager.current_profile() ?? classicuo.configuration.Profile.new()
+        let global = manager.global_profile() ?? classicuo.configuration.GlobalProfile.new()
+        s.profile_storage.root_path = manager.root_path()
+        s.profile_storage.profile_path = manager.profile_path()
+        s.profile_storage.profile_file = manager.profile_file_path()
+        s.profile_storage.character_loaded = true
+        s.extras.global_profile = global
+        s.profile = profile.clone()
+        s.settings.username = account.clone()
+        s.login.last_characters.save(account.clone(), server.clone(), character.clone())
+        s.profile_storage.last_character_dirty = true
+        s.profile_storage.settings_dirty = true
+        ses_sync_all(mut s)
+        let _ = Session.load_profile_assets(mut s)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+        classicuo.configuration.ProfileError.MissingServerName => false,
+        classicuo.configuration.ProfileError.MissingUsername => false,
+        classicuo.configuration.ProfileError.MissingCharacterName => false,
+    }
+    result
+}
+
+/// Loads an explicit profile JSON file (CLI `--profile`), plus globalprofile.json from
+/// the profiles root, then restores macros.xml/gumps.xml from the profile file's folder.
+pub fn Session.load_explicit_profile(
+    mut s: Session,
+    executable_path: str,
+    profiles_path: str,
+    profile_file: str,
+) -> bool needs { std.sys.Fs } {
+    Session.configure_profile_storage(mut s, executable_path, profiles_path)
+    let manager = classicuo.configuration.ProfileManager.new(executable_path, profiles_path)
+    let result = try {
+        if manager.load_explicit(profile_file)? is .Some(profile) {
+            let global = manager.global_profile() ?? classicuo.configuration.GlobalProfile.new()
+            s.profile_storage.root_path = manager.root_path()
+            s.profile_storage.profile_path = manager.profile_path()
+            s.profile_storage.profile_file = manager.profile_file_path()
+            s.profile_storage.character_loaded = true
+            s.extras.global_profile = global
+            s.profile = profile.clone()
+            ses_sync_all(mut s)
+            let _ = Session.load_profile_assets(mut s)
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    result
+}
+
+priv fn ses_prof_xml_path(s: Session, filename: str) -> str {
+    if !s.profile_storage.profile_path.is_empty() {
+        return std.path.join(s.profile_storage.profile_path, filename)
+    }
+    if !s.profile_storage.profile_file.is_empty() {
+        let parent = std.path.parent(s.profile_storage.profile_file) ?? ""
+        if !parent.is_empty() {
+            return std.path.join(parent, filename)
+        }
+    }
+    ""
+}
+
+pub fn Session.profile_directory(s: Session) -> str {
+    if !s.profile_storage.profile_path.is_empty() {
+        return s.profile_storage.profile_path.clone()
+    }
+    if !s.profile_storage.profile_file.is_empty() {
+        return std.path.parent(s.profile_storage.profile_file) ?? ""
+    }
+    ""
+}
+
+pub fn Session.profile_file(s: Session) -> str {
+    s.profile_storage.profile_file.clone()
+}
+
+/// Loads macros.xml (or writes the C# default list when missing) and gumps.xml from the
+/// active profile folder. Safe to call repeatedly.
+pub fn Session.load_profile_assets(mut s: Session) -> bool needs { std.sys.Fs } {
+    let dir = Session.profile_directory(s)
+    if dir.is_empty() {
+        return false
+    }
+    let mut_ok = false
+    let macros_file = std.path.join(dir, "macros.xml")
+    let loaded_macros = try {
+        if std.sys.Fs.exists(macros_file)? {
+            let text = std.sys.Fs.read_text(macros_file)?
+            let parsed = classicuo.game.macros_from_xml(text)
+            ses_profile_store_macros(mut s, parsed)
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if !loaded_macros {
+        let defaults = classicuo.game.MacroManager.create_defaults()
+        ses_profile_store_macros(mut s, defaults)
+        let _ = Session.save_macros(mut s)
+    } else {
+        mut_ok = true
+    }
+    let gumps_file = std.path.join(dir, "gumps.xml")
+    let loaded_gumps = try {
+        if std.sys.Fs.exists(gumps_file)? {
+            let xml = std.sys.Fs.read_text(gumps_file)?
+            if !xml.trim().is_empty() {
+                s.set_profile_gumps_xml(xml)
+                s.profile_storage.gumps_pending_restore = true
+                if s.phase == .InGame {
+                    let _ = s.restore_profile_gumps_xml(s.state_actions.saved_profile_gumps_xml.clone())
+                    s.profile_storage.gumps_pending_restore = false
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    mut_ok || loaded_gumps
+}
+
+/// Persists the current profile JSON + globalprofile.json and gumps.xml.
+pub fn Session.save_profile(mut s: Session) -> bool needs { std.sys.Fs } {
+    let file = s.profile_storage.profile_file.clone()
+    if file.is_empty() {
+        return false
+    }
+    let manager = classicuo.configuration.ProfileManager.new(
+        s.profile_storage.executable_path,
+        s.profile_storage.profiles_setting,
+    )
+    let global = s.extras.global_profile
+    manager.adopt(
+        s.profile.clone(),
+        s.profile_storage.profile_path.clone(),
+        file.clone(),
+        global,
+    )
+    let profile_saved = try {
+        manager.save_current(s.profile.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let gumps_dir = Session.profile_directory(s)
+    let gumps_saved = if gumps_dir.is_empty() {
+        true
+    } else {
+        let xml = s.save_profile_gumps_xml()
+        s.set_profile_gumps_xml(xml.clone())
+        let gumps_file = std.path.join(gumps_dir, "gumps.xml")
+        try {
+            std.sys.write_text(gumps_file, xml)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let ok = profile_saved && gumps_saved
+    if ok {
+        s.profile_storage.profile_dirty = false
+        s.profile_storage.gumps_dirty = false
+    }
+    ok
+}
+
+/// Saves globalprofile.json without writing the character profile.
+pub fn Session.save_global_profile(mut s: Session) -> bool needs { std.sys.Fs } {
+    let manager = classicuo.configuration.ProfileManager.new(
+        s.profile_storage.executable_path,
+        s.profile_storage.profiles_setting,
+    )
+    manager.adopt(
+        s.profile.clone(),
+        s.profile_storage.profile_path.clone(),
+        s.profile_storage.profile_file.clone(),
+        s.extras.global_profile,
+    )
+    try {
+        manager.save_global()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `OptionsGump` "Set as new default": writes `<root>/default.json` and the global
+/// profile through `ProfileManager.SetProfileAsDefault`.
+pub fn Session.save_default_profile(mut s: Session) -> bool needs { std.sys.Fs } {
+    let _ = ses_prof_storage_root(mut s)
+    let manager = classicuo.configuration.ProfileManager.new(
+        s.profile_storage.executable_path,
+        s.profile_storage.profiles_setting,
+    )
+    manager.adopt(
+        s.profile.clone(),
+        s.profile_storage.profile_path.clone(),
+        s.profile_storage.profile_file.clone(),
+        s.extras.global_profile,
+    )
+    let ok = try {
+        manager.set_profile_as_default(s.profile.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        s.profile_storage.default_dirty = false
+        s.events.push(SessionEvent.Log { message: "default_profile_saved" })
+    }
+    ok
+}
+
+/// Serializes `<profile_dir>/macros.xml`.
+pub fn Session.save_macros(mut s: Session) -> bool needs { std.sys.Fs } {
+    let dir = Session.profile_directory(s)
+    if dir.is_empty() {
+        return false
+    }
+    let macros_file = std.path.join(dir, "macros.xml")
+    let xml = s.misc_macros.to_xml()
+    let ok = try {
+        let parent = std.path.parent(macros_file) ?? ""
+        if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.write_text(macros_file, xml)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        s.profile_storage.macros_dirty = false
+        s.events.push(SessionEvent.Log { message: "macros_saved" })
+    }
+    ok
+}
+
+pub fn Session.load_macros(mut s: Session) -> bool needs { std.sys.Fs } {
+    let dir = Session.profile_directory(s)
+    if dir.is_empty() {
+        return false
+    }
+    let macros_file = std.path.join(dir, "macros.xml")
+    let loaded = try {
+        if std.sys.Fs.exists(macros_file)? {
+            let text = std.sys.Fs.read_text(macros_file)?
+            let parsed = classicuo.game.macros_from_xml(text)
+            ses_profile_store_macros(mut s, parsed)
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if !loaded {
+        ses_profile_store_macros(mut s, classicuo.game.MacroManager.create_defaults())
+        let _ = Session.save_macros(mut s)
+    }
+    true
+}
+
+/// Writes `<profile_dir>/gumps.xml` from the current UI tree.
+pub fn Session.save_profile_gumps_file(mut s: Session) -> bool needs { std.sys.Fs } {
+    let dir = Session.profile_directory(s)
+    if dir.is_empty() {
+        return false
+    }
+    let xml = s.save_profile_gumps_xml()
+    s.set_profile_gumps_xml(xml.clone())
+    let file = std.path.join(dir, "gumps.xml")
+    let ok = try {
+        let parent = std.path.parent(file) ?? ""
+        if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.write_text(file, xml)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        s.profile_storage.gumps_dirty = false
+    }
+    ok
+}
+
+/// Reads `<profile_dir>/gumps.xml` and restores saved gumps immediately when in game.
+pub fn Session.load_profile_gumps_file(mut s: Session) -> u64 needs { std.sys.Fs } {
+    let dir = Session.profile_directory(s)
+    if dir.is_empty() {
+        return 0
+    }
+    let file = std.path.join(dir, "gumps.xml")
+    let xml = try {
+        if std.sys.Fs.exists(file)? {
+            std.sys.Fs.read_text(file)?
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            s.events.push(SessionEvent.Log { message: "gumps_load_failed" })
+            ""
+        },
+        std.Malformed { .. } => {
+            s.events.push(SessionEvent.Log { message: "gumps_load_failed" })
+            ""
+        },
+    }
+    if xml.trim().is_empty() {
+        return 0
+    }
+    s.set_profile_gumps_xml(xml.clone())
+    s.profile_storage.gumps_pending_restore = false
+    s.restore_profile_gumps_xml(xml)
+}
+
+/// Loads `lastcharacter.json` from the profiles root. Missing files are initialized like
+/// `LastCharacterManager.Load`.
+pub fn Session.load_last_characters(mut s: Session, executable_path: str, profiles_path: str) -> bool
+    needs { std.sys.Fs } {
+    Session.configure_profile_storage(mut s, executable_path, profiles_path)
+    let path = classicuo.game.last_character_file_path(executable_path)
+    if s.profile_storage.profiles_setting.trim().is_empty() {
+        // Custom ProfilesPath keeps lastcharacter.json alongside that root.
+    }
+    let target = if s.profile_storage.profiles_setting.trim().is_empty() {
+        path
+    } else {
+        std.path.join(s.profile_storage.root_path, "lastcharacter.json")
+    }
+    try {
+        if std.sys.Fs.exists(target)? {
+            let text = std.sys.Fs.read_text(target)?
+            s.login.last_characters.load(text)
+            true
+        } else {
+            let parent = std.path.parent(target) ?? ""
+            if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            std.sys.write_text(target, s.login.last_characters.to_json())?
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+pub fn Session.save_last_characters(mut s: Session) -> bool needs { std.sys.Fs } {
+    let target = if s.profile_storage.profiles_setting.trim().is_empty() {
+        classicuo.game.last_character_file_path(s.profile_storage.executable_path)
+    } else {
+        std.path.join(s.profile_storage.root_path, "lastcharacter.json")
+    }
+    let json = s.login.last_characters.to_json()
+    let ok = try {
+        let parent = std.path.parent(target) ?? ""
+        if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.write_text(target, json)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        s.profile_storage.last_character_dirty = false
+    }
+    ok
+}
+
+/// Writes settings.json (credentials/profiles_path cleaned like `Settings.Save`).
+pub fn Session.save_settings(
+    mut s: Session,
+    custom_settings_filepath: Option<str> = .None,
+) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        s.settings.save(s.profile_storage.executable_path, custom_settings_filepath)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        s.profile_storage.settings_dirty = false
+    }
+    ok
+}
+
+/// Flushes dirty profile/macro/gump/last-character/settings state. Called by the live
+/// runtime after meaningful changes without slowing normal session ticks.
+pub fn Session.flush_profile_persistence(
+    mut s: Session,
+    custom_settings_filepath: Option<str> = .None,
+) -> bool needs { std.sys.Fs } {
+    if !s.profile_storage.configured {
+        return false
+    }
+    let mut_ok = true
+    if s.profile_storage.default_dirty {
+        mut_ok = Session.save_default_profile(mut s) && mut_ok
+    }
+    if s.profile_storage.profile_dirty || s.profile_storage.gumps_dirty {
+        mut_ok = Session.save_profile(mut s) && mut_ok
+    }
+    if s.profile_storage.macros_dirty {
+        mut_ok = Session.save_macros(mut s) && mut_ok
+    }
+    if s.profile_storage.last_character_dirty {
+        mut_ok = Session.save_last_characters(mut s) && mut_ok
+    }
+    if s.profile_storage.settings_dirty {
+        mut_ok = Session.save_settings(mut s, custom_settings_filepath) && mut_ok
+    }
+    mut_ok
+}
+
+/// Exit path: force-saves every open profile artifact before unloading.
+pub fn Session.save_all_profile_state(
+    mut s: Session,
+    custom_settings_filepath: Option<str> = .None,
+) -> bool needs { std.sys.Fs } {
+    if !s.profile_storage.configured {
+        return false
+    }
+    let mut_ok = true
+    if !s.profile_storage.profile_file.is_empty() {
+        mut_ok = Session.save_profile(mut s) && mut_ok
+    }
+    if !Session.profile_directory(s).is_empty() {
+        mut_ok = Session.save_macros(mut s) && mut_ok
+    }
+    if s.profile_storage.last_character_dirty
+        || !s.login.last_characters.characters.is_empty()
+        || !s.login.last_characters.name_override.is_empty()
+    {
+        mut_ok = Session.save_last_characters(mut s) && mut_ok
+    }
+    mut_ok = Session.save_settings(mut s, custom_settings_filepath) && mut_ok
+    mut_ok
+}
+
+pub fn Session.unload_profile(mut s: Session) {
+    s.profile_storage.character_loaded = false
+    s.profile_storage.profile_dirty = false
+    s.profile_storage.gumps_dirty = false
+}
+
+pub fn Session.profile_dirty(s: Session) -> bool {
+    s.profile_storage.profile_dirty
+}
+
+pub fn Session.mark_profile_dirty(mut s: Session) {
+    s.profile_storage.profile_dirty = true
+}
+
+pub fn Session.mark_profile_default_dirty(mut s: Session) {
+    s.profile_storage.default_dirty = true
+}
+
+pub fn Session.mark_macros_dirty(mut s: Session) {
+    s.profile_storage.macros_dirty = true
+}
+
+pub fn Session.mark_last_character_dirty(mut s: Session) {
+    s.profile_storage.last_character_dirty = true
+}
+
+/// Keeps the two historical macro managers (options/macro-gump and session helpers) in
+/// sync. `misc_macros` is the canonical session manager.
+pub fn ses_profile_store_macros(mut s: Session, manager: classicuo.game.MacroManager) {
+    s.misc_macros = manager.clone()
+    s.extras.macro_manager = manager.clone()
+}
+
+pub fn ses_profile_sync_macros(mut s: Session) {
+    s.extras.macro_manager = s.misc_macros.clone()
+}
+
+pub fn Session.macros_sync(mut s: Session) {
+    ses_profile_sync_macros(mut s)
+}
+
+/// In-game profile load used by the live host as soon as login selected a character.
+/// Mirrors `World.CreatePlayer` -> `ProfileManager.Load(lastChar)` and `GameScene.Load`.
+pub fn Session.ensure_character_profile(mut s: Session) -> bool needs { std.sys.Fs } {
+    if !s.profile_storage.configured || s.profile_storage.character_loaded {
+        return false
+    }
+    if s.phase != .InGame {
+        return false
+    }
+    let account = s.login.account.clone()
+    let server = s.login.server_name.clone()
+    let mut_character = s.login.last_characters.get_last_character(account.clone(), server.clone())
+    if mut_character.is_empty() {
+        let names = s.login.characters.clone()
+        if names.len() > 0u64 {
+            mut_character = names[0].clone()
+        }
+    }
+    if mut_character.is_empty() || server.is_empty() {
+        return false
+    }
+    Session.load_profiles(
+        mut s,
+        s.profile_storage.executable_path.clone(),
+        s.profile_storage.profiles_setting.clone(),
+        server,
+        account,
+        mut_character,
+    )
+}
+
+/// Alias for `load_profiles` mirroring ProfileManager.Load naming.
+pub fn Session.load_profile(
+    mut s: Session,
+    executable_path: str,
+    profiles_path: str,
+    server: str,
+    account: str,
+    character: str,
+) -> bool needs { std.sys.Fs } {
+    Session.load_profiles(
+        mut s,
+        executable_path,
+        profiles_path,
+        server,
+        account,
+        character,
+    )
+}
+
+/// Alias for `save_default_profile` mirroring ProfileManager.SetProfileAsDefault.
+pub fn Session.set_profile_as_default(mut s: Session) -> bool needs { std.sys.Fs } {
+    Session.save_default_profile(mut s)
+}
+
+pub fn Session.profile_path(s: Session) -> str {
+    s.profile_storage.profile_path.clone()
+}
+
+pub fn Session.profiles_root(s: Session) -> str {
+    s.profile_storage.root_path.clone()
+}
+
+pub fn Session.has_character_profile(s: Session) -> bool {
+    s.profile_storage.character_loaded
+}

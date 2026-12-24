@@ -1,0 +1,1192 @@
+// Macro execution engine and hotkey action dispatch for the headless session.
+//
+// Mirrors `MacroManager.Update/Process`, `MacroButtonGump.RunMacro` and the macro
+// branches of `GameSceneInputHandler`: action lists are queued in order, Delay and
+// WaitForTarget pause deterministically on the session clock, and all supported Blood
+// macro types dispatch through the ported world actions / session request paths.
+
+namespace classicuo.session
+
+pub struct SessionMacroRuntime {
+    pub active: bool = false
+    pub actions: Vec<classicuo.game.MacroObject> = Vec.new()
+    pub index: u64 = 0
+    pub next_time_ms: i64 = 0
+    pub wait_target_until_ms: i64 = 0
+    pub waiting_target: bool = false
+    pub waiting_bandage_target: bool = false
+    pub items_in_hand: [u32; 2] = [0u32, 0u32]
+    pub macro_name: str = ""
+    pub next_walk_ms: i64 = 0
+}
+
+pub fn SessionMacroRuntime.new() -> SessionMacroRuntime {
+    SessionMacroRuntime {}
+}
+
+@derive(Copy, Eq)
+priv enum MacroStep {
+    Next
+    Retry
+    WaitNext { delay_ms: i64 }
+}
+
+priv fn ses_macro_finish(mut s: Session) {
+    s.macro_runtime.active = false
+    s.macro_runtime.actions.clear()
+    s.macro_runtime.index = 0
+    s.macro_runtime.waiting_target = false
+    s.macro_runtime.wait_target_until_ms = 0
+    s.macro_runtime.waiting_bandage_target = false
+    s.macro_runtime.next_time_ms = 0
+    s.events.push(SessionEvent.Log { message: "macro_executed" })
+}
+
+/// Starts a full macro action sequence and runs until it completes or waits.
+pub fn Session.execute_macro(mut s: Session, macro: classicuo.game.Macro) -> bool {
+    if macro.actions.len() == 0 {
+        return false
+    }
+    let actions: Vec<classicuo.game.MacroObject> = Vec.with_capacity(macro.actions.len())
+    for action in macro.actions {
+        actions.push(action.clone())
+    }
+    s.macro_runtime.active = true
+    s.macro_runtime.actions = actions
+    s.macro_runtime.index = 0
+    s.macro_runtime.next_time_ms = s.now_ms
+    s.macro_runtime.waiting_target = false
+    s.macro_runtime.wait_target_until_ms = 0
+    s.macro_runtime.macro_name = macro.name.clone()
+    ses_macro_process(mut s)
+    true
+}
+
+pub fn Session.execute_macro_by_index(mut s: Session, index: u64) -> bool {
+    if index >= s.misc_macros.macros.len() {
+        return false
+    }
+    let macro = s.misc_macros.macros[index].clone()
+    Session.execute_macro(mut s, macro)
+}
+
+pub fn Session.execute_macro_name(mut s: Session, name: str) -> bool {
+    if s.misc_macros.find_by_name(name) is .Some(index) {
+        return Session.execute_macro_by_index(mut s, index)
+    }
+    false
+}
+
+pub fn Session.macro_is_running(s: Session) -> bool {
+    s.macro_runtime.active
+}
+
+pub fn Session.macro_runtime_index(s: Session) -> u64 {
+    s.macro_runtime.index
+}
+
+/// Advances a queued macro sequence; called from `Session.tick`.
+pub fn Session.process_macro_tick(mut s: Session) {
+    ses_macro_process(mut s)
+}
+
+priv fn ses_macro_process(mut s: Session) {
+    let guard: u64 = 0
+    while s.macro_runtime.active && guard < 512u64 {
+        if s.macro_runtime.next_time_ms > s.now_ms {
+            return
+        }
+        if s.macro_runtime.index >= s.macro_runtime.actions.len() {
+            ses_macro_finish(mut s)
+            return
+        }
+        let action = s.macro_runtime.actions[s.macro_runtime.index].clone()
+        let step = ses_macro_step(mut s, action)
+        match step {
+            .Next => {
+                s.macro_runtime.index += 1u64
+            },
+            .Retry => {
+                return
+            },
+            .WaitNext { delay_ms } => {
+                s.macro_runtime.index += 1u64
+                if delay_ms > 0 {
+                    s.macro_runtime.next_time_ms = s.now_ms + delay_ms
+                    return
+                }
+            },
+        }
+    }
+    if s.macro_runtime.active && s.macro_runtime.index >= s.macro_runtime.actions.len() {
+        ses_macro_finish(mut s)
+    }
+}
+
+priv fn ses_macro_find_player_item(
+    s: Session,
+    graphic: Option<u16>,
+    layer: Option<classicuo.game.Layer>,
+) -> Option<classicuo.world.WorldItem> {
+    let .Some(ps) = s.state.world.player_serial else { return .None }
+    let keys = s.state.world.items.keys_view().to_vec()
+    for serial in keys {
+        if s.state.world.get_item(serial) is .Some(it) {
+            if it.is_destroyed {
+                continue
+            }
+            let owned = it.container == ps.to_u32() || it.root_container == ps
+            if !owned {
+                continue
+            }
+            let mut_match = true
+            if graphic is .Some(g) {
+                mut_match = mut_match && it.graphic == g
+            }
+            if layer is .Some(l) {
+                mut_match = mut_match && it.layer == l
+            }
+            if mut_match {
+                return .Some(it)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ses_macro_queue_packet(mut s: Session, id: u8, bytes: Vec<u8>) {
+    ses_queue_packet(mut s, id, bytes)
+}
+
+priv fn ses_macro_spellbook_type(sub: classicuo.game.MacroSubType) -> Option<u8> {
+    match sub {
+        .MageSpellbook => .Some(0u8),
+        .NecroSpellbook => .Some(1u8),
+        .PaladinSpellbook => .Some(2u8),
+        .BushidoSpellbook => .Some(4u8),
+        .NinjitsuSpellbook => .Some(5u8),
+        .SpellWeavingSpellbook => .Some(6u8),
+        .MysticismSpellbook => .Some(7u8),
+        .BardSpellbook => .Some(8u8),
+        _ => .None,
+    }
+}
+
+priv fn ses_macro_use_object_graphic(sub: classicuo.game.MacroSubType) -> Option<u16> {
+    if classicuo.game.macro_use_object_graphic(sub) is .Some(g) {
+        return .Some(g)
+    }
+    match sub {
+        .ConfusionBlastPotion => .Some(0x0F06),
+        .CurePotion | .BestCurePotion => .Some(0x0F07),
+        .AgilityPotion | .BestAgiPotion => .Some(0x0F08),
+        .StrengthPotion | .BestStrengthPotion => .Some(0x0F09),
+        .PoisonPotion => .Some(0x0F0A),
+        .RefreshPotion | .BestRefreshPotion => .Some(0x0F0B),
+        .HealPotion | .BestHealPotion => .Some(0x0F0C),
+        .ExplosionPotion | .BestExplosionPotion | .BestConflagPotion => .Some(0x0F0D),
+        _ => .None,
+    }
+}
+
+priv fn ses_macro_dispose_gump_type(mut s: Session, kind: classicuo.ui.GumpType) -> bool {
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type == kind
+        {
+            s.p5.ui.dispose(i)
+            s.events.push(SessionEvent.GumpDisposed { gump: i })
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_macro_dispose_container_serial(mut s: Session, serial: u32) -> bool {
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type == .Container
+            && (serial == 0u32 || s.p5.ui.controls[i].server_serial == serial)
+        {
+            s.p5.ui.dispose(i)
+            s.events.push(SessionEvent.GumpDisposed { gump: i })
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_macro_close_gumps_keep_anchors(mut s: Session) {
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type != .None
+            && s.p5.ui.controls[i].gump_type != .Buff
+        {
+            s.p5.ui.dispose(i)
+            s.events.push(SessionEvent.GumpDisposed { gump: i })
+        }
+    }
+}
+
+priv fn ses_macro_set_gump_minimized(
+    mut s: Session,
+    sub: classicuo.game.MacroSubType,
+    minimized: bool,
+) {
+    match sub {
+        .Paperdoll => {
+            let serial = s.state.world.player_serial ?? 0
+            if s.paperdoll_states.get_cloned(serial) is .Some(pd_base) {
+                let pd = pd_base
+                classicuo.gumps.paperdoll_set_minimized(mut s.p5.ui, mut pd, minimized)
+                let _ = s.paperdoll_states.insert(serial, pd)
+            }
+        },
+        .Journal => {
+            if !s.profile.use_alternate_journal && s.journal_state.clone() is .Some(j_base) {
+                let j = j_base
+                classicuo.gumps.journal_set_minimized(mut s.p5.ui, mut j, minimized)
+                s.journal_state = .Some(j)
+            }
+        },
+        .Skills => {
+            if s.skills_state.clone() is .Some(g_base) {
+                let g = g_base
+                classicuo.gumps.StandardSkillsGump.set_minimized(
+                    mut g,
+                    mut s.p5.ui,
+                    minimized,
+                )
+                s.skills_state = .Some(g)
+            }
+        },
+        .MageSpellbook | .NecroSpellbook | .PaladinSpellbook | .BushidoSpellbook
+        | .NinjitsuSpellbook | .SpellWeavingSpellbook | .MysticismSpellbook
+        | .BardSpellbook => {
+            let keys = s.spellbook_states.keys_view().to_vec()
+            for key in keys {
+                if s.spellbook_states.get_cloned(key) is .Some(g_base) {
+                    let g = g_base
+                    classicuo.gumps.SpellbookGump.set_minimized(
+                        mut g,
+                        mut s.p5.ui,
+                        minimized,
+                    )
+                    let _ = s.spellbook_states.insert(key, g)
+                }
+            }
+        },
+        .Overview => {
+            let _ = s.minimap_toggle_size(.Some(!minimized))
+        },
+        _ => {},
+    }
+}
+
+priv fn ses_macro_close_gump_sub(mut s: Session, sub: classicuo.game.MacroSubType) {
+    match sub {
+        .Configuration => {
+            let _ = s.options_close()
+        },
+        .Paperdoll => {
+            let _ = ses_macro_dispose_gump_type(mut s, .PaperDoll)
+            s.paperdoll_states.clear()
+        },
+        .Status => {
+            let _ = ses_macro_dispose_gump_type(mut s, .StatusGump)
+            s.status_state = .None
+        },
+        .Journal => {
+            let _ = ses_macro_dispose_gump_type(mut s, .Journal)
+            s.journal_state = .None
+            s.resizable_journal_state = .None
+        },
+        .Skills => {
+            let _ = ses_macro_dispose_gump_type(mut s, .SkillMenu)
+            s.skills_state = .None
+            s.advanced_skills_state = .None
+        },
+        .MageSpellbook | .NecroSpellbook | .PaladinSpellbook | .BushidoSpellbook
+        | .NinjitsuSpellbook | .SpellWeavingSpellbook | .MysticismSpellbook
+        | .BardSpellbook => {
+            let _ = ses_macro_dispose_gump_type(mut s, .SpellBook)
+            s.spellbook_states.clear()
+        },
+        .Overview | .WorldMap => {
+            let _ = s.minimap_close()
+            if sub == .WorldMap {
+                let _ = s.close_world_map()
+            }
+        },
+        .Backpack => {
+            if s.state.world.player_serial is .Some(ps) {
+                let keys = s.state.world.items.keys_view().to_vec()
+                for serial in keys {
+                    if s.state.world.get_item(serial) is .Some(it) {
+                        if !it.is_destroyed && it.container == ps.to_u32() && it.layer == .Backpack {
+                            let _ = ses_macro_dispose_container_serial(mut s, it.serial.to_u32())
+                            break
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn ses_macro_target_obj(mut s: Session, serial: u64) -> bool {
+    let t = s.state.world.target
+    if !t.is_targeting {
+        return false
+    }
+    let _ = s.request_action(.TargetObject {
+        serial,
+        cursor_id: t.target_cursor_id,
+        target_type: t.targeting_type,
+    })
+    true
+}
+
+priv fn ses_macro_target_last(mut s: Session) -> bool {
+    let t = s.state.world.target
+    if !t.is_targeting {
+        return false
+    }
+    if t.targeting_state != .Object && !classicuo.game.LastTargetInfo.is_entity(t.last_target_info) {
+        let mut_t = s.state.world.target
+        let packet = mut_t.target_last()
+        s.state.world.target = mut_t
+        s.target = mut_t
+        if packet is .Some(bytes) {
+            let id: u8 = if bytes.len() > 0 { bytes[0] } else { 0x6C }
+            ses_macro_queue_packet(mut s, id, bytes)
+        }
+        return true
+    }
+    if classicuo.game.LastTargetInfo.is_entity(t.last_target_info) {
+        return ses_macro_target_obj(mut s, t.last_target_info.serial)
+    }
+    let info = t.last_target_info
+    if info.graphic != 0 && info.graphic != 0xFFFF {
+        let _ = s.request_action(.TargetPosition {
+            x: info.x,
+            y: info.y,
+            z: info.z,
+            graphic: info.graphic,
+            cursor_id: t.target_cursor_id,
+            target_type: t.targeting_type,
+        })
+        return true
+    }
+    false
+}
+
+priv fn ses_macro_select_scanned(mut s: Session, code: classicuo.game.MacroType, sub: classicuo.game.MacroSubType) {
+    let mode = (code.code() - classicuo.game.MacroType.SelectNext.code()).to_u8()
+    let raw_type = (sub.code() - classicuo.game.MacroSubType.Hostile.code()).to_u8()
+    let scan_type = classicuo.game.ScanTypeObject.from_code(raw_type) ?? .Hostile
+    let serial = if mode == 2 {
+        s.state.world.find_nearest(scan_type)
+    } else {
+        let t = s.state.world.target
+        s.state.world.find_next(scan_type, t.selected_target, mode == 1)
+    }
+    if classicuo.game.is_valid(serial.to_u32()) {
+        let mut_t = s.state.world.target
+        mut_t.selected_target = serial
+        mut_t.last_target_info.set_entity(serial)
+        mut_t.new_target_system_serial = serial
+        s.state.world.target = mut_t
+        s.target = mut_t
+    } else {
+        ses2_message(mut s, "System", "Entity not found", 0x0021, .System, 3)
+    }
+}
+
+priv fn ses_macro_parse_delay(text: str) -> i64 {
+    let raw = std.num.parse_i64(text.trim()) catch {
+        std.Malformed { .. } => return 0i64,
+        std.Overflow { .. } => return 0i64,
+    }
+    raw
+}
+
+priv fn ses_macro_step(mut s: Session, action: classicuo.game.MacroObject) -> MacroStep {
+    let code = action.code
+    let sub = action.sub_code
+    match code {
+        .None | .Invalid | .LookAtMouse | .Aura | .KillGumpOpen => {},
+        .Say | .Emote | .Whisper | .Yell | .RazorMacro => {
+            let mut_text = action.text.clone()
+            if !mut_text.is_empty() {
+                let mut_kind: classicuo.game.MessageType = .Regular
+                let mut_hue: u16 = s.profile.speech_hue
+                match code {
+                    .Emote => {
+                        let wrapped = "*"
+                        wrapped.push(mut_text.clone())
+                        wrapped.push("*")
+                        mut_text = wrapped
+                        mut_kind = .Emote
+                        mut_hue = s.profile.emote_hue
+                    },
+                    .Whisper => {
+                        mut_kind = .Whisper
+                        mut_hue = s.profile.whisper_hue
+                    },
+                    .Yell => {
+                        mut_kind = .Yell
+                    },
+                    .RazorMacro => {
+                        let pref = ">macro "
+                        pref.push(mut_text.clone())
+                        mut_text = pref
+                    },
+                    _ => {},
+                }
+                let ctx = ses_action_context(s)
+                let events = classicuo.world.say(mut_text, mut_hue, mut_kind, 3, ctx)
+                ses_apply_game_events(mut s, events)
+            }
+        },
+        .Walk => {
+            if !s.auto_walking() {
+                let dir = classicuo.game.macro_walk_direction(sub)
+                let _ = s.request_action(.Walk { direction: dir, run: false })
+            }
+        },
+        .WarPeace => {
+            if s.state.world.player() is .Some(p) {
+                let war = !p.in_war_mode
+                let _ = s.request_action(.ChangeWarMode { war })
+            }
+        },
+        .Paste => {
+            if !s.extras.clipboard.is_empty() {
+                let cur = Session.system_chat_text(s)
+                let next = cur
+                next.push(s.extras.clipboard.clone())
+                Session.set_system_chat_text(mut s, next)
+            }
+        },
+        .Open => {
+            match sub {
+                .Configuration => {
+                    let _ = s.request_action(.RequestSettings { page: 0 })
+                },
+                .Paperdoll => {
+                    let serial = s.state.world.player_serial ?? 0
+                    let _ = s.request_action(.OpenPaperdoll { serial })
+                },
+                .Status => {
+                    let _ = ses_status_open_gump(mut s, 100, 100)
+                },
+                .Journal => {
+                    let _ = ses_journal_open_gump(mut s)
+                },
+                .Skills => {
+                    let serial = s.state.world.player_serial ?? 0
+                    let _ = ses_skills_open_gump(mut s, 100, 100)
+                    let _ = s.request_action(.RequestSkills { serial })
+                },
+                .Backpack => {
+                    let _ = s.request_action(.OpenBackpack)
+                },
+                .Chat => {
+                    let _ = s.request_action(.OpenChat)
+                },
+                .Overview => {
+                    let _ = s.request_action(.OpenMiniMap)
+                },
+                .WorldMap => {
+                    let _ = s.request_action(.OpenWorldMap)
+                },
+                .Guild => {
+                    let _ = s.request_action(.GuildMenu)
+                },
+                .QuestLog => {
+                    let _ = s.request_action(.RequestQuestMenu)
+                },
+                .Mail | .PartyManifest => {
+                    let x = s.p5.ui.client_width / 2 - 272
+                    let y = s.p5.ui.client_height / 2 - 240
+                    let _ = ses_party_open_gump(mut s, x, y)
+                },
+                _ => {
+                    if ses_macro_spellbook_type(sub) is .Some(book_type) {
+                        let len = s.net.packet_length(0x12).to_i64()
+                        let bytes = classicuo.network.build_open_spell_book(len, book_type)
+                        ses_macro_queue_packet(mut s, 0x12, bytes)
+                    }
+                },
+            }
+        },
+        .Close => {
+            ses_macro_close_gump_sub(mut s, sub)
+        },
+        .Minimize => {
+            ses_macro_set_gump_minimized(mut s, sub, true)
+        },
+        .Maximize => {
+            ses_macro_set_gump_minimized(mut s, sub, false)
+        },
+        .OpenDoor => {
+            let _ = s.request_action(.OpenDoor)
+        },
+        .UseSkill => {
+            if classicuo.game.macro_use_skill_index(sub) is .Some(index) {
+                let _ = s.request_action(.UseSkill { index: index.to_i32() })
+            }
+        },
+        .LastSkill => {
+            let _ = s.request_action(.UseSkill { index: s.last_skill_index })
+        },
+        .CastSpell => {
+            if classicuo.game.macro_cast_spell_index(sub) is .Some(index) {
+                let _ = s.request_action(.CastSpell { index, book_serial: .None })
+            }
+        },
+        .LastSpell => {
+            let _ = s.request_action(.CastSpell {
+                index: s.last_spell_index,
+                book_serial: .None,
+            })
+        },
+        .LastObject => {
+            let serial = s.state.world.last_object
+            if serial != 0u64 {
+                let _ = s.request_action(.DoubleClick { serial })
+            }
+        },
+        .Bow => {
+            let events = classicuo.world.emote_action("bow")
+            ses_apply_game_events(mut s, events)
+        },
+        .Salute => {
+            let events = classicuo.world.emote_action("salute")
+            ses_apply_game_events(mut s, events)
+        },
+        .QuitGame => {
+            let _ = ses_misc_open_quit_question(mut s)
+        },
+        .AllNames => {
+            let events = classicuo.world.all_names(s.state.world)
+            ses_apply_game_events(mut s, events)
+        },
+        .LastTarget => {
+            let _ = ses_macro_target_last(mut s)
+        },
+        .TargetSelf => {
+            if s.state.world.player_serial is .Some(ps) {
+                let _ = ses_macro_target_obj(mut s, ps)
+            }
+        },
+        .ArmDisarm => {
+            let hand = 1 - (sub.code() - classicuo.game.MacroSubType.LeftHand.code())
+            if hand < 0 || hand > 1 {
+                return .Next
+            }
+            let idx = hand.to_u64()
+            let held = s.macro_runtime.items_in_hand[idx]
+            if held != 0u32 {
+                let _ = s.request_action(.DoubleClick { serial: held.to_u64() })
+                s.macro_runtime.items_in_hand[idx] = 0u32
+                return .WaitNext { delay_ms: 1000 }
+            }
+            let layer = if hand == 0 { classicuo.game.Layer.OneHanded } else { classicuo.game.Layer.TwoHanded }
+            if ses_macro_find_player_item(s, .None, .Some(layer)) is .Some(item) {
+                s.macro_runtime.items_in_hand[idx] = item.serial.to_u32()
+                let _ = s.request_action(.DoubleClick { serial: item.serial })
+                return .WaitNext { delay_ms: 1000 }
+            }
+        },
+        .WaitForTarget => {
+            if !s.macro_runtime.waiting_target {
+                s.macro_runtime.waiting_target = true
+                s.macro_runtime.wait_target_until_ms =
+                    s.now_ms + classicuo.game.WAIT_FOR_TARGET_DELAY.to_i64()
+            }
+            if s.state.world.target.is_targeting
+                || s.now_ms >= s.macro_runtime.wait_target_until_ms
+            {
+                s.macro_runtime.waiting_target = false
+                s.macro_runtime.wait_target_until_ms = 0
+            } else {
+                return .Retry
+            }
+        },
+        .TargetNext => {
+            let mut_t = s.state.world.target
+            let last = mut_t.last_target_info.serial
+            let serial = s.state.world.find_next(.Mobiles, last, false)
+            if classicuo.game.is_valid(serial.to_u32()) {
+                mut_t.last_target_info.set_entity(serial)
+                mut_t.last_attack = serial
+                s.state.world.target = mut_t
+                s.target = mut_t
+            }
+        },
+        .AttackLast => {
+            let t = s.state.world.target
+            if classicuo.game.LastTargetInfo.is_entity(t.last_target_info) {
+                let serial = t.last_target_info.serial
+                let _ = s.request_action(.Attack { serial })
+            }
+        },
+        .Delay => {
+            let ms = ses_macro_parse_delay(action.text)
+            if ms > 0 {
+                return .WaitNext { delay_ms: ms }
+            }
+        },
+        .CircleTrans => {
+            s.profile.use_circle_of_transparency = !s.profile.use_circle_of_transparency
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .CloseGump => {
+            ses_macro_close_gumps_keep_anchors(mut s)
+        },
+        .AlwaysRun => {
+            s.profile.always_run = !s.profile.always_run
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .SaveDesktop => {
+            s.profile_storage.profile_dirty = true
+            s.profile_storage.gumps_dirty = true
+        },
+        .PrimaryAbility => {
+            let _ = s.request_action(.UsePrimaryAbility)
+        },
+        .SecondaryAbility => {
+            let _ = s.request_action(.UseSecondaryAbility)
+        },
+        .EquipLastWeapon => {
+            let len = s.net.packet_length(0xD7)
+            let bytes = classicuo.network.build_equip_last_weapon(len, ses2_player_serial(s))
+            ses_macro_queue_packet(mut s, 0xD7, bytes)
+        },
+        .SetUpdateRange | .ModifyUpdateRange => {
+            if classicuo.game.macro_update_range_from_text(action.text) is .Some(range) {
+                s.state.world.view_range = range.to_u8()
+                s.p5.world.view_range = range.to_u8()
+                s.ctx2.world.view_range = range.to_u8()
+            }
+        },
+        .IncreaseUpdateRange => {
+            let next = classicuo.game.macro_increase_update_range(s.state.world.view_range.to_i32())
+            s.state.world.view_range = next.to_u8()
+            s.p5.world.view_range = next.to_u8()
+            s.ctx2.world.view_range = next.to_u8()
+        },
+        .DecreaseUpdateRange => {
+            let next = classicuo.game.macro_decrease_update_range(s.state.world.view_range.to_i32())
+            s.state.world.view_range = next.to_u8()
+            s.p5.world.view_range = next.to_u8()
+            s.ctx2.world.view_range = next.to_u8()
+        },
+        .MaxUpdateRange => {
+            s.state.world.view_range = classicuo.game.MAX_VIEW_RANGE.to_u8()
+            s.p5.world.view_range = classicuo.game.MAX_VIEW_RANGE.to_u8()
+            s.ctx2.world.view_range = classicuo.game.MAX_VIEW_RANGE.to_u8()
+        },
+        .MinUpdateRange => {
+            s.state.world.view_range = classicuo.game.MIN_VIEW_RANGE.to_u8()
+            s.p5.world.view_range = classicuo.game.MIN_VIEW_RANGE.to_u8()
+            s.ctx2.world.view_range = classicuo.game.MIN_VIEW_RANGE.to_u8()
+        },
+        .DefaultUpdateRange => {
+            s.state.world.view_range = classicuo.game.MAX_VIEW_RANGE.to_u8()
+            s.p5.world.view_range = classicuo.game.MAX_VIEW_RANGE.to_u8()
+            s.ctx2.world.view_range = classicuo.game.MAX_VIEW_RANGE.to_u8()
+        },
+        .EnableRangeColor => {
+            s.profile.no_color_objects_out_of_range = true
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .DisableRangeColor => {
+            s.profile.no_color_objects_out_of_range = false
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .ToggleRangeColor => {
+            s.profile.no_color_objects_out_of_range = !s.profile.no_color_objects_out_of_range
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .InvokeVirtue => {
+            let id = sub.code() - classicuo.game.MacroSubType.Honor.code() + 1
+            if id >= 1 && id <= 3 {
+                let len = s.net.packet_length(0x12)
+                let bytes = classicuo.network.build_invoke_virtue_request(len, id.to_u8())
+                ses_macro_queue_packet(mut s, 0x12, bytes)
+            }
+        },
+        .SelectNext | .SelectPrevious | .SelectNearest => {
+            ses_macro_select_scanned(mut s, code, sub)
+        },
+        .AttackSelectedTarget => {
+            let serial = s.state.world.target.selected_target
+            if classicuo.game.is_mobile(serial.to_u32()) {
+                let _ = s.request_action(.Attack { serial })
+            }
+        },
+        .UseSelectedTarget => {
+            let serial = s.state.world.target.selected_target
+            if classicuo.game.is_valid(serial.to_u32()) {
+                let _ = s.request_action(.DoubleClick { serial })
+            }
+        },
+        .CurrentTarget => {
+            let selected = s.state.world.target.selected_target
+            if selected != 0u64 {
+                if s.state.world.target.is_targeting {
+                    let _ = ses_macro_target_obj(mut s, selected)
+                    s.macro_runtime.waiting_target = false
+                } else {
+                    s.macro_runtime.waiting_target = false
+                }
+            }
+        },
+        .TargetSystemOnOff => {
+            s.profile.use_new_target_system = !s.profile.use_new_target_system
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .ToggleBuffIconGump => {
+            let _ = ses_buff_toggle_gump(mut s)
+        },
+        .BandageSelf | .BandageTarget => {
+            if s.state.world.target.is_targeting {
+                if code == .BandageSelf {
+                    if s.state.world.player_serial is .Some(ps) {
+                        let _ = ses_macro_target_obj(mut s, ps)
+                    }
+                } else {
+                    let _ = ses_macro_target_last(mut s)
+                }
+            } else if ses_macro_find_player_item(s, .Some(0x0E21), .None) is .Some(bandage) {
+                let _ = s.request_action(.DoubleClick { serial: bandage.serial })
+            }
+        },
+        .ToggleGargoyleFly => {
+            let _ = ses_misc_toggle_gargoyle_flying(mut s)
+        },
+        .Zoom => {
+            if sub == .ZoomIn {
+                classicuo.renderer.Camera.zoom_in(mut s.game.scene.camera)
+            } else if sub == .ZoomOut {
+                classicuo.renderer.Camera.zoom_out(mut s.game.scene.camera)
+            } else {
+                classicuo.renderer.Camera.set_zoom(
+                    mut s.game.scene.camera,
+                    s.profile.default_scale,
+                )
+            }
+        },
+        .ToggleChatVisibility => {
+            Session.system_chat_toggle_visibility(mut s)
+        },
+        .AuraOnOff => {
+            if s.profile.aura_under_feet_type == 0 {
+                s.profile.aura_under_feet_type = 3
+            } else {
+                s.profile.aura_under_feet_type = 0
+            }
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .Grab => {
+            let mut_t = s.state.world.target
+            let cancel = mut_t.set_targeting(
+                .Grab,
+                classicuo.game.TARGET_CURSOR_TYPE_TARGET,
+                .Neutral,
+            )
+            s.state.world.target = mut_t
+            s.target = mut_t
+            if cancel is .Some(c) {
+                let len = s.net.packet_length(0x6C).to_i64()
+                let bytes = classicuo.network.build_target_cancel(
+                    len,
+                    classicuo.game.TargetType.code(c.target_type),
+                    c.cursor_id,
+                    classicuo.game.CursorTarget.code(c.state).to_u8(),
+                )
+                ses_macro_queue_packet(mut s, 0x6C, bytes)
+            }
+        },
+        .SetGrabBag => {
+            let mut_t = s.state.world.target
+            let cancel = mut_t.set_targeting(
+                .SetGrabBag,
+                classicuo.game.TARGET_CURSOR_TYPE_TARGET,
+                .Neutral,
+            )
+            s.state.world.target = mut_t
+            s.target = mut_t
+            if cancel is .Some(c) {
+                let len = s.net.packet_length(0x6C).to_i64()
+                let bytes = classicuo.network.build_target_cancel(
+                    len,
+                    classicuo.game.TargetType.code(c.target_type),
+                    c.cursor_id,
+                    classicuo.game.CursorTarget.code(c.state).to_u8(),
+                )
+                ses_macro_queue_packet(mut s, 0x6C, bytes)
+            }
+        },
+        .NamesOnOff => {
+            s.overhead_manager.toggle_overheads()
+        },
+        .UseItemInHand => {
+            if ses_macro_find_player_item(s, .None, .Some(.OneHanded)) is .Some(item) {
+                let _ = s.request_action(.DoubleClick { serial: item.serial })
+            } else if ses_macro_find_player_item(s, .None, .Some(.TwoHanded)) is .Some(item) {
+                let _ = s.request_action(.DoubleClick { serial: item.serial })
+            }
+        },
+        .UsePotion => {
+            if classicuo.game.macro_potion_graphic(sub) is .Some(graphic) {
+                if ses_macro_find_player_item(s, .Some(graphic), .None) is .Some(potion) {
+                    let _ = s.request_action(.DoubleClick { serial: potion.serial })
+                }
+            }
+        },
+        .CloseAllHealthBars => {
+            ses_health_bar_close_all(mut s)
+        },
+        .ToggleDrawRoofs => {
+            s.profile.draw_roofs = !s.profile.draw_roofs
+            s.profile_storage.profile_dirty = true
+            let _ = ses_state_update_max_draw_z(mut s)
+            ses_sync_all(mut s)
+        },
+        .ToggleTreeStumps => {
+            s.profile.tree_to_stumps = !s.profile.tree_to_stumps
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .ToggleVegetation => {
+            s.profile.hide_vegetation = !s.profile.hide_vegetation
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .ToggleCaveTiles => {
+            s.profile.enable_cave_border = !s.profile.enable_cave_border
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s)
+        },
+        .CloseInactiveHealthBars => {
+            ses_health_bar_close_inactive(mut s)
+        },
+        .CloseCorpses => {
+            if s.profile.grid_loot_type == 0 || s.profile.grid_loot_type == 2 {
+                let keys = s.container_states.keys_view().to_vec()
+                for key in keys {
+                    if s.container_states.get_cloned(key) is .Some(cg) {
+                        if cg.graphic == classicuo.gumps.CONTAINER_CORPSES_GUMP {
+                            let _ = ses_macro_dispose_container_serial(mut s, cg.serial)
+                        }
+                    }
+                }
+            }
+            if s.profile.grid_loot_type == 1 || s.profile.grid_loot_type == 2 {
+                let keys = s.grid_loot_states.keys_view().to_vec()
+                for key in keys {
+                    if key < s.p5.ui.controls.len() && !s.p5.ui.controls[key].is_disposed {
+                        s.p5.ui.dispose(key)
+                        s.events.push(SessionEvent.GumpDisposed { gump: key })
+                    }
+                    let _ = s.grid_loot_states.remove(key)
+                }
+            }
+        },
+        .UseObject => {
+            if ses_macro_use_object_graphic(sub) is .Some(graphic) {
+                if ses_macro_find_player_item(s, .Some(graphic), .None) is .Some(obj) {
+                    let _ = s.request_action(.DoubleClick { serial: obj.serial })
+                }
+            }
+        },
+        .UseCounterBarSlot => {
+            let _ = s.counter_bar_use_slot(action.text.clone())
+        },
+    }
+    .Next
+}
+
+// ── Hotkeys ─────────────────────────────────────────────────────────────────
+
+pub fn Session.bind_hotkey(
+    mut s: Session,
+    action: classicuo.game.HotkeyAction,
+    key: u32,
+    mod_bits: u32,
+) -> bool {
+    s.hotkeys.bind(action, key, mod_bits)
+}
+
+pub fn Session.unbind_hotkey(mut s: Session, action: classicuo.game.HotkeyAction) -> bool {
+    s.hotkeys.unbind(action)
+}
+
+pub fn Session.hotkey_action(s: Session, key: u32, mod_bits: u32) -> Option<classicuo.game.HotkeyAction> {
+    s.hotkeys.try_execute(key, mod_bits)
+}
+
+pub fn Session.hotkey_binding_action(s: Session, key: u32, mod_bits: u32) -> Option<classicuo.game.HotkeyAction> {
+    s.hotkeys.resolve(key, mod_bits)
+}
+
+pub fn Session.hotkeys(s: Session) -> classicuo.game.HotkeysManager {
+    s.hotkeys.clone()
+}
+
+pub fn Session.execute_hotkey_action(mut s: Session, action: classicuo.game.HotkeyAction) -> bool {
+    if classicuo.game.hotkey_default_spell(action) is .Some(index) {
+        let _ = s.request_action(.CastSpell { index, book_serial: .None })
+        return true
+    }
+    match action {
+        .UseSkillAnatomy => { let _ = s.request_action(.UseSkill { index: 1 }); true },
+        .UseSkillAnimalLore => { let _ = s.request_action(.UseSkill { index: 2 }); true },
+        .UseSkillAnimalTaming => { let _ = s.request_action(.UseSkill { index: 35 }); true },
+        .UseSkillArmsLore => { let _ = s.request_action(.UseSkill { index: 4 }); true },
+        .UseSkillBegging => { let _ = s.request_action(.UseSkill { index: 6 }); true },
+        .UseSkillCartography => { let _ = s.request_action(.UseSkill { index: 12 }); true },
+        .UseSkillDetectingHidden => { let _ = s.request_action(.UseSkill { index: 14 }); true },
+        .UseSkillEnticement => { let _ = s.request_action(.UseSkill { index: 15 }); true },
+        .UseSkillEvaluatingIntelligence => { let _ = s.request_action(.UseSkill { index: 16 }); true },
+        .UseSkillForensicEvaluation => { let _ = s.request_action(.UseSkill { index: 19 }); true },
+        .UseSkillHiding => { let _ = s.request_action(.UseSkill { index: 21 }); true },
+        .UseSkillImbuing => { let _ = s.request_action(.UseSkill { index: 56 }); true },
+        .UseSkillInscription => { let _ = s.request_action(.UseSkill { index: 23 }); true },
+        .UseSkillItemIdentificator => { let _ = s.request_action(.UseSkill { index: 3 }); true },
+        .UseSkillMeditation => { let _ = s.request_action(.UseSkill { index: 46 }); true },
+        .UseSkillPeacemaking => { let _ = s.request_action(.UseSkill { index: 9 }); true },
+        .UseSkillPoisoning => { let _ = s.request_action(.UseSkill { index: 30 }); true },
+        .UseSkillProvocation => { let _ = s.request_action(.UseSkill { index: 22 }); true },
+        .UseSkillRemoveTrap => { let _ = s.request_action(.UseSkill { index: 48 }); true },
+        .UseSkillSpiritSpeak => { let _ = s.request_action(.UseSkill { index: 32 }); true },
+        .UseSkillStealing => { let _ = s.request_action(.UseSkill { index: 33 }); true },
+        .UseSkillStealth => { let _ = s.request_action(.UseSkill { index: 47 }); true },
+        .UseSkillTasteIdentification => { let _ = s.request_action(.UseSkill { index: 36 }); true },
+        .UseSkillTracking => { let _ = s.request_action(.UseSkill { index: 38 }); true },
+        .UseVirtueHonor => {
+            let len = s.net.packet_length(0x12)
+            let bytes = classicuo.network.build_invoke_virtue_request(len, 1u8)
+            ses_macro_queue_packet(mut s, 0x12, bytes)
+            true
+        },
+        .UseVirtueSacrifice => {
+            let len = s.net.packet_length(0x12)
+            let bytes = classicuo.network.build_invoke_virtue_request(len, 2u8)
+            ses_macro_queue_packet(mut s, 0x12, bytes)
+            true
+        },
+        .UseVirtueValor => {
+            let len = s.net.packet_length(0x12)
+            let bytes = classicuo.network.build_invoke_virtue_request(len, 3u8)
+            ses_macro_queue_packet(mut s, 0x12, bytes)
+            true
+        },
+        .WalkToNW => { let _ = s.request_action(.Walk { direction: .Up, run: false }); true },
+        .WalkToN => { let _ = s.request_action(.Walk { direction: .North, run: false }); true },
+        .WalkToNE => { let _ = s.request_action(.Walk { direction: .Right, run: false }); true },
+        .WalkToE => { let _ = s.request_action(.Walk { direction: .East, run: false }); true },
+        .WalkToSE => { let _ = s.request_action(.Walk { direction: .Down, run: false }); true },
+        .WalkToS => { let _ = s.request_action(.Walk { direction: .South, run: false }); true },
+        .WalkToSW => { let _ = s.request_action(.Walk { direction: .Left, run: false }); true },
+        .WalkToW => { let _ = s.request_action(.Walk { direction: .West, run: false }); true },
+        .OpenSettings => {
+            let _ = s.request_action(.RequestSettings { page: 0 })
+            true
+        },
+        .OpenPaperdoll => {
+            let serial = s.state.world.player_serial ?? 0
+            let _ = s.request_action(.OpenPaperdoll { serial });
+            true
+        },
+        .OpenStatus => { let _ = ses_status_open_gump(mut s, 100, 100); true },
+        .OpenJournal => { let _ = ses_journal_open_gump(mut s); true },
+        .OpenSkills => {
+            let serial = s.state.world.player_serial ?? 0
+            let _ = ses_skills_open_gump(mut s, 100, 100)
+            let _ = s.request_action(.RequestSkills { serial });
+            true
+        },
+        .OpenMageSpellbook => { ses_macro_open_spellbook(mut s, 0u8); true },
+        .OpenNecroSpellbook => { ses_macro_open_spellbook(mut s, 1u8); true },
+        .OpenChivaSpellbook => { ses_macro_open_spellbook(mut s, 2u8); true },
+        .OpenBushidoSpellbook => { ses_macro_open_spellbook(mut s, 4u8); true },
+        .OpenNinjaSpellbook => { ses_macro_open_spellbook(mut s, 5u8); true },
+        .OpenSpellweaverSpellbook => { ses_macro_open_spellbook(mut s, 6u8); true },
+        .OpenMysticSpellbook => { ses_macro_open_spellbook(mut s, 7u8); true },
+        .OpenRacialAbilitiesBook => { let _ = ses_misc_open_racial_book(mut s, 100, 100); true },
+        .OpenChat => { let _ = s.request_action(.OpenChat); true },
+        .OpenBackpack => { let _ = s.request_action(.OpenBackpack); true },
+        .OpenMinimap => { let _ = s.request_action(.OpenMiniMap); true },
+        .OpenParty => { let _ = ses_party_open_gump(mut s, 100, 100); true },
+        .OpenPartyChat => { let _ = s.request_action(.OpenChat); true },
+        .OpenGuild => { let _ = s.request_action(.GuildMenu); true },
+        .OpenQuestLog => { let _ = s.request_action(.RequestQuestMenu); true },
+        .ToggleBuffGump => { let _ = ses_buff_toggle_gump(mut s); true },
+        .QuitGame => { let _ = ses_misc_open_quit_question(mut s); true },
+        .SaveGumps => {
+            s.profile_storage.gumps_dirty = true
+            s.profile_storage.profile_dirty = true;
+            true
+        },
+        .UsePrimaryAbility => { let _ = s.request_action(.UsePrimaryAbility); true },
+        .UseSecondaryAbility => { let _ = s.request_action(.UseSecondaryAbility); true },
+        .ClearCurrentAbility => { let _ = s.request_action(.UseCombatAbility { index: 0 }); true },
+        .ToggleGargoyleFly => { ses_misc_toggle_gargoyle_flying(mut s) },
+        .UseSelectedItem => {
+            let serial = s.state.world.target.selected_target
+            if classicuo.game.is_valid(serial.to_u32()) {
+                let _ = s.request_action(.DoubleClick { serial });
+                true
+            } else {
+                false
+            }
+        },
+        .UseCurrentTarget => {
+            let serial = s.state.world.target.selected_target
+            if serial != 0u64 {
+                let _ = ses_macro_target_obj(mut s, serial);
+                true
+            } else {
+                false
+            }
+        },
+        .BandageSelf => {
+            if ses_macro_find_player_item(s, .Some(0x0E21), .None) is .Some(b) {
+                let _ = s.request_action(.DoubleClick { serial: b.serial });
+                true
+            } else {
+                false
+            }
+        },
+        .BandageTarget => {
+            if s.state.world.target.is_targeting {
+                let _ = ses_macro_target_last(mut s);
+                true
+            } else if ses_macro_find_player_item(s, .Some(0x0E21), .None) is .Some(b) {
+                let _ = s.request_action(.DoubleClick { serial: b.serial });
+                true
+            } else {
+                false
+            }
+        },
+        .TargetNext => {
+            let last = s.state.world.target.last_target_info.serial
+            let serial = s.state.world.find_next(.Mobiles, last, false)
+            if classicuo.game.is_valid(serial.to_u32()) {
+                let mut_t = s.state.world.target
+                mut_t.last_target_info.set_entity(serial)
+                mut_t.last_attack = serial
+                s.state.world.target = mut_t
+                s.target = mut_t;
+                true
+            } else {
+                false
+            }
+        },
+        .TargetClosest => {
+            let serial = s.state.world.find_nearest(.Hostile)
+            if classicuo.game.is_valid(serial.to_u32()) {
+                let mut_t = s.state.world.target
+                mut_t.selected_target = serial
+                mut_t.last_target_info.set_entity(serial)
+                s.state.world.target = mut_t
+                s.target = mut_t;
+                true
+            } else {
+                false
+            }
+        },
+        .TargetSelf => {
+            if s.state.world.player_serial is .Some(ps) {
+                let _ = ses_macro_target_obj(mut s, ps);
+                true
+            } else {
+                false
+            }
+        },
+        .AttackLast => {
+            let t = s.state.world.target
+            if classicuo.game.LastTargetInfo.is_entity(t.last_target_info) {
+                let serial = t.last_target_info.serial
+                let _ = s.request_action(.Attack { serial });
+                true
+            } else {
+                false
+            }
+        },
+        .AttackSelected => {
+            let serial = s.state.world.target.selected_target
+            if classicuo.game.is_mobile(serial.to_u32()) {
+                let _ = s.request_action(.Attack { serial });
+                true
+            } else {
+                false
+            }
+        },
+        .SelectNext => { ses_macro_select_scanned(mut s, .SelectNext, .Hostile); true },
+        .SelectPrevious => { ses_macro_select_scanned(mut s, .SelectPrevious, .Hostile); true },
+        .SelectNearest => { ses_macro_select_scanned(mut s, .SelectNearest, .Hostile); true },
+        .ArmDisarm => { ses_macro_step(mut s, classicuo.game.MacroObject.new(.ArmDisarm, .LeftHand)); true },
+        .AllNames => {
+            let events = classicuo.world.all_names(s.state.world)
+            ses_apply_game_events(mut s, events);
+            true
+        },
+        .Bow => {
+            let events = classicuo.world.emote_action("bow")
+            ses_apply_game_events(mut s, events);
+            true
+        },
+        .Salute => {
+            let events = classicuo.world.emote_action("salute")
+            ses_apply_game_events(mut s, events);
+            true
+        },
+        .AlwaysRun => {
+            s.profile.always_run = !s.profile.always_run
+            s.profile_storage.profile_dirty = true
+            ses_sync_all(mut s);
+            true
+        },
+        .EquipLastWeapon => {
+            let len = s.net.packet_length(0xD7)
+            let bytes = classicuo.network.build_equip_last_weapon(len, ses2_player_serial(s))
+            ses_macro_queue_packet(mut s, 0xD7, bytes);
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn ses_macro_open_spellbook(mut s: Session, spell_type: u8) {
+    let len = s.net.packet_length(0x12).to_i64()
+    let bytes = classicuo.network.build_open_spell_book(len, spell_type)
+    ses_macro_queue_packet(mut s, 0x12, bytes)
+}
+
+/// Input key dispatcher helper: runs macro key bindings first (via the ported
+/// GameSceneInputHandler) and then bound hotkeys.
+pub fn Session.try_execute_hotkey(mut s: Session, key: u32, mod_bits: u32) -> bool {
+    if s.hotkeys.resolve(key, mod_bits) is .Some(action) {
+        if Session.execute_hotkey_action(mut s, action) {
+            return true
+        }
+    }
+    false
+}
