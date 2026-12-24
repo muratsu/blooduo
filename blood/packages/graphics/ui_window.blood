@@ -12,11 +12,18 @@ namespace classicuo.graphics
 @derive(Copy)
 priv struct UiFrameState {
     image: ui.ImageId
+    world: ui.ImageId
+    has_world: bool
     size: ui.Size
 }
 
 priv fn uiframe_draw(state: UiFrameState, mut v: ui.View<u64>) {
-    v.image("frame", state.size, state.image)
+    if state.has_world {
+        v.image("world", state.size, state.world)
+    }
+    if !state.image.is_none() {
+        v.image("frame", state.size, state.image)
+    }
 }
 
 pub struct UiWindowBackend {
@@ -96,11 +103,103 @@ pub fn UiWindowBackend.present_frame(mut s: UiWindowBackend, frame: SoftwareFram
         return false
     }
     let size = ui.Scene.vp(s.scene)
-    let state = UiFrameState { image: s.image, size }
+    let state = UiFrameState {
+        image: s.image,
+        world: ui.ImageId.none(),
+        has_world: false,
+        size,
+    }
+    s.scene.invalidate()
     let kind = s.scene.step_with(state, mut s.sh, ui.OutlineText {}, uiframe_draw)
     let _ = ui.Window.present(mut s.sh, mut s.scene, kind, true)
     s.present_count += 1
     true
+}
+
+/// Presents a native-GPU external texture (`world_slot`) with an optional transparent
+/// CPU-rendered UI overlay frame composited on top. Used by the Metal window path so
+/// the world never uploads a full CPU RGBA frame through `pkg/ui`.
+pub fn UiWindowBackend.present_world_overlay(
+    mut s: UiWindowBackend,
+    world_slot: ui.ExternalSlot,
+    overlay: Option<classicuo.graphics.SoftwareFrame>,
+    width: u32,
+    height: u32,
+) -> bool needs { ui.WindowHost } {
+    if !s.open || !s.sh.is_open() {
+        return false
+    }
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    if w != s.scene_width || h != s.scene_height {
+        s.scene_width = w
+        s.scene_height = h
+        s.width = w
+        s.height = h
+        if !s.image.is_none() {
+            s.sh.release_image(s.image)
+            s.image = ui.ImageId.none()
+        }
+        s.scene = ui.Scene.new<u64>(s.scene_width.to_f32(), s.scene_height.to_f32())
+    }
+    if overlay is .Some(frame) {
+        if frame.width == 0u32 || frame.height == 0u32 {
+            return false
+        }
+        if s.image.is_none() {
+            s.image = s.sh.upload_image(frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+        } else {
+            s.image = s.sh.replace_image(s.image, frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+        }
+        if s.image.is_none() {
+            return false
+        }
+    } else if !s.image.is_none() {
+        s.sh.release_image(s.image)
+        s.image = ui.ImageId.none()
+    }
+    let size = ui.Scene.vp(s.scene)
+    let state = UiFrameState {
+        image: s.image,
+        world: ui.ImageId.external(world_slot),
+        has_world: true,
+        size,
+    }
+    // The caller drives a GPU-updated external texture and optional new overlay; the
+    // generic Scene cannot compare `UiFrameState` itself, so repaint this tiny scene
+    // each presentation to pick up world/overlay transitions.
+    s.scene.invalidate()
+    let kind = s.scene.step_with(state, mut s.sh, ui.OutlineText {}, uiframe_draw)
+    let _ = ui.Window.present(mut s.sh, mut s.scene, kind, true)
+    s.present_count += 1
+    true
+}
+
+/// Binds a native IOSurface pointer to an external texture slot on the window host.
+pub fn UiWindowBackend.bind_external_surface(
+    mut s: UiWindowBackend,
+    slot: ui.ExternalSlot,
+    surface: u64,
+    premultiplied: bool,
+) -> bool needs { ui.WindowHost, ui.MacUnsafeHost } {
+    if surface == 0u64 || !s.open || !s.sh.is_open() {
+        return false
+    }
+    s.sh.bind_external(slot, ui.ExternalSource.Surface, surface, premultiplied)
+}
+
+pub fn UiWindowBackend.clear_external_slot(
+    mut s: UiWindowBackend,
+    slot: ui.ExternalSlot,
+) needs { ui.WindowHost } {
+    if s.open && s.sh.is_open() {
+        s.sh.clear_external(slot)
+    }
+}
+
+/// Native host handle for external texture binding.
+pub fn UiWindowBackend.host_handle(s: UiWindowBackend) -> u64 {
+    ui.Window.host_handle(s.sh)
 }
 
 /// Drains pending host events, mapping the `ui.engine.EV_*` wire kinds into

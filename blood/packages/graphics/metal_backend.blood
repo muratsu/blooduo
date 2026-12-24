@@ -1,0 +1,566 @@
+// macOS Metal GPU backend for the backend-neutral graphics command stream.
+//
+// `MetalBackend` forwards the same `Command` stream as `SoftwareBackend` to the
+// native offscreen Metal renderer in `native/uo_metal.m` (runtime-compiled MSL
+// shaders mirroring software.blood's shading/blending/state rules). Non-Apple
+// builds link `native/uo_metal_stub.c`, where `metal_available()` is false and
+// every call is a guarded stub.
+
+namespace classicuo.graphics
+
+/// FFI symbols implemented by `native/uo_metal.m` (macOS) / `native/uo_metal_stub.c`.
+pub extern service NativeMetal {
+    fn uo_metal_available() -> u64 = "uo_metal_available"
+    fn uo_metal_create(width: u32, height: u32) -> u64 = "uo_metal_create"
+    fn uo_metal_destroy(handle: u64) = "uo_metal_destroy"
+    fn uo_metal_last_error(handle: u64) -> i64 = "uo_metal_last_error"
+    fn uo_metal_resize(handle: u64, width: u32, height: u32) -> i64 = "uo_metal_resize"
+    fn uo_metal_width(handle: u64) -> u32 = "uo_metal_width"
+    fn uo_metal_height(handle: u64) -> u32 = "uo_metal_height"
+    fn uo_metal_iosurface(handle: u64) -> u64 = "uo_metal_iosurface"
+    fn uo_metal_set_hue_lut(handle: u64, rgba: [u8]) -> i64 = "uo_metal_set_hue_lut"
+    fn uo_metal_set_brightlight(handle: u64, value: f32) = "uo_metal_set_brightlight"
+    fn uo_metal_begin_frame(handle: u64, width: u32, height: u32, rgba_packed: u32) -> i64 = "uo_metal_begin_frame"
+    fn uo_metal_end_frame(handle: u64) -> i64 = "uo_metal_end_frame"
+    fn uo_metal_present(handle: u64) -> i64 = "uo_metal_present"
+    fn uo_metal_presented_width(handle: u64) -> u32 = "uo_metal_presented_width"
+    fn uo_metal_presented_height(handle: u64) -> u32 = "uo_metal_presented_height"
+    fn uo_metal_presented_copy(handle: u64, mut out: [u8]) -> i64 = "uo_metal_presented_copy"
+    fn uo_metal_read_pixels(handle: u64, mut out: [u8]) -> i64 = "uo_metal_read_pixels"
+    fn uo_metal_set_render_target(handle: u64, rt_id: u64) -> i64 = "uo_metal_set_render_target"
+    fn uo_metal_set_viewport(handle: u64, x: i32, y: i32, w: i32, h: i32) -> i64 = "uo_metal_set_viewport"
+    fn uo_metal_clear(handle: u64, rgba_packed: u32) -> i64 = "uo_metal_clear"
+    fn uo_metal_set_scissor(handle: u64, enabled: u64, x: i32, y: i32, w: i32, h: i32) -> i64 = "uo_metal_set_scissor"
+    fn uo_metal_set_blend(handle: u64, mode: u32) = "uo_metal_set_blend"
+    fn uo_metal_set_sampler(handle: u64, filter_linear: u32, clamp_enabled: u32) = "uo_metal_set_sampler"
+    fn uo_metal_create_texture(handle: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i64 = "uo_metal_create_texture"
+    fn uo_metal_update_texture(handle: u64, id: u64, x: u32, y: u32, width: u32, height: u32, pixels: [u8]) -> i64 = "uo_metal_update_texture"
+    fn uo_metal_destroy_texture(handle: u64, id: u64) -> i64 = "uo_metal_destroy_texture"
+    fn uo_metal_create_render_target(handle: u64, id: u64, width: u32, height: u32) -> i64 = "uo_metal_create_render_target"
+    fn uo_metal_destroy_render_target(handle: u64, id: u64) -> i64 = "uo_metal_destroy_render_target"
+    fn uo_metal_draw_triangles(handle: u64, source_kind: u64, source_id: u64, vertices: [f32], triangle_count: u64) -> i64 = "uo_metal_draw_triangles"
+}
+
+/// True when Metal reports a default GPU device (false on stub platforms).
+pub fn metal_available() -> bool needs { NativeMetal } {
+    NativeMetal.uo_metal_available() != 0u64
+}
+
+pub struct MetalBackend {
+    priv handle: u64
+    priv width_value: u32
+    priv height_value: u32
+    priv textures: Map<u64, u64>
+    priv targets: Map<u64, u64>
+    priv active_target: u64
+    priv frame_active: bool
+    priv has_frame: bool
+    priv scissor: Option<Rect>
+    priv blend: BlendMode
+    priv sampler: SamplerState
+    priv brightlight_value: f32
+    priv hue_lut_set: bool
+    priv presents: u64
+}
+
+/// Creates an offscreen Metal backend with a `width` x `height` IOSurface-backed
+/// backbuffer. Zero dimensions are clamped to 1. `is_ready()` is false when no
+/// Metal device is available (stub platforms or headless GPU-less hosts).
+pub fn MetalBackend.new(width: u32, height: u32) -> MetalBackend needs { NativeMetal } {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let handle = NativeMetal.uo_metal_create(w, h)
+    MetalBackend {
+        handle,
+        width_value: if handle != 0u64 { w } else { 0u32 },
+        height_value: if handle != 0u64 { h } else { 0u32 },
+        textures: Map.new(),
+        targets: Map.new(),
+        active_target: 0u64,
+        frame_active: false,
+        has_frame: false,
+        scissor: .None,
+        blend: .AlphaBlend,
+        sampler: SamplerState.point_clamp(),
+        brightlight_value: 1.0f32,
+        hue_lut_set: false,
+        presents: 0u64,
+    }
+}
+
+pub fn MetalBackend.is_ready(b: MetalBackend) -> bool {
+    b.handle != 0u64
+}
+
+pub fn MetalBackend.width(b: MetalBackend) -> u32 {
+    b.width_value
+}
+
+pub fn MetalBackend.height(b: MetalBackend) -> u32 {
+    b.height_value
+}
+
+pub fn MetalBackend.present_count(b: MetalBackend) -> u64 {
+    b.presents
+}
+
+pub fn MetalBackend.has_hue_lut(b: MetalBackend) -> bool {
+    b.hue_lut_set
+}
+
+pub fn MetalBackend.is_frame_active(b: MetalBackend) -> bool {
+    b.frame_active
+}
+
+/// Native `IOSurfaceRef` pointer backing the offscreen backbuffer texture (0 when
+/// unavailable), suitable for `ui.Window.bind_external` integration.
+pub fn MetalBackend.iosurface_ptr(b: MetalBackend) -> u64 needs { NativeMetal } {
+    if b.handle == 0u64 {
+        return 0u64
+    }
+    NativeMetal.uo_metal_iosurface(b.handle)
+}
+
+pub fn MetalBackend.last_error(b: MetalBackend) -> i64 needs { NativeMetal } {
+    if b.handle == 0u64 {
+        return -1
+    }
+    NativeMetal.uo_metal_last_error(b.handle)
+}
+
+/// Resizes the IOSurface-backed backbuffer. Returns false while a frame is active
+/// or when the backend is not ready.
+pub fn MetalBackend.resize(mut b: MetalBackend, width: u32, height: u32) -> bool needs { NativeMetal } {
+    if b.handle == 0u64 || width == 0u32 || height == 0u32 || b.frame_active {
+        return false
+    }
+    if NativeMetal.uo_metal_resize(b.handle, width, height) == 0 {
+        return false
+    }
+    b.width_value = width
+    b.height_value = height
+    true
+}
+
+/// Uploads the 512x1024 ClassicUO hue lookup texture (`HueSampler0`). Returns
+/// false on wrong length or unavailable backend.
+pub fn MetalBackend.set_hue_lut(mut b: MetalBackend, move rgba: Vec<u8>) -> bool needs { NativeMetal } {
+    let expected = HUE_COLUMNS.to_u64() * HUE_WIDTH.to_u64() * HUE_ROWS.to_u64() * 4u64
+    if rgba.len() != expected {
+        return false
+    }
+    if b.handle == 0u64 {
+        return false
+    }
+    if NativeMetal.uo_metal_set_hue_lut(b.handle, rgba.view_of()) == 0 {
+        return false
+    }
+    b.hue_lut_set = true
+    true
+}
+
+pub fn MetalBackend.set_brightlight(mut b: MetalBackend, value: f32) needs { NativeMetal } {
+    let clamped = if std.f32.is_finite(value) {
+        std.f32.clamp(value, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    b.brightlight_value = clamped
+    if b.handle != 0u64 {
+        NativeMetal.uo_metal_set_brightlight(b.handle, clamped)
+    }
+}
+
+/// Releases native Metal resources (idempotent).
+pub fn MetalBackend.destroy(mut b: MetalBackend) needs { NativeMetal } {
+    if b.handle != 0u64 {
+        NativeMetal.uo_metal_destroy(b.handle)
+        b.handle = 0u64
+    }
+    b.textures.clear()
+    b.targets.clear()
+    b.frame_active = false
+    b.has_frame = false
+    b.width_value = 0u32
+    b.height_value = 0u32
+}
+
+/// GPU readback of the frame captured by the last `Present` command.
+pub fn MetalBackend.presented(b: MetalBackend) -> Option<SoftwareFrame> needs { NativeMetal } {
+    if b.handle == 0u64 {
+        return .None
+    }
+    let w = NativeMetal.uo_metal_presented_width(b.handle)
+    let h = NativeMetal.uo_metal_presented_height(b.handle)
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    let len = w.to_u64() * h.to_u64() * 4u64
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    let copied = NativeMetal.uo_metal_presented_copy(b.handle, mut out.slice_mut(0, len))
+    if copied <= 0 || copied.to_u64() != len {
+        return .None
+    }
+    .Some(SoftwareFrame { width: w, height: h, pixels: out })
+}
+
+/// GPU readback of the current backbuffer (independent of `Present`).
+pub fn MetalBackend.read_pixels(b: MetalBackend) -> Option<SoftwareFrame> needs { NativeMetal } {
+    if b.handle == 0u64 {
+        return .None
+    }
+    let w = NativeMetal.uo_metal_width(b.handle)
+    let h = NativeMetal.uo_metal_height(b.handle)
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    let len = w.to_u64() * h.to_u64() * 4u64
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    let copied = NativeMetal.uo_metal_read_pixels(b.handle, mut out.slice_mut(0, len))
+    if copied <= 0 || copied.to_u64() != len {
+        return .None
+    }
+    .Some(SoftwareFrame { width: w, height: h, pixels: out })
+}
+
+priv fn metal_pack_rgba(c: color.Rgba) -> u32 {
+    let rgba = clear_rgba8(c)
+    (rgba[0].to_u32() << 24) | (rgba[1].to_u32() << 16) | (rgba[2].to_u32() << 8) | rgba[3].to_u32()
+}
+
+priv fn metal_pack_dims(w: u32, h: u32) -> u64 {
+    (w.to_u64() << 32) | h.to_u64()
+}
+
+priv fn metal_unpack_w(d: u64) -> u32 {
+    (d >> 32).to_u32()
+}
+
+priv fn metal_unpack_h(d: u64) -> u32 {
+    (d & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn metal_source_kind(source: TextureSource) -> u64 {
+    match source {
+        .Texture(_) => 0u64,
+        .RenderTarget(_) => 1u64,
+    }
+}
+
+priv fn metal_source_id(source: TextureSource) -> u64 {
+    match source {
+        .Texture(id) => id.raw,
+        .RenderTarget(id) => id.raw,
+    }
+}
+
+priv fn metal_source_dims(b: MetalBackend, source: TextureSource) -> Option<u64> {
+    match source {
+        .Texture(id) => if id.is_none() { .None } else { b.textures.lookup(id.raw) },
+        .RenderTarget(id) => if id.is_none() { .None } else { b.targets.lookup(id.raw) },
+    }
+}
+
+priv fn metal_check_source(b: MetalBackend, source: TextureSource) -> () fails { GraphicsError } {
+    let dims = match metal_source_dims(b, source) {
+        .Some(d) => d,
+        .None => fail .TextureMissing,
+    }
+    let _ = dims
+    if source is .RenderTarget(id) && b.active_target == id.raw {
+        fail .InvalidCommand
+    }
+}
+
+priv fn metal_append_vertex(mut out: Vec<f32>, v: SpriteVertex) {
+    out.push(v.x)
+    out.push(v.y)
+    out.push(v.z)
+    out.push(v.u)
+    out.push(v.v)
+    out.push(v.nx)
+    out.push(v.ny)
+    out.push(v.nz)
+    out.push(v.hue)
+    out.push(v.shader.to_f32())
+    out.push(v.alpha)
+}
+
+priv fn metal_append_tri(mut out: Vec<f32>, v0: SpriteVertex, v1: SpriteVertex, v2: SpriteVertex) {
+    metal_append_vertex(mut out, v0)
+    metal_append_vertex(mut out, v1)
+    metal_append_vertex(mut out, v2)
+}
+
+priv fn metal_append_quad(mut out: Vec<f32>, q: SpriteQuad) {
+    // ClassicUO corner order TL,TR,BL,BR -> triangles (0,1,2) and (1,3,2).
+    metal_append_tri(mut out, q.v0, q.v1, q.v2)
+    metal_append_tri(mut out, q.v1, q.v3, q.v2)
+}
+
+priv fn metal_blend_code(mode: BlendMode) -> u32 {
+    match mode {
+        .AlphaBlend => 0u32,
+        .NonPremultiplied => 1u32,
+        .Additive => 2u32,
+        .Opaque => 3u32,
+    }
+}
+
+priv fn metal_filter_code(filter: SamplerFilter) -> u32 {
+    match filter {
+        .Point => 0u32,
+        .Linear => 1u32,
+    }
+}
+
+/// Executes `commands` on the Metal device, mirroring `SoftwareBackend`'s
+/// validation rules and state transitions. Returns the number of commands
+/// applied, or fails with the same `GraphicsError` rows as SoftwareBackend.
+pub fn MetalBackend.submit(
+    mut b: MetalBackend,
+    move commands: Vec<Command>,
+) -> u64 needs { NativeMetal } fails { GraphicsError } {
+    if b.handle == 0u64 {
+        fail .InvalidCommand
+    }
+    let count: u64 = 0u64
+    for cmd in move commands {
+        match move cmd {
+            .CreateTexture { id, width, height, pixels } => {
+                if id.is_none() {
+                    fail .InvalidTexture
+                }
+                if width == 0u32 || height == 0u32 {
+                    fail .ZeroSize
+                }
+                if pixels.len() != (rgba8_tight_bytes(width, height) ?? 0u64) {
+                    fail .InvalidPixels
+                }
+                if b.textures.contains(id.raw) {
+                    fail .TextureExists
+                }
+                if NativeMetal.uo_metal_create_texture(b.handle, id.raw, width, height, pixels.view_of()) == 0 {
+                    fail .InvalidCommand
+                }
+                b.textures.insert(id.raw, metal_pack_dims(width, height))
+            }
+            .UpdateTexture { id, x, y, width, height, pixels } => {
+                if id.is_none() {
+                    fail .InvalidTexture
+                }
+                if width == 0u32 || height == 0u32 {
+                    fail .ZeroSize
+                }
+                if pixels.len() != (rgba8_tight_bytes(width, height) ?? 0u64) {
+                    fail .InvalidPixels
+                }
+                let .Some(dims) = b.textures.lookup(id.raw) else {
+                    fail .TextureMissing
+                }
+                let tex_w = metal_unpack_w(dims)
+                let tex_h = metal_unpack_h(dims)
+                if x.to_u64() + width.to_u64() > tex_w.to_u64() || y.to_u64() + height.to_u64() > tex_h.to_u64() {
+                    fail .InvalidPixels
+                }
+                if NativeMetal.uo_metal_update_texture(b.handle, id.raw, x, y, width, height, pixels.view_of()) == 0 {
+                    fail .InvalidCommand
+                }
+            }
+            .DestroyTexture { id } => {
+                if id.is_none() {
+                    fail .InvalidTexture
+                }
+                if !b.textures.contains(id.raw) {
+                    fail .TextureMissing
+                }
+                let _ = NativeMetal.uo_metal_destroy_texture(b.handle, id.raw)
+                let _ = b.textures.remove(id.raw)
+            }
+            .CreateRenderTarget { id, width, height } => {
+                if id.is_none() {
+                    fail .InvalidRenderTarget
+                }
+                if width == 0u32 || height == 0u32 {
+                    fail .ZeroSize
+                }
+                if b.targets.contains(id.raw) {
+                    fail .RenderTargetExists
+                }
+                if NativeMetal.uo_metal_create_render_target(b.handle, id.raw, width, height) == 0 {
+                    fail .InvalidCommand
+                }
+                b.targets.insert(id.raw, metal_pack_dims(width, height))
+            }
+            .DestroyRenderTarget { id } => {
+                if id.is_none() {
+                    fail .InvalidRenderTarget
+                }
+                if !b.targets.contains(id.raw) {
+                    fail .RenderTargetMissing
+                }
+                let _ = NativeMetal.uo_metal_destroy_render_target(b.handle, id.raw)
+                let _ = b.targets.remove(id.raw)
+                if b.active_target == id.raw {
+                    b.active_target = 0u64
+                }
+            }
+            .BeginFrame { width, height, clear } => {
+                if b.frame_active {
+                    fail .FrameActive
+                }
+                if width == 0u32 || height == 0u32 {
+                    fail .ZeroSize
+                }
+                let packed = metal_pack_rgba(clear)
+                if NativeMetal.uo_metal_begin_frame(b.handle, width, height, packed) == 0 {
+                    fail .InvalidCommand
+                }
+                b.frame_active = true
+                b.has_frame = true
+                b.active_target = 0u64
+                b.scissor = .None
+                b.blend = .AlphaBlend
+                b.sampler = SamplerState.point_clamp()
+                b.width_value = width
+                b.height_value = height
+            }
+            .SetRenderTarget { target } => {
+                if !b.frame_active {
+                    fail .NoActiveFrame
+                }
+                let rt: u64 = 0u64
+                if target is .Some(id) {
+                    if id.is_none() || !b.targets.contains(id.raw) {
+                        fail .RenderTargetMissing
+                    }
+                    rt = id.raw
+                }
+                if NativeMetal.uo_metal_set_render_target(b.handle, rt) == 0 {
+                    fail .InvalidCommand
+                }
+                b.active_target = rt
+                b.scissor = .None
+            }
+            .SetViewport { rect } => {
+                if !b.frame_active {
+                    fail .NoActiveFrame
+                }
+                let _ = NativeMetal.uo_metal_set_viewport(b.handle, rect.x, rect.y, rect.width, rect.height)
+            }
+            .Clear { color } => {
+                if !b.frame_active {
+                    fail .NoActiveFrame
+                }
+                if NativeMetal.uo_metal_clear(b.handle, metal_pack_rgba(color)) == 0 {
+                    fail .InvalidCommand
+                }
+            }
+            .SetScissor { rect } => {
+                if !b.frame_active {
+                    fail .NoActiveFrame
+                }
+                b.scissor = rect
+                match rect {
+                    .Some(r) => {
+                        let _ = NativeMetal.uo_metal_set_scissor(b.handle, 1u64, r.x, r.y, r.width, r.height)
+                    }
+                    .None => {
+                        let _ = NativeMetal.uo_metal_set_scissor(b.handle, 0u64, 0, 0, 0, 0)
+                    }
+                }
+            }
+            .SetBlend { mode } => {
+                b.blend = mode
+                NativeMetal.uo_metal_set_blend(b.handle, metal_blend_code(mode))
+            }
+            .SetSampler { state } => {
+                b.sampler = state
+                NativeMetal.uo_metal_set_sampler(
+                    b.handle,
+                    metal_filter_code(state.filter),
+                    if state.clamp { 1u32 } else { 0u32 },
+                )
+            }
+            .DrawQuad { source, quad, depth: _ } => {
+                if !b.frame_active {
+                    fail .NoActiveFrame
+                }
+                metal_check_source(b, source)?
+                let verts: Vec<f32> = Vec.with_capacity(66u64)
+                metal_append_quad(mut verts, quad)
+                if NativeMetal.uo_metal_draw_triangles(
+                    b.handle,
+                    metal_source_kind(source),
+                    metal_source_id(source),
+                    verts.view_of(),
+                    2u64,
+                ) == 0 {
+                    fail .InvalidCommand
+                }
+            }
+            .DrawSpriteBatch { source, quads, depth: _ } => {
+                if !b.frame_active {
+                    fail .NoActiveFrame
+                }
+                if quads.len() == 0u64 {
+                    fail .InvalidCommand
+                }
+                metal_check_source(b, source)?
+                let verts: Vec<f32> = Vec.with_capacity(quads.len() * 66u64)
+                for q in quads {
+                    metal_append_quad(mut verts, q)
+                }
+                if NativeMetal.uo_metal_draw_triangles(
+                    b.handle,
+                    metal_source_kind(source),
+                    metal_source_id(source),
+                    verts.view_of(),
+                    quads.len() * 2u64,
+                ) == 0 {
+                    fail .InvalidCommand
+                }
+            }
+            .DrawTriangle { source, v0, v1, v2 } => {
+                if !b.frame_active {
+                    fail .NoActiveFrame
+                }
+                metal_check_source(b, source)?
+                let verts: Vec<f32> = Vec.with_capacity(33u64)
+                metal_append_tri(mut verts, v0, v1, v2)
+                if NativeMetal.uo_metal_draw_triangles(
+                    b.handle,
+                    metal_source_kind(source),
+                    metal_source_id(source),
+                    verts.view_of(),
+                    1u64,
+                ) == 0 {
+                    fail .InvalidCommand
+                }
+            }
+            .EndFrame => {
+                if !b.frame_active {
+                    fail .NoActiveFrame
+                }
+                if NativeMetal.uo_metal_end_frame(b.handle) == 0 {
+                    fail .InvalidCommand
+                }
+                b.frame_active = false
+            }
+            .Present => {
+                if b.frame_active {
+                    fail .FrameNotEnded
+                }
+                if !b.has_frame {
+                    fail .NoCompletedFrame
+                }
+                if NativeMetal.uo_metal_present(b.handle) == 0 {
+                    fail .InvalidCommand
+                }
+                b.presents += 1u64
+            }
+        }
+        count += 1u64
+    }
+    count
+}

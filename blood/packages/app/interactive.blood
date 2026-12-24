@@ -1033,7 +1033,115 @@ priv fn app11_interactive_overlay(
     }
 }
 
-// ── Interactive live run loops ──────────────────────────────────────────────
+/// In-game UI-only transparent overlay for native-GPU world presentation. Returns
+/// `.None` on login/character/creation screens (those keep the full CPU path).
+pub fn app11_interactive_overlay_only(
+    mut rt: App8LiveRuntime,
+) -> Option<(classicuo.graphics.SoftwareFrame, classicuo.ui_renderer.UiDrawStats)>
+    fails { classicuo.graphics.GraphicsError } {
+    let snap = rt.session.snapshot()
+    let in_game = snap.in_game || snap.phase == .InGame
+    if !in_game {
+        return .None
+    }
+    let state_opt = std.mem.take(mut rt.interactive)
+    match move state_opt {
+        .None => {
+            rt.interactive = .None
+            .None
+        },
+        .Some(state) => {
+            let world_opt = std.mem.take(mut rt.world)
+            let outcome: Result<
+                (classicuo.graphics.SoftwareFrame, classicuo.ui_renderer.UiDrawStats),
+                classicuo.graphics.GraphicsError,
+            > = try {
+                let tree = rt.session.ui_tree()
+                let opts = classicuo.ui_renderer.UiDrawOptions {
+                    draw_base_backgrounds: false,
+                    draw_placeholders: false,
+                }
+                match move world_opt {
+                    .Some(stage) => {
+                        let provider = classicuo.ui_renderer.UODataSetView.new(stage.dataset)
+                        let res: Result<
+                            (classicuo.graphics.SoftwareFrame, classicuo.ui_renderer.UiDrawStats),
+                            classicuo.graphics.GraphicsError,
+                        > = try {
+                            .Ok(classicuo.ui_renderer.render_ui_only_frame(
+                                rt.width,
+                                rt.height,
+                                tree,
+                                provider,
+                                opts,
+                            )?)
+                        } catch {
+                            err => .Err(err),
+                        }
+                        rt.world = .Some(stage)
+                        res
+                    },
+                    .None => {
+                        if state.ui_dataset is .Some(set) {
+                            let provider = classicuo.ui_renderer.UODataSetView.new(set)
+                            .Ok(classicuo.ui_renderer.render_ui_only_frame(
+                                rt.width,
+                                rt.height,
+                                tree,
+                                provider,
+                                opts,
+                            )?)
+                        } else {
+                            .Ok(classicuo.ui_renderer.render_ui_only_frame(
+                                rt.width,
+                                rt.height,
+                                tree,
+                                classicuo.ui_renderer.UiNoTextures.new(),
+                                opts,
+                            )?)
+                        }
+                    },
+                }
+            } catch {
+                err => .Err(err),
+            }
+            match move outcome {
+                .Ok(pair) => {
+                    state.last_stats = pair.1.clone()
+                    state.render_frames += 1
+                    state.last_ui_in_game = true
+                    state.last_ui_controls = snap.ui_controls
+                    rt.interactive = .Some(state)
+                    .Some(pair)
+                },
+                .Err(err) => {
+                    rt.interactive = .Some(state)
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+/// Login/character/creation screen frame for the GPU window path (login screens
+/// ignore the underlying world frame and render their own fixed 640x480 canvas).
+pub fn app11_interactive_login_overlay(
+    mut rt: App8LiveRuntime,
+) -> Option<classicuo.graphics.SoftwareFrame>
+    fails { classicuo.graphics.GraphicsError } {
+    let snap = rt.session.snapshot()
+    if snap.in_game || snap.phase == .InGame {
+        return .None
+    }
+    if rt.interactive is .None {
+        return .None
+    }
+    let dummy = classicuo.graphics.SoftwareFrame.new(1u32, 1u32, [0u8, 0u8, 0u8, 255u8])
+    let frame = app11_interactive_overlay(mut rt, dummy)?
+    .Some(frame)
+}
+
+
 
 priv fn app11_live_run_headless(
     options: AppOptions,
@@ -1122,6 +1230,8 @@ priv fn app11_live_run_window(
     std.sys.Fs,
     std.sys.Stdio,
     ui.WindowHost,
+    ui.MacUnsafeHost,
+    classicuo.graphics.NativeMetal,
 } {
     let started = app11_live_start_safe(
         version,
@@ -1161,6 +1271,16 @@ priv fn app11_live_run_window(
         app8_print_live_report(report, finished)
         return app11_live_run_headless(options, version, protocol, settings, profile, host, port)
     }
+    let gpu_slot_opt = ui.ExternalSlot.new(1u32)
+    let gpu_enabled = false
+    let gpu_surface: u64 = 0
+    if options.record is .None && gpu_slot_opt is .Some(slot) {
+        gpu_surface = app9_live_enable_gpu(mut rt, mut win, slot)
+        if gpu_surface != 0u64 {
+            gpu_enabled = true
+            let _ = write_line("gpu: native Metal world renderer active")
+        }
+    }
     let interval = app8_live_interval_ns(rt.fps)
     let start_ns = std.sys.Clock.now()
     let frame_idx: u64 = 0
@@ -1184,16 +1304,54 @@ priv fn app11_live_run_window(
             app8_live_apply_event(mut rt, mapped)
         }
         if !rt.should_close {
-            if app8_live_frame_safe(mut rt) is .Some(frame) {
-                if win.present_frame(frame) {
-                    presented += 1
-                } else {
-                    rt.render_failed = true
+            let frame_done = false
+            if gpu_enabled && gpu_slot_opt is .Some(slot) {
+                let outcome: Result<
+                    (bool, bool, u64, bool),
+                    classicuo.graphics.GraphicsError,
+                > = try {
+                    .Ok(app8_live_gpu_window_frame(mut rt, mut win, slot, gpu_surface)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match move outcome {
+                    .Ok(pair) => {
+                        frame_done = pair.0
+                        if pair.0 {
+                            if pair.1 {
+                                presented += 1
+                            }
+                            gpu_surface = pair.2
+                            gpu_enabled = pair.3
+                        }
+                    },
+                    .Err(err) => {
+                        let _ = err
+                        let _ = write_line("gpu: frame error, falling back to CPU")
+                        if gpu_slot_opt is .Some(slot) {
+                            app9_live_disable_gpu(mut rt, mut win, slot)
+                        }
+                        gpu_enabled = false
+                        gpu_surface = 0u64
+                        frame_done = false
+                    },
+                }
+            }
+            if !frame_done {
+                if app8_live_frame_safe(mut rt) is .Some(frame) {
+                    if win.present_frame(frame) {
+                        presented += 1
+                    } else {
+                        rt.render_failed = true
+                    }
                 }
             }
             frame_idx += 1
             app8_live_pace(frame_start, interval)
         }
+    }
+    if gpu_slot_opt is .Some(slot) {
+        app9_live_disable_gpu(mut rt, mut win, slot)
     }
     win.close()
     let finished = app8_live_finish(mut rt)

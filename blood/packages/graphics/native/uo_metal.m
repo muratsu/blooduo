@@ -1,0 +1,978 @@
+// macOS Metal offscreen renderer for `classicuo.graphics` (uo_metal_* C ABI).
+//
+// Self-contained: pans the backend-neutral command stream (driven by
+// `metal_backend.blood`) onto RGBA8Unorm Metal textures/render targets and
+// runtime-compiled MSL shaders that mirror `software.blood`'s byte math:
+// point/linear clamped sampling, hue LUT lookup, land lighting, colored-light
+// curve table, shadow, spectral, gump offset and straight-alpha blending.
+// The backbuffer texture is backed by an IOSurfaceRef exposed to callers so a
+// native UI host can bind it as an external texture.
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+typedef struct UoTexEntry {
+    uint64_t id;
+    id<MTLTexture> tex;
+    uint32_t width;
+    uint32_t height;
+} UoTexEntry;
+
+typedef struct UoTexList {
+    UoTexEntry *items;
+    size_t len;
+    size_t cap;
+} UoTexList;
+
+typedef struct UoMetal {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLRenderPipelineState> pipelines[3]; // 0 alpha/nonpremult, 1 additive, 2 opaque
+    id<MTLTexture> back;
+    IOSurfaceRef back_surface;
+    uint32_t width;
+    uint32_t height;
+    uint32_t surface_stride;
+
+    id<MTLTexture> active_target; // nil => backbuffer
+    uint64_t active_rt_id;
+    uint32_t target_w;
+    uint32_t target_h;
+
+    UoTexList textures;
+    UoTexList targets;
+
+    id<MTLCommandBuffer> cmd;
+    id<MTLRenderCommandEncoder> enc;
+    id<MTLCommandBuffer> last_committed;
+    int frame_active;
+    int has_frame;
+
+    // Dynamic state (mirrors SoftwareBackend).
+    int scissor_enabled;
+    int sx, sy, sw, sh;
+    uint32_t blend; // 0 alpha, 1 nonpremult, 2 additive, 3 opaque
+    uint32_t filter_linear;
+    uint32_t clamp_enabled;
+    float brightlight;
+    id<MTLTexture> hue_lut;
+
+    uint8_t *presented;
+    size_t presented_len;
+    uint32_t presented_w;
+    uint32_t presented_h;
+    int presented_pending;
+    int64_t last_error;
+} UoMetal;
+
+static const char *UO_METAL_SHADER =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct DrawParams {\n"
+"  float target_w; float target_h; float tex_w; float tex_h; float brightlight;\n"
+"  uint shader_mode; uint linear_filter; uint clamp_enabled; uint has_lut;\n"
+"};\n"
+"struct VOut {\n"
+"  float4 position [[position]];\n"
+"  float2 uv;\n"
+"  float3 normal;\n"
+"  float hue;\n"
+"  float alpha;\n"
+"};\n"
+"static inline float clamp_unit(float x) {\n"
+"  if (!isfinite(x)) return 0.0;\n"
+"  if (x < 0.0) return 0.0;\n"
+"  if (x > 1.0) return 1.0;\n"
+"  return x;\n"
+"}\n"
+"static inline float rem_euclid_f(float x, float y) {\n"
+"  float r = x - y * floor(x / y);\n"
+"  if (r < 0.0) r += y;\n"
+"  if (r >= y) r -= y;\n"
+"  return r;\n"
+"}\n"
+"static inline float qbyte(float v) {\n"
+"  return floor(clamp_unit(v) * 255.0 + 0.5) / 255.0;\n"
+"}\n"
+"static inline float4 texel_read(texture2d<float, access::read> t, uint tw, uint th, int x, int y) {\n"
+"  int cx = x < 0 ? 0 : (x >= (int)tw ? (int)tw - 1 : x);\n"
+"  int cy = y < 0 ? 0 : (y >= (int)th ? (int)th - 1 : y);\n"
+"  float4 c = t.read(uint2((uint)cx, (uint)cy));\n"
+"  return float4(round(c.r * 255.0), round(c.g * 255.0), round(c.b * 255.0), round(c.a * 255.0)) / 255.0;\n"
+"}\n"
+"static inline float4 sample_tex(texture2d<float, access::read> t, uint tw, uint th, float u_in, float v_in, uint linear) {\n"
+"  if (tw == 0 || th == 0) return float4(0.0);\n"
+"  float u = clamp_unit(u_in);\n"
+"  float v = clamp_unit(v_in);\n"
+"  float w = (float)tw;\n"
+"  float h = (float)th;\n"
+"  if (linear == 0) {\n"
+"    int x = (int)floor(u * w);\n"
+"    int y = (int)floor(v * h);\n"
+"    if (x >= (int)tw) x = (int)tw - 1;\n"
+"    if (y >= (int)th) y = (int)th - 1;\n"
+"    return texel_read(t, tw, th, x, y);\n"
+"  }\n"
+"  float fx = u * w - 0.5;\n"
+"  float fy = v * h - 0.5;\n"
+"  int x0 = (int)floor(fx);\n"
+"  int y0 = (int)floor(fy);\n"
+"  float tx = fx - (float)x0;\n"
+"  float ty = fy - (float)y0;\n"
+"  float4 c00 = texel_read(t, tw, th, x0, y0) * 255.0;\n"
+"  float4 c10 = texel_read(t, tw, th, x0 + 1, y0) * 255.0;\n"
+"  float4 c01 = texel_read(t, tw, th, x0, y0 + 1) * 255.0;\n"
+"  float4 c11 = texel_read(t, tw, th, x0 + 1, y0 + 1) * 255.0;\n"
+"  float4 top = c00 * (1.0 - tx) + c10 * tx;\n"
+"  float4 bot = c01 * (1.0 - tx) + c11 * tx;\n"
+"  float4 val = top * (1.0 - ty) + bot * ty;\n"
+"  return floor(val + 0.5) / 255.0;\n"
+"}\n"
+"static inline float3 hue_sample(float hue_in, float gray, texture2d<float, access::read> lut, uint has_lut) {\n"
+"  if (has_lut == 0) {\n"
+"    float v = qbyte(gray);\n"
+"    return float3(v);\n"
+"  }\n"
+"  float hue = isfinite(hue_in) ? hue_in : 0.0;\n"
+"  float g = clamp_unit(gray);\n"
+"  float hue_start = rem_euclid_f(hue, 16.0) / 16.0;\n"
+"  float half_pixel = (1.0 / (16.0 * 32.0)) * 0.5;\n"
+"  float col_w = 1.0 / 16.0;\n"
+"  float lo = hue_start + half_pixel;\n"
+"  float hi = hue_start + col_w - half_pixel;\n"
+"  float x = hue_start + g / 16.0;\n"
+"  if (x < lo) x = lo;\n"
+"  if (x > hi) x = hi;\n"
+"  float rows = 16384.0;\n"
+"  float hue_mod = rem_euclid_f(hue, rows);\n"
+"  float y = hue_mod / (rows - 1.0);\n"
+"  float width = 512.0;\n"
+"  int px = (int)floor(x * width);\n"
+"  int py = (int)floor(y * 1024.0);\n"
+"  if (px < 0) px = 0; if (px > 511) px = 511;\n"
+"  if (py < 0) py = 0; if (py > 1023) py = 1023;\n"
+"  float4 c = lut.read(uint2((uint)px, (uint)py));\n"
+"  return float3(round(c.r * 255.0), round(c.g * 255.0), round(c.b * 255.0)) / 255.0;\n"
+"}\n"
+"static inline float light_factor(float nx, float ny, float nz, float brightlight) {\n"
+"  float inv_light = 1.0 / sqrt(1.0 * 1.0 + 1.0 * 1.0);\n"
+"  float len = sqrt(nx * nx + ny * ny + nz * nz);\n"
+"  float dotv = 0.0;\n"
+"  if (len > 0.0) {\n"
+"    dotv = ((nx / len) * 0.0 + (ny / len) * 1.0 + (nz / len) * 1.0) * inv_light;\n"
+"  }\n"
+"  float base = max(dotv, 0.0) / 2.0 + 0.5;\n"
+"  return base + (brightlight * (base - 0.85355339) - (base - 0.85355339));\n"
+"}\n"
+"constant uint UO_LIGHT_CURVES[6][32] = {\n"
+"  {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31},\n"
+"  {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,2,3,4,6,8,10,12,14,16,18,20,22,24,26,28},\n"
+"  {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8},\n"
+"  {0,1,2,4,6,8,11,14,17,20,23,26,29,30,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31},\n"
+"  {0,0,0,0,0,0,0,0,1,1,2,2,3,3,4,4,5,6,7,8,9,10,11,12,13,15,17,19,21,23,25,27},\n"
+"  {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,5,10,15,20,25,30,30,18,18,18,18,18,18,18}\n"
+"};\n"
+"static inline float3 colored_light_rgb(float hue_in, float gray) {\n"
+"  int raw = (int)floor(hue_in);\n"
+"  int id = raw < 1 ? 1 : (raw > 63 ? 63 : raw);\n"
+"  uint r = 255, g = 255, b = 255;\n"
+"  uint cr = 0, cg = 0, cb = 0;\n"
+"  if (id == 1) { r = 0; g = 255; b = 0; cg = 1; }\n"
+"  else if (id == 2) { r = 127; g = 127; b = 255; }\n"
+"  else if (id == 6) { r = 255; g = 0; b = 255; cb = 1; cr = 2; }\n"
+"  else if (id == 10) { r = 63; g = 63; b = 255; }\n"
+"  else if (id == 20) { r = 0; g = 255; b = 0; }\n"
+"  else if (id == 30) { r = 255; g = 127; b = 0; cg = 3; cr = 3; }\n"
+"  else if (id == 31) { r = 255; g = 127; b = 0; cg = 1; cr = 1; }\n"
+"  else if (id == 32) { r = 255; g = 0; b = 255; }\n"
+"  else if (id == 40) { r = 255; g = 0; b = 0; }\n"
+"  else if (id == 50) { r = 255; g = 255; b = 0; }\n"
+"  else if (id == 60) { r = 255; g = 255; b = 0; cr = 1; cg = 1; }\n"
+"  else if (id == 61) { r = 255; g = 255; b = 0; cr = 4; cg = 4; }\n"
+"  else if (id == 62) { cr = 4; cg = 4; cb = 4; }\n"
+"  else if (id == 63) { cr = 5; cg = 5; cb = 5; }\n"
+"  float samplev = clamp_unit(gray);\n"
+"  int idx = (int)(samplev * 31.0 + 0.5);\n"
+"  int k = idx < 0 ? 0 : (idx > 31 ? 31 : idx);\n"
+"  uint cvr = UO_LIGHT_CURVES[cr][k];\n"
+"  uint cvg = UO_LIGHT_CURVES[cg][k];\n"
+"  uint cvb = UO_LIGHT_CURVES[cb][k];\n"
+"  uint rr = (cvr * r) / 31;\n"
+"  uint gg = (cvg * g) / 31;\n"
+"  uint bb = (cvb * b) / 31;\n"
+"  return float3((float)rr, (float)gg, (float)bb) / 255.0;\n"
+"}\n"
+"vertex VOut vmain(uint vid [[vertex_id]], const device float *verts [[buffer(0)]], constant DrawParams &p [[buffer(1)]]) {\n"
+"  uint base = vid * 11u;\n"
+"  float x = verts[base + 0u];\n"
+"  float y = verts[base + 1u];\n"
+"  VOut o;\n"
+"  o.position = float4((x / p.target_w) * 2.0 - 1.0, 1.0 - (y / p.target_h) * 2.0, 0.0, 1.0);\n"
+"  o.uv = float2(verts[base + 3u], verts[base + 4u]);\n"
+"  o.normal = float3(verts[base + 5u], verts[base + 6u], verts[base + 7u]);\n"
+"  o.hue = verts[base + 8u];\n"
+"  o.alpha = verts[base + 10u];\n"
+"  return o;\n"
+"}\n"
+"fragment float4 fmain(VOut in [[stage_in]], constant DrawParams &p [[buffer(0)]], texture2d<float, access::read> tex [[texture(0)]], texture2d<float, access::read> lut [[texture(1)]]) {\n"
+"  uint tw = (uint)p.tex_w;\n"
+"  uint th = (uint)p.tex_h;\n"
+"  float4 sample = sample_tex(tex, tw, th, in.uv.x, in.uv.y, p.linear_filter);\n"
+"  float r = sample.r;\n"
+"  float g = sample.g;\n"
+"  float b = sample.b;\n"
+"  float sa = sample.a;\n"
+"  float alpha = in.alpha;\n"
+"  if (sa == 0.0 || alpha == 0.0) discard_fragment();\n"
+"  uint shader = p.shader_mode;\n"
+"  float hue = in.hue;\n"
+"  bool is_gump = false;\n"
+"  if (shader >= 20u) { shader -= 20u; is_gump = true; }\n"
+"  if (is_gump && r < 0.02) hue = 0.0;\n"
+"  if (shader == 1u || (shader == 2u && sample.r == sample.g && sample.g == sample.b)) {\n"
+"    float3 rgb = hue_sample(hue, r, lut, p.has_lut);\n"
+"    r = rgb.r; g = rgb.g; b = rgb.b;\n"
+"  } else if (shader == 3u) {\n"
+"    if (r > 0.04 || g > 0.04 || b > 0.04) {\n"
+"      float3 rgb = hue_sample(hue, 1.0, lut, p.has_lut);\n"
+"      r = rgb.r; g = rgb.g; b = rgb.b;\n"
+"    }\n"
+"  } else if (shader == 4u) {\n"
+"    float3 rgb = hue_sample(hue, 1.0, lut, p.has_lut);\n"
+"    r = rgb.r; g = rgb.g; b = rgb.b;\n"
+"  } else if (shader == 5u) {\n"
+"    float light = light_factor(in.normal.x, in.normal.y, in.normal.z, p.brightlight);\n"
+"    r *= light; g *= light; b *= light;\n"
+"  } else if (shader == 6u) {\n"
+"    float3 rgb = hue_sample(hue, r, lut, p.has_lut);\n"
+"    float light = light_factor(in.normal.x, in.normal.y, in.normal.z, p.brightlight);\n"
+"    r = rgb.r * light; g = rgb.g * light; b = rgb.b * light;\n"
+"  } else if (shader == 7u) {\n"
+"    alpha = 1.0 - r * 1.5;\n"
+"    r = 0.0; g = 0.0; b = 0.0;\n"
+"  } else if (shader == 8u) {\n"
+"    alpha = 0.4;\n"
+"    r = 0.0; g = 0.0; b = 0.0;\n"
+"  } else if (shader == 9u) {\n"
+"    float3 rgb = colored_light_rgb(hue, r);\n"
+"    r = rgb.r; g = rgb.g; b = rgb.b;\n"
+"  } else if (shader == 10u) {\n"
+"    float3 rgb = hue_sample(hue, g, lut, p.has_lut);\n"
+"    r = rgb.r; g = rgb.g; b = rgb.b;\n"
+"  }\n"
+"  alpha = clamp_unit(alpha);\n"
+"  float out_a = clamp_unit(sa * alpha);\n"
+"  float qa = qbyte(out_a);\n"
+"  if (qa == 0.0) discard_fragment();\n"
+"  return float4(qbyte(r), qbyte(g), qbyte(b), qa);\n"
+"}\n";
+
+typedef struct UoDrawParams {
+    float target_w;
+    float target_h;
+    float tex_w;
+    float tex_h;
+    float brightlight;
+    uint32_t shader_mode;
+    uint32_t linear_filter;
+    uint32_t clamp_enabled;
+    uint32_t has_lut;
+} UoDrawParams;
+
+static void uo_set_error(UoMetal *m, int64_t code) {
+    if (m) m->last_error = code;
+}
+
+static UoTexEntry *uo_list_find(UoTexList *l, uint64_t tid) {
+    for (size_t i = 0; i < l->len; i++) {
+        if (l->items[i].id == tid) return &l->items[i];
+    }
+    return NULL;
+}
+
+static int uo_list_add(UoTexList *l, uint64_t tid, id<MTLTexture> tex, uint32_t w, uint32_t h) {
+    if (uo_list_find(l, tid)) return 0;
+    if (l->len == l->cap) {
+        size_t ncap = l->cap ? l->cap * 2 : 8;
+        UoTexEntry *ni = (UoTexEntry *)realloc(l->items, ncap * sizeof(UoTexEntry));
+        if (!ni) return 0;
+        l->items = ni;
+        l->cap = ncap;
+    }
+    l->items[l->len].id = tid;
+    l->items[l->len].tex = tex;
+    l->items[l->len].width = w;
+    l->items[l->len].height = h;
+    l->len++;
+    return 1;
+}
+
+static int uo_list_remove(UoTexList *l, uint64_t tid) {
+    for (size_t i = 0; i < l->len; i++) {
+        if (l->items[i].id == tid) {
+            [l->items[i].tex release];
+            for (size_t j = i + 1; j < l->len; j++) l->items[j - 1] = l->items[j];
+            l->len--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void uo_list_clear(UoTexList *l) {
+    for (size_t i = 0; i < l->len; i++) [l->items[i].tex release];
+    free(l->items);
+    l->items = NULL;
+    l->len = 0;
+    l->cap = 0;
+}
+
+static void uo_end_encoder(UoMetal *m) {
+    if (m->enc) {
+        [m->enc endEncoding];
+        [m->enc release];
+        m->enc = nil;
+    }
+}
+
+static id<MTLTexture> uo_make_rgba_texture(UoMetal *m, uint32_t w, uint32_t h, BOOL render_target) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | (render_target ? MTLTextureUsageRenderTarget : 0);
+    td.storageMode = MTLStorageModeShared;
+    return [m->device newTextureWithDescriptor:td];
+}
+
+static int uo_create_backbuffer(UoMetal *m, uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return 0;
+    if (m->back && m->width == w && m->height == h) return 1;
+    uo_end_encoder(m);
+    if (m->back) { [m->back release]; m->back = nil; }
+    if (m->back_surface) { CFRelease(m->back_surface); m->back_surface = NULL; }
+
+    uint32_t stride = ((w * 4u) + 63u) & ~63u;
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfaceBytesPerRow: @(stride),
+        (id)kIOSurfacePixelFormat: @(kCVPixelFormatType_32RGBA),
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (surf) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModeShared;
+        m->back = [m->device newTextureWithDescriptor:td iosurface:surf plane:0];
+        if (m->back) {
+            m->back_surface = surf;
+            m->surface_stride = stride;
+        } else {
+            CFRelease(surf);
+        }
+    }
+    if (!m->back) {
+        m->back = uo_make_rgba_texture(m, w, h, YES);
+        m->surface_stride = w * 4u;
+    }
+    if (!m->back) {
+        m->width = 0;
+        m->height = 0;
+        return 0;
+    }
+    m->width = w;
+    m->height = h;
+    return 1;
+}
+
+static int uo_pipeline_ensure(UoMetal *m) {
+    if (m->pipelines[0] && m->pipelines[1] && m->pipelines[2]) return 1;
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:UO_METAL_SHADER];
+    id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        m->last_error = err ? (int64_t)err.code : -100;
+        return 0;
+    }
+    id<MTLFunction> vfn = [lib newFunctionWithName:@"vmain"];
+    id<MTLFunction> ffn = [lib newFunctionWithName:@"fmain"];
+    if (!vfn || !ffn) {
+        [lib release];
+        return 0;
+    }
+    for (int mode = 0; mode < 3; mode++) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vfn;
+        pd.fragmentFunction = ffn;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        if (mode == 0) {
+            // AlphaBlend / NonPremultiplied (straight-alpha over).
+            pd.colorAttachments[0].blendingEnabled = YES;
+            pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+            pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        } else if (mode == 1) {
+            // Additive: dst + src * srcA.
+            pd.colorAttachments[0].blendingEnabled = YES;
+            pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+            pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+            pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+            pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        } else {
+            pd.colorAttachments[0].blendingEnabled = NO;
+        }
+        NSError *perr = nil;
+        m->pipelines[mode] = [m->device newRenderPipelineStateWithDescriptor:pd error:&perr];
+        [pd release];
+        if (!m->pipelines[mode]) {
+            m->last_error = perr ? (int64_t)perr.code : -101;
+            [vfn release];
+            [ffn release];
+            [lib release];
+            return 0;
+        }
+    }
+    [vfn release];
+    [ffn release];
+    [lib release];
+    return 1;
+}
+
+static int uo_blend_mode_slot(uint32_t blend) {
+    if (blend == 2u) return 1;
+    if (blend == 3u) return 2;
+    return 0;
+}
+
+static void uo_apply_scissor(UoMetal *m) {
+    if (!m->enc) return;
+    NSUInteger tw = m->target_w;
+    NSUInteger th = m->target_h;
+    int x = 0, y = 0, w = (int)tw, h = (int)th;
+    if (m->scissor_enabled) {
+        x = m->sx; y = m->sy; w = m->sw; h = m->sh;
+    }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > (int)tw) w = (int)tw - x;
+    if (y + h > (int)th) h = (int)th - y;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    MTLScissorRect r;
+    r.x = (NSUInteger)x;
+    r.y = (NSUInteger)y;
+    r.width = (NSUInteger)w;
+    r.height = (NSUInteger)h;
+    [m->enc setScissorRect:r];
+}
+
+static void uo_ensure_encoder(UoMetal *m) {
+    if (m->enc) return;
+    id<MTLTexture> target = m->active_target ? m->active_target : m->back;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    m->enc = [[m->cmd renderCommandEncoderWithDescriptor:rpd] retain];
+    if (!m->enc) return;
+    MTLViewport vp;
+    vp.originX = 0.0;
+    vp.originY = 0.0;
+    vp.width = (double)m->target_w;
+    vp.height = (double)m->target_h;
+    vp.znear = 0.0;
+    vp.zfar = 1.0;
+    [m->enc setViewport:vp];
+    [m->enc setCullMode:MTLCullModeNone];
+    [m->enc setFrontFacingWinding:MTLWindingClockwise];
+    uo_apply_scissor(m);
+}
+
+// Full-target clear (ignores scissor, like SoftwareBackend.Clear/BeginFrame).
+static void uo_issue_clear(UoMetal *m, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (!m->cmd) return;
+    uo_end_encoder(m);
+    id<MTLTexture> target = m->active_target ? m->active_target : m->back;
+    if (!target) return;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(r / 255.0, g / 255.0, b / 255.0, a / 255.0);
+    id<MTLRenderCommandEncoder> e = [m->cmd renderCommandEncoderWithDescriptor:rpd];
+    if (e) [e endEncoding];
+}
+
+static void uo_commit_current(UoMetal *m) {
+    uo_end_encoder(m);
+    if (m->cmd) {
+        [m->cmd commit];
+        if (m->last_committed) [m->last_committed release];
+        m->last_committed = m->cmd; // transfer ownership of +1 from commandBuffer
+        m->cmd = nil;
+    }
+}
+
+static uint64_t uo_metal_create_internal(uint32_t width, uint32_t height) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 0;
+        UoMetal *m = (UoMetal *)calloc(1, sizeof(UoMetal));
+        if (!m) return 0;
+        m->device = [dev retain];
+        m->queue = [[dev newCommandQueue] retain];
+        if (!m->queue) {
+            [m->device release];
+            free(m);
+            return 0;
+        }
+        m->brightlight = 1.0f;
+        m->clamp_enabled = 1u;
+        m->blend = 0u;
+        if (!uo_pipeline_ensure(m)) {
+            [m->queue release];
+            [m->device release];
+            free(m);
+            return 0;
+        }
+        if (!uo_create_backbuffer(m, width ? width : 1u, height ? height : 1u)) {
+            [m->queue release];
+            [m->device release];
+            free(m);
+            return 0;
+        }
+        return (uint64_t)(uintptr_t)m;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C ABI (uo_metal_*)
+// ---------------------------------------------------------------------------
+
+uint64_t uo_metal_available(void) {
+    @autoreleasepool {
+        return MTLCreateSystemDefaultDevice() != nil ? 1u : 0u;
+    }
+}
+
+uint64_t uo_metal_create(uint32_t width, uint32_t height) {
+    return uo_metal_create_internal(width, height);
+}
+
+void uo_metal_destroy(uint64_t handle) {
+    @autoreleasepool {
+        UoMetal *m = (UoMetal *)(uintptr_t)handle;
+        if (!m) return;
+        uo_end_encoder(m);
+        if (m->cmd) { [m->cmd release]; m->cmd = nil; }
+        if (m->last_committed) {
+            [m->last_committed waitUntilCompleted];
+            [m->last_committed release];
+            m->last_committed = nil;
+        }
+        uo_list_clear(&m->textures);
+        uo_list_clear(&m->targets);
+        if (m->hue_lut) { [m->hue_lut release]; m->hue_lut = nil; }
+        if (m->back) { [m->back release]; m->back = nil; }
+        if (m->back_surface) { CFRelease(m->back_surface); m->back_surface = NULL; }
+        for (int i = 0; i < 3; i++) {
+            if (m->pipelines[i]) { [m->pipelines[i] release]; m->pipelines[i] = nil; }
+        }
+        if (m->queue) { [m->queue release]; m->queue = nil; }
+        if (m->device) { [m->device release]; m->device = nil; }
+        free(m->presented);
+        free(m);
+    }
+}
+
+int64_t uo_metal_last_error(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->last_error : -1;
+}
+
+int64_t uo_metal_resize(uint64_t handle, uint32_t width, uint32_t height) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || width == 0 || height == 0) return 0;
+    if (m->frame_active) return 0;
+    return uo_create_backbuffer(m, width, height) ? 1 : 0;
+}
+
+uint32_t uo_metal_width(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->width : 0u;
+}
+
+uint32_t uo_metal_height(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? m->height : 0u;
+}
+
+uint64_t uo_metal_iosurface(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return m ? (uint64_t)(uintptr_t)m->back_surface : 0u;
+}
+
+int64_t uo_metal_set_hue_lut(uint64_t handle, const uint8_t *rgba, size_t len) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m) return 0;
+    const size_t expected = 16u * 32u * 1024u * 4u;
+    if (len != expected || !rgba) return 0;
+    id<MTLTexture> tex = nil;
+    @autoreleasepool {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:512 height:1024 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        tex = [m->device newTextureWithDescriptor:td];
+        if (!tex) return 0;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, 512, 1024) mipmapLevel:0 withBytes:rgba bytesPerRow:512u * 4u];
+    }
+    if (m->hue_lut) [m->hue_lut release];
+    m->hue_lut = tex;
+    return 1;
+}
+
+void uo_metal_set_brightlight(uint64_t handle, float value) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m) return;
+    if (!isfinite(value)) value = 0.0f;
+    if (value < 0.0f) value = 0.0f;
+    if (value > 1.0f) value = 1.0f;
+    m->brightlight = value;
+}
+
+int64_t uo_metal_begin_frame(uint64_t handle, uint32_t width, uint32_t height, uint32_t rgba_packed) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || width == 0 || height == 0 || m->frame_active) return 0;
+    @autoreleasepool {
+        if (!uo_create_backbuffer(m, width, height)) return 0;
+        if (m->cmd) { [m->cmd release]; m->cmd = nil; }
+        m->cmd = [[m->queue commandBuffer] retain];
+        if (!m->cmd) return 0;
+        m->frame_active = 1;
+        m->has_frame = 1;
+        m->active_target = nil;
+        m->active_rt_id = 0;
+        m->target_w = width;
+        m->target_h = height;
+        m->scissor_enabled = 0;
+        m->sx = m->sy = m->sw = m->sh = 0;
+        m->blend = 0u;
+        m->filter_linear = 0u;
+        m->clamp_enabled = 1u;
+        uint8_t r = (uint8_t)((rgba_packed >> 24) & 255u);
+        uint8_t g = (uint8_t)((rgba_packed >> 16) & 255u);
+        uint8_t b = (uint8_t)((rgba_packed >> 8) & 255u);
+        uint8_t a = (uint8_t)(rgba_packed & 255u);
+        uo_issue_clear(m, r, g, b, a);
+    }
+    return 1;
+}
+
+int64_t uo_metal_end_frame(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || !m->frame_active) return 0;
+    uo_commit_current(m);
+    m->frame_active = 0;
+    return 1;
+}
+
+static int uo_read_texture_rgba(UoMetal *m, id<MTLTexture> tex, uint32_t w, uint32_t h, uint8_t *out) {
+    if (!m || !tex || !out) return 0;
+    if (m->last_committed) {
+        [m->last_committed waitUntilCompleted];
+    }
+    if (m->cmd) {
+        // Encode a no-op commit so pending draws are visible.
+        uo_commit_current(m);
+        if (m->last_committed) [m->last_committed waitUntilCompleted];
+    }
+    [tex getBytes:out bytesPerRow:(NSUInteger)w * 4u fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    return 1;
+}
+
+int64_t uo_metal_present(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || m->frame_active || !m->has_frame || !m->back) return 0;
+    // Window presentation only needs the IOSurface texture updated on the GPU;
+    // defer the CPU readback until presented_copy/read_pixels is actually asked.
+    uint32_t w = m->width;
+    uint32_t h = m->height;
+    size_t len = (size_t)w * (size_t)h * 4u;
+    if (m->presented_len < len) {
+        uint8_t *buf = (uint8_t *)realloc(m->presented, len);
+        if (!buf) return 0;
+        m->presented = buf;
+    }
+    m->presented_len = len;
+    m->presented_w = w;
+    m->presented_h = h;
+    m->presented_pending = 1;
+    return 1;
+}
+
+uint32_t uo_metal_presented_width(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return (m && m->presented) ? m->presented_w : 0u;
+}
+
+uint32_t uo_metal_presented_height(uint64_t handle) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    return (m && m->presented) ? m->presented_h : 0u;
+}
+
+int64_t uo_metal_presented_copy(uint64_t handle, uint8_t *out, size_t len) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || !m->presented || !out) return 0;
+    if (len < m->presented_len) return 0;
+    if (m->presented_pending) {
+        if (!uo_read_texture_rgba(m, m->back, m->width, m->height, m->presented)) return 0;
+        m->presented_pending = 0;
+    }
+    memcpy(out, m->presented, m->presented_len);
+    return (int64_t)m->presented_len;
+}
+
+int64_t uo_metal_read_pixels(uint64_t handle, uint8_t *out, size_t len) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || !m->back || !out) return 0;
+    size_t need = (size_t)m->width * (size_t)m->height * 4u;
+    if (len < need) return 0;
+    return uo_read_texture_rgba(m, m->back, m->width, m->height, out) ? (int64_t)need : 0;
+}
+
+int64_t uo_metal_set_render_target(uint64_t handle, uint64_t rt_id) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || !m->frame_active) return 0;
+    if (rt_id == 0) {
+        uo_end_encoder(m);
+        m->active_target = nil;
+        m->active_rt_id = 0;
+        m->target_w = m->width;
+        m->target_h = m->height;
+        m->scissor_enabled = 0;
+        return 1;
+    }
+    UoTexEntry *e = uo_list_find(&m->targets, rt_id);
+    if (!e) return 0;
+    uo_end_encoder(m);
+    m->active_target = e->tex;
+    m->active_rt_id = rt_id;
+    m->target_w = e->width;
+    m->target_h = e->height;
+    m->scissor_enabled = 0;
+    return 1;
+}
+
+int64_t uo_metal_set_viewport(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t h) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || !m->frame_active) return 0;
+    (void)x; (void)y; (void)w; (void)h;
+    return 1;
+}
+
+int64_t uo_metal_clear(uint64_t handle, uint32_t rgba_packed) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || !m->frame_active) return 0;
+    uint8_t r = (uint8_t)((rgba_packed >> 24) & 255u);
+    uint8_t g = (uint8_t)((rgba_packed >> 16) & 255u);
+    uint8_t b = (uint8_t)((rgba_packed >> 8) & 255u);
+    uint8_t a = (uint8_t)(rgba_packed & 255u);
+    uo_issue_clear(m, r, g, b, a);
+    return 1;
+}
+
+int64_t uo_metal_set_scissor(uint64_t handle, uint64_t enabled, int32_t x, int32_t y, int32_t w, int32_t h) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || !m->frame_active) return 0;
+    m->scissor_enabled = enabled ? 1 : 0;
+    m->sx = x; m->sy = y; m->sw = w; m->sh = h;
+    if (m->enc) uo_apply_scissor(m);
+    return 1;
+}
+
+void uo_metal_set_blend(uint64_t handle, uint32_t mode) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m) return;
+    m->blend = mode;
+}
+
+void uo_metal_set_sampler(uint64_t handle, uint32_t filter_linear, uint32_t clamp_enabled) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m) return;
+    m->filter_linear = filter_linear ? 1u : 0u;
+    m->clamp_enabled = clamp_enabled ? 1u : 0u;
+}
+
+static id<MTLTexture> uo_resolve_source(UoMetal *m, uint64_t source_kind, uint64_t source_id, uint32_t *w, uint32_t *h) {
+    UoTexEntry *e = NULL;
+    if (source_kind == 1u) {
+        e = uo_list_find(&m->targets, source_id);
+    } else {
+        e = uo_list_find(&m->textures, source_id);
+    }
+    if (!e) return nil;
+    *w = e->width;
+    *h = e->height;
+    return e->tex;
+}
+
+int64_t uo_metal_create_texture(uint64_t handle, uint64_t tid, uint32_t width, uint32_t height, const uint8_t *pixels, size_t len) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || tid == 0 || width == 0 || height == 0 || !pixels) return 0;
+    if (len != (size_t)width * (size_t)height * 4u) return 0;
+    if (uo_list_find(&m->textures, tid)) return 0;
+    @autoreleasepool {
+        id<MTLTexture> tex = uo_make_rgba_texture(m, width, height, NO);
+        if (!tex) return 0;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:pixels bytesPerRow:(NSUInteger)width * 4u];
+        int ok = uo_list_add(&m->textures, tid, tex, width, height);
+        if (!ok) [tex release];
+        return ok ? 1 : 0;
+    }
+}
+
+int64_t uo_metal_update_texture(uint64_t handle, uint64_t tid, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const uint8_t *pixels, size_t len) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || tid == 0 || width == 0 || height == 0 || !pixels) return 0;
+    if (len != (size_t)width * (size_t)height * 4u) return 0;
+    UoTexEntry *e = uo_list_find(&m->textures, tid);
+    if (!e) return 0;
+    if ((uint64_t)x + (uint64_t)width > (uint64_t)e->width || (uint64_t)y + (uint64_t)height > (uint64_t)e->height) return 0;
+    @autoreleasepool {
+        [e->tex replaceRegion:MTLRegionMake2D(x, y, width, height) mipmapLevel:0 withBytes:pixels bytesPerRow:(NSUInteger)width * 4u];
+    }
+    return 1;
+}
+
+int64_t uo_metal_destroy_texture(uint64_t handle, uint64_t tid) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || tid == 0) return 0;
+    return uo_list_remove(&m->textures, tid) ? 1 : 0;
+}
+
+int64_t uo_metal_create_render_target(uint64_t handle, uint64_t tid, uint32_t width, uint32_t height) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || tid == 0 || width == 0 || height == 0) return 0;
+    if (uo_list_find(&m->targets, tid)) return 0;
+    @autoreleasepool {
+        id<MTLTexture> tex = uo_make_rgba_texture(m, width, height, YES);
+        if (!tex) return 0;
+        size_t len = (size_t)width * (size_t)height * 4u;
+        uint8_t *zeros = (uint8_t *)calloc(1, len);
+        if (zeros) {
+            [tex replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:zeros bytesPerRow:(NSUInteger)width * 4u];
+            free(zeros);
+        }
+        int ok = uo_list_add(&m->targets, tid, tex, width, height);
+        if (!ok) [tex release];
+        return ok ? 1 : 0;
+    }
+}
+
+int64_t uo_metal_destroy_render_target(uint64_t handle, uint64_t tid) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || tid == 0) return 0;
+    if (m->active_rt_id == tid) {
+        uo_end_encoder(m);
+        m->active_target = nil;
+        m->active_rt_id = 0;
+        m->target_w = m->width;
+        m->target_h = m->height;
+    }
+    return uo_list_remove(&m->targets, tid) ? 1 : 0;
+}
+
+int64_t uo_metal_draw_triangles(uint64_t handle, uint64_t source_kind, uint64_t source_id, const float *verts, size_t vert_len, uint64_t triangle_count) {
+    UoMetal *m = (UoMetal *)(uintptr_t)handle;
+    if (!m || !m->frame_active || !verts || triangle_count == 0) return 0;
+    (void)vert_len;
+    uint32_t tex_w = 0, tex_h = 0;
+    id<MTLTexture> src = uo_resolve_source(m, source_kind, source_id, &tex_w, &tex_h);
+    if (!src) return 0;
+    if (source_kind == 1u && m->active_rt_id == source_id) return 0;
+    @autoreleasepool {
+        if (!uo_pipeline_ensure(m)) return 0;
+        uo_ensure_encoder(m);
+        if (!m->enc) return 0;
+
+        // One triangle = 3 vertices = 33 floats; vertex 0 carries the shader mode
+        // (matching SoftwareBackend, which shades each triangle with v0.shader).
+        const size_t floats_per_tri = 33u;
+        size_t total_verts = (size_t)triangle_count * 3u;
+        size_t total_floats = total_verts * 11u;
+        id<MTLBuffer> vbuf = [m->device newBufferWithBytes:verts length:total_floats * sizeof(float) options:MTLResourceStorageModeShared];
+        if (!vbuf) return 0;
+
+        int slot = uo_blend_mode_slot(m->blend);
+        [m->enc setRenderPipelineState:m->pipelines[slot]];
+        if (m->hue_lut) {
+            [m->enc setFragmentTexture:m->hue_lut atIndex:1];
+        } else {
+            [m->enc setFragmentTexture:nil atIndex:1];
+        }
+        uo_apply_scissor(m);
+
+        // Group consecutive triangles with the same shader mode into one draw call.
+        size_t start_tri = 0;
+        uint32_t group_shader = 0;
+        for (size_t t = 0; t < (size_t)triangle_count; t++) {
+            uint32_t shader = (uint32_t)verts[t * floats_per_tri + 9u];
+            if (t == start_tri) {
+                group_shader = shader;
+                continue;
+            }
+            if (shader != group_shader) {
+                size_t group_tris = t - start_tri;
+                UoDrawParams dp;
+                dp.target_w = (float)m->target_w;
+                dp.target_h = (float)m->target_h;
+                dp.tex_w = (float)tex_w;
+                dp.tex_h = (float)tex_h;
+                dp.brightlight = m->brightlight;
+                dp.shader_mode = group_shader;
+                dp.linear_filter = m->filter_linear;
+                dp.clamp_enabled = m->clamp_enabled;
+                dp.has_lut = m->hue_lut ? 1u : 0u;
+                [m->enc setVertexBuffer:vbuf offset:(start_tri * 3u * 11u * sizeof(float)) atIndex:0];
+                [m->enc setVertexBytes:&dp length:sizeof(dp) atIndex:1];
+                [m->enc setFragmentBytes:&dp length:sizeof(dp) atIndex:0];
+                [m->enc setFragmentTexture:src atIndex:0];
+                [m->enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)(group_tris * 3u)];
+                start_tri = t;
+                group_shader = shader;
+            }
+        }
+        if (start_tri < (size_t)triangle_count) {
+            size_t group_tris = (size_t)triangle_count - start_tri;
+            UoDrawParams dp;
+            dp.target_w = (float)m->target_w;
+            dp.target_h = (float)m->target_h;
+            dp.tex_w = (float)tex_w;
+            dp.tex_h = (float)tex_h;
+            dp.brightlight = m->brightlight;
+            dp.shader_mode = group_shader;
+            dp.linear_filter = m->filter_linear;
+            dp.clamp_enabled = m->clamp_enabled;
+            dp.has_lut = m->hue_lut ? 1u : 0u;
+            [m->enc setVertexBuffer:vbuf offset:(start_tri * 3u * 11u * sizeof(float)) atIndex:0];
+            [m->enc setVertexBytes:&dp length:sizeof(dp) atIndex:1];
+            [m->enc setFragmentBytes:&dp length:sizeof(dp) atIndex:0];
+            [m->enc setFragmentTexture:src atIndex:0];
+            [m->enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)(group_tris * 3u)];
+        }
+        [vbuf release];
+    }
+    return 1;
+}

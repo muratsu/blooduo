@@ -22,6 +22,10 @@ pub struct App9WorldStage {
     priv season_from: classicuo.game.Season
     priv season_progress: f32
     priv last_now_ms: i64
+    priv last_player_x: i32
+    priv last_player_y: i32
+    priv player_moving_until_ms: i64
+    priv player_anim_dir: Option<u8>
 }
 
 pub fn App9WorldStage.new(
@@ -44,6 +48,10 @@ pub fn App9WorldStage.new(
         season_from: .Spring,
         season_progress: 1.0f32,
         last_now_ms: 0i64,
+        last_player_x: 0,
+        last_player_y: 0,
+        player_moving_until_ms: 0i64,
+        player_anim_dir: .None,
     }
     if stage.dataset.hues_count() > 0u64 {
         let _ = stage.renderer.set_hue_lut(stage.dataset)
@@ -115,11 +123,10 @@ pub fn App9WorldStage.render_snapshot(
 /// Renders one live frame from a live `Session`, populating every visible world
 /// entity (animated mobiles with equipment/mounts, ground items, multis), profile
 /// rendering options, seasonal transitions, lighting and world text.
-pub fn App9WorldStage.render_session(
+priv fn App9WorldStage.next_session_scene(
     mut s: App9WorldStage,
     session: classicuo.session.Session,
-) -> (classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats)
-    fails { classicuo.graphics.GraphicsError } {
+) -> classicuo.uo_renderer.UorScene {
     let snap = session.snapshot()
     let season = session.render_season()
     let now_ms = snap.now_ms
@@ -146,7 +153,34 @@ pub fn App9WorldStage.render_session(
         }
     }
     s.last_now_ms = now_ms
-    let scene = app9_world_scene_for_session(
+    let px = snap.player_x.to_i32()
+    let py = snap.player_y.to_i32()
+    if snap.in_game && s.frames > 0u64 && (px != s.last_player_x || py != s.last_player_y) {
+        s.player_moving_until_ms = now_ms + 220i64
+        let dx = px - s.last_player_x
+        let dy = py - s.last_player_y
+        if dx == 0i32 && dy < 0i32 {
+            s.player_anim_dir = .Some(0u8)
+        } else if dx > 0i32 && dy < 0i32 {
+            s.player_anim_dir = .Some(1u8)
+        } else if dx > 0i32 && dy == 0i32 {
+            s.player_anim_dir = .Some(2u8)
+        } else if dx > 0i32 && dy > 0i32 {
+            s.player_anim_dir = .Some(3u8)
+        } else if dx == 0i32 && dy > 0i32 {
+            s.player_anim_dir = .Some(4u8)
+        } else if dx < 0i32 && dy > 0i32 {
+            s.player_anim_dir = .Some(5u8)
+        } else if dx < 0i32 && dy == 0i32 {
+            s.player_anim_dir = .Some(6u8)
+        } else if dx < 0i32 && dy < 0i32 {
+            s.player_anim_dir = .Some(7u8)
+        }
+    }
+    s.last_player_x = px
+    s.last_player_y = py
+    let moving_now = snap.in_game && now_ms < s.player_moving_until_ms
+    app9_world_scene_for_session(
         s.dataset,
         s.camera,
         session,
@@ -155,13 +189,92 @@ pub fn App9WorldStage.render_session(
         s.season_progress,
         s.width,
         s.height,
+        moving_now,
+        s.player_anim_dir,
     )
+}
+
+pub fn App9WorldStage.render_session(
+    mut s: App9WorldStage,
+    session: classicuo.session.Session,
+) -> (classicuo.graphics.SoftwareFrame, classicuo.uo_renderer.UorFrameStats)
+    fails { classicuo.graphics.GraphicsError } {
+    let scene = s.next_session_scene(session)
     let out = s.renderer.render_frame(s.dataset, scene)?
     let frame = out.0
     let stats = out.1
     s.last_stats = stats.clone()
     s.frames += 1
     (frame, stats)
+}
+
+/// Renders one live frame through the native Metal backend. Returns `.None` when
+/// Metal is unavailable or disabled.
+pub fn App9WorldStage.enable_gpu(
+    mut s: App9WorldStage,
+) -> bool needs { classicuo.graphics.NativeMetal } {
+    s.renderer.enable_metal(s.dataset)
+}
+
+pub fn App9WorldStage.gpu_surface(s: App9WorldStage) -> u64 needs { classicuo.graphics.NativeMetal } {
+    s.renderer.metal_surface()
+}
+
+pub fn App9WorldStage.render_session_gpu(
+    mut s: App9WorldStage,
+    session: classicuo.session.Session,
+) -> Option<classicuo.uo_renderer.UorFrameStats>
+    needs { classicuo.graphics.NativeMetal } fails { classicuo.graphics.GraphicsError } {
+    if s.renderer.metal is .None {
+        if !s.renderer.enable_metal(s.dataset) {
+            return .None
+        }
+    }
+    let scene = s.next_session_scene(session)
+    let out = s.renderer.render_frame_gpu(s.dataset, scene)?
+    if out is .Some(stats) {
+        s.last_stats = stats.clone()
+        s.frames += 1
+        return .Some(stats)
+    }
+    .None
+}
+
+/// Resizes the stage while keeping the native Metal path active. The old Metal
+/// backend is destroyed before the renderer/batcher is rebuilt at the new size.
+pub fn App9WorldStage.resize_gpu(
+    mut s: App9WorldStage,
+    width: u32,
+    height: u32,
+) needs { classicuo.graphics.NativeMetal } {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    if w == s.width && h == s.height {
+        return
+    }
+    let had_metal = s.renderer.metal is .Some(_)
+    let metal_opt = std.mem.take(mut s.renderer.metal)
+    match move metal_opt {
+        .Some(m) => m.destroy(),
+        .None => {},
+    }
+    s.width = w
+    s.height = h
+    s.renderer = classicuo.uo_renderer.UorWorldRenderer.new(w, h)
+    if s.dataset.hues_count() > 0u64 {
+        let _ = s.renderer.set_hue_lut(s.dataset)
+    }
+    if had_metal {
+        let _ = s.renderer.enable_metal(s.dataset)
+    }
+}
+
+pub fn App9WorldStage.destroy_gpu(mut s: App9WorldStage) needs { classicuo.graphics.NativeMetal } {
+    let metal_opt = std.mem.take(mut s.renderer.metal)
+    match move metal_opt {
+        .Some(m) => m.destroy(),
+        .None => {},
+    }
 }
 
 /// True when a loaded data set has enough map/art data to drive `UorWorldRenderer`.
@@ -337,6 +450,8 @@ priv fn app9_world_scene_for_session(
     season_progress: f32,
     view_w: u32,
     view_h: u32,
+    player_moving: bool,
+    player_dir_override: Option<u8>,
 ) -> classicuo.uo_renderer.UorScene {
     let snap = session.snapshot()
     if camera_override is .Some(cam) {
@@ -430,6 +545,8 @@ priv fn app9_world_scene_for_session(
         let mount_graphic: u16 = 0
         let mount_hue: u16 = 0
         let mount_offset: i8 = 0
+        let mut_has_two = false
+        let mut_has_one = false
         for layer in m.layers {
             if layer.layer == .Mount {
                 if m.is_human && layer.graphic != 0x3E96u16 && layer.graphic != 0xFFFFu16 {
@@ -454,6 +571,8 @@ priv fn app9_world_scene_for_session(
                     mount_hue = layer.hue
                 }
             } else {
+                if layer.layer == .TwoHanded { mut_has_two = true }
+                if layer.layer == .OneHanded { mut_has_one = true }
                 e = e.add_layer(classicuo.uo_renderer.UorEntityLayer {
                     graphic: layer.graphic,
                     hue: layer.hue,
@@ -477,10 +596,28 @@ priv fn app9_world_scene_for_session(
             m.is_dead,
             false,
         )
+        let is_player = m.serial == (snap.player_serial ?? 0u64)
+        if is_player && player_dir_override is .Some(dir_override) {
+            e.direction = dir_override & 7u8
+        } else {
+            e.direction = m.direction & 7u8
+        }
+        if is_player && player_moving && !m.is_dead {
+            let mounted = mount_graphic != 0u16
+            if m.is_human {
+                if mounted {
+                    action = if mut_has_two || mut_has_one { 24u8 } else { 23u8 }
+                } else if mut_has_two || mut_has_one {
+                    action = 1u8
+                } else {
+                    action = 0u8
+                }
+            } else {
+                action = 0u8
+            }
+        }
         e.anim_group = action
         e.anim_frame = 0u8
-        e.direction = m.direction & 7u8
-        let is_player = m.serial == (snap.player_serial ?? 0u64)
         if is_player {
             e.alpha = 255u8
         }

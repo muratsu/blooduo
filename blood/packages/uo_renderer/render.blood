@@ -402,8 +402,12 @@ priv fn uor_collect_entities(
             }
             .Item => {
                 let state = uor_foliage_state(set, scene, entity.graphic)
+                if state.0 {
+                    continue
+                }
                 let partial = entity.partial_hue || state.1
-                let alpha = uor_static_alpha(set, entity.graphic, entity.alpha)
+                let base_alpha = if state.2 < entity.alpha { state.2 } else { entity.alpha }
+                let alpha = uor_static_alpha(set, entity.graphic, base_alpha)
                 if alpha == 0u8 {
                     continue
                 }
@@ -1726,6 +1730,7 @@ pub struct UorWorldRenderer {
     pub batcher: classicuo.renderer.GpuBatcher2D
     pub cache: UorAssetCache
     pub software: classicuo.graphics.SoftwareBackend
+    pub metal: Option<classicuo.graphics.MetalBackend>
     pub frames: u64
 }
 
@@ -1734,6 +1739,7 @@ pub fn UorWorldRenderer.new(width: u32, height: u32) -> UorWorldRenderer {
         batcher: classicuo.renderer.GpuBatcher2D.new(width, height),
         cache: UorAssetCache.new(),
         software: classicuo.graphics.SoftwareBackend.new(width, height),
+        metal: .None,
         frames: 0,
     }
 }
@@ -1763,4 +1769,69 @@ pub fn UorWorldRenderer.cache_stats(r: UorWorldRenderer) -> UorCacheStats {
 pub fn UorWorldRenderer.set_hue_lut(mut r: UorWorldRenderer, set: classicuo.asset_set.UODataSet) -> bool {
     let lut = build_hue_lut(set)
     r.software.set_hue_lut(move lut)
+}
+
+
+/// Enables the native Metal GPU backend for this renderer and uploads the hue LUT.
+/// Returns false when Metal is unavailable; callers fall back to the software path.
+pub fn UorWorldRenderer.enable_metal(
+    mut r: UorWorldRenderer,
+    set: classicuo.asset_set.UODataSet,
+) -> bool needs { classicuo.graphics.NativeMetal } {
+    if r.metal is .Some(_) {
+        return true
+    }
+    if !classicuo.graphics.metal_available() {
+        return false
+    }
+    let m = classicuo.graphics.MetalBackend.new(r.batcher.width(), r.batcher.height())
+    let lut = build_hue_lut(set)
+    let _ = m.set_hue_lut(move lut)
+    r.metal = .Some(m)
+    true
+}
+
+/// Renders one scene to the native Metal backend, returning frame stats. The Metal
+/// backend must already be enabled; `.None` means no GPU path is active.
+pub fn UorWorldRenderer.render_frame_gpu(
+    mut r: UorWorldRenderer,
+    set: classicuo.asset_set.UODataSet,
+    scene: UorScene,
+) -> Option<UorFrameStats> needs { classicuo.graphics.NativeMetal } fails { classicuo.graphics.GraphicsError } {
+    if r.metal is .None {
+        return .None
+    }
+    let clear = scene.clear
+    let stats = render_scene(set, mut r.batcher, mut r.cache, scene, clear)?
+    let commands = r.batcher.take_commands()
+    let metal_opt = std.mem.take(mut r.metal)
+    match move metal_opt {
+        .Some(m) => {
+            m.set_brightlight(scene.brightlight)
+            let submit_outcome: Result<u64, classicuo.graphics.GraphicsError> = try {
+                .Ok(m.submit(move commands)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move submit_outcome {
+                .Ok(_) => {
+                    r.metal = .Some(m)
+                    r.frames += 1
+                    .Some(stats)
+                },
+                .Err(err) => {
+                    r.metal = .Some(m)
+                    fail err
+                },
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn UorWorldRenderer.metal_surface(r: UorWorldRenderer) -> u64 needs { classicuo.graphics.NativeMetal } {
+    match r.metal {
+        .Some(m) => m.iosurface_ptr(),
+        .None => 0u64,
+    }
 }

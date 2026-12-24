@@ -988,6 +988,34 @@ pub fn FontsLoader.get_info_unicode(
     ))
 }
 
+/// Plain (non-HTML) Unicode layout using only a read borrow of the loader.
+/// Used by live text metrics/rendering so the loader is never deep-cloned.
+pub fn FontsLoader.get_info_unicode_plain_read(
+    self_: FontsLoader,
+    font: u8,
+    text: str,
+    align: TextAlignType,
+    flags: u16,
+    width: i64,
+) -> Option<MultilinesFontInfo> {
+    if font >= UNICODE_FONT_SLOTS.to_u8() || !self_.unicode_font_exists(font) {
+        return .None
+    }
+    let chars = fl_chars_of(text)
+    let len = chars.len().to_i64()
+    .Some(fl_get_info_unicode_plain(
+        self_,
+        font,
+        chars.view_of(),
+        len,
+        align,
+        flags,
+        width,
+        false,
+        false,
+    ))
+}
+
 pub fn FontsLoader.get_width_ex_ascii(
     self_: FontsLoader,
     font: u8,
@@ -1041,7 +1069,7 @@ pub fn FontsLoader.get_height_ascii(
 }
 
 pub fn FontsLoader.get_width_ex_unicode(
-    mut self_: FontsLoader,
+    self_: FontsLoader,
     font: u8,
     text: str,
     maxwidth: i64,
@@ -1054,7 +1082,12 @@ pub fn FontsLoader.get_width_ex_unicode(
     {
         return 0
     }
-    let info = self_.get_info_unicode(font, text, align, flags, maxwidth)
+    let info = if self_.is_using_html {
+        let work = self_.clone()
+        work.get_info_unicode(font, text, align, flags, maxwidth)
+    } else {
+        self_.get_info_unicode_plain_read(font, text, align, flags, maxwidth)
+    }
     let max: i64 = 0
     if info is .Some(found) {
         for line in found.lines() {
@@ -1067,7 +1100,7 @@ pub fn FontsLoader.get_width_ex_unicode(
 }
 
 pub fn FontsLoader.get_height_unicode(
-    mut self_: FontsLoader,
+    self_: FontsLoader,
     font: u8,
     text: str,
     width_in: i64,
@@ -1085,7 +1118,12 @@ pub fn FontsLoader.get_height_unicode(
     } else {
         width_in
     }
-    let info = self_.get_info_unicode(font, text, align, flags, width)
+    let info = if self_.is_using_html {
+        let work = self_.clone()
+        work.get_info_unicode(font, text, align, flags, width)
+    } else {
+        self_.get_info_unicode_plain_read(font, text, align, flags, width)
+    }
     if info is .Some(found) {
         let total: i64 = 0
         for line in found.lines() {
@@ -1343,7 +1381,7 @@ pub fn FontsLoader.get_caret_pos_ascii(
 
 /// C# `GetCaretPosUnicode` -> `(x, y)`.
 pub fn FontsLoader.get_caret_pos_unicode(
-    mut self_: FontsLoader,
+    self_: FontsLoader,
     font: u8,
     text: str,
     pos: i64,
@@ -1369,7 +1407,12 @@ pub fn FontsLoader.get_caret_pos_unicode(
     } else {
         width_in
     }
-    let info = self_.get_info_unicode(font, text, align, flags, width)
+    let info = if self_.is_using_html {
+        let work = self_.clone()
+        work.get_info_unicode(font, text, align, flags, width)
+    } else {
+        self_.get_info_unicode_plain_read(font, text, align, flags, width)
+    }
     if info is .None {
         return (x, y)
     }
@@ -1574,7 +1617,7 @@ pub fn FontsLoader.generate_pixels_ascii(
 
 /// C# `GenerateASCII`: optional crop/crop-texture pre-pass then pixel rendering.
 pub fn FontsLoader.generate_ascii(
-    mut self_: FontsLoader,
+    self_: FontsLoader,
     font: u8,
     text: str,
     color: u16,
@@ -1589,56 +1632,94 @@ pub fn FontsLoader.generate_ascii(
         return FontInfo.empty()
     }
     if (flags & (UOFONT_FIXED | UOFONT_CROPPED | UOFONT_CROPTEXTURE)) != 0 {
-        if width == 0 {
-            return FontInfo.empty()
-        }
-        let real_width = self_.get_width_ascii(font, text)
-        if real_width > width {
-            let is_cropped = (flags & UOFONT_CROPPED) != 0
-            let new_text = self_.get_text_by_width_ascii(
-                font,
-                text,
-                width,
-                is_cropped,
-                align,
-                flags,
-            )
-            if (flags & UOFONT_CROPTEXTURE) != 0 && !new_text.is_empty() {
-                let total_height: i64 = 0
-                let text_chars = fl_chars_of(text)
-                while total_height < height {
-                    total_height += self_.get_height_ascii(font, new_text, width, align, flags)
-                    let new_len = fl_chars_of(new_text).len()
-                    if text_chars.len() > new_len {
-                        let suffix = ""
-                        for k in new_len..text_chars.len() {
-                            suffix.push_scalar(text_chars[k])
-                        }
-                        let extra = self_.get_text_by_width_ascii(
-                            font,
-                            suffix,
-                            width,
-                            is_cropped,
-                            align,
-                            flags,
-                        )
-                        new_text.push(extra)
-                    } else {
-                        break
+        // Cropping/HTML may consult the visited-URL cache; use a scratch copy only
+        // on that rare path so normal read-only rendering never clones the loader.
+        let work = self_.clone()
+        return work.generate_ascii_cropped(
+            font,
+            text,
+            color,
+            width,
+            align,
+            flags,
+            save_hitmap,
+            height,
+            hues,
+        )
+    }
+    self_.generate_pixels_ascii(
+        font,
+        text,
+        color,
+        width,
+        align,
+        flags,
+        save_hitmap,
+        hues,
+    )
+}
+
+priv fn FontsLoader.generate_ascii_cropped(
+    mut self_: FontsLoader,
+    font: u8,
+    text: str,
+    color: u16,
+    width: i64,
+    align: TextAlignType,
+    flags: u16,
+    save_hitmap: bool,
+    height: i64,
+    hues: HuesLoader,
+) -> FontInfo {
+    if width == 0 {
+        return FontInfo.empty()
+    }
+    let real_width = self_.get_width_ascii(font, text)
+    if real_width > width {
+        let is_cropped = (flags & UOFONT_CROPPED) != 0
+        let new_text = self_.get_text_by_width_ascii(
+            font,
+            text,
+            width,
+            is_cropped,
+            align,
+            flags,
+        )
+        if (flags & UOFONT_CROPTEXTURE) != 0 && !new_text.is_empty() {
+            let total_height: i64 = 0
+            let text_chars = fl_chars_of(text)
+            while total_height < height {
+                total_height += self_.get_height_ascii(font, new_text, width, align, flags)
+                let new_len = fl_chars_of(new_text).len()
+                if text_chars.len() > new_len {
+                    let suffix = ""
+                    for k in new_len..text_chars.len() {
+                        suffix.push_scalar(text_chars[k])
                     }
+                    let extra = self_.get_text_by_width_ascii(
+                        font,
+                        suffix,
+                        width,
+                        is_cropped,
+                        align,
+                        flags,
+                    )
+                    new_text.push(extra)
+                } else {
+                    break
                 }
             }
-            return self_.generate_pixels_ascii(
-                font,
-                new_text,
-                color,
-                width,
-                align,
-                flags,
-                save_hitmap,
-                hues,
-            )
         }
+        return self_.generate_pixels_ascii(
+            font,
+            new_text,
+            color,
+            width,
+            align,
+            flags,
+            save_hitmap,
+            hues,
+        )
     }
     self_.generate_pixels_ascii(
         font,
@@ -1715,7 +1796,7 @@ pub fn FontsLoader.render_single_glyph_ascii(
 /// C# `GenerateUnicode` / `GeneratePixelsUnicode` for plain text with real
 /// `unifont*.mul` glyphs and hue colors (no HTML/margin/underline support).
 pub fn FontsLoader.generate_unicode(
-    mut self_: FontsLoader,
+    self_: FontsLoader,
     font: u8,
     text: str,
     color: u16,
@@ -1742,7 +1823,7 @@ pub fn FontsLoader.generate_unicode(
     if width <= 0 {
         return FontInfo.empty()
     }
-    let info = self_.get_info_unicode(font, text, align, flags, width) ?? MultilinesFontInfo.empty()
+    let info = self_.get_info_unicode_plain_read(font, text, align, flags, width) ?? MultilinesFontInfo.empty()
     let lines = info.lines()
     let height: i64 = 0
     for line in lines {

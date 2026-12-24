@@ -1,0 +1,571 @@
+// Tests for the macOS Metal GPU backend. Every test skips gracefully when no
+// Metal device is available (stub platforms / GPU-less hosts) and compares key
+// pixels against the same command streams used by software_tests.blood.
+
+namespace classicuo.graphics
+
+priv fn mblack() -> color.Rgba { color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32) }
+priv fn mwhite() -> color.Rgba { color.Rgba.new(1.0f32, 1.0f32, 1.0f32, 1.0f32) }
+priv fn mred() -> color.Rgba { color.Rgba.new(1.0f32, 0.0f32, 0.0f32, 1.0f32) }
+priv fn mblue() -> color.Rgba { color.Rgba.new(0.0f32, 0.0f32, 1.0f32, 1.0f32) }
+
+priv fn metal_close(a: u8, b: u8, tol: i32) -> bool {
+    let d = a.to_i32() - b.to_i32()
+    if d < 0 {
+        -d <= tol
+    } else {
+        d <= tol
+    }
+}
+
+priv fn metal_close_px(a: [u8; 4], b: [u8; 4], tol: i32) -> bool {
+    metal_close(a[0], b[0], tol) && metal_close(a[1], b[1], tol)
+        && metal_close(a[2], b[2], tol) && metal_close(a[3], b[3], tol)
+}
+
+priv fn metal_frame_px(f: SoftwareFrame, x: u32, y: u32) -> [u8; 4] {
+    match f.pixel(x, y) {
+        .Some(p) => p,
+        .None => [0, 0, 0, 0],
+    }
+}
+
+priv fn metal_run_quad() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let enc = CommandEncoder.new(8, 8)
+    let texels: Vec<u8> = [
+        255, 0, 0, 255,
+        0, 255, 0, 255,
+        0, 0, 255, 255,
+        255, 255, 255, 255,
+    ]
+    let tex = enc.create_texture(2, 2, texels)?
+    enc.begin_frame(mblack())?
+    enc.draw_sprite(tex, 2.0f32, 2.0f32, 4.0f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(), 0.0f32)?
+    enc.end_frame()?
+    enc.present()?
+
+    let commands = enc.take_commands()
+    let sw = SoftwareBackend.new(8, 8)
+    let _ = submit(mut sw, commands.clone())?
+    let .Some(sframe) = sw.presented() else {
+        return false
+    }
+
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    let n = mb.submit(commands)?
+    if n != 5u64 {
+        mb.destroy()
+        return false
+    }
+    let .Some(frame) = mb.presented() else {
+        mb.destroy()
+        return false
+    }
+    let ok = frame.pixel(2, 2) == .Some([255, 0, 0, 255])
+        && frame.pixel(5, 2) == .Some([0, 255, 0, 255])
+        && frame.pixel(2, 5) == .Some([0, 0, 255, 255])
+        && frame.pixel(5, 5) == .Some([255, 255, 255, 255])
+        && frame.pixel(0, 0) == .Some([0, 0, 0, 255])
+        && frame.pixel(7, 7) == .Some([0, 0, 0, 255])
+        && metal_close_px(metal_frame_px(frame, 3, 3), metal_frame_px(sframe, 3, 3), 1)
+    mb.destroy()
+    ok
+}
+
+test "metal backend rasterizes a textured sprite quad like software" {
+    provide { NativeMetal } {
+        assert metal_run_quad()?
+    }
+}
+
+priv fn metal_run_scissor_blend() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    let ok1: bool = try {
+        let enc = CommandEncoder.new(8, 8)
+        let red_tex = enc.create_texture_solid(1, 1, mred())?
+        enc.begin_frame(mwhite())?
+        let _ = enc.push_scissor(Rect.new(4, 4, 4, 4))?
+        enc.set_blend(.AlphaBlend)
+        enc.draw_sprite(red_tex, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(), 0.0f32)?
+        enc.pop_scissor()?
+        enc.end_frame()?
+        enc.present()?
+        enc.destroy_texture(red_tex)?
+        let _ = mb.submit(enc.take_commands())?
+        let .Some(frame) = mb.presented() else {
+            fail GraphicsError.InvalidCommand
+        }
+        let a = frame.pixel(0, 0) == .Some([255, 255, 255, 255])
+        let b = frame.pixel(3, 3) == .Some([255, 255, 255, 255])
+        let c = frame.pixel(4, 4) == .Some([255, 0, 0, 255])
+        let d = frame.pixel(7, 7) == .Some([255, 0, 0, 255])
+        a && b && c && d
+    } catch {
+        _ => false,
+    }
+    let ok2: bool = try {
+        let enc2 = CommandEncoder.new(4, 4)
+        let tex2 = enc2.create_texture_solid(1, 1, mred())?
+        enc2.begin_frame(mblack())?
+        let half = HueParams { hue: 0.0f32, shader: SHADER_NONE, alpha: 0.5f32 }
+        enc2.draw_sprite(tex2, 0.0f32, 0.0f32, 4.0f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, half, 0.0f32)?
+        enc2.end_frame()?
+        enc2.present()?
+        let _ = mb.submit(enc2.take_commands())?
+        let .Some(frame2) = mb.presented() else {
+            fail GraphicsError.InvalidCommand
+        }
+        let .Some(px) = frame2.pixel(1, 1) else {
+            fail GraphicsError.InvalidCommand
+        }
+        px[0] >= 127u8 && px[0] <= 129u8 && px[1] == 0u8 && px[2] == 0u8 && px[3] == 255u8
+    } catch {
+        _ => false,
+    }
+    mb.destroy()
+    ok1 && ok2
+}
+
+test "metal backend blends alpha and clips to scissor" {
+    provide { NativeMetal } {
+        assert metal_run_scissor_blend()?
+    }
+}
+
+priv fn metal_run_rt() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let enc = CommandEncoder.new(8, 8)
+    let blue_tex = enc.create_texture_solid(1, 1, mblue())?
+    let rt = enc.create_render_target(4, 4)?
+    enc.begin_frame(mblack())?
+    enc.set_render_target(.Some(rt))?
+    enc.clear(mred())?
+    enc.draw_sprite(blue_tex, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(), 0.0f32)?
+    enc.set_render_target(.None)?
+    enc.draw_quad_source(
+        TextureSource.RenderTarget(rt),
+        SpriteQuad.axis_aligned(0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none()),
+        0.0f32,
+    )?
+    enc.end_frame()?
+    enc.present()?
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    let _ = mb.submit(enc.take_commands())?
+    let .Some(frame) = mb.presented() else {
+        mb.destroy()
+        return false
+    }
+    let ok = frame.pixel(0, 0) == .Some([0, 0, 255, 255])
+        && frame.pixel(1, 1) == .Some([0, 0, 255, 255])
+        && frame.pixel(5, 5) == .Some([255, 0, 0, 255])
+        && frame.pixel(7, 7) == .Some([255, 0, 0, 255])
+    mb.destroy()
+    ok
+}
+
+test "metal backend draws render targets back to the frame" {
+    provide { NativeMetal } {
+        assert metal_run_rt()?
+    }
+}
+
+priv fn metal_compare_modes() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    // Build a synthetic hue LUT where each row/column has deterministic bytes.
+    let expected = HUE_COLUMNS.to_u64() * HUE_WIDTH.to_u64() * HUE_ROWS.to_u64() * 4u64
+    let lut: Vec<u8> = Vec.with_capacity(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        let ch = i % 4u64
+        if ch == 0u64 {
+            lut.push(((i / 4u64) % 251u64).to_u8())
+        } else if ch == 1u64 {
+            lut.push((((i / 4u64) * 3u64) % 241u64).to_u8())
+        } else if ch == 2u64 {
+            lut.push((((i / 4u64) * 7u64) % 239u64).to_u8())
+        } else {
+            lut.push(255u8)
+        }
+        i += 1u64
+    }
+    let good_lut = mb.set_hue_lut(lut.clone())
+    if !good_lut {
+        mb.destroy()
+        return false
+    }
+
+    let ok = true
+    // HUED
+    {
+        let enc = CommandEncoder.new(8, 8)
+        let tex = enc.create_texture_solid(1, 1, color.Rgba.new(0.6f32, 0.6f32, 0.6f32, 1.0f32))?
+        enc.begin_frame(mblack())?
+        let hp = HueParams { hue: 3.0f32, shader: SHADER_HUED, alpha: 1.0f32 }
+        enc.draw_sprite(tex, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, hp, 0.0f32)?
+        enc.end_frame()?
+        enc.present()?
+        let cmds = enc.take_commands()
+        let sw = SoftwareBackend.new(8, 8)
+        let _ = sw.set_hue_lut(lut.clone())
+        let _ = submit(mut sw, cmds.clone())?
+        let m = mb.submit(cmds)?
+        if m == 0u64 {
+            ok = false
+        }
+        let .Some(sf) = sw.presented() else {
+            ok = false
+            return false
+        }
+        let .Some(mf) = mb.presented() else {
+            ok = false
+            return false
+        }
+        if !metal_close_px(metal_frame_px(mf, 4, 4), metal_frame_px(sf, 4, 4), 1) {
+            ok = false
+        }
+    }
+    mb.destroy()
+    ok
+}
+
+test "metal backend hue LUT matches software shading" {
+    provide { NativeMetal } {
+        assert metal_compare_modes()?
+    }
+}
+
+priv fn metal_shadow_land_additive() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    let ok = true
+    // Shadow triangle over black.
+    {
+        let enc = CommandEncoder.new(4, 4)
+        let tex = enc.create_texture_solid(1, 1, mwhite())?
+        enc.begin_frame(mblack())?
+        let v0 = SpriteVertex.new(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, SHADER_SHADOW, 1.0f32)
+        let v1 = SpriteVertex.new(4.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, SHADER_SHADOW, 1.0f32)
+        let v2 = SpriteVertex.new(0.0f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, SHADER_SHADOW, 1.0f32)
+        enc.draw_triangle(tex, v0, v1, v2)?
+        enc.end_frame()?
+        enc.present()?
+        enc.destroy_texture(tex)?
+        let cmds = enc.take_commands()
+        let sw = SoftwareBackend.new(4, 4)
+        let _ = submit(mut sw, cmds.clone())?
+        let _ = mb.submit(cmds)?
+        let .Some(sf) = sw.presented() else { ok = false; return false }
+        let .Some(mf) = mb.presented() else { ok = false; return false }
+        if metal_frame_px(mf, 0, 0) != [0, 0, 0, 255] {
+            ok = false
+        }
+        if metal_frame_px(mf, 3, 3) != [0, 0, 0, 255] {
+            ok = false
+        }
+        if !metal_close_px(metal_frame_px(mf, 0, 0), metal_frame_px(sf, 0, 0), 1) {
+            ok = false
+        }
+    }
+    // LAND lighting with a non-flat normal and brightlight.
+    {
+        mb.set_brightlight(0.5f32)
+        let enc = CommandEncoder.new(4, 4)
+        let tex = enc.create_texture_solid(1, 1, color.Rgba.new(0.8f32, 0.7f32, 0.6f32, 1.0f32))?
+        enc.begin_frame(mblack())?
+        let hp = HueParams { hue: 0.0f32, shader: SHADER_LAND, alpha: 1.0f32 }
+        let q = SpriteQuad.axis_aligned(0.0f32, 0.0f32, 4.0f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, hp)
+        enc.draw_quad(tex, move q, 0.0f32)?
+        enc.end_frame()?
+        enc.present()?
+        enc.destroy_texture(tex)?
+        let cmds = enc.take_commands()
+        let sw = SoftwareBackend.new(4, 4)
+        let _ = sw.set_brightlight(0.5f32)
+        let _ = submit(mut sw, cmds.clone())?
+        let _ = mb.submit(cmds)?
+        let .Some(sf) = sw.presented() else { ok = false; return false }
+        let .Some(mf) = mb.presented() else { ok = false; return false }
+        if !metal_close_px(metal_frame_px(mf, 1, 1), metal_frame_px(sf, 1, 1), 1) {
+            ok = false
+        }
+    }
+    // Additive blend of a half-alpha texture over white.
+    {
+        let enc = CommandEncoder.new(4, 4)
+        let tex = enc.create_texture_solid(1, 1, color.Rgba.new(1.0f32, 0.0f32, 0.0f32, 0.5f32))?
+        enc.begin_frame(color.Rgba.new(0.0f32, 0.5f32, 0.0f32, 1.0f32))?
+        enc.set_blend(.Additive)
+        enc.draw_sprite(tex, 0.0f32, 0.0f32, 4.0f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(), 0.0f32)?
+        enc.end_frame()?
+        enc.present()?
+        enc.destroy_texture(tex)?
+        let cmds = enc.take_commands()
+        let sw = SoftwareBackend.new(4, 4)
+        let _ = submit(mut sw, cmds.clone())?
+        let _ = mb.submit(cmds)?
+        let .Some(sf) = sw.presented() else { ok = false; return false }
+        let .Some(mf) = mb.presented() else { ok = false; return false }
+        if !metal_close_px(metal_frame_px(mf, 1, 1), metal_frame_px(sf, 1, 1), 2) {
+            ok = false
+        }
+    }
+    mb.destroy()
+    ok
+}
+
+test "metal backend shadow, land lighting and additive blend" {
+    provide { NativeMetal } {
+        assert metal_shadow_land_additive()?
+    }
+}
+
+priv fn metal_resize_update() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let enc = CommandEncoder.new(4, 2)
+    let tex = enc.create_texture(2, 2, [
+        255, 0, 0, 255,
+        255, 0, 0, 255,
+        255, 0, 0, 255,
+        255, 0, 0, 255,
+    ])?
+    let update: Vec<u8> = [0, 255, 0, 255]
+    enc.update_texture(tex, 1, 1, 1, 1, update)?
+    enc.begin_frame(mblue())?
+    enc.draw_sprite(tex, 0.0f32, 0.0f32, 4.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none(), 0.0f32)?
+    enc.end_frame()?
+    enc.present()?
+
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    if !mb.resize(8, 4) {
+        mb.destroy()
+        return false
+    }
+    if !metal_dims_after_resize(mb) {
+        mb.destroy()
+        return false
+    }
+    let _ = mb.submit(enc.take_commands())?
+    let .Some(frame) = mb.presented() else {
+        mb.destroy()
+        return false
+    }
+    let ok = frame.width == 4u32 && frame.height == 2u32
+        && frame.pixel(0, 0) == .Some([255, 0, 0, 255])
+        && frame.pixel(3, 1) == .Some([0, 255, 0, 255])
+        && frame.pixel(0, 1) == .Some([255, 0, 0, 255])
+        && mb.set_hue_lut([]) == false
+        && mb.iosurface_ptr() != 0u64
+    mb.destroy()
+    ok
+}
+
+priv fn metal_dims_after_resize(b: MetalBackend) -> bool {
+    b.width() == 8u32 && b.height() == 4u32
+}
+
+test "metal backend resize, texture create/update and empty hue LUT rejection" {
+    provide { NativeMetal } {
+        assert metal_resize_update()?
+    }
+}
+
+priv fn metal_mode_frame(
+    shader: u8,
+    hue: f32,
+    linear: bool,
+    lut: Vec<u8>,
+) -> bool needs { NativeMetal } fails { GraphicsError } {
+    let enc = CommandEncoder.new(8, 8)
+    let tex = enc.create_texture(2, 2, [
+        24, 24, 24, 255,
+        200, 200, 200, 255,
+        180, 40, 60, 255,
+        255, 255, 255, 255,
+    ])?
+    enc.begin_frame(color.Rgba.new(0.2f32, 0.3f32, 0.4f32, 1.0f32))?
+    enc.set_blend(.Opaque)
+    enc.set_sampler(if linear { SamplerState.linear_clamp() } else { SamplerState.point_clamp() })
+    let v0 = SpriteVertex {
+        x: 1.0f32, y: 1.0f32, z: 0.0f32, u: 0.0f32, v: 0.0f32,
+        nx: 0.2f32, ny: 0.7f32, nz: 0.5f32, hue, shader, alpha: 1.0f32,
+    }
+    let v1 = SpriteVertex {
+        x: 7.0f32, y: 1.0f32, z: 0.0f32, u: 1.0f32, v: 0.0f32,
+        nx: 0.1f32, ny: 0.8f32, nz: 0.6f32, hue, shader, alpha: 1.0f32,
+    }
+    let v2 = SpriteVertex {
+        x: 1.0f32, y: 7.0f32, z: 0.0f32, u: 0.0f32, v: 1.0f32,
+        nx: 0.4f32, ny: 0.5f32, nz: 0.7f32, hue, shader, alpha: 1.0f32,
+    }
+    let v3 = SpriteVertex {
+        x: 7.0f32, y: 7.0f32, z: 0.0f32, u: 1.0f32, v: 1.0f32,
+        nx: 0.3f32, ny: 0.6f32, nz: 0.8f32, hue, shader, alpha: 1.0f32,
+    }
+    enc.draw_quad(tex, SpriteQuad.from_vertices(v0, v1, v2, v3), 0.0f32)?
+    enc.end_frame()?
+    enc.present()?
+    enc.destroy_texture(tex)?
+
+    let cmds = enc.take_commands()
+    let sw = SoftwareBackend.new(8, 8)
+    let _ = sw.set_hue_lut(lut.clone())
+    let _ = submit(mut sw, cmds.clone())?
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    let _ = mb.set_hue_lut(lut.clone())
+    let _ = mb.submit(cmds)?
+    let .Some(sf) = sw.presented() else {
+        mb.destroy()
+        return false
+    }
+    let .Some(mf) = mb.presented() else {
+        mb.destroy()
+        return false
+    }
+    let ok = true
+    let y: u32 = 0u32
+    while y < 8u32 {
+        let x: u32 = 0u32
+        while x < 8u32 {
+            if !metal_close_px(metal_frame_px(mf, x, y), metal_frame_px(sf, x, y), 2) {
+                ok = false
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    mb.destroy()
+    ok
+}
+
+priv fn metal_run_mode_parity() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let expected = HUE_COLUMNS.to_u64() * HUE_WIDTH.to_u64() * HUE_ROWS.to_u64() * 4u64
+    let lut: Vec<u8> = Vec.with_capacity(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        let n = i / 4u64
+        let ch = i % 4u64
+        if ch == 0u64 {
+            lut.push(((n * 13u64 + 7u64) % 256u64).to_u8())
+        } else if ch == 1u64 {
+            lut.push(((n * 29u64 + 3u64) % 256u64).to_u8())
+        } else if ch == 2u64 {
+            lut.push(((n * 47u64 + 11u64) % 256u64).to_u8())
+        } else {
+            lut.push(255u8)
+        }
+        i += 1u64
+    }
+    let modes: Vec<u8> = [
+        SHADER_NONE, SHADER_HUED, SHADER_PARTIAL_HUED,
+        SHADER_TEXT_HUE_NO_BLACK, SHADER_TEXT_HUE,
+        SHADER_LAND, SHADER_LAND_HUED, SHADER_SPECTRAL,
+        SHADER_SHADOW, SHADER_LIGHTS, SHADER_EFFECT_HUED,
+        GUMP_OFFSET + SHADER_HUED,
+    ]
+    let ok = true
+    for m in modes {
+        if !metal_mode_frame(m, 3.5f32, false, lut)? {
+            ok = false
+        }
+        if !metal_mode_frame(m, 3.5f32, true, lut)? {
+            ok = false
+        }
+    }
+    ok
+}
+
+test "metal backend shader modes match software closely" {
+    provide { NativeMetal } {
+        assert metal_run_mode_parity()?
+    }
+}
+
+priv fn metal_run_batch_triangle() -> bool needs { NativeMetal } fails { GraphicsError } {
+    if !metal_available() {
+        return true
+    }
+    let enc = CommandEncoder.new(8, 8)
+    let green_tex = enc.create_texture_solid(1, 1, color.Rgba.new(0.0f32, 1.0f32, 0.0f32, 1.0f32))?
+    let red_tex = enc.create_texture_solid(1, 1, mred())?
+    enc.begin_frame(mblack())?
+    let quads: Vec<SpriteQuad> = []
+    quads.push(SpriteQuad.axis_aligned(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none()))
+    quads.push(SpriteQuad.axis_aligned(2.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, HueParams.none()))
+    assert enc.draw_sprite_batch(green_tex, move quads, 0.0f32)?
+    let v0 = SpriteVertex.new(4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, SHADER_NONE, 1.0f32)
+    let v1 = SpriteVertex.new(8.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, SHADER_NONE, 1.0f32)
+    let v2 = SpriteVertex.new(4.0f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, SHADER_NONE, 1.0f32)
+    enc.draw_triangle(red_tex, v0, v1, v2)?
+    enc.end_frame()?
+    enc.present()?
+    enc.destroy_texture(green_tex)?
+    enc.destroy_texture(red_tex)?
+
+    let cmds = enc.take_commands()
+    let sw = SoftwareBackend.new(8, 8)
+    let _ = submit(mut sw, cmds.clone())?
+    let mb = MetalBackend.new(8, 8)
+    if !mb.is_ready() {
+        return true
+    }
+    let _ = mb.submit(cmds)?
+    if sw.presented() is .None {
+        mb.destroy()
+        return false
+    }
+    let .Some(mf) = mb.presented() else {
+        mb.destroy()
+        return false
+    }
+    let ok = mf.pixel(0, 0) == .Some([0, 255, 0, 255])
+        && mf.pixel(3, 1) == .Some([0, 255, 0, 255])
+        && mf.pixel(5, 1) == .Some([255, 0, 0, 255])
+        && mf.pixel(1, 5) == .Some([0, 0, 0, 255])
+    mb.destroy()
+    ok
+}
+
+test "metal backend draws sprite batches and triangles" {
+    provide { NativeMetal } {
+        assert metal_run_batch_triangle()?
+    }
+}

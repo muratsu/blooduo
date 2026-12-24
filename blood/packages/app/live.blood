@@ -950,11 +950,8 @@ priv fn app8_live_frame_safe(mut rt: App8LiveRuntime) -> Option<classicuo.graphi
     result
 }
 
-priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll } fails { classicuo.graphics.GraphicsError } {
-    if rt.render_failed {
-        return .None
-    }
+priv fn app8_live_prepare(mut rt: App8LiveRuntime)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
     app8_live_pump_net(mut rt)
     if rt.peer_closed {
         let snap = rt.session.snapshot()
@@ -973,6 +970,14 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
         app11_interactive_post_tick(mut rt)
     }
     let _ = rt.audio.process_frames(512u64)
+}
+
+priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.SoftwareFrame>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll } fails { classicuo.graphics.GraphicsError } {
+    if rt.render_failed {
+        return .None
+    }
+    app8_live_prepare(mut rt)
     let maybe = app8_live_render_frame(mut rt)?
     if maybe is .Some(base) {
         let frame = if rt.interactive is .Some(_) {
@@ -986,6 +991,199 @@ priv fn app8_live_frame(mut rt: App8LiveRuntime) -> Option<classicuo.graphics.So
         return .Some(frame)
     }
     .None
+}
+
+priv fn app9_live_enable_gpu(
+    mut rt: App8LiveRuntime,
+    mut win: classicuo.graphics.UiWindowBackend,
+    slot: ui.ExternalSlot,
+) -> u64 needs {
+    ui.WindowHost,
+    ui.MacUnsafeHost,
+    classicuo.graphics.NativeMetal,
+} {
+    let stage_opt = std.mem.take(mut rt.world)
+    match move stage_opt {
+        .Some(stage) => {
+            let ok = stage.enable_gpu()
+            let surface = if ok { stage.gpu_surface() } else { 0u64 }
+            rt.world = .Some(stage)
+            if !ok || surface == 0u64 {
+                return 0u64
+            }
+            if win.bind_external_surface(slot, surface, false) {
+                return surface
+            }
+            0u64
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn app9_live_disable_gpu(
+    mut rt: App8LiveRuntime,
+    mut win: classicuo.graphics.UiWindowBackend,
+    slot: ui.ExternalSlot,
+) needs { ui.WindowHost, ui.MacUnsafeHost, classicuo.graphics.NativeMetal } {
+    win.clear_external_slot(slot)
+    let stage_opt = std.mem.take(mut rt.world)
+    match move stage_opt {
+        .Some(stage) => {
+            stage.destroy_gpu()
+            rt.world = .Some(stage)
+        },
+        .None => {},
+    }
+}
+
+/// One window frame through the native Metal world path. Returns
+/// `(handled, presented, last_surface, gpu_ok)`. When not in-game it returns
+/// `handled=false` so the caller renders the login/character screen on CPU.
+priv fn app8_live_gpu_window_frame(
+    mut rt: App8LiveRuntime,
+    mut win: classicuo.graphics.UiWindowBackend,
+    slot: ui.ExternalSlot,
+    last_surface: u64,
+) -> (bool, bool, u64, bool)
+    needs {
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        ui.WindowHost,
+        ui.MacUnsafeHost,
+        classicuo.graphics.NativeMetal,
+        std.sys.Stdio,
+    }
+    fails { classicuo.graphics.GraphicsError } {
+    if rt.render_failed {
+        return (true, false, last_surface, false)
+    }
+    app8_live_prepare(mut rt)
+    if rt.should_close || rt.render_failed {
+        return (true, false, last_surface, true)
+    }
+    let snap = rt.session.snapshot()
+    let in_game = snap.in_game || snap.phase == .InGame
+    if !in_game {
+        // GPU is enabled: avoid populating the shared asset cache through the CPU
+        // stage renderer before the first GPU frame. Render the login UI directly.
+        let mut_frame: Option<classicuo.graphics.SoftwareFrame> = .None
+        if rt.interactive is .Some(_) {
+            mut_frame = app11_interactive_login_overlay(mut rt)?
+        }
+        let frame = match mut_frame {
+            .Some(f) => f,
+            .None => classicuo.graphics.SoftwareFrame.new(
+                rt.width,
+                rt.height,
+                [2u8, 3u8, 5u8, 255u8],
+            ),
+        }
+        rt.frames_rendered += 1
+        rt.last_frame = .Some(frame.clone())
+        let ok = win.present_frame(frame)
+        if !ok {
+            let _ = write_line("gpu: login present_frame failed")
+            rt.render_failed = true
+        }
+        return (true, ok, last_surface, true)
+    }
+    let stage_opt = std.mem.take(mut rt.world)
+    match move stage_opt {
+        .Some(stage) => {
+            let resized = stage.width != rt.width || stage.height != rt.height
+            if resized {
+                stage.resize_gpu(rt.width, rt.height)
+            }
+            let gpu_outcome: Result<
+                Option<classicuo.uo_renderer.UorFrameStats>,
+                classicuo.graphics.GraphicsError,
+            > = try {
+                .Ok(stage.render_session_gpu(rt.session)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move gpu_outcome {
+                .Ok(stats_opt) => {
+                    if stats_opt is .Some(_) {
+                        rt.world_frames += 1
+                        let surface = stage.gpu_surface()
+                        rt.world = .Some(stage)
+                        let bound_surface = last_surface
+                        let mut_gpu_ok = true
+                        if surface != 0u64 && (surface != last_surface || resized) {
+                            if win.bind_external_surface(slot, surface, false) {
+                                bound_surface = surface
+                            } else {
+                                mut_gpu_ok = false
+                            }
+                        }
+                        if !mut_gpu_ok || surface == 0u64 {
+                            let _ = write_line("gpu: external surface bind failed (surface=${surface}), falling back")
+                        }
+                        if mut_gpu_ok && surface != 0u64 {
+                            let overlay: Option<classicuo.graphics.SoftwareFrame> = if rt.interactive is .Some(_) {
+                                match app11_interactive_overlay_only(mut rt)? {
+                                    .Some(pair) => .Some(pair.0),
+                                    .None => .None,
+                                }
+                            } else {
+                                .None
+                            }
+                            rt.frames_rendered += 1
+                            let ok = win.present_world_overlay(slot, overlay, rt.width, rt.height)
+                            if !ok {
+                                let _ = write_line("gpu: present_world_overlay failed")
+                                rt.render_failed = true
+                            }
+                            return (true, ok, bound_surface, mut_gpu_ok)
+                        }
+                        // Binding failed (e.g. resize): fall through to CPU for this frame.
+                        let maybe = app8_live_render_frame(mut rt)?
+                        if maybe is .Some(base) {
+                            let frame = if rt.interactive is .Some(_) {
+                                app11_interactive_overlay(mut rt, base)?
+                            } else {
+                                base
+                            }
+                            rt.frames_rendered += 1
+                            rt.last_frame = .Some(frame.clone())
+                            if !win.present_frame(frame) {
+                                let _ = write_line("gpu: fallback present_frame failed")
+                                rt.render_failed = true
+                            }
+                            return (true, false, bound_surface, false)
+                        }
+                        return (true, false, bound_surface, false)
+                    }
+                    rt.world = .Some(stage)
+                    let _ = write_line("gpu: render_session_gpu returned no frame, falling back")
+                },
+                .Err(err) => {
+                    rt.world = .Some(stage)
+                    let _ = write_line("gpu: render_session_gpu failed, falling back")
+                    fail err
+                },
+            }
+        },
+        .None => {},
+    }
+    // Metal backend unavailable/disabled: render this frame on CPU.
+    let maybe = app8_live_render_frame(mut rt)?
+    if maybe is .Some(base) {
+        let frame = if rt.interactive is .Some(_) {
+            app11_interactive_overlay(mut rt, base)?
+        } else {
+            base
+        }
+        rt.frames_rendered += 1
+        rt.last_frame = .Some(frame.clone())
+        if !win.present_frame(frame) {
+            rt.render_failed = true
+        }
+        return (true, false, last_surface, false)
+    }
+    (true, false, last_surface, false)
 }
 
 priv fn app8_live_shutdown(mut rt: App8LiveRuntime) needs { std.sys.Net } {
@@ -1234,7 +1432,17 @@ priv fn app8_live_run_window(
     profile: classicuo.configuration.Profile,
     host: str,
     port: u16,
-) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    ui.WindowHost,
+    ui.MacUnsafeHost,
+    classicuo.graphics.NativeMetal,
+} {
     let started = app8_live_start_safe(
         version,
         protocol,
@@ -1281,6 +1489,16 @@ priv fn app8_live_run_window(
         app8_print_live_report(report, finished)
         return app8_live_run_headless(options, version, protocol, settings, profile, host, port)
     }
+    let gpu_slot_opt = ui.ExternalSlot.new(1u32)
+    let gpu_enabled = false
+    let gpu_surface: u64 = 0
+    if options.record is .None && gpu_slot_opt is .Some(slot) {
+        gpu_surface = app9_live_enable_gpu(mut rt, mut win, slot)
+        if gpu_surface != 0u64 {
+            gpu_enabled = true
+            let _ = write_line("gpu: native Metal world renderer active")
+        }
+    }
     let interval = app8_live_interval_ns(rt.fps)
     let start_ns = std.sys.Clock.now()
     let frame_idx: u64 = 0
@@ -1304,16 +1522,54 @@ priv fn app8_live_run_window(
             app8_live_apply_event(mut rt, mapped)
         }
         if !rt.should_close {
-            if app8_live_frame_safe(mut rt) is .Some(frame) {
-                if win.present_frame(frame) {
-                    presented += 1
-                } else {
-                    rt.render_failed = true
+            let frame_done = false
+            if gpu_enabled && gpu_slot_opt is .Some(slot) {
+                let outcome: Result<
+                    (bool, bool, u64, bool),
+                    classicuo.graphics.GraphicsError,
+                > = try {
+                    .Ok(app8_live_gpu_window_frame(mut rt, mut win, slot, gpu_surface)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match move outcome {
+                    .Ok(pair) => {
+                        frame_done = pair.0
+                        if pair.0 {
+                            if pair.1 {
+                                presented += 1
+                            }
+                            gpu_surface = pair.2
+                            gpu_enabled = pair.3
+                        }
+                    },
+                    .Err(err) => {
+                        let _ = err
+                        let _ = write_line("gpu: frame error, falling back to CPU")
+                        if gpu_slot_opt is .Some(slot) {
+                            app9_live_disable_gpu(mut rt, mut win, slot)
+                        }
+                        gpu_enabled = false
+                        gpu_surface = 0u64
+                        frame_done = false
+                    },
+                }
+            }
+            if !frame_done {
+                if app8_live_frame_safe(mut rt) is .Some(frame) {
+                    if win.present_frame(frame) {
+                        presented += 1
+                    } else {
+                        rt.render_failed = true
+                    }
                 }
             }
             frame_idx += 1
             app8_live_pace(frame_start, interval)
         }
+    }
+    if gpu_slot_opt is .Some(slot) {
+        app9_live_disable_gpu(mut rt, mut win, slot)
     }
     win.close()
     let finished = app8_live_finish(mut rt)
@@ -1340,6 +1596,8 @@ priv fn app8_run_live(
     std.sys.Poll,
     std.sys.Clock,
     ui.WindowHost,
+    ui.MacUnsafeHost,
+    classicuo.graphics.NativeMetal,
 } {
     let (host, port) = app8_connect_target(options, config.settings)
     let dataset = app8_load_dataset(config.settings)
