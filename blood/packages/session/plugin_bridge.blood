@@ -1,0 +1,415 @@
+// Bridge between the pure plugin host/manager models and the live Session.
+//
+// Mirrors the C# static `Plugin`/`Client.Game.PluginHost` wiring without globals:
+// settings.plugins are resolved under `<executable_path>/Data/Plugins` and registered
+// into a `PluginManager`, host callbacks go through an `AssistantHost`, and packet
+// filters are applied per packet by `Session.feed_bytes` / `Session.drain_outgoing`.
+// The synthetic plugin skill/spell sync packets (0xBF 0xBEEF) bypass the socket and
+// are fed straight into the plugin receive hook chain, matching C#.
+
+namespace classicuo.session
+
+@derive(Copy, Eq)
+pub struct PluginBridgeReport {
+    pub attached: bool
+    pub initialized: bool
+    pub closing: bool
+    pub configured: u64
+    pub loaded: u64
+    pub missing: u64
+    pub ticks: u64
+    pub focus_gained: u64
+    pub focus_lost: u64
+    pub connected: u64
+    pub disconnected: u64
+    pub hotkeys: u64
+    pub hotkeys_denied: u64
+    pub mouse_events: u64
+    pub player_positions: u64
+    pub packets_in: u64
+    pub packets_in_dropped: u64
+    pub packets_in_rewritten: u64
+    pub packets_out: u64
+    pub packets_out_dropped: u64
+    pub packets_out_rewritten: u64
+    pub plugin_syncs: u64
+    pub skill_syncs: u64
+    pub spell_syncs: u64
+    pub skill_bytes: u64
+    pub spell_bytes: u64
+    pub syncs_dropped: u64
+    pub syncs_rewritten: u64
+    pub last_sync_keep: bool
+}
+
+pub struct SessionPluginBridge {
+    priv manager: classicuo.network.PluginManager
+    priv host: classicuo.client.AssistantHost
+    priv attached: bool
+    priv initialized: bool
+    priv closing: bool
+    priv configured: u64
+    priv missing: u64
+    priv ticks: u64
+    priv focus_gained: u64
+    priv focus_lost: u64
+    priv connected: u64
+    priv disconnected: u64
+    priv hotkeys: u64
+    priv hotkeys_denied: u64
+    priv mouse_events: u64
+    priv player_positions: u64
+    priv packets_in: u64
+    priv packets_in_dropped: u64
+    priv packets_in_rewritten: u64
+    priv packets_out: u64
+    priv packets_out_dropped: u64
+    priv packets_out_rewritten: u64
+    priv plugin_syncs: u64
+    priv skill_syncs: u64
+    priv spell_syncs: u64
+    priv skill_bytes: u64
+    priv spell_bytes: u64
+    priv syncs_dropped: u64
+    priv syncs_rewritten: u64
+    priv last_sync_keep: bool
+}
+
+pub fn SessionPluginBridge.new() -> SessionPluginBridge {
+    SessionPluginBridge {
+        manager: classicuo.network.PluginManager.new(),
+        host: classicuo.client.AssistantHost.new(classicuo.client.HostBindings.new()),
+        attached: false,
+        initialized: false,
+        closing: false,
+        configured: 0,
+        missing: 0,
+        ticks: 0,
+        focus_gained: 0,
+        focus_lost: 0,
+        connected: 0,
+        disconnected: 0,
+        hotkeys: 0,
+        hotkeys_denied: 0,
+        mouse_events: 0,
+        player_positions: 0,
+        packets_in: 0,
+        packets_in_dropped: 0,
+        packets_in_rewritten: 0,
+        packets_out: 0,
+        packets_out_dropped: 0,
+        packets_out_rewritten: 0,
+        plugin_syncs: 0,
+        skill_syncs: 0,
+        spell_syncs: 0,
+        skill_bytes: 0,
+        spell_bytes: 0,
+        syncs_dropped: 0,
+        syncs_rewritten: 0,
+        last_sync_keep: true,
+    }
+}
+
+/// Replaces the assistant host (used by app adapters and deterministic hook tests).
+pub fn SessionPluginBridge.with_host(
+    move b: SessionPluginBridge,
+    host: classicuo.client.AssistantHost,
+) -> SessionPluginBridge {
+    b.host = host
+    b
+}
+
+pub fn SessionPluginBridge.is_attached(b: SessionPluginBridge) -> bool {
+    b.attached
+}
+
+pub fn SessionPluginBridge.is_initialized(b: SessionPluginBridge) -> bool {
+    b.initialized
+}
+
+pub fn SessionPluginBridge.is_closing(b: SessionPluginBridge) -> bool {
+    b.closing
+}
+
+pub fn SessionPluginBridge.plugin_count(b: SessionPluginBridge) -> u64 {
+    b.manager.len()
+}
+
+pub fn SessionPluginBridge.plugins_view(
+    b: SessionPluginBridge,
+) -> [classicuo.network.Plugin] {
+    b.manager.items_view()
+}
+
+/// Registers a pre-built pure plugin model (headless adapters/tests).
+pub fn SessionPluginBridge.register(
+    mut b: SessionPluginBridge,
+    move plugin: classicuo.network.Plugin,
+) -> bool {
+    let ok = b.manager.register(plugin)
+    if ok {
+        b.attached = true
+    }
+    ok
+}
+
+priv fn pb_data_changed(input: [u8], output: [u8]) -> bool {
+    if input.len() != output.len() {
+        return true
+    }
+    for i in 0..input.len() {
+        if input[i] != output[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// `GameController.LoadContent`: host initialize then `Plugin.Create` for each
+/// `Settings.Plugins` entry. Missing/invalid files are counted, not fatal.
+pub fn SessionPluginBridge.initialize(
+    mut b: SessionPluginBridge,
+    settings: classicuo.configuration.Settings,
+    executable_path: str,
+) needs { std.sys.Fs } {
+    if b.initialized {
+        return
+    }
+    b.attached = true
+    b.host.initialize()
+    b.configured = settings.plugins.len()
+    for path in settings.plugins {
+        let created = try {
+            b.manager.create_from_path(path, executable_path)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if created is .Some(plugin) {
+            b.host.load_plugin(plugin.path)
+        } else {
+            b.missing += 1
+        }
+    }
+    b.initialized = true
+}
+
+/// `Plugin.Create` path for a single already-resolved plugin path.
+pub fn SessionPluginBridge.load_plugin(
+    mut b: SessionPluginBridge,
+    path: str,
+    executable_path: str,
+) -> bool needs { std.sys.Fs } {
+    b.attached = true
+    let created = try {
+        b.manager.create_from_path(path, executable_path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if created is .Some(plugin) {
+        b.host.load_plugin(plugin.path)
+        true
+    } else {
+        b.missing += 1
+        false
+    }
+}
+
+/// `GameController.Update`: host tick then every plugin tick hook.
+pub fn SessionPluginBridge.tick(mut b: SessionPluginBridge) {
+    if !b.attached {
+        return
+    }
+    b.manager.tick(mut b.host)
+    b.ticks += 1
+}
+
+pub fn SessionPluginBridge.on_focus_gained(mut b: SessionPluginBridge) {
+    if !b.attached {
+        return
+    }
+    b.manager.on_focus_gained(mut b.host)
+    b.focus_gained += 1
+}
+
+pub fn SessionPluginBridge.on_focus_lost(mut b: SessionPluginBridge) {
+    if !b.attached {
+        return
+    }
+    b.manager.on_focus_lost(mut b.host)
+    b.focus_lost += 1
+}
+
+pub fn SessionPluginBridge.on_connected(mut b: SessionPluginBridge) {
+    if !b.attached {
+        return
+    }
+    b.manager.on_connected(mut b.host)
+    b.connected += 1
+}
+
+pub fn SessionPluginBridge.on_disconnected(mut b: SessionPluginBridge) {
+    if !b.attached {
+        return
+    }
+    b.manager.on_disconnected(mut b.host)
+    b.disconnected += 1
+}
+
+/// Returns true when the key is allowed to continue to the client. Host/plugins can
+/// only veto; there is no UI/World gating here (the caller routes that).
+pub fn SessionPluginBridge.process_hotkeys(
+    mut b: SessionPluginBridge,
+    key: i32,
+    modifiers: i32,
+    pressed: bool,
+) -> bool {
+    if !b.attached {
+        return true
+    }
+    let allowed = b.manager.process_hotkeys(b.host, key, modifiers, pressed)
+    b.hotkeys += 1
+    if !allowed {
+        b.hotkeys_denied += 1
+    }
+    allowed
+}
+
+pub fn SessionPluginBridge.process_mouse(
+    mut b: SessionPluginBridge,
+    button: i32,
+    wheel: i32,
+) {
+    if !b.attached {
+        return
+    }
+    b.manager.process_mouse(mut b.host, button, wheel)
+    b.mouse_events += 1
+}
+
+pub fn SessionPluginBridge.update_player_position(
+    mut b: SessionPluginBridge,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if !b.attached {
+        return
+    }
+    b.manager.update_player_position(mut b.host, x, y, z)
+    b.player_positions += 1
+}
+
+/// Runs the incoming hook chain for one packet. Callers feed `data` only when `keep`
+/// is true and dispatch the returned bytes (which may be rewritten).
+pub fn SessionPluginBridge.process_packet_in(
+    mut b: SessionPluginBridge,
+    data: [u8],
+) -> classicuo.network.PluginPacketResult {
+    if !b.attached {
+        let copy: Vec<u8> = []
+        for byte in data {
+            copy.push(byte)
+        }
+        return classicuo.network.PluginPacketResult.new(true, move copy)
+    }
+    let result = b.manager.process_recv_packet(b.host, data)
+    b.packets_in += 1
+    if !result.keep {
+        b.packets_in_dropped += 1
+    } else if pb_data_changed(data, result.data.view_of()) {
+        b.packets_in_rewritten += 1
+    }
+    result
+}
+
+/// Runs the outgoing hook chain for one packet. Callers send `data` only when `keep`.
+pub fn SessionPluginBridge.process_packet_out(
+    mut b: SessionPluginBridge,
+    data: [u8],
+) -> classicuo.network.PluginPacketResult {
+    if !b.attached {
+        let copy: Vec<u8> = []
+        for byte in data {
+            copy.push(byte)
+        }
+        return classicuo.network.PluginPacketResult.new(true, move copy)
+    }
+    let result = b.manager.process_send_packet(b.host, data)
+    b.packets_out += 1
+    if !result.keep {
+        b.packets_out_dropped += 1
+    } else if pb_data_changed(data, result.data.view_of()) {
+        b.packets_out_rewritten += 1
+    }
+    result
+}
+
+/// `GameController.UnloadContent` / `Plugin.OnClosing`: host closing, each plugin
+/// close hook, then clears the registry.
+pub fn SessionPluginBridge.on_closing(mut b: SessionPluginBridge) {
+    if !b.attached {
+        b.closing = true
+        return
+    }
+    b.manager.on_closing(mut b.host)
+    b.closing = true
+}
+
+/// Feeds a session-generated plugin sync packet (skills/spells) into the receive
+/// chain without touching the socket, matching `Send_ToPlugins_AllSkills/Spells`.
+pub fn SessionPluginBridge.consume_plugin_packet(
+    mut b: SessionPluginBridge,
+    kind: PluginPacketKind,
+    data: [u8],
+) -> bool {
+    let result = b.process_packet_in(data)
+    b.plugin_syncs += 1
+    if kind is .AllSkills {
+        b.skill_syncs += 1
+        b.skill_bytes += data.len()
+    } else {
+        b.spell_syncs += 1
+        b.spell_bytes += data.len()
+    }
+    if !result.keep {
+        b.syncs_dropped += 1
+    } else if pb_data_changed(data, result.data.view_of()) {
+        b.syncs_rewritten += 1
+    }
+    b.last_sync_keep = result.keep
+    result.keep
+}
+
+pub fn SessionPluginBridge.report(b: SessionPluginBridge) -> PluginBridgeReport {
+    PluginBridgeReport {
+        attached: b.attached,
+        initialized: b.initialized,
+        closing: b.closing,
+        configured: b.configured,
+        loaded: b.manager.len(),
+        missing: b.missing,
+        ticks: b.ticks,
+        focus_gained: b.focus_gained,
+        focus_lost: b.focus_lost,
+        connected: b.connected,
+        disconnected: b.disconnected,
+        hotkeys: b.hotkeys,
+        hotkeys_denied: b.hotkeys_denied,
+        mouse_events: b.mouse_events,
+        player_positions: b.player_positions,
+        packets_in: b.packets_in,
+        packets_in_dropped: b.packets_in_dropped,
+        packets_in_rewritten: b.packets_in_rewritten,
+        packets_out: b.packets_out,
+        packets_out_dropped: b.packets_out_dropped,
+        packets_out_rewritten: b.packets_out_rewritten,
+        plugin_syncs: b.plugin_syncs,
+        skill_syncs: b.skill_syncs,
+        spell_syncs: b.spell_syncs,
+        skill_bytes: b.skill_bytes,
+        spell_bytes: b.spell_bytes,
+        syncs_dropped: b.syncs_dropped,
+        syncs_rewritten: b.syncs_rewritten,
+        last_sync_keep: b.last_sync_keep,
+    }
+}

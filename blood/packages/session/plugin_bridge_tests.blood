@@ -1,0 +1,284 @@
+// Deterministic tests for the plugin host/session bridge: loading from
+// settings.plugins, lifecycle dispatch, packet filters, hotkeys and sync packets.
+
+namespace classicuo.session
+
+fn pbt_noop() {}
+
+fn pbt_noop2(a: i32, b: i32) {}
+
+fn pbt_noop3(a: i32, b: i32, c: i32) {}
+
+fn pbt_allow_hotkey(key: i32, modifiers: i32, pressed: bool) -> bool {
+    true
+}
+
+fn pbt_deny_hotkey(key: i32, modifiers: i32, pressed: bool) -> bool {
+    false
+}
+
+fn pbt_host_packet_min_two(data: [u8]) -> bool {
+    data.len() >= 2
+}
+
+fn pbt_recv_trim(input: Vec<u8>) -> classicuo.network.PluginPacketResult {
+    let out: Vec<u8> = []
+    let limit = if input.len() > 2 { 2 } else { input.len() }
+    for i in 0..limit {
+        out.push(input[i])
+    }
+    classicuo.network.PluginPacketResult.new(true, move out)
+}
+
+fn pbt_recv_drop(input: Vec<u8>) -> classicuo.network.PluginPacketResult {
+    classicuo.network.PluginPacketResult.new(false, input.clone())
+}
+
+fn pbt_recv_rewrite_bf(input: Vec<u8>) -> classicuo.network.PluginPacketResult {
+    if input.len() > 0 && input[0] == 0xBFu8 {
+        let out: Vec<u8> = []
+        let limit = if input.len() > 2 { 2 } else { input.len() }
+        for i in 0..limit {
+            out.push(input[i])
+        }
+        return classicuo.network.PluginPacketResult.new(true, move out)
+    }
+    classicuo.network.PluginPacketResult.new(true, input.clone())
+}
+
+fn pbt_recv_rewrite_ping(input: Vec<u8>) -> classicuo.network.PluginPacketResult {
+    let out: Vec<u8> = []
+    for i in 0..input.len() {
+        if i == 1 && input[i] == 0x2Au8 {
+            out.push(0x2Bu8)
+        } else {
+            out.push(input[i])
+        }
+    }
+    classicuo.network.PluginPacketResult.new(true, move out)
+}
+
+fn pbt_send_append(input: Vec<u8>) -> classicuo.network.PluginPacketResult {
+    let out: Vec<u8> = []
+    for b in input {
+        out.push(b)
+    }
+    out.push(0xEEu8)
+    classicuo.network.PluginPacketResult.new(true, move out)
+}
+
+priv fn pbt_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+test "plugin bridge initializes from settings plugins and dispatches lifecycle" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/exe/Data/Plugins")?
+        std.sys.write_text("/exe/Data/Plugins/ok.dll", "x")?
+        let settings = classicuo.configuration.Settings.new()
+        settings.plugins = ["ok.dll", "missing.dll"]
+        let bridge = SessionPluginBridge.new()
+        assert !bridge.is_attached() && !bridge.is_initialized()
+        bridge.initialize(settings, "/exe")
+        let loaded = bridge.report()
+        assert loaded.attached && loaded.initialized && !loaded.closing
+        assert loaded.configured == 2 && loaded.loaded == 1 && loaded.missing == 1
+        assert bridge.plugin_count() == 1
+        assert bridge.plugins_view()[0].path == "/exe/Data/Plugins/ok.dll"
+        // Re-initializing is a no-op like C# LoadContent running once.
+        bridge.initialize(settings, "/exe")
+        assert bridge.report().loaded == 1
+
+        assert bridge.register(
+            classicuo.network.Plugin.new("hooked.dll")
+                .with_initialize(pbt_noop)
+                .with_tick(pbt_noop)
+                .with_client_close(pbt_noop)
+                .with_connected(pbt_noop)
+                .with_disconnected(pbt_noop)
+                .with_focus_gained(pbt_noop)
+                .with_focus_lost(pbt_noop)
+                .with_mouse(pbt_noop2)
+                .with_update_player_position(pbt_noop3),
+        )
+        assert bridge.plugin_count() == 2
+        bridge.tick()
+        bridge.on_focus_gained()
+        bridge.on_focus_lost()
+        bridge.on_connected()
+        bridge.on_disconnected()
+        bridge.process_mouse(2, -1)
+        bridge.update_player_position(10, 20, 3)
+        let r = bridge.report()
+        assert r.ticks == 1
+        assert r.focus_gained == 1 && r.focus_lost == 1
+        assert r.connected == 1 && r.disconnected == 1
+        assert r.mouse_events == 1 && r.player_positions == 1
+
+        bridge.on_closing()
+        let closed = bridge.report()
+        assert closed.closing && closed.loaded == 0
+        assert bridge.plugin_count() == 0
+    }
+}
+
+test "plugin bridge chains assistant host and plugin packet and hotkey hooks" {
+    let host = classicuo.client.AssistantHost.new(classicuo.client.HostBindings.all())
+        .with_hotkey(pbt_allow_hotkey)
+        .with_packet_in(pbt_host_packet_min_two)
+        .with_packet_out(pbt_host_packet_min_two)
+    let bridge = SessionPluginBridge.new().with_host(host)
+    assert bridge.register(
+        classicuo.network.Plugin.new("hook.dll")
+            .with_recv(pbt_recv_trim)
+            .with_send(pbt_send_append)
+            .with_hotkey(pbt_deny_hotkey),
+    )
+
+    let recv = bridge.process_packet_in(b"ABCD")
+    assert recv.keep && recv.data.len() == 2
+    assert recv.data[0] == 'A' && recv.data[1] == 'B'
+    let r1 = bridge.report()
+    assert r1.packets_in == 1 && r1.packets_in_dropped == 0 && r1.packets_in_rewritten == 1
+
+    // Host PacketIn vetoes short packets; plugin rewrite still runs.
+    let recv_short = bridge.process_packet_in(b"A")
+    assert !recv_short.keep && recv_short.data.len() == 1
+    let r2 = bridge.report()
+    assert r2.packets_in == 2 && r2.packets_in_dropped == 1
+
+    let send = bridge.process_packet_out(b"AB")
+    assert send.keep && send.data.len() == 3 && send.data[2] == 0xEE
+    assert bridge.report().packets_out == 1
+    assert bridge.report().packets_out_rewritten == 1
+
+    // Plugin hotkey vetoes an allowed host key.
+    assert !bridge.process_hotkeys(0x41, 0, true)
+    let r3 = bridge.report()
+    assert r3.hotkeys == 1 && r3.hotkeys_denied == 1
+
+    // Host hotkey veto alone denies even with an allowing plugin.
+    let deny_host = classicuo.client.AssistantHost.new(classicuo.client.HostBindings.all())
+        .with_hotkey(pbt_deny_hotkey)
+    let b2 = SessionPluginBridge.new().with_host(deny_host)
+    b2.register(classicuo.network.Plugin.new("allow.dll").with_hotkey(pbt_allow_hotkey))
+    assert !b2.process_hotkeys(1, 2, false)
+    assert b2.report().hotkeys_denied == 1
+}
+
+test "session plugin bridge filters transport packets and consumes sync packets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/exe/Data/Plugins")?
+        std.sys.write_text("/exe/Data/Plugins/ok.dll", "x")?
+        let settings = classicuo.configuration.Settings.new()
+        settings.plugins = ["ok.dll"]
+        let s = Session.new(settings.clone())
+        s.initialize_plugins("/exe")
+        let loaded = s.plugin_bridge_report()
+        assert loaded.initialized && loaded.configured == 1 && loaded.loaded == 1
+
+        // Incoming rewrite reaches the session dispatcher.
+        s.register_plugin(
+            classicuo.network.Plugin.new("ping.dll").with_recv(pbt_recv_rewrite_ping),
+        )
+        let ping = pbt_packet(s.version, 0x73, [0x2Au8])
+        assert s.feed_bytes(ping.view_of()) == 1
+        let r1 = s.plugin_bridge_report()
+        assert r1.packets_in == 1 && r1.packets_in_rewritten == 1
+        assert r1.packets_in_dropped == 0
+
+        // Incoming drop suppresses dispatch.
+        let dropping = Session.new(classicuo.configuration.Settings.new())
+        dropping.register_plugin(
+            classicuo.network.Plugin.new("drop.dll").with_recv(pbt_recv_drop),
+        )
+        let drop_ping = pbt_packet(dropping.version, 0x73, [0x2Au8])
+        assert dropping.feed_bytes(drop_ping.view_of()) == 0
+        assert dropping.snapshot().packets_handled == 0
+        let r_drop = dropping.plugin_bridge_report()
+        assert r_drop.packets_in == 1 && r_drop.packets_in_dropped == 1
+
+        // Outgoing rewrite and drop hooks run when packets leave the session.
+        let sending = Session.new(classicuo.configuration.Settings.new())
+        sending.register_plugin(
+            classicuo.network.Plugin.new("tail.dll").with_send(pbt_send_append),
+        )
+        assert sending.request_action(.Ping)
+        let out = sending.drain_outgoing()
+        assert out.len() == 1 && out[0].id == 0x73 && out[0].bytes.len() == 3
+        assert out[0].bytes[2] == 0xEE
+        let r_send = sending.plugin_bridge_report()
+        assert r_send.packets_out == 1 && r_send.packets_out_rewritten == 1
+        sending.register_plugin(
+            classicuo.network.Plugin.new("drop-send.dll").with_send(pbt_recv_drop),
+        )
+        assert sending.request_action(.Ping)
+        assert sending.drain_outgoing().len() == 0
+        assert sending.plugin_bridge_report().packets_out_dropped == 1
+
+        // LoginComplete generates the plugin skill/spell sync packets; consuming them
+        // feeds the receive chain without queuing them on the socket.
+        let login = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut login, 0x1122_3344)
+        let _ = login.drain_outgoing()
+        let _ = login.drain_events()
+        login.register_plugin(
+            classicuo.network.Plugin.new("sync.dll").with_recv(pbt_recv_rewrite_bf),
+        )
+        let skill_len = match login.plugin_packet(.AllSkills) {
+            .Some(packet) => packet.len(),
+            .None => {
+                assert false
+                0u64
+            },
+        }
+        let spell_len = match login.plugin_packet(.AllSpells) {
+            .Some(packet) => packet.len(),
+            .None => {
+                assert false
+                0u64
+            },
+        }
+        assert login.consume_plugin_packet(.AllSkills)
+        assert login.consume_plugin_packet(.AllSpells)
+        let r_sync = login.plugin_bridge_report()
+        assert r_sync.plugin_syncs == 2
+        assert r_sync.skill_syncs == 1 && r_sync.spell_syncs == 1
+        assert r_sync.skill_bytes == skill_len && r_sync.spell_bytes == spell_len
+        assert r_sync.syncs_rewritten == 2
+        assert r_sync.last_sync_keep
+
+        // Player position changes reach the update hook.
+        let before_pos = r_sync.player_positions
+        let upd: Vec<u8> = []
+        upd.push_u32_be(0x1122_3344)
+        upd.push_u16_be(0x0190)
+        upd.push_byte(0)
+        upd.push_u16_be(0x0123)
+        upd.push_byte(0)
+        upd.push_u16_be(1005)
+        upd.push_u16_be(1006)
+        upd.push_u16_be(0)
+        upd.push_byte(2)
+        upd.push_byte(7)
+        assert login.feed_bytes(pbt_packet(login.version, 0x20, upd).view_of()) == 1
+        assert login.plugin_bridge_report().player_positions > before_pos
+    }
+}
