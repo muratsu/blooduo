@@ -1,0 +1,703 @@
+// Deterministic parity tests for detailed macro action branches, hotkeys and
+// session mouse/wheel routing.
+
+namespace classicuo.session
+
+priv fn mdt_find_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for p in packets {
+        if p.id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn mdt_count_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> u64 {
+    let count: u64 = 0
+    for p in packets {
+        if p.id == id {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn mdt_double_click_serial(packets: Vec<OutgoingPacket>) -> Option<u32> {
+    let .Some(pkt) = mdt_find_outgoing(packets, 0x06) else { return .None }
+    let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+    let _ = r.read_u8()
+    .Some(r.read_u32_be())
+}
+
+priv fn mdt_add_item(
+    mut s: Session,
+    serial: u64,
+    graphic: u16,
+    container: u32,
+    layer: classicuo.game.Layer,
+) -> classicuo.world.WorldItem {
+    let it = classicuo.world.WorldItem.new(serial)
+    it.graphic = graphic
+    it.container = container
+    it.layer = layer
+    it.amount = 1
+    it.root_container = s.state.world.player_serial ?? 0
+    let _ = s.state.world.add_item(move it)
+    if container != 0xFFFF_FFFFu32 {
+        if s.state.world.get_item(container.to_u64()) is .Some(parent) {
+            if !parent.children.contains(serial) {
+                parent.children.push(serial)
+                let _ = s.state.world.items.insert(parent.serial, parent)
+            }
+        }
+    }
+    s.state.world.get_item(serial) ?? classicuo.world.WorldItem.new(serial)
+}
+
+priv fn mdt_run_action(mut s: Session, name: str, code: classicuo.game.MacroType, sub: classicuo.game.MacroSubType) {
+    let m = classicuo.game.Macro.new(name)
+    m.push_action(classicuo.game.MacroObject.new(code, sub))
+    s.add_macro(m)
+}
+
+test "session macro arm disarm pickup drop equip choreography" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let ps = s.state.world.player_serial ?? 0
+    let ps32 = ps.to_u32()
+
+    let bag = classicuo.world.WorldItem.new(0x4000_0100)
+    bag.graphic = 0x0E75
+    bag.container = ps32
+    bag.layer = .Backpack
+    bag.amount = 1
+    assert s.state.world.add_item(move bag)
+    let weapon = classicuo.world.WorldItem.new(0x4000_0101)
+    weapon.graphic = 0x0F5E
+    weapon.container = ps32
+    weapon.layer = .OneHanded
+    weapon.amount = 1
+    weapon.is_wearable = true
+    assert s.state.world.add_item(move weapon)
+
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "Disarm", .ArmDisarm, .RightHand)
+    assert s.run_macro("Disarm")
+    let out = s.drain_outgoing()
+    assert mdt_count_outgoing(out, 0x07) == 1
+    assert mdt_count_outgoing(out, 0x08) == 1
+    if mdt_find_outgoing(out, 0x08) is .Some(drop_pkt) {
+        let dr = classicuo.io.StackDataReader.new(drop_pkt.bytes.view_of())
+        assert dr.read_u8() == 0x08
+        assert dr.read_u32_be() == 0x4000_0101u32
+    } else {
+        assert false
+    }
+    assert s.macro_is_running()
+    assert !s.item_held()
+    // The disarm branch waits 1000ms before the macro completes.
+    let _ = s.tick(999.0f32)
+    assert s.macro_is_running()
+    let _ = s.tick(1.0f32)
+    assert !s.macro_is_running()
+
+    // While the macro remembers the item in hand, a second ArmDisarm picks it
+    // up from the backpack and equips it again.
+    let in_bag = classicuo.world.WorldItem.new(0x4000_0101)
+    in_bag.graphic = 0x0F5E
+    in_bag.container = 0x4000_0100u32
+    in_bag.layer = .OneHanded
+    in_bag.amount = 1
+    in_bag.is_wearable = true
+    assert s.state.world.add_item(move in_bag)
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "Rearm", .ArmDisarm, .RightHand)
+    assert s.run_macro("Rearm")
+    let out2 = s.drain_outgoing()
+    assert mdt_count_outgoing(out2, 0x07) == 1
+    assert mdt_count_outgoing(out2, 0x13) == 1
+    if mdt_find_outgoing(out2, 0x13) is .Some(eq_pkt) {
+        let er = classicuo.io.StackDataReader.new(eq_pkt.bytes.view_of())
+        assert er.read_u8() == 0x13
+        assert er.read_u32_be() == 0x4000_0101u32
+        assert er.read_u8() == classicuo.game.Layer.OneHanded.code()
+        assert er.read_u32_be() == ps32
+    } else {
+        assert false
+    }
+    assert !s.item_held()
+    let _ = s.tick(1000.0f32)
+    assert !s.macro_is_running()
+
+    // An enabled item hold short-circuits ArmDisarm instead of picking up again.
+    let bag2 = classicuo.world.WorldItem.new(0x4000_0102)
+    bag2.graphic = 0x0F5E
+    bag2.container = ps32
+    bag2.layer = .TwoHanded
+    bag2.amount = 1
+    bag2.is_wearable = true
+    assert s.state.world.add_item(move bag2)
+    let hold = s.state.cursor.item_hold
+    hold.set_enabled(true)
+    hold.serial = 0x4000_0999
+    s.state.cursor.item_hold = hold
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "Blocked", .ArmDisarm, .LeftHand)
+    assert s.run_macro("Blocked")
+    let out3 = s.drain_outgoing()
+    assert mdt_count_outgoing(out3, 0x07) == 0
+    assert !s.macro_is_running()
+    let clear = s.state.cursor.item_hold
+    clear.clear()
+    s.state.cursor.item_hold = clear
+}
+
+test "session macro bandage old and new target matching" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let ps = s.state.world.player_serial ?? 0
+    let ps32 = ps.to_u32()
+    let _ = mdt_add_item(mut s, 0x4000_0200, 0x0E75, ps32, .Backpack)
+    let _ = mdt_add_item(mut s, 0x4000_0201, 0x0E76, 0x4000_0200u32, .Invalid)
+    // Lowest hue wins across nested containers (`backpack.FindItem` behavior).
+    let direct = mdt_add_item(mut s, 0x4000_0202, 0x0E21, 0x4000_0200u32, .Invalid)
+    direct.hue = 800
+    let _ = s.state.world.items.insert(0x4000_0202, direct)
+    let nested = mdt_add_item(mut s, 0x4000_0203, 0x0E21, 0x4000_0201u32, .Invalid)
+    nested.hue = 500
+    let _ = s.state.world.items.insert(0x4000_0203, nested)
+
+    // Old-style bandage self: double-click bandage, wait for target cursor,
+    // then target the player.
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "BandOld", .BandageSelf, .MscNone)
+    assert s.run_macro("BandOld")
+    let out = s.drain_outgoing()
+    assert mdt_double_click_serial(out) == .Some(0x4000_0203)
+    assert mdt_count_outgoing(out, 0x6C) == 0
+    assert s.macro_is_running()
+    let _ = s.tick(1000.0f32)
+    assert s.macro_is_running()
+    let mut_t = s.state.world.target
+    let cancel = mut_t.set_targeting(.Object, classicuo.game.TARGET_CURSOR_TYPE_TARGET, .Neutral)
+    assert cancel.is_none()
+    s.state.world.target = mut_t
+    s.target = mut_t
+    let _ = s.drain_outgoing()
+    let _ = s.tick(16.0f32)
+    let target_out = s.drain_outgoing()
+    if mdt_find_outgoing(target_out, 0x6C) is .Some(pkt) {
+        let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert r.read_u8() == 0x6C
+        assert r.read_u8() == 0x00
+        let _ = r.read_u32_be()
+        let _ = r.read_u8()
+        assert r.read_u32_be() == ps32
+    } else {
+        assert false
+    }
+    assert !s.macro_is_running()
+
+    // Old-style bandage target times out after 5s when no cursor appears.
+    mdt_run_action(mut s, "BandTimeout", .BandageTarget, .MscNone)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("BandTimeout")
+    assert mdt_double_click_serial(s.drain_outgoing()) == .Some(0x4000_0203)
+    assert s.macro_is_running()
+    let _ = s.tick(16.0f32)
+    assert s.macro_is_running()
+    let _ = s.tick(4999.0f32)
+    assert s.macro_is_running()
+    let _ = s.tick(1.0f32)
+    assert !s.macro_is_running()
+
+    // New-style bandage self sends 0xBF/0x2C target-selected-object directly.
+    s.profile.bandage_self_old = false
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "BandNew", .BandageSelf, .MscNone)
+    assert s.run_macro("BandNew")
+    let new_out = s.drain_outgoing()
+    assert mdt_count_outgoing(new_out, 0x06) == 0
+    if mdt_find_outgoing(new_out, 0xBF) is .Some(pkt) {
+        let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert r.read_u8() == 0xBF
+        let _ = r.read_u16_be()
+        assert r.read_u16_be() == 0x2Cu16
+        assert r.read_u32_be() == 0x4000_0203u32
+        assert r.read_u32_be() == ps32
+    } else {
+        assert false
+    }
+    assert !s.macro_is_running()
+
+    // New-style bandage target uses SelectedTarget only when it is a mobile.
+    let _ = mdt_add_item(mut s, 0x0000_0300, 0x0190, 0xFFFF_FFFFu32, .Invalid)
+    let _ = mdt_add_item(mut s, 0x4000_0301, 0x0190, 0xFFFF_FFFFu32, .Invalid)
+    mdt_run_action(mut s, "BandNewTarget", .BandageTarget, .MscNone)
+    let _ = s.drain_outgoing()
+    s.state.world.target.selected_target = 0x4000_0301
+    assert s.run_macro("BandNewTarget")
+    assert mdt_count_outgoing(s.drain_outgoing(), 0xBF) == 0
+    s.state.world.target.selected_target = 0x0000_0300
+    let _ = s.drain_outgoing()
+    assert s.run_macro("BandNewTarget")
+    if mdt_find_outgoing(s.drain_outgoing(), 0xBF) is .Some(pkt) {
+        let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert r.read_u8() == 0xBF
+        let _ = r.read_u16_be()
+        assert r.read_u16_be() == 0x2Cu16
+        assert r.read_u32_be() == 0x4000_0203u32
+        assert r.read_u32_be() == 0x0000_0300u32
+    } else {
+        assert false
+    }
+
+    // New-style bandage hotkey uses the same target-selected-object packet.
+    assert s.bind_hotkey(.BandageSelf, classicuo.input.KEY_F9, 0u32)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.KeyDown { key: classicuo.input.KEY_F9, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+    assert mdt_count_outgoing(s.drain_outgoing(), 0xBF) == 1
+    let _ = s.request_action(.Input(.KeyUp { key: classicuo.input.KEY_F9, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+}
+
+test "session macro use object cliloc priority nested search and potions" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let ps = s.state.world.player_serial ?? 0
+    let ps32 = ps.to_u32()
+    let _ = mdt_add_item(mut s, 0x4000_0400, 0x0E75, ps32, .Backpack)
+    let _ = mdt_add_item(mut s, 0x4000_0410, 0x0F0C, 0x4000_0400u32, .Invalid)
+    let _ = mdt_add_item(mut s, 0x4000_0401, 0x0E76, 0x4000_0400u32, .Invalid)
+    let _ = mdt_add_item(mut s, 0x4000_0411, 0x0F0C, 0x4000_0401u32, .Invalid)
+    s.ctx2.opl.add(0x4000_0410, 1, "Potion", "", 1041328, [])
+    s.ctx2.opl.add(0x4000_0411, 1, "Potion", "", 1041330, [])
+
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "BestHeal", .UseObject, .BestHealPotion)
+    assert s.run_macro("BestHeal")
+    assert mdt_double_click_serial(s.drain_outgoing()) == .Some(0x4000_0411)
+
+    // Preferred cliloc list order wins over container depth/order.
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "BestCure", .UseObject, .BestCurePotion)
+    assert s.run_macro("BestCure")
+    assert mdt_count_outgoing(s.drain_outgoing(), 0x06) == 0
+    s.ctx2.opl.add(0x4000_0410, 2, "Cure", "", 1041317, [])
+    mdt_run_action(mut s, "Cure", .UseObject, .BestCurePotion)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("Cure")
+    assert mdt_double_click_serial(s.drain_outgoing()) == .Some(0x4000_0410)
+
+    // UsePotion searches nested containers by graphic.
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "Drink", .UsePotion, .HealPotion)
+    assert s.run_macro("Drink")
+    assert mdt_double_click_serial(s.drain_outgoing()) == .Some(0x4000_0410)
+
+    // Smoke bomb falls back to the UseObject graphic search.
+    let _ = mdt_add_item(mut s, 0x4000_0420, 0x2808, 0x4000_0401u32, .Invalid)
+    mdt_run_action(mut s, "Smoke", .UseObject, .SmokeBomb)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("Smoke")
+    assert mdt_double_click_serial(s.drain_outgoing()) == .Some(0x4000_0420)
+}
+
+test "session macro corpses grids and gump minimize maximize close branches" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let ps = s.state.world.player_serial ?? 0
+    let ps32 = ps.to_u32()
+    let _ = s.drain_events()
+
+    // Container / corpse gumps.
+    let corpse_gid = ses_open_container_gump(mut s, 0x4000_0500, 0x0009, false, 100, 100)
+    let normal_gid = ses_open_container_gump(mut s, 0x4000_0501, 0x003C, false, 140, 140)
+    assert corpse_gid != 0 && normal_gid != 0
+
+    // Grid loot gump on a simple corpse.
+    let corpse = classicuo.world.WorldItem.new(0x4000_0502)
+    corpse.graphic = 0x2006
+    corpse.x = 500
+    corpse.y = 500
+    corpse.amount = 1
+    corpse.children.push(0x4000_0503)
+    assert s.state.world.add_item(move corpse)
+    let loot = classicuo.world.WorldItem.new(0x4000_0503)
+    loot.graphic = 0x0EED
+    loot.container = 0x4000_0502u32
+    loot.amount = 1
+    assert s.state.world.add_item(move loot)
+    let grid_gid = ses_grid_loot_open(mut s, 0x4000_0502)
+    assert grid_gid != 0
+    s.p5.ui.controls[grid_gid].x = 77
+    s.p5.ui.controls[grid_gid].y = 88
+
+    s.profile.grid_loot_type = 0
+    mdt_run_action(mut s, "CloseCorpseOnly", .CloseCorpses, .MscNone)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("CloseCorpseOnly")
+    assert s.p5.ui.controls[corpse_gid].is_disposed
+    assert s.container_states.len() == 1
+    assert !s.p5.ui.controls[normal_gid].is_disposed
+    assert s.grid_loot_state(0x4000_0502) is .Some(_)
+    assert !s.p5.ui.controls[grid_gid].is_disposed
+
+    s.profile.grid_loot_type = 1
+    mdt_run_action(mut s, "CloseGridOnly", .CloseCorpses, .MscNone)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("CloseGridOnly")
+    assert s.p5.ui.controls[grid_gid].is_disposed
+    assert s.grid_loot_state(0x4000_0502) is .None
+    assert s.grid_loot_settings.last_x == 77 && s.grid_loot_settings.last_y == 88
+    assert s.container_states.len() == 1
+    assert !s.p5.ui.controls[normal_gid].is_disposed
+
+    // Reopen both kinds and close both with grid_loot_type=2.
+    let corpse_gid2 = ses_open_container_gump(mut s, 0x4000_0504, 0x0009, false, 100, 100)
+    let grid_gid2 = ses_grid_loot_open(mut s, 0x4000_0502)
+    assert corpse_gid2 != 0 && grid_gid2 != 0
+    s.profile.grid_loot_type = 2
+    mdt_run_action(mut s, "CloseBoth", .CloseCorpses, .MscNone)
+    assert s.run_macro("CloseBoth")
+    assert s.p5.ui.controls[corpse_gid2].is_disposed
+    assert s.p5.ui.controls[grid_gid2].is_disposed
+    assert s.grid_loot_state(0x4000_0502) is .None
+    assert s.container_states.len() == 1
+    assert !s.p5.ui.controls[normal_gid].is_disposed
+
+    // Backpack container minimize/maximize/close.
+    let bag = classicuo.world.WorldItem.new(0x4000_0510)
+    bag.graphic = 0x0E75
+    bag.container = ps32
+    bag.layer = .Backpack
+    bag.amount = 1
+    assert s.state.world.add_item(move bag)
+    let bag_gid = ses_open_container_gump(mut s, 0x4000_0510, 0x003C, false, 60, 60)
+    assert bag_gid != 0
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "MinBag", .Minimize, .Backpack)
+    assert s.run_macro("MinBag")
+    if s.container_states.get_cloned(bag_gid) is .Some(st) {
+        assert st.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "MaxBag", .Maximize, .Backpack)
+    assert s.run_macro("MaxBag")
+    if s.container_states.get_cloned(bag_gid) is .Some(st) {
+        assert !st.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "CloseBag", .Close, .Backpack)
+    assert s.run_macro("CloseBag")
+    assert s.p5.ui.controls[bag_gid].is_disposed
+    assert !s.container_states.contains(bag_gid)
+
+    // Status minimize creates the player health bar, maximize returns to the
+    // status gump, and close disposes whichever is active.
+    let _ = s.drain_events()
+    let status_id = ses_status_open_gump(mut s, 111, 122)
+    assert status_id != 0
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "MinStatus", .Minimize, .Status)
+    assert s.run_macro("MinStatus")
+    assert s.status_state is .None
+    assert s.p5.ui.controls[status_id].is_disposed
+    let hb = s.health_bar_gump_id(ps32)
+    assert hb is .Some(_)
+    mdt_run_action(mut s, "MaxStatus", .Maximize, .Status)
+    assert s.run_macro("MaxStatus")
+    assert s.status_state is .Some(_)
+    assert s.health_bar_gump_id(ps32) is .None
+    mdt_run_action(mut s, "CloseStatus", .Close, .Status)
+    assert s.run_macro("CloseStatus")
+    assert s.status_state is .None
+
+    // Journal standard minimize/maximize/close; alternate journal close only
+    // affects the resizable journal.
+    let _ = s.drain_events()
+    let jid = ses_journal_open_gump(mut s)
+    assert jid != 0
+    mdt_run_action(mut s, "MinJournal", .Minimize, .Journal)
+    assert s.run_macro("MinJournal")
+    if s.journal_state.clone() is .Some(j) {
+        assert j.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "MaxJournal", .Maximize, .Journal)
+    assert s.run_macro("MaxJournal")
+    if s.journal_state.clone() is .Some(j) {
+        assert !j.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "CloseJournal", .Close, .Journal)
+    assert s.run_macro("CloseJournal")
+    assert s.p5.ui.controls[jid].is_disposed
+    assert s.journal_state is .None
+
+    s.profile.use_alternate_journal = true
+    let rjid = ses_journal_open_gump(mut s)
+    assert rjid != 0
+    mdt_run_action(mut s, "MinAltJournal", .Minimize, .Journal)
+    assert s.run_macro("MinAltJournal")
+    assert !s.p5.ui.controls[rjid].is_disposed
+    mdt_run_action(mut s, "CloseAltJournal", .Close, .Journal)
+    assert s.run_macro("CloseAltJournal")
+    assert s.p5.ui.controls[rjid].is_disposed
+    assert s.resizable_journal_state is .None
+
+    // Paperdoll and minimap minimize/maximize.
+    let pd = ses_paperdoll_open_gump(mut s, ps, false, 40, 50)
+    mdt_run_action(mut s, "MinPd", .Minimize, .Paperdoll)
+    assert s.run_macro("MinPd")
+    if s.paperdoll_states.get_cloned(pd) is .Some(state) {
+        assert state.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "MaxPd", .Maximize, .Paperdoll)
+    assert s.run_macro("MaxPd")
+    if s.paperdoll_states.get_cloned(pd) is .Some(state) {
+        assert !state.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "ClosePd", .Close, .Paperdoll)
+    assert s.run_macro("ClosePd")
+    assert s.p5.ui.controls[pd].is_disposed
+    assert s.paperdoll_states.len() == 0
+
+    let mini = ses_minimap_open(mut s)
+    assert mini is .Some(_)
+    let _ = s.minimap_toggle_size(.Some(true))
+    mdt_run_action(mut s, "MinMini", .Minimize, .Overview)
+    assert s.run_macro("MinMini")
+    if s.minimap_state.clone() is .Some(st) {
+        assert !st.use_large_map
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "MaxMini", .Maximize, .Overview)
+    assert s.run_macro("MaxMini")
+    if s.minimap_state.clone() is .Some(st) {
+        assert st.use_large_map
+    } else {
+        assert false
+    }
+
+    // Standard skills gump minimize/maximize/close and advanced skills close.
+    let skill_gid = ses_skills_open_gump(mut s, 100, 100)
+    assert skill_gid != 0
+    mdt_run_action(mut s, "MinSkills", .Minimize, .Skills)
+    assert s.run_macro("MinSkills")
+    if s.skills_state.clone() is .Some(g) {
+        assert g.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "MaxSkills", .Maximize, .Skills)
+    assert s.run_macro("MaxSkills")
+    if s.skills_state.clone() is .Some(g) {
+        assert !g.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "CloseSkills", .Close, .Skills)
+    assert s.run_macro("CloseSkills")
+    assert s.p5.ui.controls[skill_gid].is_disposed
+    assert s.skills_state is .None
+
+    s.profile.standard_skills_gump = false
+    let adv_gid = ses_advanced_skills_open_gump(mut s, 100, 100)
+    assert adv_gid != 0
+    mdt_run_action(mut s, "MinAdvSkills", .Minimize, .Skills)
+    assert s.run_macro("MinAdvSkills")
+    assert !s.p5.ui.controls[adv_gid].is_disposed
+    mdt_run_action(mut s, "CloseAdvSkills", .Close, .Skills)
+    assert s.run_macro("CloseAdvSkills")
+    assert s.p5.ui.controls[adv_gid].is_disposed
+    assert s.advanced_skills_state is .None
+    s.profile.standard_skills_gump = true
+
+    // Spellbook gump minimize/maximize/close.
+    let book = mdt_add_item(mut s, 0x4000_0520, 0x0E3A, ps32, .Invalid)
+    let _ = book
+    let book_gid = ses_spellbook_open_gump(mut s, 0x4000_0520, 90, 95)
+    assert book_gid != 0
+    mdt_run_action(mut s, "MinBook", .Minimize, .MageSpellbook)
+    assert s.run_macro("MinBook")
+    if s.spellbook_states.get_cloned(book_gid) is .Some(g) {
+        assert g.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "MaxBook", .Maximize, .MageSpellbook)
+    assert s.run_macro("MaxBook")
+    if s.spellbook_states.get_cloned(book_gid) is .Some(g) {
+        assert !g.is_minimized
+    } else {
+        assert false
+    }
+    mdt_run_action(mut s, "CloseBook", .Close, .MageSpellbook)
+    assert s.run_macro("CloseBook")
+    assert s.p5.ui.controls[book_gid].is_disposed
+    assert s.spellbook_states.len() == 0
+}
+
+test "session macro target self last wait timing and hotkeys" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let ps = s.state.world.player_serial ?? 0
+    let ps32 = ps.to_u32()
+
+    // Add a hostile target mobile.
+    let mob = classicuo.world.WorldMobile.new(0x0000_0600)
+    mob.x = 1002
+    mob.y = 1000
+    mob.graphic = 0x0190
+    mob.name = "Bandit"
+    mob.notoriety = .Enemy
+    mob.distance = 2
+    assert s.state.world.add_mobile(mob)
+
+    // TargetSelf sends the player packet but preserves LastTargetInfo (the
+    // player is not stored as last target).
+    let mut_t = s.state.world.target
+    mut_t.last_target_info.set_entity(0x0000_0600)
+    let cancel = mut_t.set_targeting(.Object, 0x66, .Neutral)
+    assert cancel.is_none()
+    s.state.world.target = mut_t
+    s.target = mut_t
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "Self", .TargetSelf, .MscNone)
+    assert s.run_macro("Self")
+    if mdt_find_outgoing(s.drain_outgoing(), 0x6C) is .Some(pkt) {
+        let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert r.read_u8() == 0x6C
+        assert r.read_u8() == 0x00
+        assert r.read_u32_be() == 0x66u32
+        let _ = r.read_u8()
+        assert r.read_u32_be() == ps32
+    } else {
+        assert false
+    }
+    assert !s.state.world.target.is_targeting
+    assert s.state.world.target.last_target_info.serial == 0x0000_0600
+
+    // WaitForTarget ends early when targeting begins and resets the timer.
+    let wt = classicuo.game.Macro.new("WaitEarly")
+    wt.push_action(classicuo.game.MacroObject.new(.WaitForTarget, .MscNone))
+    wt.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "targeted"))
+    s.add_macro(wt)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("WaitEarly")
+    assert s.macro_is_running()
+    let _ = s.tick(100.0f32)
+    assert s.macro_is_running()
+    let mut_t2 = s.state.world.target
+    let cancel2 = mut_t2.set_targeting(.Object, 0x77, .Neutral)
+    assert cancel2.is_none()
+    s.state.world.target = mut_t2
+    s.target = mut_t2
+    let _ = s.drain_outgoing()
+    let _ = s.tick(16.0f32)
+    assert !s.macro_is_running()
+    assert mdt_count_outgoing(s.drain_outgoing(), 0xAD) == 1
+
+    // CurrentTarget without an active cursor waits up to the 5s timer.
+    s.state.world.target.is_targeting = false
+    s.state.world.target.selected_target = 0x0000_0600
+    let ct = classicuo.game.Macro.new("CurrentWait")
+    ct.push_action(classicuo.game.MacroObject.new(.CurrentTarget, .MscNone))
+    ct.push_action(classicuo.game.MacroObject.with_text(.Say, .MscNone, "after current"))
+    s.add_macro(ct)
+    let _ = s.drain_outgoing()
+    assert s.run_macro("CurrentWait")
+    assert s.macro_is_running()
+    assert mdt_count_outgoing(s.drain_outgoing(), 0xAD) == 0
+    let _ = s.tick(4999.0f32)
+    assert s.macro_is_running()
+    let _ = s.tick(1.0f32)
+    assert !s.macro_is_running()
+    assert mdt_count_outgoing(s.drain_outgoing(), 0xAD) == 1
+
+    // CurrentTarget with a cursor targets SelectedTarget immediately.
+    let mut_t3 = s.state.world.target
+    let cancel3 = mut_t3.set_targeting(.Object, 0x88, .Neutral)
+    assert cancel3.is_none()
+    mut_t3.selected_target = 0x0000_0600
+    s.state.world.target = mut_t3
+    s.target = mut_t3
+    let _ = s.drain_outgoing()
+    let ct2 = classicuo.game.Macro.new("CurrentNow")
+    ct2.push_action(classicuo.game.MacroObject.new(.CurrentTarget, .MscNone))
+    s.add_macro(ct2)
+    assert s.run_macro("CurrentNow")
+    if mdt_find_outgoing(s.drain_outgoing(), 0x6C) is .Some(pkt) {
+        let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert r.read_u8() == 0x6C
+        assert r.read_u8() == 0x00
+        assert r.read_u32_be() == 0x88u32
+        let _ = r.read_u8()
+        assert r.read_u32_be() == 0x0000_0600u32
+    } else {
+        assert false
+    }
+
+    // LastTarget uses the last entity through the active cursor and TargetNext
+    // advances selected last-target state.
+    let mut_t4 = s.state.world.target
+    mut_t4.last_target_info.set_entity(0x0000_0600)
+    let cancel4 = mut_t4.set_targeting(.Object, 0x99, .Neutral)
+    assert cancel4.is_none()
+    s.state.world.target = mut_t4
+    s.target = mut_t4
+    let _ = s.drain_outgoing()
+    mdt_run_action(mut s, "Last", .LastTarget, .MscNone)
+    assert s.run_macro("Last")
+    assert mdt_count_outgoing(s.drain_outgoing(), 0x6C) == 1
+    s.state.world.target.last_target_info.serial = 0
+    mdt_run_action(mut s, "Next", .TargetNext, .MscNone)
+    assert s.run_macro("Next")
+    assert s.state.world.target.last_target_info.serial == 0x0000_0600
+    assert s.state.world.target.last_attack == 0x0000_0600
+
+    // Cast-spell hotkeys bind and execute their packet index.
+    assert s.hotkeys().bindings.len() == 0
+    assert s.bind_hotkey(.CastFireball, classicuo.input.KEY_F7, classicuo.input.MOD_CTRL)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.KeyDown {
+        key: classicuo.input.KEY_F7,
+        mods: classicuo.input.MOD_CTRL,
+    }))
+    let _ = s.tick(16.0f32)
+    if mdt_find_outgoing(s.drain_outgoing(), 0xBF) is .Some(pkt) {
+        let r = classicuo.io.StackDataReader.new(pkt.bytes.view_of())
+        assert r.read_u8() == 0xBF
+        let _ = r.read_u16_be()
+        assert r.read_u16_be() == 0x1Cu16
+        assert r.read_u16_be() == 0x02u16
+        assert r.read_u16_be() == 18u16
+    } else {
+        assert false
+    }
+    assert s.request_action(.Input(.KeyUp {
+        key: classicuo.input.KEY_F7,
+        mods: classicuo.input.MOD_CTRL,
+    }))
+    let _ = s.tick(16.0f32)
+
+    // Non-default bound hotkey executes through the session dispatcher as well.
+    assert s.bind_hotkey(.UseSkillAnatomy, classicuo.input.KEY_F8, 0u32)
+    let _ = s.drain_outgoing()
+    assert s.request_action(.Input(.KeyDown { key: classicuo.input.KEY_F8, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+    assert mdt_count_outgoing(s.drain_outgoing(), 0x12) == 1
+    let _ = s.request_action(.Input(.KeyUp { key: classicuo.input.KEY_F8, mods: 0u32 }))
+    let _ = s.tick(16.0f32)
+}

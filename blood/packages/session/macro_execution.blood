@@ -57,6 +57,7 @@ pub fn Session.execute_macro(mut s: Session, macro: classicuo.game.Macro) -> boo
     s.macro_runtime.next_time_ms = s.now_ms
     s.macro_runtime.waiting_target = false
     s.macro_runtime.wait_target_until_ms = 0
+    s.macro_runtime.waiting_bandage_target = false
     s.macro_runtime.macro_name = macro.name.clone()
     ses_macro_process(mut s)
     true
@@ -123,32 +124,168 @@ priv fn ses_macro_process(mut s: Session) {
     }
 }
 
-priv fn ses_macro_find_player_item(
+/// Player-equipped item on a layer (`Player.FindItemByLayer`).
+priv fn ses_macro_find_equipped(
     s: Session,
-    graphic: Option<u16>,
-    layer: Option<classicuo.game.Layer>,
+    layer: classicuo.game.Layer,
 ) -> Option<classicuo.world.WorldItem> {
     let .Some(ps) = s.state.world.player_serial else { return .None }
     let keys = s.state.world.items.keys_view().to_vec()
     for serial in keys {
         if s.state.world.get_item(serial) is .Some(it) {
-            if it.is_destroyed {
-                continue
-            }
-            let owned = it.container == ps.to_u32() || it.root_container == ps
-            if !owned {
-                continue
-            }
-            let mut_match = true
-            if graphic is .Some(g) {
-                mut_match = mut_match && it.graphic == g
-            }
-            if layer is .Some(l) {
-                mut_match = mut_match && it.layer == l
-            }
-            if mut_match {
+            if !it.is_destroyed && it.container == ps.to_u32() && it.layer == layer {
                 return .Some(it)
             }
+        }
+    }
+    .None
+}
+
+/// Player backpack serial (`Player.FindItemByLayer(Layer.Backpack)`).
+priv fn ses_macro_find_backpack_serial(s: Session) -> Option<u64> {
+    if ses_macro_find_equipped(s, .Backpack) is .Some(bag) {
+        return .Some(bag.serial)
+    }
+    .None
+}
+
+/// Child item order for container recursion: preserve the container's linked
+/// `Children` order when present, then append any world items linked by container.
+priv fn ses_macro_container_children(s: Session, container: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if s.state.world.get_item(container) is .Some(parent) {
+        for child in parent.children {
+            if out.contains(child) {
+                continue
+            }
+            if s.state.world.get_item(child) is .Some(it) {
+                if !it.is_destroyed && it.container == container.to_u32() {
+                    out.push(child)
+                }
+            }
+        }
+    }
+    let keys = s.state.world.items.keys_view().to_vec()
+    for serial in keys {
+        if out.contains(serial) {
+            continue
+        }
+        if s.state.world.get_item(serial) is .Some(it) {
+            if !it.is_destroyed && it.container == container.to_u32() {
+                out.push(serial)
+            }
+        }
+    }
+    out
+}
+
+/// Depth-first graphic lookup inside the backpack tree (`Player.FindItemByGraphic`).
+priv fn ses_macro_find_backpack_graphic(
+    s: Session,
+    container: u64,
+    graphic: u16,
+    depth: i32,
+) -> Option<u64> {
+    if depth > 16 {
+        return .None
+    }
+    let keys = ses_macro_container_children(s, container)
+    for serial in keys {
+        if s.state.world.get_item(serial) is .Some(it) {
+            if it.graphic == graphic {
+                return .Some(it.serial)
+            }
+            if ses_macro_find_backpack_graphic(s, it.serial, graphic, depth + 1) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+/// `Player.FindBandage`: `backpack.FindItem(0x0E21)` picks the lowest-hue match
+/// recursively across nested containers.
+priv fn ses_macro_find_backpack_bandage_low_hue(
+    s: Session,
+    container: u64,
+    depth: i32,
+) -> Option<classicuo.world.WorldItem> {
+    if depth > 16 {
+        return .None
+    }
+    let best: Option<classicuo.world.WorldItem> = .None
+    let keys = ses_macro_container_children(s, container)
+    for serial in keys {
+        if s.state.world.get_item(serial) is .Some(it) {
+            if it.graphic == 0x0E21 {
+                if best is .None || it.hue < (best ?? it).hue {
+                    best = .Some(it.clone())
+                }
+            }
+            if ses_macro_find_backpack_bandage_low_hue(s, it.serial, depth + 1) is .Some(deep) {
+                if best is .None || deep.hue < (best ?? deep).hue {
+                    best = .Some(deep)
+                }
+            }
+        }
+    }
+    if best is .Some(b) {
+        return .Some(b)
+    }
+    .None
+}
+
+/// Depth-first OPL name-cliloc lookup (`Player.FindItemByCliloc`).
+priv fn ses_macro_find_backpack_cliloc(
+    s: Session,
+    container: u64,
+    cliloc: i32,
+    depth: i32,
+) -> Option<u64> {
+    if depth > 16 {
+        return .None
+    }
+    let keys = ses_macro_container_children(s, container)
+    for serial in keys {
+        if s.state.world.get_item(serial) is .Some(it) {
+            if s.ctx2.opl.get_name_cliloc(it.serial.to_u32()) == cliloc {
+                return .Some(it.serial)
+            }
+            if ses_macro_find_backpack_cliloc(s, it.serial, cliloc, depth + 1) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+/// Backpack root for item searches; headless fixtures without an explicit backpack
+/// fall back to items directly contained by the player.
+priv fn ses_macro_item_root(s: Session) -> Option<u64> {
+    if ses_macro_find_backpack_serial(s) is .Some(bag) {
+        return .Some(bag)
+    }
+    s.state.world.player_serial
+}
+
+priv fn ses_macro_find_bandage(s: Session) -> Option<u64> {
+    let .Some(root) = ses_macro_item_root(s) else { return .None }
+    if ses_macro_find_backpack_bandage_low_hue(s, root, 0) is .Some(item) {
+        return .Some(item.serial)
+    }
+    .None
+}
+
+priv fn ses_macro_find_backpack_graphic_item(s: Session, graphic: u16) -> Option<u64> {
+    let .Some(root) = ses_macro_item_root(s) else { return .None }
+    ses_macro_find_backpack_graphic(s, root, graphic, 0)
+}
+
+priv fn ses_macro_find_preferred_cliloc(s: Session, clilocs: Vec<i32>) -> Option<u64> {
+    let .Some(root) = ses_macro_item_root(s) else { return .None }
+    for c in clilocs {
+        if ses_macro_find_backpack_cliloc(s, root, c, 0) is .Some(found) {
+            return .Some(found)
         }
     }
     .None
@@ -173,20 +310,57 @@ priv fn ses_macro_spellbook_type(sub: classicuo.game.MacroSubType) -> Option<u8>
 }
 
 priv fn ses_macro_use_object_graphic(sub: classicuo.game.MacroSubType) -> Option<u16> {
-    if classicuo.game.macro_use_object_graphic(sub) is .Some(g) {
-        return .Some(g)
+    classicuo.game.macro_use_object_graphic(sub)
+}
+
+priv fn ses_macro_cleanup_gump_state(mut s: Session, i: u64) {
+    let _ = s.paperdoll_states.remove(i)
+    let _ = s.container_states.remove(i)
+    let _ = s.split_menu_states.remove(i)
+    let _ = s.question_states.remove(i)
+    let _ = s.shop_states.remove(i)
+    let _ = s.spellbook_states.remove(i)
+    if s.grid_loot_states.contains(i) {
+        let _ = ses_grid_loot_drop_state(mut s, i)
     }
-    match sub {
-        .ConfusionBlastPotion => .Some(0x0F06),
-        .CurePotion | .BestCurePotion => .Some(0x0F07),
-        .AgilityPotion | .BestAgiPotion => .Some(0x0F08),
-        .StrengthPotion | .BestStrengthPotion => .Some(0x0F09),
-        .PoisonPotion => .Some(0x0F0A),
-        .RefreshPotion | .BestRefreshPotion => .Some(0x0F0B),
-        .HealPotion | .BestHealPotion => .Some(0x0F0C),
-        .ExplosionPotion | .BestExplosionPotion | .BestConflagPotion => .Some(0x0F0D),
-        _ => .None,
+    if s.skills_state.clone() is .Some(g) && g.id == i {
+        s.skills_state = .None
+        s.ctx2.ui.standard_skills_gump_open = false
     }
+    if s.advanced_skills_state.clone() is .Some(g) && g.id == i {
+        s.advanced_skills_state = .None
+        s.ctx2.ui.advanced_skills_gump_open = false
+    }
+    if s.status_state.clone() is .Some(g) && g.id == i {
+        s.status_state = .None
+    }
+    if s.journal_state.clone() is .Some(g) && g.gump == i {
+        s.journal_state = .None
+    }
+    if s.resizable_journal_state.clone() is .Some(g) && g.gump == i {
+        s.resizable_journal_state = .None
+    }
+    if s.health_bar_state.clone() is .Some(g) && g.id == i {
+        s.health_bar_state = .None
+    }
+    let hb_keys = s.other_health_bars.keys_view().to_vec()
+    for key in hb_keys {
+        if s.other_health_bars.get_cloned(key) is .Some(g) && g.id == i {
+            let _ = s.other_health_bars.remove(key)
+        }
+    }
+}
+
+priv fn ses_macro_dispose_gump_id(mut s: Session, i: u64) {
+    if i >= s.p5.ui.controls.len() || s.p5.ui.controls[i].is_disposed {
+        return
+    }
+    if s.grid_loot_states.contains(i) {
+        let _ = ses_grid_loot_drop_state(mut s, i)
+    }
+    s.p5.ui.dispose(i)
+    ses_macro_cleanup_gump_state(mut s, i)
+    s.events.push(SessionEvent.GumpDisposed { gump: i })
 }
 
 priv fn ses_macro_dispose_gump_type(mut s: Session, kind: classicuo.ui.GumpType) -> bool {
@@ -195,8 +369,7 @@ priv fn ses_macro_dispose_gump_type(mut s: Session, kind: classicuo.ui.GumpType)
             && !s.p5.ui.controls[i].is_disposed
             && s.p5.ui.controls[i].gump_type == kind
         {
-            s.p5.ui.dispose(i)
-            s.events.push(SessionEvent.GumpDisposed { gump: i })
+            ses_macro_dispose_gump_id(mut s, i)
             return true
         }
     }
@@ -210,8 +383,7 @@ priv fn ses_macro_dispose_container_serial(mut s: Session, serial: u32) -> bool 
             && s.p5.ui.controls[i].gump_type == .Container
             && (serial == 0u32 || s.p5.ui.controls[i].server_serial == serial)
         {
-            s.p5.ui.dispose(i)
-            s.events.push(SessionEvent.GumpDisposed { gump: i })
+            ses_macro_dispose_gump_id(mut s, i)
             return true
         }
     }
@@ -219,15 +391,29 @@ priv fn ses_macro_dispose_container_serial(mut s: Session, serial: u32) -> bool 
 }
 
 priv fn ses_macro_close_gumps_keep_anchors(mut s: Session) {
+    let skip_top: Option<u64> = if s.top_bar_state.clone() is .Some(tb) {
+        .Some(tb.id)
+    } else {
+        .None
+    }
+    let mut_skip_view: Option<u64> = .None
+    if s.viewport_runtime.viewport.clone() is .Some(v) {
+        mut_skip_view = .Some(v.id)
+    }
     for i in 0..s.p5.ui.controls.len() {
-        if s.p5.ui.controls[i].kind == .Gump
-            && !s.p5.ui.controls[i].is_disposed
-            && s.p5.ui.controls[i].gump_type != .None
-            && s.p5.ui.controls[i].gump_type != .Buff
-        {
-            s.p5.ui.dispose(i)
-            s.events.push(SessionEvent.GumpDisposed { gump: i })
+        if s.p5.ui.controls[i].kind != .Gump || s.p5.ui.controls[i].is_disposed {
+            continue
         }
+        if s.p5.ui.controls[i].gump_type == .Buff {
+            continue
+        }
+        if skip_top is .Some(top) && top == i {
+            continue
+        }
+        if mut_skip_view is .Some(view) && view == i {
+            continue
+        }
+        ses_macro_dispose_gump_id(mut s, i)
     }
 }
 
@@ -238,11 +424,57 @@ priv fn ses_macro_set_gump_minimized(
 ) {
     match sub {
         .Paperdoll => {
-            let serial = s.state.world.player_serial ?? 0
-            if s.paperdoll_states.get_cloned(serial) is .Some(pd_base) {
-                let pd = pd_base
-                classicuo.gumps.paperdoll_set_minimized(mut s.p5.ui, mut pd, minimized)
-                let _ = s.paperdoll_states.insert(serial, pd)
+            let player = ses2_player_serial(s)
+            let keys = s.paperdoll_states.keys_view().to_vec()
+            for key in keys {
+                if s.paperdoll_states.get_cloned(key) is .Some(pd_base) {
+                    if pd_base.local_serial == player {
+                        let pd = pd_base
+                        classicuo.gumps.paperdoll_set_minimized(mut s.p5.ui, mut pd, minimized)
+                        let _ = s.paperdoll_states.insert(key, pd)
+                    }
+                }
+            }
+        },
+        .Status => {
+            let player = ses2_player_serial(s)
+            if minimized {
+                if s.status_state.clone() is .Some(status_base) {
+                    let status = status_base
+                    let sx = status.x
+                    let sy = status.y
+                    if s.profile.status_gump_bar_mutually_exclusive {
+                        ses_macro_dispose_gump_id(mut s, status.id)
+                    }
+                    let _ = ses_health_bar_open(mut s, player, sx, sy)
+                } else if ses_health_bar_gump_id(s, player) is .Some(hb_id) {
+                    s.p5.ui.bring_on_top(hb_id)
+                }
+            } else {
+                let mut_status_shown = false
+                if s.status_state.clone() is .Some(status_base) {
+                    if status_base.id < s.p5.ui.controls.len()
+                        && !s.p5.ui.controls[status_base.id].is_disposed
+                    {
+                        s.p5.ui.bring_on_top(status_base.id)
+                        mut_status_shown = true
+                    } else {
+                        s.status_state = .None
+                    }
+                }
+                if !mut_status_shown {
+                    if ses_health_bar_gump_id(s, player) is .Some(hb_id) {
+                        let hx = if s.health_bar_state.clone() is .Some(hb) { hb.x } else { 100 }
+                        let hy = if s.health_bar_state.clone() is .Some(hb) { hb.y } else { 100 }
+                        if s.p5.ui.controls[hb_id].x != 0 || s.p5.ui.controls[hb_id].y != 0 {
+                            let hb_x = s.p5.ui.controls[hb_id].x
+                            let hb_y = s.p5.ui.controls[hb_id].y
+                            let _ = ses_status_open_gump(mut s, hb_x, hb_y)
+                        } else {
+                            let _ = ses_status_open_gump(mut s, hx, hy)
+                        }
+                    }
+                }
             }
         },
         .Journal => {
@@ -253,7 +485,7 @@ priv fn ses_macro_set_gump_minimized(
             }
         },
         .Skills => {
-            if s.skills_state.clone() is .Some(g_base) {
+            if s.profile.standard_skills_gump && s.skills_state.clone() is .Some(g_base) {
                 let g = g_base
                 classicuo.gumps.StandardSkillsGump.set_minimized(
                     mut g,
@@ -261,6 +493,21 @@ priv fn ses_macro_set_gump_minimized(
                     minimized,
                 )
                 s.skills_state = .Some(g)
+            }
+        },
+        .Backpack => {
+            if ses_macro_find_backpack_serial(s) is .Some(bag) {
+                if ses_find_gump(s.p5.ui, .Container, bag.to_u32()) is .Some(gid) {
+                    if s.container_states.get_cloned(gid) is .Some(st_base) {
+                        let st = st_base
+                        classicuo.gumps.container_gump_set_minimized(
+                            mut s.p5.ui,
+                            mut st,
+                            minimized,
+                        )
+                        let _ = s.container_states.insert(gid, st)
+                    }
+                }
             }
         },
         .MageSpellbook | .NecroSpellbook | .PaladinSpellbook | .BushidoSpellbook
@@ -292,28 +539,63 @@ priv fn ses_macro_close_gump_sub(mut s: Session, sub: classicuo.game.MacroSubTyp
             let _ = s.options_close()
         },
         .Paperdoll => {
-            let _ = ses_macro_dispose_gump_type(mut s, .PaperDoll)
-            s.paperdoll_states.clear()
+            let player = ses2_player_serial(s)
+            let keys = s.paperdoll_states.keys_view().to_vec()
+            for key in keys {
+                if s.paperdoll_states.get_cloned(key) is .Some(pd) {
+                    if pd.local_serial == player {
+                        ses_macro_dispose_gump_id(mut s, pd.gump)
+                        let _ = s.paperdoll_states.remove(key)
+                    }
+                }
+            }
         },
         .Status => {
-            let _ = ses_macro_dispose_gump_type(mut s, .StatusGump)
-            s.status_state = .None
+            if s.status_state.clone() is .Some(status) {
+                ses_macro_dispose_gump_id(mut s, status.id)
+                s.status_state = .None
+            } else {
+                let _ = ses_health_bar_close(mut s, ses2_player_serial(s))
+            }
         },
         .Journal => {
-            let _ = ses_macro_dispose_gump_type(mut s, .Journal)
-            s.journal_state = .None
-            s.resizable_journal_state = .None
+            if s.profile.use_alternate_journal {
+                if s.resizable_journal_state.clone() is .Some(rj) {
+                    ses_macro_dispose_gump_id(mut s, rj.gump)
+                    s.resizable_journal_state = .None
+                }
+            } else {
+                let _ = ses_macro_dispose_gump_type(mut s, .Journal)
+                s.journal_state = .None
+            }
         },
         .Skills => {
-            let _ = ses_macro_dispose_gump_type(mut s, .SkillMenu)
-            s.skills_state = .None
-            s.advanced_skills_state = .None
+            if s.profile.standard_skills_gump {
+                if s.skills_state.clone() is .Some(g) {
+                    ses_macro_dispose_gump_id(mut s, g.id)
+                    s.skills_state = .None
+                } else {
+                    let _ = ses_macro_dispose_gump_type(mut s, .SkillMenu)
+                }
+            } else if s.advanced_skills_state.clone() is .Some(g) {
+                ses_macro_dispose_gump_id(mut s, g.id)
+                s.advanced_skills_state = .None
+                s.ctx2.ui.advanced_skills_gump_open = false
+            }
         },
         .MageSpellbook | .NecroSpellbook | .PaladinSpellbook | .BushidoSpellbook
         | .NinjitsuSpellbook | .SpellWeavingSpellbook | .MysticismSpellbook
         | .BardSpellbook => {
-            let _ = ses_macro_dispose_gump_type(mut s, .SpellBook)
-            s.spellbook_states.clear()
+            let keys = s.spellbook_states.keys_view().to_vec()
+            if keys.len() > 0 {
+                let gid = keys[0]
+                if s.spellbook_states.get_cloned(gid) is .Some(g) {
+                    ses_macro_dispose_gump_id(mut s, g.id)
+                    let _ = s.spellbook_states.remove(gid)
+                }
+            } else {
+                let _ = ses_macro_dispose_gump_type(mut s, .SpellBook)
+            }
         },
         .Overview | .WorldMap => {
             let _ = s.minimap_close()
@@ -322,16 +604,8 @@ priv fn ses_macro_close_gump_sub(mut s: Session, sub: classicuo.game.MacroSubTyp
             }
         },
         .Backpack => {
-            if s.state.world.player_serial is .Some(ps) {
-                let keys = s.state.world.items.keys_view().to_vec()
-                for serial in keys {
-                    if s.state.world.get_item(serial) is .Some(it) {
-                        if !it.is_destroyed && it.container == ps.to_u32() && it.layer == .Backpack {
-                            let _ = ses_macro_dispose_container_serial(mut s, it.serial.to_u32())
-                            break
-                        }
-                    }
-                }
+            if ses_macro_find_backpack_serial(s) is .Some(bag) {
+                let _ = ses_macro_dispose_container_serial(mut s, bag.to_u32())
             }
         },
         _ => {},
@@ -395,16 +669,71 @@ priv fn ses_macro_select_scanned(mut s: Session, code: classicuo.game.MacroType,
         let t = s.state.world.target
         s.state.world.find_next(scan_type, t.selected_target, mode == 1)
     }
-    if classicuo.game.is_valid(serial.to_u32()) {
-        let mut_t = s.state.world.target
-        mut_t.selected_target = serial
-        mut_t.last_target_info.set_entity(serial)
-        mut_t.new_target_system_serial = serial
-        s.state.world.target = mut_t
-        s.target = mut_t
-    } else {
-        ses2_message(mut s, "System", "Entity not found", 0x0021, .System, 3)
+    let _ = ses_scan_set_last_target(mut s, serial)
+}
+
+priv fn ses_macro_wait_pending(s: Session) -> bool {
+    s.macro_runtime.wait_target_until_ms != 0
+        && s.now_ms < s.macro_runtime.wait_target_until_ms
+}
+
+priv fn ses_macro_wait_clear(mut s: Session) {
+    s.macro_runtime.wait_target_until_ms = 0
+    s.macro_runtime.waiting_target = false
+}
+
+priv fn ses_macro_bandage_step(mut s: Session, bandage_self: bool) -> MacroStep {
+    let old_mode = s.version < classicuo.utility.CV_5020 || s.profile.bandage_self_old
+    if old_mode {
+        if s.macro_runtime.waiting_bandage_target {
+            if s.macro_runtime.wait_target_until_ms == 0 {
+                s.macro_runtime.waiting_target = true
+                s.macro_runtime.wait_target_until_ms =
+                    s.now_ms + classicuo.game.WAIT_FOR_TARGET_DELAY.to_i64()
+            }
+            if s.state.world.target.is_targeting {
+                if bandage_self {
+                    if s.state.world.player_serial is .Some(ps) {
+                        let _ = ses_macro_target_obj(mut s, ps)
+                    }
+                } else if classicuo.game.LastTargetInfo.is_entity(
+                    s.state.world.target.last_target_info,
+                ) {
+                    let serial = s.state.world.target.last_target_info.serial
+                    let _ = ses_macro_target_obj(mut s, serial)
+                }
+                s.macro_runtime.waiting_bandage_target = false
+                ses_macro_wait_clear(mut s)
+            } else if s.now_ms >= s.macro_runtime.wait_target_until_ms {
+                s.macro_runtime.waiting_bandage_target = false
+                ses_macro_wait_clear(mut s)
+            } else {
+                return .Retry
+            }
+        } else if ses_macro_find_bandage(s) is .Some(bandage) {
+            s.macro_runtime.waiting_bandage_target = true
+            ses_macro_wait_clear(mut s)
+            let _ = s.request_action(.DoubleClick { serial: bandage })
+            return .Retry
+        }
+    } else if ses_macro_find_bandage(s) is .Some(bandage) {
+        let target_serial: u64 = if bandage_self {
+            s.state.world.player_serial ?? 0
+        } else {
+            let selected = s.state.world.target.selected_target
+            if classicuo.game.is_mobile(selected.to_u32()) { selected } else { 0u64 }
+        }
+        if target_serial != 0u64 {
+            let len = s.net.packet_length(0xBF)
+            let bytes = classicuo.network.build_target_selected_object(
+                len,
+                bandage.to_u32(),
+                target_serial.to_u32(),
+            )
+            ses_macro_queue_packet(mut s, 0xBF, bytes)
+        }
     }
+    .Next
 }
 
 priv fn ses_macro_parse_delay(text: str) -> i64 {
@@ -578,34 +907,73 @@ priv fn ses_macro_step(mut s: Session, action: classicuo.game.MacroObject) -> Ma
             ses_apply_game_events(mut s, events)
         },
         .LastTarget => {
-            let _ = ses_macro_target_last(mut s)
+            if s.state.world.target.is_targeting {
+                let _ = ses_macro_target_last(mut s)
+                ses_macro_wait_clear(mut s)
+            } else if ses_macro_wait_pending(s) {
+                return .Retry
+            } else {
+                ses_macro_wait_clear(mut s)
+            }
         },
         .TargetSelf => {
-            if s.state.world.player_serial is .Some(ps) {
-                let _ = ses_macro_target_obj(mut s, ps)
+            if s.state.world.target.is_targeting {
+                if s.state.world.player_serial is .Some(ps) {
+                    let _ = ses_macro_target_obj(mut s, ps)
+                }
+                ses_macro_wait_clear(mut s)
+            } else if ses_macro_wait_pending(s) {
+                return .Retry
+            } else {
+                ses_macro_wait_clear(mut s)
             }
         },
         .ArmDisarm => {
             let hand = 1 - (sub.code() - classicuo.game.MacroSubType.LeftHand.code())
-            if hand < 0 || hand > 1 {
+            if hand < 0 || hand > 1 || s.state.cursor.item_hold.is_enabled() {
                 return .Next
             }
             let idx = hand.to_u64()
             let held = s.macro_runtime.items_in_hand[idx]
             if held != 0u32 {
-                let _ = s.request_action(.DoubleClick { serial: held.to_u64() })
+                let serial = held.to_u64()
+                let layer = if hand == 0 { classicuo.game.Layer.OneHanded } else { classicuo.game.Layer.TwoHanded }
+                let _ = s.request_action(.PickUp { serial, amount: 1 })
+                if s.state.cursor.item_hold.is_enabled() && s.state.cursor.item_hold.is_wearable {
+                    let player = s.state.world.player_serial ?? 0
+                    let _ = s.request_action(.EquipItem {
+                        serial,
+                        layer: layer.code(),
+                        container: player,
+                    })
+                }
                 s.macro_runtime.items_in_hand[idx] = 0u32
                 return .WaitNext { delay_ms: 1000 }
             }
+            let .Some(backpack) = ses_macro_find_backpack_serial(s) else {
+                return .Next
+            }
             let layer = if hand == 0 { classicuo.game.Layer.OneHanded } else { classicuo.game.Layer.TwoHanded }
-            if ses_macro_find_player_item(s, .None, .Some(layer)) is .Some(item) {
+            if ses_macro_find_equipped(s, layer) is .Some(item) {
                 s.macro_runtime.items_in_hand[idx] = item.serial.to_u32()
-                let _ = s.request_action(.DoubleClick { serial: item.serial })
+                let _ = s.request_action(.PickUp {
+                    serial: item.serial,
+                    amount: 1,
+                })
+                let held_serial = s.state.cursor.item_hold.serial.to_u64()
+                let drop_serial = if held_serial != 0u64 { held_serial } else { item.serial }
+                let _ = s.request_action(.DropItem {
+                    serial: drop_serial,
+                    x: 0xFFFFu16,
+                    y: 0xFFFFu16,
+                    z: 0,
+                    container: backpack,
+                })
                 return .WaitNext { delay_ms: 1000 }
             }
         },
         .WaitForTarget => {
-            if !s.macro_runtime.waiting_target {
+            if s.macro_runtime.wait_target_until_ms == 0 {
                 s.macro_runtime.waiting_target = true
                 s.macro_runtime.wait_target_until_ms =
                     s.now_ms + classicuo.game.WAIT_FOR_TARGET_DELAY.to_i64()
@@ -613,8 +981,7 @@ priv fn ses_macro_step(mut s: Session, action: classicuo.game.MacroObject) -> Ma
             if s.state.world.target.is_targeting
                 || s.now_ms >= s.macro_runtime.wait_target_until_ms
             {
-                s.macro_runtime.waiting_target = false
-                s.macro_runtime.wait_target_until_ms = 0
+                ses_macro_wait_clear(mut s)
             } else {
                 return .Retry
             }
@@ -746,11 +1113,18 @@ priv fn ses_macro_step(mut s: Session, action: classicuo.game.MacroObject) -> Ma
         .CurrentTarget => {
             let selected = s.state.world.target.selected_target
             if selected != 0u64 {
+                if s.macro_runtime.wait_target_until_ms == 0 {
+                    s.macro_runtime.waiting_target = true
+                    s.macro_runtime.wait_target_until_ms =
+                        s.now_ms + classicuo.game.WAIT_FOR_TARGET_DELAY.to_i64()
+                }
                 if s.state.world.target.is_targeting {
                     let _ = ses_macro_target_obj(mut s, selected)
-                    s.macro_runtime.waiting_target = false
+                    ses_macro_wait_clear(mut s)
+                } else if s.now_ms >= s.macro_runtime.wait_target_until_ms {
+                    ses_macro_wait_clear(mut s)
                 } else {
-                    s.macro_runtime.waiting_target = false
+                    return .Retry
                 }
             }
         },
@@ -763,17 +1137,7 @@ priv fn ses_macro_step(mut s: Session, action: classicuo.game.MacroObject) -> Ma
             let _ = ses_buff_toggle_gump(mut s)
         },
         .BandageSelf | .BandageTarget => {
-            if s.state.world.target.is_targeting {
-                if code == .BandageSelf {
-                    if s.state.world.player_serial is .Some(ps) {
-                        let _ = ses_macro_target_obj(mut s, ps)
-                    }
-                } else {
-                    let _ = ses_macro_target_last(mut s)
-                }
-            } else if ses_macro_find_player_item(s, .Some(0x0E21), .None) is .Some(bandage) {
-                let _ = s.request_action(.DoubleClick { serial: bandage.serial })
-            }
+            return ses_macro_bandage_step(mut s, code == .BandageSelf)
         },
         .ToggleGargoyleFly => {
             let _ = ses_misc_toggle_gargoyle_flying(mut s)
@@ -846,16 +1210,16 @@ priv fn ses_macro_step(mut s: Session, action: classicuo.game.MacroObject) -> Ma
             s.overhead_manager.toggle_overheads()
         },
         .UseItemInHand => {
-            if ses_macro_find_player_item(s, .None, .Some(.OneHanded)) is .Some(item) {
+            if ses_macro_find_equipped(s, .OneHanded) is .Some(item) {
                 let _ = s.request_action(.DoubleClick { serial: item.serial })
-            } else if ses_macro_find_player_item(s, .None, .Some(.TwoHanded)) is .Some(item) {
+            } else if ses_macro_find_equipped(s, .TwoHanded) is .Some(item) {
                 let _ = s.request_action(.DoubleClick { serial: item.serial })
             }
         },
         .UsePotion => {
             if classicuo.game.macro_potion_graphic(sub) is .Some(graphic) {
-                if ses_macro_find_player_item(s, .Some(graphic), .None) is .Some(potion) {
-                    let _ = s.request_action(.DoubleClick { serial: potion.serial })
+                if ses_macro_find_backpack_graphic_item(s, graphic) is .Some(potion) {
+                    let _ = s.request_action(.DoubleClick { serial: potion })
                 }
             }
         },
@@ -892,7 +1256,7 @@ priv fn ses_macro_step(mut s: Session, action: classicuo.game.MacroObject) -> Ma
                 for key in keys {
                     if s.container_states.get_cloned(key) is .Some(cg) {
                         if cg.graphic == classicuo.gumps.CONTAINER_CORPSES_GUMP {
-                            let _ = ses_macro_dispose_container_serial(mut s, cg.serial)
+                            ses_macro_dispose_gump_id(mut s, key)
                         }
                     }
                 }
@@ -900,18 +1264,19 @@ priv fn ses_macro_step(mut s: Session, action: classicuo.game.MacroObject) -> Ma
             if s.profile.grid_loot_type == 1 || s.profile.grid_loot_type == 2 {
                 let keys = s.grid_loot_states.keys_view().to_vec()
                 for key in keys {
-                    if key < s.p5.ui.controls.len() && !s.p5.ui.controls[key].is_disposed {
-                        s.p5.ui.dispose(key)
-                        s.events.push(SessionEvent.GumpDisposed { gump: key })
-                    }
-                    let _ = s.grid_loot_states.remove(key)
+                    ses_macro_dispose_gump_id(mut s, key)
                 }
             }
         },
         .UseObject => {
-            if ses_macro_use_object_graphic(sub) is .Some(graphic) {
-                if ses_macro_find_player_item(s, .Some(graphic), .None) is .Some(obj) {
-                    let _ = s.request_action(.DoubleClick { serial: obj.serial })
+            let clilocs = classicuo.game.macro_use_object_clilocs(sub)
+            if clilocs.len() > 0 {
+                if ses_macro_find_preferred_cliloc(s, clilocs) is .Some(obj) {
+                    let _ = s.request_action(.DoubleClick { serial: obj })
+                }
+            } else if ses_macro_use_object_graphic(sub) is .Some(graphic) {
+                if ses_macro_find_backpack_graphic_item(s, graphic) is .Some(obj) {
+                    let _ = s.request_action(.DoubleClick { serial: obj })
                 }
             }
         },
@@ -1067,23 +1432,20 @@ pub fn Session.execute_hotkey_action(mut s: Session, action: classicuo.game.Hotk
             }
         },
         .BandageSelf => {
-            if ses_macro_find_player_item(s, .Some(0x0E21), .None) is .Some(b) {
-                let _ = s.request_action(.DoubleClick { serial: b.serial });
-                true
-            } else {
-                false
+            let had = ses_macro_find_bandage(s) is .Some(_)
+                || s.macro_runtime.waiting_bandage_target
+            if had {
+                let _ = ses_macro_bandage_step(mut s, true)
             }
+            had
         },
         .BandageTarget => {
-            if s.state.world.target.is_targeting {
-                let _ = ses_macro_target_last(mut s);
-                true
-            } else if ses_macro_find_player_item(s, .Some(0x0E21), .None) is .Some(b) {
-                let _ = s.request_action(.DoubleClick { serial: b.serial });
-                true
-            } else {
-                false
+            let had = ses_macro_find_bandage(s) is .Some(_)
+                || s.macro_runtime.waiting_bandage_target
+            if had {
+                let _ = ses_macro_bandage_step(mut s, false)
             }
+            had
         },
         .TargetNext => {
             let last = s.state.world.target.last_target_info.serial
