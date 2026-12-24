@@ -25,6 +25,20 @@ def main(data_dir):
                 assert result["size"] == (640, 480)
             assert execute(client, "capabilities", {})["backend"] == "metal"
             print(execute(client, "perf", {}))
+            execute(client, "reset", {})
+            execute(client, "fixture", {"name": "container"})
+            moved = execute(
+                client, "move", {"target": "container.1073741826", "to": [100, 90]}
+            )
+            assert moved["window"]["x"] == 100
+            dropped = execute(
+                client,
+                "drag",
+                {"target": "container.1073741826.item.1073741840", "to": [160, 150]},
+            )
+            assert dropped["drop_target"]["serial"] == 0x40000002
+            assert dropped["drop_target"]["x"] == 60
+            assert not client.request(tree=False)["held_item"]
         finally:
             client.request("stop", tree=False)
 

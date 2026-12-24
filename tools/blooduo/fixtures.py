@@ -45,6 +45,16 @@ PACKETS = {
         b"\x1b" + struct.pack(">IIHHHHB", 0x11223344, 0, 400, 1000, 1000, 0, 0)
     ).ljust(37, b"\0")
     + b"\x55",
+    # An equipped backpack, its open window, then a stack of gold.
+    "container": bytes.fromhex("2e 40000002 0e75 00 15 11223344 0000")
+    + bytes.fromhex("24 40000002 003c 0000")
+    + bytes.fromhex("25 40000010 0eed 00 0005 000a 0014 00 40000002 0444")
+    + variable(
+        0xD6, bytes.fromhex("0000 40000010 0000 00000007 000f9f4d 0000 00000000")
+    )
+    + bytes.fromhex(
+        "a1 11223344 0078 005a a2 11223344 003c 001e a3 11223344 0050 0032"
+    ),
     "gump": gump(LAYOUT, ["", "Hello"]),
     "paperdoll": bytes.fromhex("88 11223344") + b"Hero".ljust(60, b"\0") + bytes([2]),
 }
@@ -54,13 +64,21 @@ def fixture(client, name):
     if not client.info["offline"]:
         raise Error("OFFLINE_ONLY")
     obs = client.request()
-    if name in ("paperdoll", "gump") and obs["screen"] == "in-game":
+    if name in ("paperdoll", "gump", "container") and obs["screen"] == "in-game":
         return client.request("feed", packet=list(PACKETS[name]))
     if obs["screen"] != "login":
         raise Error("NEED_FRESH_CLIENT")
     if name == "login":
         return obs
-    if name not in ("servers", "characters", "creation", "world", "gump", "paperdoll"):
+    if name not in (
+        "servers",
+        "characters",
+        "creation",
+        "world",
+        "gump",
+        "paperdoll",
+        "container",
+    ):
         raise Error("UNKNOWN_FIXTURE")
 
     def act(op, key, text=""):
@@ -90,4 +108,4 @@ def fixture(client, name):
     if obs["last_packet"] != 0x5D:
         raise Error("CHARACTER_SELECTION_FAILED", packet=obs["last_packet"])
     obs = receive("world")
-    return receive(name) if name in ("gump", "paperdoll") else obs
+    return receive(name) if name in ("gump", "paperdoll", "container") else obs

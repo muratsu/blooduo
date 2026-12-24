@@ -53,7 +53,7 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 39. Send keys and modifier combinations through normal shortcut handling.
 - [x] 40. Support separate key-down and key-up events across ticks.
 - [x] 41. Support separate pointer-down and pointer-up events with button selection.
-- [ ] 42. Drag and drop items and controls across valid targets.
+- [x] 42. Drag and drop items and controls across valid targets.
 - [ ] 43. Route wheel events to the hovered scrollable region.
 - [ ] 44. Adjust sliders through their legal range and report the applied value.
 - [x] 45. Select radio options and set checkboxes idempotently.
@@ -85,13 +85,13 @@ Unchecked items include partial implementations and features still awaiting test
 ## Phase 5 — Session and world
 
 - [x] 67. Report scene, login step, popup and session lifecycle.
-- [ ] 68. Expose player position, direction, vitals and available stats.
-- [ ] 69. List loaded entities with filters, range limits and pagination.
-- [ ] 70. Traverse known containers, quantities, item properties and equipment without opening them.
-- [ ] 71. List open gumps, serials, server identifiers and active pages.
+- [x] 68. Expose player position, direction, vitals and available stats.
+- [x] 69. List loaded entities with filters, range limits and pagination.
+- [x] 70. Traverse known containers, quantities, item properties and equipment without opening them.
+- [x] 71. List open gumps, serials, server identifiers and active pages.
 - [ ] 72. Report connection phase, pending work, available latency and disconnect reasons.
 - [ ] 73. Inspect target cursor type, pending selection and cancellation.
-- [ ] 74. Report held item, drag source and current drop target.
+- [x] 74. Report held item, drag source and current drop target.
 - [ ] 75. Query recent journal entries and system messages with a bounded cursor.
 - [ ] 76. Report camera origin, zoom and viewport transforms.
 - [ ] 77. Project world objects to screen coordinates with visibility information.

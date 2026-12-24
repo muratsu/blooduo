@@ -273,6 +273,16 @@ def enrich(obs, session):
             stem = f"gump.{ancestor['serial']}.{ancestor['local']}"
             suffix = n["button"] if role == "button" else n["local"]
             key = stem if role == "window" else f"{stem}.{role}.{suffix}"
+        if ancestor["gump_type"] == "Container" and ancestor["serial"]:
+            stem = f"container.{ancestor['serial']}"
+            n["legacy_key"] = key
+            if role == "window":
+                key = stem
+            elif n["local"] and n["kind"] in ("StaticPic", "GumpPic"):
+                key = f"{stem}.item.{n['local']}"
+                role = "item"
+            elif n["movable"] and role == "image":
+                key = f"{stem}.surface"
         if n["editable"] and not key.startswith("login."):
             n["value"], n["name"] = n["name"], ""
         name = (
@@ -313,6 +323,11 @@ def enrich(obs, session):
         )
         if actionable and role in ("textbox", "password"):
             actions.extend(["fill", "clear", "focus"])
+        if actionable and (
+            role in ("item", "slider", "scrollbar")
+            or (n["movable"] and ancestor["movable"] and obs["screen"] == "in-game")
+        ):
+            actions.append("drag")
         if actionable and role == "checkbox":
             actions.append("uncheck")
         if actionable and role == "slider":
@@ -334,6 +349,8 @@ def enrich(obs, session):
             }.get(obs["screen"], "login_ui/build.blood")
         if ancestor["gump_type"] == "PaperDoll":
             source = "gumps/paperdoll_gump.blood"
+        if ancestor["gump_type"] == "Container":
+            source = "session/adapters.blood"
         if role == "window" and not name and n["gump_type"] != "None":
             name = n["gump_type"]
         version = n["content_version"]
@@ -546,7 +563,11 @@ def select(obs, selector, multiple=False, include_hidden=False):
         if isinstance(query, str):
             if query.startswith("@"):
                 return query == node["ref"]
-            return bool(query) and query in (node["key"], node["name"])
+            return bool(query) and query in (
+                node["key"],
+                node["name"],
+                node.get("legacy_key"),
+            )
         if not isinstance(query, dict) or not query:
             raise Error("INVALID_SELECTOR")
         for key, value in query.items():
@@ -558,6 +579,8 @@ def select(obs, selector, multiple=False, include_hidden=False):
                     parent = nodes.get(parent["parent"])
                 if parent is None:
                     return False
+            elif key == "key" and value and value == node.get("legacy_key"):
+                continue
             elif key == "text":
                 if not value or value not in (node.get("value"), node["name"]):
                     return False

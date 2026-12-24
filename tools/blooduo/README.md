@@ -25,9 +25,48 @@ $uo stop
 
 Use `sessions` to discover clients and put `--session ID` before a command
 to choose one. Use `reset` between login, servers, characters, creation,
-world, paperdoll and gump fixtures. Re-query references after changing
+world, paperdoll, container and gump fixtures. Re-query references after changing
 screens. Use `why`, `pick X Y` and `audit` to investigate blocked input.
 Direct activation bypasses hit testing.
+
+## Inspect and move inventory
+
+The offline container fixture equips a backpack holding five gold pieces.
+Run the same sequence with `launch --window` to watch the pointer actions.
+
+```sh
+uo=tools/blooduo/blooduo
+$uo launch
+$uo fixture container
+$uo gumps
+$uo state player
+$uo inventory --container 0x40000002
+$uo world --kind item --limit 1
+$uo move container.1073741826 100 90
+$uo drag container.1073741826.item.1073741840 --to 160 150
+$uo step 1
+$uo events --last 10
+$uo stop
+```
+
+`gumps` lists visible windows with serials and active pages. `move` places
+the window's top left at the requested viewport pixel using a drag handle.
+`drag` accepts a key or viewport pixel pair at either end. The example
+drops at (60, 60) inside the backpack. The offline fixture emits pickup
+and drop packets without simulating a shard acknowledgement.
+
+The drag result includes the held item and predicted target just before
+mouse-up. To inspect a drag in progress, use `mousedown` on the item,
+`hover` over the destination, then query `state held_item` and
+`state drop_target`. Finish with `mouseup` at the destination. `release`
+cancels pointer input without sending a drop. A picked-up item stays
+held until resolved. Use `reset` to clear the offline session.
+
+`inventory` walks known equipment and container contents, including cached
+item properties, without opening windows. `world` accepts `--kind`,
+`--graphic`, `--container` and `--range`. Range excludes contained items
+because their coordinates are relative to a container. Use `--limit`
+(up to 512) and pass the returned `next` value as `--offset` until null.
 
 ## Capture and inspect
 

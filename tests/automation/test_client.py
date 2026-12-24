@@ -429,6 +429,125 @@ class Playtest(unittest.TestCase):
             self.assertEqual(result["bounds"], (0, 1, 1, 2))
             self.assertTrue(diff.exists())
 
+    def test_equipped_container_and_query_pages(self):
+        c = self.c
+        o = fixture(c, "container")
+        player = o["player"]
+        self.assertEqual(
+            [
+                player[k]
+                for k in (
+                    "x",
+                    "y",
+                    "hits",
+                    "max_hits",
+                    "hits_percentage",
+                    "mana",
+                    "max_mana",
+                    "stamina",
+                    "max_stamina",
+                )
+            ],
+            [1000, 1000, 90, 120, 75, 30, 60, 50, 80],
+        )
+        self.assertIn("direction", player)
+        pack = execute(c, "inventory", {})[0]
+        self.assertEqual((pack["serial"], pack["layer"]), (0x40000002, 21))
+        item = execute(c, "inventory", {"container": pack["serial"]})[0]
+        self.assertEqual(pack["children"], [item])
+        self.assertEqual((item["amount"], item["properties"]["revision"]), (5, 7))
+        page = execute(c, "world", {"kind": "item", "limit": 1})
+        self.assertEqual((page["total"], page["next"]), (2, 1))
+        second = execute(
+            c, "world", {"kind": "item", "offset": page["next"], "limit": 1}
+        )
+        self.assertIsNone(second["next"])
+        self.assertEqual(second["entities"][0]["serial"], item["serial"])
+        self.assertNotIn("screen", second["entities"][0])
+        self.assertEqual(
+            execute(c, "world", {"container": pack["serial"], "graphic": 0x0EED}),
+            second["entities"],
+        )
+        self.assertEqual(
+            [e["serial"] for e in execute(c, "world", {"range": 1})], [player["serial"]]
+        )
+        with self.assertRaisesRegex(Error, "INVALID_FILTER"):
+            execute(c, "world", {"limit": 513})
+        with self.assertRaisesRegex(Error, "NOT_VISIBLE"):
+            execute(c, "click", {"target": {"entity": item["serial"]}})
+
+    def test_move_and_drop(self):
+        c = self.c
+        fixture(c, "container")
+        window = execute(c, "gumps", {})[0]
+        self.assertEqual((window["key"], window["active"]), ("container.1073741826", 1))
+        moved = execute(c, "move", {"target": window["ref"], "to": [100, 90]})["window"]
+        self.assertEqual((moved["x"], moved["y"]), (100, 90))
+        item = select(c.request(), {"role": "item", "ancestor": window["key"]})
+        self.assertIn("drag", item["actions"])
+        res = execute(c, "drag", {"target": item["ref"], "to": [160, 150]})
+        self.assertEqual(res["held_item"]["serial"], 0x40000010)
+        self.assertEqual(res["drop_target"]["serial"], window["serial"])
+        self.assertEqual((res["drop_target"]["x"], res["drop_target"]["y"]), (60, 60))
+        c.request("step")
+        self.assertIsNone(c.request()["held_item"])
+        events = execute(c, "events", {})["events"]
+        self.assertEqual(
+            [
+                e["value"]
+                for e in events
+                if e["kind"] == "outgoing" and e["value"] in (7, 8)
+            ],
+            [7, 8],
+        )
+
+    def test_invalid_drag_and_cancel(self):
+        c = self.c
+        fixture(c, "container")
+        item = "container.1073741826.item.1073741840"
+        before = c.request()["tick"]
+        for point, error in (
+            ([660, 20], "OUT_OF_BOUNDS"),
+            ([61, 71], "DRAG_TOO_SHORT"),
+        ):
+            with self.assertRaisesRegex(Error, error):
+                execute(c, "drag", {"target": item, "to": point})
+        self.assertEqual(before, c.request()["tick"])
+        execute(c, "mousedown", {"target": item})
+        execute(c, "hover", {"target": [100, 100]})
+        held = execute(c, "state", {})
+        self.assertEqual(held["held_item"]["container"], 0x40000002)
+        self.assertEqual(held["drop_target"]["serial"], 0x40000002)
+        execute(c, "release", {})
+        c.request("step")
+        state = execute(c, "state", {})
+        self.assertFalse(state["left_down"])
+        self.assertIsNotNone(state["held_item"])
+        self.assertNotIn(
+            8,
+            [
+                e["value"]
+                for e in execute(c, "events", {})["events"]
+                if e["kind"] == "outgoing"
+            ],
+        )
+        c.request("reset")
+        self.assertIsNone(c.request()["held_item"])
+
+    def test_gump_handles(self):
+        c = self.c
+        for name, key in (("gump", "gump.7.34"), ("paperdoll", "paperdoll")):
+            c.request("reset")
+            fixture(c, name)
+            w = execute(c, "gumps", {})[0]
+            self.assertEqual(w["key"], key)
+            if name == "gump":
+                self.assertTrue(w["server"])
+                self.assertEqual((w["serial"], w["local"]), (7, 34))
+            execute(c, "move", {"target": key, "to": [75, 55]})
+            moved = execute(c, "gumps", {})[0]
+            self.assertEqual((moved["x"], moved["y"]), (75, 55))
+
     def test_world_and_diagnostics(self):
         c = self.c
         fixture(c, "world")

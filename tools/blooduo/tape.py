@@ -5,7 +5,7 @@ import re
 from client import Error, atomic, load, select
 
 RECORDABLE = set(
-    ["click", "rightclick", "dblclick", "hover", "focus", "check", "uncheck", "scroll", "mousedown", "mouseup", "activate", "press", "keydown", "keyup", "drag", "set", "step", "advance"]
+    ["click", "rightclick", "dblclick", "hover", "focus", "check", "uncheck", "scroll", "mousedown", "mouseup", "activate", "press", "keydown", "keyup", "drag", "move", "set", "step", "advance"]
 )
 
 

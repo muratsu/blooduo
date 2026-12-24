@@ -47,6 +47,7 @@ ACTIONS = POINTER + [
     "keyup",
     "press",
     "drag",
+    "move",
     "reset",
     "release",
     "resize",
@@ -66,6 +67,7 @@ READS = [
     "pick",
     "state",
     "inventory",
+    "gumps",
     "world",
     "perf",
     "screenshot",
@@ -425,6 +427,105 @@ def pointer(c, op, p):
     return result
 
 
+def validate_point(obs, xy):
+    if not isinstance(xy, list) or len(xy) != 2 or any(type(v) is not int for v in xy):
+        raise Error("INVALID_COORDINATES")
+    if not (0 <= xy[0] < obs["width"] and 0 <= xy[1] < obs["height"]):
+        raise Error("OUT_OF_BOUNDS")
+    return xy
+
+
+def drag(c, p, move_window=False):
+    before = c.request()
+    if before["left_down"] or before["right_down"] or before["held_item"]:
+        raise Error("INPUT_BUSY", applied=False)
+    if p.get("button", "left") != "left" or p.get("space", "viewport") != "viewport":
+        raise Error("INVALID_DRAG", applied=False)
+    source, destination = p["target"], p["to"]
+    item = window = None
+    if move_window:
+        window = select(before, source)
+        if window["role"] != "window" or not window["movable"]:
+            raise Error("NOT_MOVABLE")
+        handles = [
+            n
+            for n in before["nodes"]
+            if n["owner"] == window["id"]
+            and "drag" in n["actions"]
+            and n["role"] in ("image", "window")
+        ]
+        if not handles:
+            raise Error("NO_DRAG_HANDLE")
+        handle = max(handles, key=lambda n: n["w"] * n["h"])
+        source = handle["ref"]
+        x, y = validate_point(before, destination)
+        destination = [handle["px"] + x - window["x"], handle["py"] + y - window["y"]]
+    if isinstance(destination, list):
+        end = validate_point(before, destination)
+    else:
+        node = select(before, destination)
+        if not node["actionable"]:
+            raise Error("NOT_ACTIONABLE", target=node["ref"], reason=node["reason"])
+        end = [node["px"], node["py"]]
+    if isinstance(source, list):
+        start = validate_point(before, source)
+    else:
+        node = select(before, source)
+        if not node["actionable"]:
+            raise Error("NOT_ACTIONABLE", target=node["ref"], reason=node["reason"])
+        if "drag" not in node["actions"]:
+            raise Error("NOT_DRAGGABLE", target=node["ref"], applied=False)
+        source = node["ref"]
+        start = [node["px"], node["py"]]
+        if node["role"] == "item":
+            item = node["local"]
+    distance = max(abs(start[i] - end[i]) for i in (0, 1))
+    if not distance or (item and distance <= 5):
+        raise Error("DRAG_TOO_SHORT", applied=False)
+    pointer(c, "mousedown", {"target": source})
+    try:
+        pointer(c, "hover", {"target": destination})
+        mid = c.request(tree=False)
+        if item and (not mid["held_item"] or mid["held_item"]["serial"] != item):
+            raise Error("PICKUP_FAILED", applied=True)
+        if mid["held_item"] and mid["drop_target"] is None:
+            raise Error("INVALID_DROP", held_item=mid["held_item"], applied=True)
+        if window and mid["dragging"] != window["id"]:
+            raise Error("MOVE_FAILED", applied=True)
+    except Exception:
+        # Do not send an up over a different control after a failed move.
+        c.request("release", tree=False)
+        raise
+    try:
+        pointer(c, "mouseup", {"target": destination})
+    except Error as exc:
+        if exc.data["code"] in (
+            "NOT_FOUND",
+            "NOT_ACTIONABLE",
+            "AMBIGUOUS",
+            "STALE_REF",
+            "BLOCKED",
+        ):
+            c.request("release", tree=False)
+        raise
+    after = c.request(tree=bool(window))
+    if after["held_item"]:
+        raise Error("DROP_FAILED", held_item=after["held_item"], applied=True)
+    result = {
+        **small(after),
+        "from": start,
+        "to": end,
+        "held_item": mid["held_item"],
+        "drop_target": mid["drop_target"],
+    }
+    if window:
+        moved = select(after, window["ref"])
+        if [moved["x"], moved["y"]] != p["to"]:
+            raise Error("MOVE_FAILED", actual=[moved["x"], moved["y"]], applied=True)
+        result["window"] = {k: moved[k] for k in ("key", "ref", "x", "y", "w", "h")}
+    return result
+
+
 def capture(c, p):
     from PIL import ImageDraw
 
@@ -752,17 +853,8 @@ def execute(c, op, p):
         x = n["x"] + min(n["w"] - 1, round(n["w"] * p["value"] / 100))
         pointer(c, "click", {"target": [x, n["py"]]})
         return select(c.request(), p["target"])
-    if op == "drag":
-        destination = p["to"]
-        if not isinstance(destination, list):
-            n = select(c.request(), destination)
-            destination = [n["px"], n["py"]]
-        pointer(c, "mousedown", p)
-        try:
-            pointer(c, "hover", {"target": destination})
-        finally:
-            pointer(c, "mouseup", {"target": destination})
-        return small(c.request(tree=False))
+    if op in ("drag", "move"):
+        return drag(c, p, move_window=op == "move")
     if op in ("keydown", "keyup", "press"):
         mods = 0
         *prefix, key = p["key"].lower().split("+")
@@ -835,6 +927,7 @@ def execute(c, op, p):
     o = c.request(
         tree=op not in ("state", "status", "perf", "inventory", "world"),
         entities=op in ("inventory", "world", "diff"),
+        properties=op == "inventory",
     )
     if op == "snapshot":
         remember_ui(c, o)
@@ -872,27 +965,90 @@ def execute(c, op, p):
                 "voices",
             )
         }
+    if op == "gumps":
+        keys = (
+            "key",
+            "ref",
+            "gump_type",
+            "serial",
+            "local",
+            "server",
+            "active",
+            "x",
+            "y",
+            "w",
+            "h",
+            "layer",
+            "order",
+            "modal",
+            "movable",
+        )
+        return [
+            {k: n[k] for k in keys}
+            for n in o["nodes"]
+            if n["role"] == "window" and n["visible"]
+        ]
     if op == "world":
-        rows = [e for e in o["entities"] if e["distance"] <= p.get("range", 65535)]
-        player = o["player"]
-        if player:
-            for e in rows:
+        for k in ("range", "offset", "limit", "graphic", "container"):
+            if k in p and (type(p[k]) is not int or p[k] < 0):
+                raise Error("INVALID_FILTER", field=k)
+        if (
+            p.get("kind") not in (None, "mobile", "item")
+            or not 1 <= p.get("limit", 1) <= 512
+        ):
+            raise Error("INVALID_FILTER")
+        rows = []
+        for e in o["entities"]:
+            placed = e["mobile"] or e["container"] in (0, 0xFFFFFFFF)
+            if "kind" in p and e["mobile"] != (p["kind"] == "mobile"):
+                continue
+            if any(k in p and e[k] != p[k] for k in ("container", "graphic")):
+                continue
+            if "range" in p and (not placed or e["distance"] > p["range"]):
+                continue
+            if not placed:
+                e["distance"] = None
+            elif o["player"]:
+                player = o["player"]
                 dx, dy = e["x"] - player["x"], e["y"] - player["y"]
                 e["screen"] = [
                     o["width"] // 2 + 22 * (dx - dy),
                     o["height"] // 2 + 22 * (dx + dy) - 4 * (e["z"] - player["z"]),
                 ]
-        return rows
+            rows.append(e)
+        rows.sort(key=lambda e: e["serial"])
+        if "offset" not in p and "limit" not in p:
+            return rows
+        start = p.get("offset", 0)
+        end = start + p.get("limit", 100)
+        return {
+            "entities": rows[start:end],
+            "total": len(rows),
+            "next": end if end < len(rows) else None,
+        }
     if op == "inventory":
-
-        def children(serial, seen):
-            return [
-                dict(e, children=children(e["serial"], seen | {e["serial"]}))
-                for e in o["entities"]
-                if e["container"] == serial and e["serial"] not in seen
-            ]
-
-        return children(o["player"]["serial"], set()) if o["player"] else []
+        parent = p.get("container", o["player"]["serial"] if o["player"] else None)
+        if parent is None:
+            return []
+        if type(parent) is not int or not 0 < parent < 0xFFFFFFFF:
+            raise Error("INVALID_CONTAINER")
+        children = {}
+        for e in o["entities"]:
+            if not e["mobile"]:
+                children.setdefault(e["container"], []).append(e)
+        result = []
+        stack = [(parent, result)]
+        seen = {parent}
+        while stack:
+            serial, output = stack.pop()
+            for entry in children.get(serial, []):
+                if entry["serial"] in seen:
+                    continue
+                seen.add(entry["serial"])
+                node = dict(entry, distance=None, children=[])
+                output.append(node)
+                stack.append((entry["serial"], node["children"]))
+        return result
     if op == "audit":
         return list(audit(o))
     if op == "diff":
@@ -913,6 +1069,12 @@ def execute(c, op, p):
         return select(o, p["target"], True)
     node = select(o, p["target"], include_hidden=True)
     specs = {
+        "drag": {
+            "to": {
+                "required": True,
+                "description": "Viewport point or reachable control",
+            }
+        },
         "fill": {"text": {"type": "string", "required": True, "max_bytes": 4096}},
         "set": {
             "value": {"type": "integer", "required": True, "minimum": 0, "maximum": 100}
