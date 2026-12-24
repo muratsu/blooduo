@@ -604,3 +604,169 @@ test "session map gump pins plot and buttons" {
     let out = s.drain_outgoing()
     assert mcu_has_outgoing(out, 0x56)
 }
+
+test "world map repaint requests track movement zoom markers and map data" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let profile = classicuo.configuration.Profile.new()
+    profile.world_map_width = 400
+    profile.world_map_height = 400
+    profile.world_map_zoom_index = 4
+    s.set_profile(profile)
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.set_dataset_hooks(SessionDatasetHooks {
+        cliloc: .None,
+        tile_name: .None,
+        map_size: .Some(mcu_map_size_hook),
+        art_size: .None,
+    })
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    assert s.request_action(.OpenWorldMap)
+    let _ = s.tick(16.0f32)
+    let gid = s.world_map_gump_id()
+    assert gid != 0
+    let rev0 = s.world_map_revision()
+    assert rev0 >= 1u64
+    assert !s.world_map_render_dirty()
+    assert s.world_map_render_map() == 0
+    assert s.world_map_render_zoom() == 4
+    if s.world_map_render_center() is .Some(pt) {
+        assert pt.x == 1000 && pt.y == 1000
+    } else {
+        assert false
+    }
+
+    // Player movement recenters the following map and schedules a repaint.
+    if s.state.world.mobiles.get_cloned(0x1122_3344u64) is .Some(p) {
+        p.x = 1200
+        p.y = 1100
+        let _ = s.state.world.mobiles.insert(0x1122_3344u64, p)
+    } else {
+        assert false
+    }
+    let _ = s.tick(16.0f32)
+    let rev1 = s.world_map_revision()
+    assert rev1 > rev0
+    assert !s.world_map_render_dirty()
+    if s.world_map_render_center() is .Some(pt) {
+        assert pt.x == 1200 && pt.y == 1100
+    } else {
+        assert false
+    }
+    assert !s.p5.ui.controls[gid].invalidate_contents
+
+    // Wheel zoom marks the gump dirty immediately and repaints on the next tick.
+    s.world_map_mouse_wheel(.WheelScrollUp)
+    let rev2 = s.world_map_revision()
+    assert rev2 > rev1
+    assert s.world_map_render_dirty()
+    assert s.p5.ui.controls[gid].invalidate_contents
+    let _ = s.tick(16.0f32)
+    assert !s.world_map_render_dirty()
+    assert s.world_map_render_zoom() == 5
+    assert s.world_map_revision() == rev2
+
+    // Marker changes refresh the display marker count.
+    assert s.world_map_add_marker_on_player("Home")
+    assert s.world_map_render_dirty()
+    assert s.world_map_revision() > rev2
+    let _ = s.tick(16.0f32)
+    assert !s.world_map_render_dirty()
+    assert s.world_map_render_marker_count() == 1u64
+
+    // Explicit request update forces a repaint and refreshes dimensions/data rev.
+    let rev3 = s.world_map_revision()
+    s.world_map_request_update()
+    assert s.world_map_revision() == rev3 + 1u64
+    assert s.world_map_render_dirty()
+    let _ = s.tick(16.0f32)
+    assert !s.world_map_render_dirty()
+    assert s.world_map_render_data_revision() == s.map_data_revision()
+
+    // Changing the displayed map refreshes width/height and repaint revision.
+    let rev4 = s.world_map_revision()
+    s.world_map_change_map(1)
+    assert s.world_map_revision() > rev4
+    if s.world_map_state() is .Some(st) {
+        assert st.map_index == 1 && st.map_width == 2304 && st.map_height == 1600
+    } else {
+        assert false
+    }
+}
+
+test "minimap and world map refresh after live map data changes" {
+    provide { std.sys.MemFs } {
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.version = classicuo.utility.CV_6000
+        opts.maps_layouts = "64,32"
+        opts.add_preload("map0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE))
+        opts.add_preload("staidx0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE))
+        opts.add_preload("statics0.mul", Vec.new<u8>())
+        opts.add_preload("tiledata.mul", Vec.zeroed_u8(512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE))
+        opts.add_preload("hues.mul", Vec.zeroed_u8(classicuo.assets.HUES_GROUP_SIZE))
+        let radar = Vec.zeroed_u8(512u64 * 2u64)
+        radar.put_u16_le(0, 0x7C00)
+        radar.put_u16_le(5u64 * 2u64, 0x001F)
+        opts.add_preload("radarcol.mul", radar)
+        let set = classicuo.asset_set.UODataSet.load(opts)
+        assert set.maps_loaded()
+
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        if s.state.world.mobiles.get_cloned(0x1122_3344u64) is .Some(p) {
+            p.x = 3
+            p.y = 3
+            let _ = s.state.world.mobiles.insert(0x1122_3344u64, p)
+        }
+        s.set_dataset(move set)
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+
+        assert s.request_action(.OpenMiniMap)
+        let _ = s.tick(16.0f32)
+        let st = s.minimap_state() ?? return
+        let before = st.small_pixels ?? return
+        let red_before: u64 = 0
+        for px in before {
+            if px == 0xFF00_00FFu32 {
+                red_before += 1u64
+            }
+        }
+        assert red_before > 0u64
+
+        // World map baseline before the live data revision advances.
+        assert s.request_action(.OpenWorldMap)
+        let _ = s.tick(16.0f32)
+        let wm_rev = s.world_map_revision()
+        assert wm_rev >= 1u64
+        let data_rev = s.map_data_revision()
+
+        // Live map block writes land tile 5 (blue radar color) at (3,3).
+        let files = classicuo.world.UltimaLiveMapFiles.new()
+        files.map = Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE)
+        files.map.put_u16_le(4u64 + (3u64 * 8u64 + 3u64) * 3u64, 5u16)
+        files.staidx = Vec.filled<u8>(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE, 0xFF)
+        files.statics = Vec.new<u8>()
+        s.set_ultima_live_files(0, move files)
+        assert s.map_data_revision() > data_rev
+        ses_minimap_request_update(mut s)
+        let st2 = s.minimap_state() ?? return
+        let after = st2.small_pixels ?? return
+        let blue_after: u64 = 0
+        for px in after {
+            if px == 0xFFFF_0000u32 {
+                blue_after += 1u64
+            }
+        }
+        assert blue_after > 0u64
+
+        // World map request repaint picks up the new dataset revision.
+        ses_world_map_request_update(mut s)
+        assert s.world_map_revision() > wm_rev
+        assert s.world_map_render_dirty()
+        let _ = s.tick(16.0f32)
+        assert !s.world_map_render_dirty()
+        assert s.world_map_render_data_revision() == s.map_data_revision()
+    }
+}
