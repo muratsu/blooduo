@@ -1,0 +1,504 @@
+// Tests for app automation/live surfacing of recent session features and clipboard wiring.
+
+namespace classicuo.app
+
+priv fn surf_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn surf_packet(version: u32, id: u8, body: Vec<u8>) -> Vec<u8> {
+    let table = classicuo.network.PacketsTable.new(version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn surf_gump_packet(
+    version: u32,
+    sender: u32,
+    gump_id: u32,
+    x: i32,
+    y: i32,
+    layout: str,
+    lines: [str],
+) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(sender)
+    body.push_u32_be(gump_id)
+    body.push_u32_be(x.to_u32())
+    body.push_u32_be(y.to_u32())
+    body.push_u16_be(layout.len().to_u16())
+    body.push_str(layout)
+    body.push_u16_be(lines.len().to_u16())
+    for line in lines {
+        let units = std.utf16.utf8_to_utf16(line)
+        body.push_u16_be(units.len().to_u16())
+        for u in units {
+            body.push_u16_be(u)
+        }
+    }
+    surf_packet(version, 0xB0, body)
+}
+
+priv fn surf_stage_in_game(mut s: classicuo.session.Session, player_serial: u32) -> bool {
+    if !s.connect("alice", "secret") {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let list: Vec<u8> = []
+    list.push_byte(0)
+    list.push_u16_be(1)
+    list.push_u16_be(3)
+    surf_pad_ascii(mut list, "Atlantic", 32u64)
+    list.push_byte(50)
+    list.push_byte(1)
+    list.push_u32_be(0x0102_0304)
+    if s.feed_bytes(surf_packet(s.version, 0xA8, list).view_of()) != 1 {
+        return false
+    }
+    if !s.request_action(.SelectServer(1)) {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let relay: Vec<u8> = []
+    relay.push_u32_le(0x0102_0304)
+    relay.push_u16_be(2593)
+    relay.push_u32_be(0xDEAD_BEEF)
+    if s.feed_bytes(surf_packet(s.version, 0x8C, relay).view_of()) != 1 {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let chars: Vec<u8> = []
+    chars.push_byte(1)
+    surf_pad_ascii(mut chars, "Hero", 30u64)
+    for _ in 0..30u64 {
+        chars.push_byte(0)
+    }
+    chars.push_byte(0)
+    // Paladin/Necromancer tooltips feature flag keeps tooltip controller active.
+    chars.push_u32_be(0x0000_0020)
+    if s.feed_bytes(surf_packet(s.version, 0xA9, chars).view_of()) != 1 {
+        return false
+    }
+    if !s.request_action(.SelectCharacter(0)) {
+        return false
+    }
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let enter: Vec<u8> = []
+    enter.push_u32_be(player_serial)
+    enter.push_u32_be(0)
+    enter.push_u16_be(0x0190)
+    enter.push_u16_be(1000)
+    enter.push_u16_be(1000)
+    enter.push_u16_be(0)
+    enter.push_byte(0)
+    if s.feed_bytes(surf_packet(s.version, 0x1B, enter).view_of()) != 1 {
+        return false
+    }
+    if s.feed_bytes(surf_packet(s.version, 0x55, Vec.new()).view_of()) != 1 {
+        return false
+    }
+    let snap = s.snapshot()
+    snap.in_game && snap.player_serial == .Some(player_serial.to_u64())
+}
+
+priv fn surf_mega_cliloc_packet(version: u32, serial: u32, revision: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_be(1)
+    body.push_u32_be(serial)
+    body.push_u16_be(0x9999)
+    body.push_u32_be(revision)
+    body.push_u32_be(100)
+    body.push_u16_be(0)
+    body.push_u32_be(0)
+    surf_packet(version, 0xD6, body)
+}
+
+test "automation event ring maps recent session events with bounded metadata" {
+    let d = DebugState { dir: "/debug" }
+    debug_event(mut d, 5u64, .HtmlLink { url: "https://example.test/private-token" })
+    debug_event(mut d, 6u64, .JournalEntry {
+        name: "SecretSpeaker",
+        text: "secret journal body",
+        hue: 0x35,
+        text_type: .GuildAlly,
+        message_type: .Guild,
+        font: 5,
+        is_unicode: false,
+        time: 99u64,
+    })
+    debug_event(mut d, 7u64, .Opl {
+        serial: 0x4000_0001,
+        revision: 9,
+        name: "SecretSword",
+        data: "secret data",
+        name_cliloc: 1,
+    })
+    debug_event(mut d, 8u64, .MapChanged { map_index: 2 })
+    debug_event(mut d, 9u64, .MapDestroyed)
+    debug_event(mut d, 10u64, .Ability { serial: 1, index: 7, active: true })
+    debug_event(mut d, 11u64, .MarkerGoTo { x: 11, y: 22 })
+    debug_event(mut d, 12u64, .Cursor { graphic: 0xFFFF })
+
+    assert d.event_count == 8u64 && d.events.len() == 8u64
+    let html = d.events[0]
+    assert html.kind == "html-link"
+    assert html.size == "https://example.test/private-token".len()
+    let journal = d.events[1]
+    assert journal.kind == "journal"
+    assert journal.value == 0x35 && journal.size == 5u64
+    assert (journal.flags & 0xFFu64) == classicuo.game.MessageType.Guild.code().to_u64()
+    assert ((journal.flags >> 16u64) & 0xFFu64) == classicuo.game.TextType.GuildAlly.code().to_u64()
+    assert (journal.flags & 0x100u64) == 0u64
+    assert journal.time == 99u64
+    let opl = d.events[2]
+    assert opl.kind == "opl" && opl.value == 0x4000_0001i64
+    assert opl.size == 9u64 && opl.flags == "SecretSword".len()
+    assert d.events[3].kind == "map-changed" && d.events[3].value == 2
+    assert d.events[4].kind == "map-destroyed"
+    assert d.events[5].kind == "ability" && d.events[5].value == 7 && d.events[5].size == 1u64
+    assert d.events[6].kind == "marker-goto" && d.events[6].value == 11 && d.events[6].size == 22u64
+    assert d.events[7].kind == "cursor" && d.events[7].value == 0xFFFF
+
+    let encoded = std.json.encode(d.events)
+    assert !encoded.contains("private-token")
+    assert !encoded.contains("SecretSpeaker")
+    assert !encoded.contains("secret journal body")
+    assert !encoded.contains("SecretSword")
+    assert !encoded.contains("secret data")
+}
+
+test "interactive login and chat clipboard share session clipboard" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let version = classicuo.utility.CV_706000
+        let settings = classicuo.configuration.Settings.new()
+        settings.client_version = "7.0.60.0"
+        let profile = classicuo.configuration.Profile.new()
+        let live_settings = settings.clone()
+        let live_profile = profile.clone()
+        let rt = app11_live_start(version, 0u32, live_settings, live_profile, "offline", 0u16, 640, 480, 60, .None)?
+        rt.automation.offline = true
+        if rt.interactive is .Some(state) {
+            assert state.login.focus_field(.Account)
+        } else {
+            assert false
+        }
+        rt.session.set_clipboard("PasteMe")
+        app8_live_apply_event(mut rt, .KeyDown { key: classicuo.input.KEY_A, mods: classicuo.input.MOD_CTRL })
+        app8_live_apply_event(mut rt, .KeyUp { key: classicuo.input.KEY_A, mods: classicuo.input.MOD_CTRL })
+        app8_live_apply_event(mut rt, .KeyDown { key: classicuo.input.KEY_V, mods: classicuo.input.MOD_CTRL })
+        app8_live_apply_event(mut rt, .KeyUp { key: classicuo.input.KEY_V, mods: classicuo.input.MOD_CTRL })
+        if rt.interactive is .Some(state) {
+            assert state.login.account == "PasteMe"
+            assert state.login.clipboard_text() == "PasteMe"
+        } else {
+            assert false
+        }
+        rt.session.clear_clipboard()
+        app8_live_apply_event(mut rt, .KeyDown { key: classicuo.input.KEY_A, mods: classicuo.input.MOD_CTRL })
+        app8_live_apply_event(mut rt, .KeyUp { key: classicuo.input.KEY_A, mods: classicuo.input.MOD_CTRL })
+        app8_live_apply_event(mut rt, .KeyDown { key: classicuo.input.KEY_C, mods: classicuo.input.MOD_CTRL })
+        app8_live_apply_event(mut rt, .KeyUp { key: classicuo.input.KEY_C, mods: classicuo.input.MOD_CTRL })
+        assert rt.session.clipboard_text() == "PasteMe"
+        app8_live_shutdown(mut rt)
+
+        let state = app11_interactive_new(classicuo.configuration.Settings.new(), version, 640, 480, .None)
+        let session = classicuo.session.Session.new(classicuo.configuration.Settings.new())
+        state.chat_text = "hello"
+        assert app11_apply_chat_clipboard(mut state, mut session, classicuo.input.KEY_C, classicuo.input.MOD_CTRL)
+        assert session.clipboard_text() == "hello"
+        session.set_clipboard("world\r\n")
+        assert app11_apply_chat_clipboard(mut state, mut session, classicuo.input.KEY_V, classicuo.input.MOD_CTRL)
+        assert state.chat_text == "helloworld "
+        assert app11_apply_chat_clipboard(mut state, mut session, classicuo.input.KEY_X, classicuo.input.MOD_CTRL)
+        assert state.chat_text.is_empty()
+        assert session.clipboard_text() == "helloworld "
+        assert !app11_apply_chat_clipboard(mut state, mut session, classicuo.input.KEY_C, 0u32)
+    }
+}
+
+test "live observation and report surface tooltip html ultima live journal audio motion clipboard" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+    } {
+        let version = classicuo.utility.CV_706000
+        let settings = classicuo.configuration.Settings.new()
+        settings.username = "alice"
+        settings.password = "secret"
+        settings.client_version = "7.0.60.0"
+        let profile = classicuo.configuration.Profile.new()
+        let live_settings = settings.clone()
+        let live_profile = profile.clone()
+        let rt = app11_live_start(version, 0u32, live_settings, live_profile, "offline", 0u16, 640, 480, 60, .None)?
+        rt.automation.offline = true
+        rt.automation.dir = "/debug"
+        let player_serial = 0x1122_3344u32
+        assert surf_stage_in_game(mut rt.session, player_serial)
+        let _ = rt.session.drain_outgoing()
+        let _ = rt.session.drain_events()
+        rt.session.resize(640, 480)
+        rt.session.set_clipboard("shared clipboard")
+
+        // Standard journal open before switching to the alternate resizable journal.
+        let _ = rt.session.request_action(.OpenJournal)
+        assert rt.session.journal_standard_open()
+        // UltimaLive state fields.
+        let ul = rt.session.ultima_live
+        let _ = ul.apply_login_confirmation("ShardA", "/data")
+        ul.valid_maps.push(0u8)
+        rt.session.ultima_live = ul
+
+        // World OPL hover tooltip with layout after delay.
+        let _ = rt.session.request_action(.Input(.MouseMove { x: 320, y: 240 }))
+        let _ = rt.session.tick(16.0f32)
+        let cliloc = surf_mega_cliloc_packet(version, player_serial, 7)
+        assert rt.session.feed_bytes(cliloc.view_of()) == 1
+        assert rt.session.snapshot().opl_properties == 1u64
+        let _ = rt.session.tick(16.0f32)
+        let _ = rt.session.tick(300.0f32)
+        assert rt.session.tooltip_serial() == .Some(player_serial)
+        assert rt.session.tooltip_visible()
+        assert rt.session.tooltip_ready(rt.session.snapshot().now_ms.to_u64())
+        assert rt.session.tooltip_serial() == .Some(player_serial)
+
+        // HTML control + link click emits SessionEvent.HtmlLink.
+        let layout = "htmlgump 10 10 240 80 0 1 1\n"
+        let html_text = "<body link=\"#FF00FF00\"><a href=\"https://example.test/help\">Support</a>"
+        let gump_packet = surf_gump_packet(
+            version,
+            0x45,
+            8,
+            20,
+            30,
+            layout,
+            [html_text],
+        )
+        assert rt.session.feed_bytes(gump_packet.view_of()) == 1
+        let ids = rt.session.html_control_ids()
+        assert ids.len() == 1 && rt.session.html_control_count() == 1
+        let html_id = ids[0]
+        let hs = rt.session.ui_control(html_id) ?? {
+            assert false
+            return
+        }
+        rt.session.ui_mouse_move(hs.screen_x + 5, hs.screen_y + 5)
+        rt.session.ui_mouse_down(hs.screen_x + 5, hs.screen_y + 5, .Left)
+        rt.session.ui_mouse_up(hs.screen_x + 5, hs.screen_y + 5, .Left)
+        assert rt.session.html_link_click_count() == 1
+
+        // Auto-walk target stays active before any walk confirmation.
+        assert rt.session.request_action(.WalkTo { x: 1005, y: 1000, z: 0, distance: 1 })
+
+        // Audio: login mode, war music, positioned sound.
+        rt.session.stop_music()
+        rt.session.play_login_music()
+        assert rt.session.request_action(.ChangeWarMode { war: true })
+        let sound: Vec<u8> = []
+        sound.push_byte(0)
+        sound.push_u16_be(16)
+        sound.push_u16_be(32)
+        sound.push_u16_be(1005)
+        sound.push_u16_be(1000)
+        sound.push_u16_be(0)
+        assert rt.session.feed_bytes(surf_packet(version, 0x54, sound).view_of()) == 1
+
+        // Offline prepare drains events into adapter + automation ring, then ticks.
+        app8_live_prepare(mut rt)
+        assert rt.audio.login_music_calls == 1u64
+        assert rt.audio.war_music_calls == 1u64
+        assert rt.audio.positioned_sound_calls == 1u64
+        assert rt.session.music_is_war()
+        let mut_saw_html = false
+        for ev in rt.automation.events {
+            if ev.kind == "html-link" {
+                mut_saw_html = true
+            }
+        }
+        assert mut_saw_html
+
+        // Re-show world tooltip after prepare tick moved mouse over the HTML control.
+        let _ = rt.session.request_action(.Input(.MouseMove { x: 320, y: 240 }))
+        let _ = rt.session.tick(16.0f32)
+        let _ = rt.session.tick(300.0f32)
+        assert rt.session.tooltip_visible()
+        assert rt.session.tooltip_serial() == .Some(player_serial)
+
+        // Follow target state via server 0x15.
+        let follow: Vec<u8> = []
+        follow.push_u32_be(0)
+        follow.push_u32_be(0x22)
+        assert rt.session.feed_bytes(surf_packet(version, 0x15, follow).view_of()) == 1
+
+        // Alternate journal + metadata entry using profile font overrides.
+        let alt_profile = classicuo.configuration.Profile.new()
+        alt_profile.use_alternate_journal = true
+        alt_profile.override_all_fonts = true
+        alt_profile.chat_font = 5
+        alt_profile.override_all_fonts_is_unicode = false
+        rt.session.set_profile(alt_profile)
+        let talk: Vec<u8> = []
+        talk.push_u32_be(0xFFFF_FFFF)
+        talk.push_u16_be(0)
+        talk.push_byte(1)
+        talk.push_u16_be(0x0044)
+        talk.push_u16_be(3)
+        surf_pad_ascii(mut talk, "SYSTEM", 30u64)
+        talk.push_str("journal body")
+        assert rt.session.feed_bytes(surf_packet(version, 0x1C, talk).view_of()) == 1
+        assert rt.session.snapshot().journal_entries == 1u64
+        let expected_entry = rt.session.journal_latest() ?? {
+            assert false
+            return
+        }
+        assert expected_entry.font == 5u8 && !expected_entry.is_unicode
+        let _ = rt.session.request_action(.OpenJournal)
+        assert rt.session.journal_alternate_open()
+        let o = debug_observe(rt)
+        assert o.tooltip_visible && o.tooltip_ready
+        assert o.tooltip_serial == .Some(player_serial)
+        assert o.tooltip_chars > 0u64
+        assert o.tooltip_has_layout && o.tooltip_layout_w > 0 && o.tooltip_layout_h > 0
+        assert o.opl_properties == 1u64
+        assert o.html_controls == 1u64 && o.html_link_clicks == 1u64
+        assert o.ultima_live_active && o.ultima_live_maps == 1u64
+        assert o.map_patches == rt.session.snapshot().map_patches
+        assert o.journal_entries == 1u64
+        assert o.journal_standard_open && o.journal_alternate_open
+        assert o.journal_latest_font == 5u8 && !o.journal_latest_unicode
+        assert o.journal_latest_type == expected_entry.text_type.code()
+        assert o.journal_latest_message_type == expected_entry.message_type.code()
+        assert o.journal_latest_time == expected_entry.time
+        assert o.clipboard_chars == "shared clipboard".len()
+        assert o.auto_walk && o.auto_walk_x == 1005 && o.auto_walk_y == 1000
+        assert o.auto_walk_distance == 1
+        assert o.following && o.following_target == .Some(0x22u32)
+        assert !o.audio_login_music && o.audio_war_music
+        assert o.audio_login_music_calls == 1u64
+        assert o.audio_war_music_calls == 1u64
+        assert o.audio_positioned_calls == 1u64
+        let encoded = std.json.encode(o)
+        assert !encoded.contains("shared clipboard")
+
+        let report = app8_live_report(rt, App8FinishResult {
+            recorded: false,
+            png_bytes: 0,
+            write_error: "",
+        })
+        assert report.audio_login_calls == 1u64
+        assert report.audio_war_calls == 1u64
+        assert report.audio_positioned_calls == 1u64
+        assert report.audio_music_is_login == false && report.audio_music_is_war
+        assert report.ultima_live_active && report.ultima_live_maps == 1u64
+        assert report.map_patches == rt.session.snapshot().map_patches
+        assert report.html_controls == 1u64 && report.html_link_clicks == 1u64
+        assert report.tooltip_visible && report.tooltip_ready && report.tooltip_chars > 0u64
+        assert report.opl_properties == 1u64
+        assert report.journal_entries == 1u64
+        assert report.journal_standard_open && report.journal_alternate_open
+        assert report.journal_latest_font == 5u8 && !report.journal_latest_unicode
+        assert report.journal_latest_type == expected_entry.text_type.code()
+        assert report.journal_latest_time == expected_entry.time
+        assert report.clipboard_chars == "shared clipboard".len()
+        assert report.auto_walk && report.auto_walk_x == 1005 && report.auto_walk_y == 1000
+        assert report.auto_walk_distance == 1
+        assert report.following && report.following_target == .Some(0x22u32)
+        app8_live_shutdown(mut rt)
+    }
+}
+
+test "live observation and report surface applied map patches" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+    } {
+        let version = classicuo.utility.CV_706000
+        let settings = classicuo.configuration.Settings.new()
+        settings.client_version = "7.0.60.0"
+        let profile = classicuo.configuration.Profile.new()
+        let live_settings = settings.clone()
+        let live_profile = profile.clone()
+        let rt = app11_live_start(version, 0u32, live_settings, live_profile, "offline", 0u16, 640, 480, 60, .None)?
+        rt.automation.offline = true
+        assert surf_stage_in_game(mut rt.session, 0x1122_3344u32)
+        let _ = rt.session.drain_outgoing()
+        let _ = rt.session.drain_events()
+
+        let loader = classicuo.assets.MapLoader.new("64,32;64,32;64,32")
+        let idx_data = Vec.filled<u8>(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE, 0)
+        assert loader.build_map_blocks(0u64, false, 100, [], 10, idx_data.view_of(), 20, 500)
+        assert loader.build_map_blocks(1u64, false, 100, [], 11, idx_data.view_of(), 21, 500)
+        rt.session.set_map_loader(move loader)
+        let map_difl: Vec<u8> = []
+        map_difl.push_u32_le(1)
+        map_difl.push_u32_le(5)
+        let map_dif = Vec.filled<u8>(
+            classicuo.assets.MAP_BLOCK_SIZE * 2u64,
+            0,
+        )
+        rt.session.add_map_patch_files(classicuo.assets.MapPatchFiles.new(
+            map_difl,
+            map_dif,
+            [],
+            [],
+            [],
+        ))
+        assert rt.session.request_action(.SetMapIndex { map_index: 1 })
+        let patch_body: Vec<u8> = []
+        patch_body.push_u16_be(0x18)
+        patch_body.push_u32_be(2)
+        patch_body.push_u32_be(0)
+        patch_body.push_u32_be(1)
+        patch_body.push_u32_be(0)
+        patch_body.push_u32_be(0)
+        assert rt.session.feed_bytes(surf_packet(version, 0xBF, patch_body).view_of()) == 1
+        let snap = rt.session.snapshot()
+        assert snap.map_index == .Some(1) && snap.map_patches == 2
+        let o = debug_observe(rt)
+        assert o.map_patches == 2
+        let report = app8_live_report(rt, App8FinishResult {
+            recorded: false,
+            png_bytes: 0,
+            write_error: "",
+        })
+        assert report.map_patches == 2
+        assert report.map_index == .Some(1)
+        app8_live_shutdown(mut rt)
+    }
+}
