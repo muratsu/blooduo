@@ -1,0 +1,549 @@
+// Tests for options/macro gumps, paperdoll interactions, party UI and local extra gumps.
+
+namespace classicuo.session
+
+priv fn opp_has_log(events: [SessionEvent], message: str) -> bool {
+    for ev in events {
+        if ev is .Log { message: m } {
+            if m == message {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn opp_find_paperdoll_gump(s: Session) -> u64 {
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].gump_type == .PaperDoll
+        {
+            return i
+        }
+    }
+    999999
+}
+
+priv fn opp_double_click_control(mut s: Session, id: u64) -> bool {
+    if id >= s.p5.ui.controls.len() || s.p5.ui.controls[id].is_disposed {
+        return false
+    }
+    let w = s.p5.ui.controls[id].width
+    let h = s.p5.ui.controls[id].height
+    let x = s.p5.ui.screen_x(id) + (if w > 0 { w / 2 } else { 5 })
+    let y = s.p5.ui.screen_y(id) + (if h > 0 { h / 2 } else { 5 })
+    s.ui_mouse_move(x, y)
+    let _ = s.ui_mouse_double_click(x, y, .Left)
+    true
+}
+
+priv fn opp_inject_paperdoll(mut s: Session, serial: u32, can_lift: bool) -> u64 {
+    let pd: Vec<u8> = []
+    pd.push_u32_be(serial)
+    ses_pad_ascii(mut pd, "Hero", 60)
+    pd.push_byte(if can_lift { 0x02 } else { 0x00 })
+    let _ = ses_inject(mut s, 0x88, pd)
+    let _ = s.tick(16.0f32)
+    opp_find_paperdoll_gump(s)
+}
+
+test "options gump ui interactions apply defaults and open paths" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(1024, 768)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let gid = ses_options_open_gump(mut s, 0)
+    assert gid != 0u64 && s.options_is_open()
+    assert s.options_gump_id() == .Some(gid)
+    assert s.options_active_tab() == .Some(.General)
+    assert s.p5.ui.controls[gid].width == classicuo.gumps.OPTIONS_WIDTH
+    assert s.p5.ui.controls[gid].height == classicuo.gumps.OPTIONS_HEIGHT
+    let snap = s.ui_snapshot()
+    assert snap.controls[gid].gump_type == .None
+    let gui = s.extras.options_ui.clone() ?? OptionsGumpUi {
+        gump: 0,
+        state: classicuo.gumps.OptionsState.new(
+            s.profile.clone(),
+            s.extras.global_profile,
+            s.settings.clone(),
+            classicuo.gumps.OptionsEnvironment.new(),
+        ),
+        controls: Vec.new(),
+        actions: Vec.new(),
+        nav_buttons: Vec.new(),
+        apply_button: 0,
+        ok_button: 0,
+        cancel_button: 0,
+        default_button: 0,
+        info_bar_controls: Vec.new(),
+        active_page: 1,
+    }
+    assert gui.controls.len() == 181
+    assert gui.nav_buttons.len() == 13
+    assert gui.apply_button != 0 && gui.ok_button != 0 && gui.cancel_button != 0 && gui.default_button != 0
+    assert gui.actions.len() == 7
+    let highlight = s.options_control_id(.HighlightObjects) ?? 0
+    assert highlight != 0u64
+    assert !s.options_value_bool(.HighlightObjects)
+
+    // Clicking a checkbox updates the draft state and emits a change log.
+    let _ = s.drain_events()
+    assert s.ui_click_control(highlight)
+    assert s.options_value_bool(.HighlightObjects)
+    let ev1 = s.drain_events()
+    assert opp_has_log(ev1, "options_changed")
+
+    // Apply keeps the gump open and commits to profile/global/settings.
+    assert s.ui_click_control(gui.apply_button)
+    assert s.profile.highlight_game_objects
+    assert s.options_is_open()
+    let ev2 = s.drain_events()
+    assert opp_has_log(ev2, "options_applied")
+    assert opp_has_log(ev2, "profile_saved")
+    assert opp_has_log(ev2, "macros_saved")
+
+    // Sound checkbox off then OK disposes and applies the sound setting/effect.
+    let sounds = s.options_control_id(.EnableSounds) ?? 0
+    assert s.ui_click_control(sounds)
+    assert !s.options_value_bool(.EnableSounds)
+    assert s.ui_click_control(gui.ok_button)
+    assert !s.options_is_open()
+    assert !s.profile.enable_sound
+    assert s.p5.ui.controls[gid].is_disposed
+    let ev3 = s.drain_events()
+    assert opp_has_log(ev3, "stop_sounds")
+    assert opp_has_log(ev3, "options_applied")
+
+    // Tab switch via nav button updates active tab; default resets the tab values.
+    let gid2 = ses_options_open_gump(mut s, 1)
+    let gui2 = s.extras.options_ui.clone() ?? gui
+    assert s.p5.ui.controls[gid2].active_page == 1
+    assert s.ui_click_control(gui2.nav_buttons[1])
+    assert s.p5.ui.controls[gid2].active_page == 2
+    assert s.options_active_tab() == .Some(.Sound)
+    assert s.options_default_tab(.Sound)
+    assert s.options_value_bool(.EnableSounds)
+    assert s.options_value_int(.MusicVolume) == 100
+    // Cancel disposes without applying current draft.
+    let _ = s.ui_click_control(gui2.cancel_button)
+    assert !s.options_is_open()
+    assert !s.profile.enable_sound
+
+    // RequestSettings opens at the requested page; paperdoll Options button opens it too.
+    assert s.request_action(.RequestSettings { page: 2 })
+    assert s.options_is_open() && s.options_active_tab() == .Some(.Sound)
+    let _ = s.options_close()
+    let pd_gid = opp_inject_paperdoll(mut s, 0x1122_3344, true)
+    let opts_btn: u64 = 0
+    if s.paperdoll_states.get_cloned(pd_gid) is .Some(pd) {
+        for i in 0..pd.button_controls.len() {
+            if s.p5.ui.controls[pd.button_controls[i]].button.button_id == 1 {
+                opts_btn = pd.button_controls[i]
+            }
+        }
+    }
+    assert opts_btn != 0u64
+    assert s.ui_click_control(opts_btn)
+    assert s.options_is_open() && s.options_active_tab() == .Some(.General)
+    let _ = s.options_close()
+
+    // GameActionEvent.OpenSettings opens/refocuses the gump.
+    let ctx = ses_action_context(s)
+    let events = classicuo.world.open_settings(3, ctx)
+    ses_apply_game_events(mut s, events)
+    assert s.options_is_open() && s.options_active_tab() == .Some(.Video)
+
+    // Macro gump open/action path uses a real MacroGump + MacroControl.
+    let _ = s.drain_events()
+    assert s.request_action(.OpenMacroGump { name: "Options" })
+    assert opp_has_log(s.drain_events(), "open_macro_gump")
+    assert s.extras.macro_ui is .Some(_)
+    if s.extras.macro_ui is .Some(m) {
+        assert m.name == "Options"
+        assert s.p5.ui.controls[m.gump].kind == .Gump
+        assert m.control.macro.name == "Options"
+    }
+    let _ = s.drain_events()
+    ses_apply_game_events(mut s, classicuo.world.open_macro_gump("Combat"))
+    assert s.extras.macro_ui is .Some(_)
+    assert s.extras.macro_ui is .Some(m2) && m2.name == "Combat"
+}
+
+test "paperdoll double click controls books preview and delayed click" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    s.p5.features.paperdoll_books = true
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let gid = opp_inject_paperdoll(mut s, 0x1122_3344, true)
+    assert gid != 999999
+    let pd = s.paperdoll_states.get_cloned(gid) ?? classicuo.gumps.PaperDollGump.new(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        0,
+        classicuo.gumps.PaperDollInit { can_lift: true, initial_war_mode: false },
+        0,
+        0,
+        s.p5.features.clone(),
+        s.profile.clone(),
+    )
+    assert pd.party_manifest_pic != 0
+    assert pd.combat_book is .Some(_) && pd.racial_abilities_book is .Some(_)
+
+    // Party manifest opens the party gump centered; second click focuses it.
+    assert opp_double_click_control(mut s, pd.party_manifest_pic)
+    let _ = s.tick(16.0f32)
+    assert s.party_gump_id() is .Some(_)
+    let party_gid = s.party_gump_id() ?? 0
+    assert s.extras.party_gump is .Some(_)
+    assert s.p5.ui.controls[party_gid].x == 640 / 2 - 272
+    assert s.p5.ui.controls[party_gid].y == 480 / 2 - 240
+    assert opp_double_click_control(mut s, pd.party_manifest_pic)
+    let _ = s.tick(16.0f32)
+    assert s.party_gump_id() == .Some(party_gid)
+    let _ = ses_party_dispose_gump(mut s)
+    assert s.party_gump_id() is .None
+
+    // Combat book opens from the paperdoll icon and exposes pages/actions.
+    if pd.combat_book is .Some(cb) {
+        assert opp_double_click_control(mut s, cb)
+        let _ = s.tick(16.0f32)
+        assert s.extras.combat_book is .Some(_)
+        let state = ses_action_ui_state(s)
+        assert state.combat_book_open && state.paperdoll_open
+        if s.extras.combat_book is .Some(book) {
+            let before = book.active_page
+            let right = book.page_corner_right
+            if right < s.p5.ui.controls.len() {
+                let x = s.p5.ui.screen_x(right) + 5
+                let y = s.p5.ui.screen_y(right) + 5
+                s.ui_mouse_move(x, y)
+                s.ui_mouse_down(x, y, .Left)
+                s.ui_mouse_up(x, y, .Left)
+                let _ = s.tick(16.0f32)
+                assert s.extras.combat_book is .Some(book2) && book2.active_page != before
+            }
+        }
+    } else {
+        assert false
+    }
+
+    // Close the combat book before clicking through to the paperdoll behind it.
+    if s.extras.combat_book is .Some(book) {
+        s.p5.ui.dispose(book.gump)
+        s.extras.combat_book = .None
+    }
+    // Racial abilities book opens from the paperdoll icon.
+    if pd.racial_abilities_book is .Some(rb) {
+        assert opp_double_click_control(mut s, rb)
+        let _ = s.tick(16.0f32)
+        assert s.extras.racial_book is .Some(_)
+    } else {
+        assert false
+    }
+
+    if s.extras.racial_book is .Some(book) {
+        s.p5.ui.dispose(book.id)
+        s.extras.racial_book = .None
+    }
+    // Profile and virtue double-clicks still send their packets.
+    let _ = s.drain_outgoing()
+    assert opp_double_click_control(mut s, pd.profile_pic)
+    let out = s.drain_outgoing()
+    assert ses_find_outgoing(out, 0xB8) is .Some(_)
+    assert opp_double_click_control(mut s, pd.virtue_menu_pic)
+    let out2 = s.drain_outgoing()
+    assert ses_find_outgoing(out2, 0xB1) is .Some(_)
+
+    // Fake item preview appears while holding a wearable over the paperdoll, then
+    // clears when the mouse exits the gump.
+    let item = classicuo.world.WorldItem.new(0x4000_0100)
+    item.graphic = 0x1415
+    item.hue = 0x0444
+    item.layer = .Helmet
+    item.is_wearable = true
+    item.x = 1000
+    item.y = 1000
+    s.state.world.items.insert(0x4000_0100, item)
+    assert ses_world_pick_up(mut s, 0x4000_0100, 0, false)
+    assert s.state.cursor.item_hold.is_enabled()
+    let gx = s.p5.ui.controls[gid].x
+    let gy = s.p5.ui.controls[gid].y
+    s.ui_mouse_move(gx + 20, gy + 20)
+    let _ = s.tick(16.0f32)
+    assert s.paperdoll_states.get_cloned(gid) is .Some(_)
+    if s.paperdoll_states.get_cloned(gid) is .Some(pd_hold) {
+        assert pd_hold.has_fake_item
+    } else {
+        assert false
+    }
+    if s.extras.paperdoll_interactables.get_cloned(gid) is .Some(inter) {
+        assert inter.has_fake_item
+    }
+    s.ui_mouse_move(5, 5)
+    let _ = s.tick(16.0f32)
+    assert s.paperdoll_states.get_cloned(gid) is .Some(_)
+    if s.paperdoll_states.get_cloned(gid) is .Some(pd_exit) {
+        assert !pd_exit.has_fake_item
+    } else {
+        assert false
+    }
+    // Return the held item to avoid affecting later assertions.
+    let _ = ses_world_drop_held_at(mut s, 0xFFFF, 0xFFFF, 0, 0)
+}
+
+test "paperdoll equipment pickup uses equipment_update decisions and delayed click" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_outgoing()
+    let gid = opp_inject_paperdoll(mut s, 0x1122_3344, true)
+    assert gid != 999999
+
+    // Give the player a helmet and refresh the paperdoll control tree.
+    let helmet = classicuo.world.WorldItem.new(0x4000_0200)
+    helmet.graphic = 0x1415
+    helmet.layer = .Helmet
+    helmet.is_wearable = true
+    helmet.container = 0x1122_3344
+    let _ = s.state.world.items.insert(0x4000_0200, helmet)
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(m) {
+        m.children.push(0x4000_0200)
+        let _ = s.state.world.mobiles.insert(0x1122_3344, m)
+    }
+    s.p5.ui.controls[gid].invalidate_contents = true
+    let _ = s.tick(16.0f32)
+    assert s.paperdoll_states.get_cloned(gid) is .Some(_)
+    let equip_ctrl: u64 = 0
+    if s.extras.paperdoll_interactables.get_cloned(gid) is .Some(pd) {
+        for i in 0..pd.equipment.len() {
+            if pd.equipment[i].serial == 0x4000_0200 {
+                equip_ctrl = pd.equipment[i].control
+            }
+        }
+    }
+    assert equip_ctrl != 0u64
+    // Clicking (not dragging) a selected item schedules the delayed object click,
+    // which fires a single-click after its timer with tooltips disabled.
+    let ex = s.p5.ui.screen_x(equip_ctrl) + 20
+    let ey = s.p5.ui.screen_y(equip_ctrl) + 20
+    s.ui_mouse_move(ex, ey)
+    s.ui_mouse_down(ex, ey, .Left)
+    s.ui_mouse_up(ex, ey, .Left)
+    assert s.extras.selected_object.object_serial == .Some(0x4000_0200)
+    assert s.extras.delayed_click.is_enabled
+    assert s.extras.delayed_click.serial == 0x4000_0200
+    s.p5.features.tooltips_enabled = false
+    let _ = s.drain_outgoing()
+    let _ = s.tick(400.0f32)
+    assert !s.extras.delayed_click.is_enabled
+    assert ses_find_outgoing(s.drain_outgoing(), 0x09) is .Some(_)
+
+    // Refresh the paperdoll item then drag the equipment; equipment_update's
+    // can_lift/drag decision queues a pickup request.
+    let _ = s.drain_outgoing()
+    let ex2 = s.p5.ui.screen_x(equip_ctrl) + 4
+    let ey2 = s.p5.ui.screen_y(equip_ctrl) + 4
+    s.ui_mouse_move(ex2, ey2)
+    s.ui_mouse_down(ex2, ey2, .Left)
+    s.ui_mouse_move(ex2 + 15, ey2 + 10)
+    let _ = s.tick(16.0f32)
+    assert ses_find_outgoing(s.drain_outgoing(), 0x07) is .Some(_)
+    if s.state.cursor.item_hold.is_enabled() {
+        let _ = ses_world_drop_held_at(mut s, 0xFFFF, 0xFFFF, 0, 0)
+    }
+}
+
+test "party gump invite ui roster and request packets" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(1024, 768)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    s.profile.party_invite_gump = true
+    ses_sync_all(mut s)
+
+    // Party add packet creates/updates the party roster with names from world.
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(m) {
+        m.name = "Hero"
+        let _ = s.state.world.mobiles.insert(0x1122_3344, m)
+    }
+    if s.state.world.mobiles.get_cloned(0x10) is .Some(m) {
+        m.name = "Alice"
+        m.x = 1000
+        m.y = 1000
+        let _ = s.state.world.mobiles.insert(0x10, m)
+    } else {
+        let m = classicuo.world.WorldMobile.new(0x10)
+        m.name = "Alice"
+        m.x = 1000
+        m.y = 1000
+        let _ = s.state.world.mobiles.insert(0x10, m)
+    }
+    if s.state.world.mobiles.get_cloned(0x20) is .Some(m) {
+        m.name = "Bob"
+        m.x = 1000
+        m.y = 1000
+        let _ = s.state.world.mobiles.insert(0x20, m)
+    } else {
+        let m = classicuo.world.WorldMobile.new(0x20)
+        m.name = "Bob"
+        m.x = 1000
+        m.y = 1000
+        let _ = s.state.world.mobiles.insert(0x20, m)
+    }
+    let add: Vec<u8> = []
+    add.push_u16_be(6)
+    add.push_byte(1)
+    add.push_byte(3)
+    add.push_u32_be(0x10)
+    add.push_u32_be(0x20)
+    add.push_u32_be(0x1122_3344)
+    assert ses_inject(mut s, 0xBF, add) == 1
+    assert s.snapshot().party_members == 3
+    assert s.ctx3.party.member_name(0) == .Some("Alice")
+    assert s.ctx3.party.member_name(1) == .Some("Bob")
+
+    // Open the party gump through the paperdoll party manifest and click buttons.
+    let _ = s.drain_events()
+    let gid = ses_party_open_gump(mut s, 20, 20)
+    assert gid != 0u64 && s.party_gump_id() == .Some(gid)
+    assert opp_has_log(s.drain_events(), "open_party_gump")
+    let party_state = s.extras.party_gump.clone() ?? classicuo.gumps.PartyGumpState {
+        id: 0,
+        can_loot: false,
+    }
+    assert party_state.member_labels.len() == 10
+    assert s.p5.ui.controls[party_state.member_labels[0]].label.text == "Alice"
+    assert s.p5.ui.controls[party_state.member_labels[1]].label.text == "Bob"
+
+    // Tell button sets chat text, empty slot prints message, loot toggles and updates.
+    let _ = s.drain_outgoing()
+    assert s.ui_click_control(party_state.tell_buttons[0])
+    let _ = s.tick(16.0f32)
+    assert s.party_chat_text() == "/1 "
+    assert s.ui_click_control(party_state.tell_buttons[5])
+    let _ = s.tick(16.0f32)
+    let ev_print = s.drain_events()
+    let saw_print = false
+    for ev in ev_print {
+        if ev is .Message { text, .. } {
+            if text == "There is no one in that party slot." {
+                saw_print = true
+            }
+        }
+    }
+    assert saw_print
+    // Loot toggle (button 3) rebuilds after tick and dispose/ok sends loot change.
+    let party_state2 = s.extras.party_gump.clone() ?? party_state
+    let before_loot = party_state2.can_loot
+    assert s.ui_click_control(party_state2.loot_button)
+    let _ = s.tick(16.0f32)
+    let party_state3 = s.extras.party_gump.clone() ?? party_state2
+    assert party_state3.can_loot != before_loot
+    let _ = s.drain_outgoing()
+    assert s.ui_click_control(party_state3.ok_button)
+    let out = s.drain_outgoing()
+    assert ses_find_outgoing(out, 0xBF) is .Some(_)
+    assert s.party_gump_id() is .None
+
+    // Invite packet opens the real PartyInviteGump when profile.party_invite_gump is on.
+    assert s.state.world.get_mobile(0x10) is .Some(_)
+    s.ctx3.party.leader = 0
+    let invite: Vec<u8> = []
+    invite.push_u16_be(6)
+    invite.push_byte(7)
+    invite.push_u32_be(0x10)
+    assert ses_inject(mut s, 0xBF, invite) == 1
+    assert s.ctx3.party.inviter == 0x10
+    assert s.state.world.get_mobile(0x10) is .Some(_)
+    assert s.party_invite_gump_id() is .Some(_)
+    let inv_gid = s.party_invite_gump_id() ?? 0
+    let inv_state = s.extras.party_invite_gump.clone() ?? classicuo.gumps.PartyInviteGump {
+        id: 0,
+        background: 0,
+        label: 0,
+        accept_button: 0,
+        decline_button: 0,
+        inviter_name: "",
+        name_width_adjustment: 0,
+    }
+    assert inv_state.inviter_name == "Alice"
+    assert s.p5.ui.controls[inv_state.label].label.text == "Alice has invited you to join a party."
+    let _ = s.drain_outgoing()
+    assert s.ui_click_control(inv_state.accept_button)
+    let inv_out = s.drain_outgoing()
+    assert ses_find_outgoing(inv_out, 0xBF) is .Some(_)
+    assert s.party_invite_gump_id() is .None
+    assert s.ctx3.party.leader == 0x10
+    assert s.p5.ui.controls[inv_gid].is_disposed
+
+    // Decline path through SessionRequest sends 0xBF decline and clears inviter.
+    s.ctx3.party.inviter = 0x20
+    s.ctx3.party.leader = 0
+    let _ = s.drain_outgoing()
+    assert s.request_action(.PartyDecline { serial: 0x20 })
+    let dec_out = s.drain_outgoing()
+    assert ses_find_outgoing(dec_out, 0xBF) is .Some(_)
+    let _ = s.request_action(.PartyMessage { text: "hi party", serial: 0 })
+    let msg_out = s.drain_outgoing()
+    assert ses_find_outgoing(msg_out, 0xBF) is .Some(_)
+    // Dispose-party-invite packet clears any open invite UI.
+    let _ = ses_party_open_invite_gump(mut s, 0x30)
+    assert s.party_invite_gump_id() is .Some(_)
+    ses_party_dispose_invite_gumps(mut s)
+    assert s.party_invite_gump_id() is .None
+}
+
+test "split menu and action ui state wiring" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let ui0 = ses_action_ui_state(s)
+    assert !ui0.settings_open && !ui0.combat_book_open && !ui0.split_menu_open
+    let _ = ses_options_open_gump(mut s, 1)
+    assert ses_action_ui_state(s).settings_open
+    let _ = s.options_close()
+    let _ = ses_combat_book_open_gump(mut s)
+    assert ses_action_ui_state(s).combat_book_open
+
+    let item = classicuo.world.WorldItem.new(0x4000_0300)
+    item.amount = 10
+    item.is_stackable = true
+    item.x = 1000
+    item.y = 1000
+    let _ = s.state.world.items.insert(0x4000_0300, item)
+    let _ = s.drain_events()
+    let opened = ses_apply_game_events_split(mut s)
+    assert opened
+    assert s.extras.split_menu is .Some(_)
+    assert ses_action_ui_state(s).split_menu_open
+    let _ = s.drain_outgoing()
+    if s.extras.split_menu is .Some(g) {
+        let ox = s.p5.ui.screen_x(g.ok_button) + 5
+        let oy = s.p5.ui.screen_y(g.ok_button) + 5
+        s.ui_mouse_move(ox, oy)
+        s.ui_mouse_down(ox, oy, .Left)
+        s.ui_mouse_up(ox, oy, .Left)
+    }
+    assert s.extras.split_menu is .None
+    assert !ses_action_ui_state(s).split_menu_open
+    let split_out = s.drain_outgoing()
+    assert ses_find_outgoing(split_out, 0x07) is .Some(_)
+}
+
+priv fn ses_apply_game_events_split(mut s: Session) -> bool {
+    let events: Vec<classicuo.world.GameActionEvent> = Vec.new()
+    events.push(classicuo.world.GameActionEvent.OpenSplitMenu {
+        serial: 0x4000_0300,
+        x: 10,
+        y: 20,
+        amount: 10,
+    })
+    ses_apply_game_events(mut s, events)
+    s.extras.split_menu is .Some(_)
+}
