@@ -28,6 +28,105 @@ priv fn uiframe_draw(state: UiFrameState, mut v: ui.View<u64>) {
     })
 }
 
+@overflow(wrap)
+pub fn SoftwareFrame.content_digest(f: SoftwareFrame) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    h ^= f.width.to_u64()
+    h *= 0x0000_0100_0000_01b3u64
+    h ^= f.height.to_u64()
+    h *= 0x0000_0100_0000_01b3u64
+    for b in f.pixels {
+        h ^= b.to_u64()
+        h *= 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+/// Upload/cache counters for the single straight-alpha RGBA window image.
+@derive(Copy, Eq, Show)
+pub struct UiImageUploadStats {
+    pub uploads: u64 = 0
+    pub skips: u64 = 0
+    pub bytes_uploaded: u64 = 0
+    pub revision: u64 = 0
+    pub digest: u64 = 0
+    pub has_digest: bool = false
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+/// Deterministic content-hash gate for `upload_image`/`replace_image`.
+/// Identical RGBA bytes at the same dimensions skip the upload; resize/release
+/// invalidate the cached digest. `pkg/ui` exposes only whole-image replacement, so
+/// dirty-region uploads are not available through the host ABI yet.
+pub struct UiImageUploadTracker {
+    priv digest: u64
+    priv width: u32
+    priv height: u32
+    priv has_digest: bool
+    priv revision: u64
+    priv uploads: u64
+    priv skips: u64
+    priv bytes_uploaded: u64
+}
+
+pub fn UiImageUploadTracker.new() -> UiImageUploadTracker {
+    UiImageUploadTracker {
+        digest: 0u64,
+        width: 0u32,
+        height: 0u32,
+        has_digest: false,
+        revision: 0u64,
+        uploads: 0u64,
+        skips: 0u64,
+        bytes_uploaded: 0u64,
+    }
+}
+
+pub fn UiImageUploadTracker.matches(t: UiImageUploadTracker, digest: u64, width: u32, height: u32) -> bool {
+    t.has_digest && t.digest == digest && t.width == width && t.height == height
+}
+
+pub fn UiImageUploadTracker.record_upload(
+    mut t: UiImageUploadTracker,
+    digest: u64,
+    width: u32,
+    height: u32,
+    bytes: u64,
+) {
+    t.has_digest = true
+    t.digest = digest
+    t.width = width
+    t.height = height
+    t.revision += 1u64
+    t.uploads += 1u64
+    t.bytes_uploaded += bytes
+}
+
+pub fn UiImageUploadTracker.record_skip(mut t: UiImageUploadTracker) {
+    t.skips += 1u64
+}
+
+pub fn UiImageUploadTracker.invalidate(mut t: UiImageUploadTracker) {
+    t.has_digest = false
+    t.digest = 0u64
+    t.width = 0u32
+    t.height = 0u32
+}
+
+pub fn UiImageUploadTracker.stats(t: UiImageUploadTracker) -> UiImageUploadStats {
+    UiImageUploadStats {
+        uploads: t.uploads,
+        skips: t.skips,
+        bytes_uploaded: t.bytes_uploaded,
+        revision: t.revision,
+        digest: t.digest,
+        has_digest: t.has_digest,
+        width: t.width,
+        height: t.height,
+    }
+}
+
 pub struct UiWindowBackend {
     priv sh: ui.Window
     priv scene: ui.Scene<u64>
@@ -39,6 +138,7 @@ pub struct UiWindowBackend {
     priv scene_height: u32
     priv open: bool
     priv present_count: u64
+    priv upload: UiImageUploadTracker
 }
 
 /// Opens a native dark standard `ui.Window` and prepares a one-image scene of the
@@ -60,6 +160,7 @@ pub fn UiWindowBackend.open(desc: WindowDesc) -> UiWindowBackend needs { ui.Wind
         scene_height: h,
         open,
         present_count: 0,
+        upload: UiImageUploadTracker.new(),
     }
 }
 
@@ -73,6 +174,30 @@ pub fn UiWindowBackend.window_size(s: UiWindowBackend) -> (u32, u32) {
 
 pub fn UiWindowBackend.present_count(s: UiWindowBackend) -> u64 {
     s.present_count
+}
+
+pub fn UiWindowBackend.upload_stats(s: UiWindowBackend) -> UiImageUploadStats {
+    s.upload.stats()
+}
+
+pub fn UiWindowBackend.image_uploads(s: UiWindowBackend) -> u64 {
+    s.upload.stats().uploads
+}
+
+pub fn UiWindowBackend.image_skips(s: UiWindowBackend) -> u64 {
+    s.upload.stats().skips
+}
+
+pub fn UiWindowBackend.bytes_uploaded(s: UiWindowBackend) -> u64 {
+    s.upload.stats().bytes_uploaded
+}
+
+pub fn UiWindowBackend.overlay_digest(s: UiWindowBackend) -> u64 {
+    s.upload.stats().digest
+}
+
+pub fn UiWindowBackend.overlay_revision(s: UiWindowBackend) -> u64 {
+    s.upload.stats().revision
 }
 
 /// Last title applied through `WindowDesc` or `set_title`.
@@ -161,15 +286,22 @@ pub fn UiWindowBackend.present_frame(mut s: UiWindowBackend, frame: SoftwareFram
             s.sh.release_image(s.image)
             s.image = ui.ImageId.none()
         }
+        s.upload.invalidate()
         s.scene = ui.Scene.new<u64>(s.scene_width.to_f32(), s.scene_height.to_f32())
     }
-    if s.image.is_none() {
-        s.image = s.sh.upload_image(frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+    let digest = SoftwareFrame.content_digest(frame)
+    if s.image.is_none() || !s.upload.matches(digest, frame.width, frame.height) {
+        if s.image.is_none() {
+            s.image = s.sh.upload_image(frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+        } else {
+            s.image = s.sh.replace_image(s.image, frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+        }
+        if s.image.is_none() {
+            return false
+        }
+        s.upload.record_upload(digest, frame.width, frame.height, frame.pixels.len())
     } else {
-        s.image = s.sh.replace_image(s.image, frame.pixels, frame.width.to_u64(), frame.height.to_u64())
-    }
-    if s.image.is_none() {
-        return false
+        s.upload.record_skip()
     }
     let size = ui.Scene.vp(s.scene)
     let state = UiFrameState {
@@ -209,23 +341,33 @@ pub fn UiWindowBackend.present_world_overlay(
             s.sh.release_image(s.image)
             s.image = ui.ImageId.none()
         }
+        s.upload.invalidate()
         s.scene = ui.Scene.new<u64>(s.scene_width.to_f32(), s.scene_height.to_f32())
     }
     if overlay is .Some(frame) {
         if frame.width == 0u32 || frame.height == 0u32 {
             return false
         }
-        if s.image.is_none() {
-            s.image = s.sh.upload_image(frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+        let digest = SoftwareFrame.content_digest(frame)
+        if s.image.is_none() || !s.upload.matches(digest, frame.width, frame.height) {
+            if s.image.is_none() {
+                s.image = s.sh.upload_image(frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+            } else {
+                s.image = s.sh.replace_image(s.image, frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+            }
+            if s.image.is_none() {
+                return false
+            }
+            s.upload.record_upload(digest, frame.width, frame.height, frame.pixels.len())
         } else {
-            s.image = s.sh.replace_image(s.image, frame.pixels, frame.width.to_u64(), frame.height.to_u64())
+            s.upload.record_skip()
         }
-        if s.image.is_none() {
-            return false
+    } else {
+        if !s.image.is_none() {
+            s.sh.release_image(s.image)
+            s.image = ui.ImageId.none()
         }
-    } else if !s.image.is_none() {
-        s.sh.release_image(s.image)
-        s.image = ui.ImageId.none()
+        s.upload.invalidate()
     }
     let size = ui.Scene.vp(s.scene)
     let state = UiFrameState {
@@ -419,6 +561,7 @@ pub fn UiWindowBackend.close(mut s: UiWindowBackend) needs { ui.WindowHost } {
             s.sh.release_image(s.image)
             s.image = ui.ImageId.none()
         }
+        s.upload.invalidate()
         s.sh.close()
     }
     s.open = false

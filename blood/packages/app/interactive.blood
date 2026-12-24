@@ -57,6 +57,18 @@ priv struct App11Interactive {
     pub last_ui_in_game: bool
     pub last_ui_controls: u64
     pub last_stats: classicuo.ui_renderer.UiDrawStats
+    pub overlay_renders: u64
+    pub overlay_reused: u64
+    pub image_uploads: u64
+    pub image_skips: u64
+    pub bytes_uploaded: u64
+    pub overlay_revision: u64
+    pub overlay_digest: u64
+    priv overlay_cache: classicuo.ui_renderer.UiOverlayCache
+    priv last_image_digest: u64
+    priv last_image_width: u32
+    priv last_image_height: u32
+    priv last_image_valid: bool
 }
 
 @overflow(wrap)
@@ -184,6 +196,18 @@ priv fn app11_interactive_new(
         last_ui_in_game: false,
         last_ui_controls: 0,
         last_stats: classicuo.ui_renderer.UiDrawStats {},
+        overlay_renders: 0,
+        overlay_reused: 0,
+        image_uploads: 0,
+        image_skips: 0,
+        bytes_uploaded: 0,
+        overlay_revision: 0,
+        overlay_digest: 0,
+        overlay_cache: classicuo.ui_renderer.UiOverlayCache.new(),
+        last_image_digest: 0,
+        last_image_width: 0u32,
+        last_image_height: 0u32,
+        last_image_valid: false,
     }
 }
 
@@ -1329,6 +1353,71 @@ priv fn app11_draw_tree_over<P: classicuo.ui_renderer.UiTextureProvider>(
     classicuo.ui_renderer.draw_ui_over_frame(base, tree, provider, .None, opts)?
 }
 
+/// Lightweight dataset fingerprint used to invalidate cached UI overlay textures
+/// when login/in-game datasets swap; map patch/live edits also bump the session
+/// map-data revision included in the cache key.
+priv fn app11_dataset_cache_key(set: classicuo.asset_set.UODataSet) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    h = app11_hash_u64(h, set.version().to_u64())
+    h = app11_hash_str(h, set.base_path())
+    h = app11_hash_str(h, set.maps_layouts())
+    h = app11_hash_u64(h, set.gumps_count())
+    h = app11_hash_u64(h, set.cliloc_count())
+    h = app11_hash_u64(h, set.hues_count())
+    h = app11_hash_u64(h, set.map_patch_count())
+    h = app11_hash_u64(h, set.live_map_files_count())
+    h = app11_hash_u64(h, set.loaded_files().len())
+    h
+}
+
+priv fn app11_overlay_reset_image(mut state: App11Interactive) {
+    state.last_image_valid = false
+    state.last_image_digest = 0u64
+    state.last_image_width = 0u32
+    state.last_image_height = 0u32
+    state.overlay_cache.invalidate()
+}
+
+priv fn app11_overlay_render_cached<P: classicuo.ui_renderer.UiTextureProvider>(
+    mut state: App11Interactive,
+    width: u32,
+    height: u32,
+    tree: classicuo.ui.Ui,
+    provider: P,
+    opts: classicuo.ui_renderer.UiDrawOptions,
+    provider_key: u64,
+    external_key: u64,
+) -> classicuo.ui_renderer.UiOverlayResult fails { classicuo.graphics.GraphicsError } {
+    let result = state.overlay_cache.render_ui_only(
+        width,
+        height,
+        tree,
+        provider,
+        opts,
+        provider_key,
+        external_key,
+    )?
+    state.overlay_renders = state.overlay_cache.renders
+    state.overlay_reused = state.overlay_cache.reused
+    state.overlay_revision = result.revision
+    state.overlay_digest = result.frame_digest
+    let same_image = state.last_image_valid
+        && state.last_image_digest == result.frame_digest
+        && state.last_image_width == result.frame.width
+        && state.last_image_height == result.frame.height
+    if same_image {
+        state.image_skips += 1u64
+    } else {
+        state.last_image_valid = true
+        state.last_image_digest = result.frame_digest
+        state.last_image_width = result.frame.width
+        state.last_image_height = result.frame.height
+        state.image_uploads += 1u64
+        state.bytes_uploaded += result.frame.pixels.len()
+    }
+    result
+}
+
 priv fn app11_interactive_overlay(
     mut rt: App8LiveRuntime,
     base: classicuo.graphics.SoftwareFrame,
@@ -1415,6 +1504,10 @@ priv fn app11_interactive_overlay(
                     } else {
                         state.login.ui.controls.len()
                     }
+                    // CPU-composited presentation may replace the window image with a
+                    // full frame; invalidate the GPU overlay cache/image key so a later
+                    // GPU frame re-renders and uploads rather than reusing stale pixels.
+                    app11_overlay_reset_image(mut state)
                     let frame = pair.0
                     rt.interactive = .Some(state)
                     frame
@@ -1430,15 +1523,14 @@ priv fn app11_interactive_overlay(
 
 /// In-game UI-only transparent overlay for native-GPU world presentation. Returns
 /// `.None` on login/character/creation screens (those keep the full CPU path).
+/// Unchanged UI trees/datasets reuse the cached overlay frame and skip the image
+/// upload through content-hash checks in `UiWindowBackend`.
 pub fn app11_interactive_overlay_only(
     mut rt: App8LiveRuntime,
 ) -> Option<(classicuo.graphics.SoftwareFrame, classicuo.ui_renderer.UiDrawStats)>
     fails { classicuo.graphics.GraphicsError } {
     let snap = rt.session.snapshot()
     let in_game = snap.in_game || snap.phase == .InGame
-    if !in_game {
-        return .None
-    }
     let state_opt = std.mem.take(mut rt.interactive)
     match move state_opt {
         .None => {
@@ -1446,7 +1538,15 @@ pub fn app11_interactive_overlay_only(
             .None
         },
         .Some(state) => {
+            if !in_game {
+                // Leaving the in-game overlay (login/reset/reappearance) must force a
+                // fresh render and image upload on the next in-game frame.
+                app11_overlay_reset_image(mut state)
+                rt.interactive = .Some(state)
+                return .None
+            }
             let world_opt = std.mem.take(mut rt.world)
+            let map_revision = rt.session.map_data_revision()
             let outcome: Result<
                 (classicuo.graphics.SoftwareFrame, classicuo.ui_renderer.UiDrawStats),
                 classicuo.graphics.GraphicsError,
@@ -1463,13 +1563,20 @@ pub fn app11_interactive_overlay_only(
                             (classicuo.graphics.SoftwareFrame, classicuo.ui_renderer.UiDrawStats),
                             classicuo.graphics.GraphicsError,
                         > = try {
-                            .Ok(classicuo.ui_renderer.render_ui_only_frame(
+                            let ds_key = app11_dataset_cache_key(stage.dataset)
+                            let provider_key = app11_hash_u64(app11_hash_u64(1u64, ds_key), map_revision)
+                            let external_key = provider_key
+                            let result = app11_overlay_render_cached(
+                                mut state,
                                 rt.width,
                                 rt.height,
                                 tree,
                                 provider,
                                 opts,
-                            )?)
+                                provider_key,
+                                external_key,
+                            )?
+                            .Ok((result.frame, result.stats))
                         } catch {
                             err => .Err(err),
                         }
@@ -1479,21 +1586,34 @@ pub fn app11_interactive_overlay_only(
                     .None => {
                         if state.ui_dataset is .Some(set) {
                             let provider = classicuo.ui_renderer.UODataSetView.new(set)
-                            .Ok(classicuo.ui_renderer.render_ui_only_frame(
+                            let ds_key = app11_dataset_cache_key(set)
+                            let provider_key = app11_hash_u64(2u64, ds_key)
+                            let external_key = app11_hash_u64(provider_key, map_revision)
+                            let result = app11_overlay_render_cached(
+                                mut state,
                                 rt.width,
                                 rt.height,
                                 tree,
                                 provider,
                                 opts,
-                            )?)
+                                provider_key,
+                                external_key,
+                            )?
+                            .Ok((result.frame, result.stats))
                         } else {
-                            .Ok(classicuo.ui_renderer.render_ui_only_frame(
+                            let provider_key = app11_hash_u64(3u64, map_revision)
+                            let external_key = provider_key
+                            let result = app11_overlay_render_cached(
+                                mut state,
                                 rt.width,
                                 rt.height,
                                 tree,
                                 classicuo.ui_renderer.UiNoTextures.new(),
                                 opts,
-                            )?)
+                                provider_key,
+                                external_key,
+                            )?
+                            .Ok((result.frame, result.stats))
                         }
                     },
                 }

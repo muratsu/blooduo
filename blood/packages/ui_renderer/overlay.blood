@@ -1,0 +1,536 @@
+// Persistent overlay frame cache and deterministic UI-state digest.
+//
+// The GPU window path renders the in-game UI tree to a transparent full-viewport
+// RGBA image every frame. `UiOverlayCache` keeps the persistent `UiRenderer`
+// (software backend + texture cache), hashes every render-relevant UI field plus
+// viewport/provider/animation-input keys, and reuses the last frame pixels when
+// the state digest is unchanged. The window backend independently compares the
+// pixel contents hash before calling `upload_image`/`replace_image`.
+
+namespace classicuo.ui_renderer
+
+/// Result of one cached overlay render attempt.
+pub struct UiOverlayResult {
+    pub frame: classicuo.graphics.SoftwareFrame
+    pub stats: UiDrawStats
+    pub reused: bool
+    pub state_digest: u64
+    pub frame_digest: u64
+    pub revision: u64
+}
+
+/// Stateful UI-only overlay cache: one persistent renderer/texture cache plus the
+/// last rendered frame, stats and deterministic digests. Resize, provider/dataset
+/// changes, explicit invalidation (reappearance/login/CPU fallback) or state digest
+/// changes force a fresh render; otherwise cached pixels are returned unchanged.
+pub struct UiOverlayCache {
+    priv renderer: UiRenderer
+    priv width: u32
+    priv height: u32
+    priv valid: bool
+    priv state_digest: u64
+    priv provider_key: u64
+    priv provider_valid: bool
+    priv frame_digest: u64
+    priv revision: u64
+    priv cached_frame: Option<classicuo.graphics.SoftwareFrame>
+    priv cached_stats: UiDrawStats
+    pub renders: u64
+    pub reused: u64
+}
+
+pub fn UiOverlayCache.new() -> UiOverlayCache {
+    UiOverlayCache {
+        renderer: UiRenderer.new(1u32, 1u32),
+        width: 0u32,
+        height: 0u32,
+        valid: false,
+        state_digest: 0u64,
+        provider_key: 0u64,
+        provider_valid: false,
+        frame_digest: 0u64,
+        revision: 0u64,
+        cached_frame: .None,
+        cached_stats: UiDrawStats {},
+        renders: 0u64,
+        reused: 0u64,
+    }
+}
+
+pub fn UiOverlayCache.is_valid(c: UiOverlayCache) -> bool {
+    c.valid
+}
+
+pub fn UiOverlayCache.revision(c: UiOverlayCache) -> u64 {
+    c.revision
+}
+
+pub fn UiOverlayCache.frame_digest(c: UiOverlayCache) -> u64 {
+    c.frame_digest
+}
+
+pub fn UiOverlayCache.state_digest(c: UiOverlayCache) -> u64 {
+    c.state_digest
+}
+
+pub fn UiOverlayCache.last_stats(c: UiOverlayCache) -> UiDrawStats {
+    c.cached_stats.clone()
+}
+
+pub fn UiOverlayCache.cache_stats(c: UiOverlayCache) -> UiTextureCacheStats {
+    c.renderer.cache_stats()
+}
+
+/// Drops cached frame pixels so the next call renders and presents fresh content.
+/// The persistent renderer/texture cache is kept for UI-state changes.
+pub fn UiOverlayCache.invalidate(mut c: UiOverlayCache) {
+    c.valid = false
+    c.cached_frame = .None
+    c.state_digest = 0u64
+}
+
+/// Drops cached frame pixels and persistent texture uploads (dataset change/teardown).
+pub fn UiOverlayCache.clear(mut c: UiOverlayCache) {
+    c.valid = false
+    c.cached_frame = .None
+    c.state_digest = 0u64
+    c.provider_valid = false
+    c.renderer.clear_cache()
+}
+
+/// Renders the UI tree over a transparent full-viewport frame, reusing cached
+/// pixels when `external_key` and the UI/options state are unchanged.
+pub fn UiOverlayCache.render_ui_only<P: UiTextureProvider>(
+    mut c: UiOverlayCache,
+    width: u32,
+    height: u32,
+    ui: classicuo.ui.Ui,
+    provider: P,
+    opts: UiDrawOptions,
+    provider_key: u64,
+    external_key: u64,
+) -> UiOverlayResult fails { classicuo.graphics.GraphicsError } {
+    c.render(
+        width,
+        height,
+        ui,
+        provider,
+        color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        opts,
+        provider_key,
+        external_key,
+    )?
+}
+
+/// General cached render: `clear` is included in the state digest, so callers
+/// changing background/options always re-render.
+pub fn UiOverlayCache.render<P: UiTextureProvider>(
+    mut c: UiOverlayCache,
+    width: u32,
+    height: u32,
+    ui: classicuo.ui.Ui,
+    provider: P,
+    clear: color.Rgba,
+    opts: UiDrawOptions,
+    provider_key: u64,
+    external_key: u64,
+) -> UiOverlayResult fails { classicuo.graphics.GraphicsError } {
+    let resized = width != c.width || height != c.height
+    if resized {
+        c.width = width
+        c.height = height
+        c.renderer = UiRenderer.new(width, height)
+        c.valid = false
+        c.cached_frame = .None
+        c.state_digest = 0u64
+        c.provider_key = provider_key
+        c.provider_valid = true
+    } else if !c.provider_valid || c.provider_key != provider_key {
+        c.renderer.clear_cache()
+        c.provider_key = provider_key
+        c.provider_valid = true
+        c.valid = false
+        c.cached_frame = .None
+        c.state_digest = 0u64
+    }
+    let state_digest = ui_overlay_state_digest(width, height, ui, clear, opts, external_key)
+    if c.valid && c.state_digest == state_digest && c.cached_frame is .Some(frame) {
+        c.reused += 1u64
+        return UiOverlayResult {
+            frame: frame.clone(),
+            stats: c.cached_stats.clone(),
+            reused: true,
+            state_digest: state_digest,
+            frame_digest: c.frame_digest,
+            revision: c.revision,
+        }
+    }
+    let (frame, stats) = c.renderer.render_frame(ui, provider, clear, opts)?
+    let frame_digest = classicuo.graphics.SoftwareFrame.content_digest(frame)
+    c.cached_frame = .Some(frame.clone())
+    c.cached_stats = stats.clone()
+    c.state_digest = state_digest
+    c.frame_digest = frame_digest
+    c.valid = true
+    c.revision += 1u64
+    c.renders += 1u64
+    UiOverlayResult {
+        frame,
+        stats,
+        reused: false,
+        state_digest,
+        frame_digest,
+        revision: c.revision,
+    }
+}
+
+/// Deterministic FNV-style digest over every render-relevant field of the UI tree,
+/// render options, viewport, clear colour and caller `external_key` (dataset/map
+/// revision/tooltip/cursor/animation inputs where applicable).
+pub fn ui_overlay_state_digest(
+    width: u32,
+    height: u32,
+    ui: classicuo.ui.Ui,
+    clear: color.Rgba,
+    opts: UiDrawOptions,
+    external_key: u64,
+) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    h = uir_digest_mix(h, width.to_u64())
+    h = uir_digest_mix(h, height.to_u64())
+    h = uir_digest_mix(h, external_key)
+    h = uir_digest_f32(h, clear.r)
+    h = uir_digest_f32(h, clear.g)
+    h = uir_digest_f32(h, clear.b)
+    h = uir_digest_f32(h, clear.a)
+    h = uir_digest_opts(h, opts)
+    h = uir_digest_ui(h, ui)
+    h
+}
+
+@overflow(wrap)
+priv fn uir_digest_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x0000_0100_0000_01b3u64
+}
+
+priv fn uir_digest_bool(h: u64, v: bool) -> u64 {
+    if v {
+        uir_digest_mix(h, 1u64)
+    } else {
+        uir_digest_mix(h, 0u64)
+    }
+}
+
+priv fn uir_digest_i32(h: u64, v: i32) -> u64 {
+    uir_digest_mix(h, v.to_i64().to_u64())
+}
+
+priv fn uir_digest_f32(h: u64, v: f32) -> u64 {
+    uir_digest_mix(h, std.f32.to_bits(v).to_u64())
+}
+
+priv fn uir_digest_str(h_in: u64, text: str) -> u64 {
+    let h = uir_digest_mix(h_in, text.len())
+    for i in 0..text.len() {
+        h = uir_digest_mix(h, text.byte(i).to_u64())
+    }
+    h
+}
+
+priv fn uir_digest_rgba(h: u64, c: [u8; 4]) -> u64 {
+    let h1 = uir_digest_mix(h, c[0].to_u64())
+    let h2 = uir_digest_mix(h1, c[1].to_u64())
+    let h3 = uir_digest_mix(h2, c[2].to_u64())
+    uir_digest_mix(h3, c[3].to_u64())
+}
+
+priv fn uir_digest_rect(h: u64, r: classicuo.renderer.Rect) -> u64 {
+    let h1 = uir_digest_i32(h, r.x)
+    let h2 = uir_digest_i32(h1, r.y)
+    let h3 = uir_digest_i32(h2, r.width)
+    uir_digest_i32(h3, r.height)
+}
+
+priv fn uir_digest_opt_u64(h: u64, v: Option<u64>) -> u64 {
+    if v is .Some(x) {
+        uir_digest_mix(uir_digest_mix(h, 1u64), x)
+    } else {
+        uir_digest_mix(h, 0u64)
+    }
+}
+
+priv fn uir_digest_opts(h_in: u64, opts: UiDrawOptions) -> u64 {
+    let h = h_in
+    let st = opts.style
+    h = uir_digest_rgba(h, st.panel_bg)
+    h = uir_digest_rgba(h, st.panel_border)
+    h = uir_digest_rgba(h, st.gump_bg)
+    h = uir_digest_rgba(h, st.gump_border)
+    h = uir_digest_rgba(h, st.gump_highlight)
+    h = uir_digest_rgba(h, st.base_bg)
+    h = uir_digest_rgba(h, st.base_border)
+    h = uir_digest_rgba(h, st.button_bg)
+    h = uir_digest_rgba(h, st.button_hover)
+    h = uir_digest_rgba(h, st.button_pressed)
+    h = uir_digest_rgba(h, st.button_border)
+    h = uir_digest_rgba(h, st.button_text)
+    h = uir_digest_rgba(h, st.checkbox_bg)
+    h = uir_digest_rgba(h, st.checkbox_border)
+    h = uir_digest_rgba(h, st.checkbox_on)
+    h = uir_digest_rgba(h, st.checkbox_text)
+    h = uir_digest_rgba(h, st.entry_bg)
+    h = uir_digest_rgba(h, st.entry_border)
+    h = uir_digest_rgba(h, st.entry_focus)
+    h = uir_digest_rgba(h, st.entry_text)
+    h = uir_digest_rgba(h, st.caret)
+    h = uir_digest_rgba(h, st.scroll_bg)
+    h = uir_digest_rgba(h, st.scroll_track)
+    h = uir_digest_rgba(h, st.scroll_thumb)
+    h = uir_digest_rgba(h, st.scroll_thumb_active)
+    h = uir_digest_rgba(h, st.scroll_border)
+    h = uir_digest_rgba(h, st.combobox_bg)
+    h = uir_digest_rgba(h, st.combobox_border)
+    h = uir_digest_rgba(h, st.combobox_arrow)
+    h = uir_digest_rgba(h, st.combobox_text)
+    h = uir_digest_rgba(h, st.selection_bg)
+    h = uir_digest_rgba(h, st.alpha_overlay)
+    h = uir_digest_rgba(h, st.checker_light)
+    h = uir_digest_rgba(h, st.checker_dark)
+    h = uir_digest_rgba(h, st.line_default)
+    h = uir_digest_rgba(h, st.hitbox_bg)
+    h = uir_digest_rgba(h, st.fallback_border)
+    h = uir_digest_rgba(h, st.fallback_emblem)
+    h = uir_digest_rgba(h, st.text_default)
+    h = uir_digest_f32(h, opts.alpha)
+    h = uir_digest_f32(h, opts.depth)
+    h = uir_digest_bool(h, opts.draw_base_backgrounds)
+    h = uir_digest_bool(h, opts.draw_placeholders)
+    h = uir_digest_bool(h, opts.caret_visible)
+    h = uir_digest_bool(h, opts.clip_to_viewport)
+    h = uir_digest_i32(h, opts.text_scale)
+    if opts.viewport is .Some(v) {
+        h = uir_digest_mix(h, 1u64)
+        h = uir_digest_rect(h, v)
+    } else {
+        h = uir_digest_mix(h, 0u64)
+    }
+    h
+}
+
+priv fn uir_digest_kind(h: u64, kind: classicuo.ui.ControlKind) -> u64 {
+    let code: u64 = match kind {
+        .Base => 1u64,
+        .Gump => 2u64,
+        .HitBox => 3u64,
+        .Button => 4u64,
+        .Label => 5u64,
+        .HoveredLabel => 6u64,
+        .Checkbox => 7u64,
+        .RadioButton => 8u64,
+        .DataBox => 9u64,
+        .Line => 10u64,
+        .ColorBox => 11u64,
+        .ClickableColorBox => 12u64,
+        .StaticPic => 13u64,
+        .ScissorControl => 14u64,
+        .AlphaBlendControl => 15u64,
+        .CroppedText => 16u64,
+        .GumpPic => 17u64,
+        .GumpPicTiled => 18u64,
+        .GumpPicWithWidth => 19u64,
+        .ResizePic => 20u64,
+        .ScrollFlag => 21u64,
+        .ScrollBar => 22u64,
+        .ScrollArea => 23u64,
+        .CheckerTrans => 24u64,
+        .Combobox => 25u64,
+    }
+    uir_digest_mix(h, code)
+}
+
+priv fn uir_digest_layer(h: u64, layer: classicuo.ui.UILayer) -> u64 {
+    match layer {
+        .Over => uir_digest_mix(h, 1u64),
+        .Default => uir_digest_mix(h, 2u64),
+        .Under => uir_digest_mix(h, 3u64),
+    }
+}
+
+priv fn uir_digest_align(h: u64, align: classicuo.ui.TextAlign) -> u64 {
+    match align {
+        .Left => uir_digest_mix(h, 1u64),
+        .Center => uir_digest_mix(h, 2u64),
+        .Right => uir_digest_mix(h, 3u64),
+    }
+}
+
+priv fn uir_digest_ui(h_in: u64, ui: classicuo.ui.Ui) -> u64 {
+    let h = h_in
+    h = uir_digest_mix(h, ui.root)
+    h = uir_digest_opt_u64(h, ui.keyboard_focus)
+    h = uir_digest_opt_u64(h, ui.mouse_over)
+    h = uir_digest_i32(h, ui.client_width)
+    h = uir_digest_i32(h, ui.client_height)
+    h = uir_digest_mix(h, ui.controls.len())
+    for i in 0..ui.controls.len() {
+        h = uir_digest_control(h, ui, i)
+    }
+    h
+}
+
+priv fn uir_digest_control(h_in: u64, ui: classicuo.ui.Ui, id: u64) -> u64 {
+    let c = ui.controls[id]
+    let h = h_in
+    h = uir_digest_kind(h, c.kind)
+    h = uir_digest_mix(h, c.content_version)
+    h = uir_digest_opt_u64(h, c.parent)
+    h = uir_digest_mix(h, c.children.len())
+    for i in 0..c.children.len() {
+        h = uir_digest_mix(h, c.children[i])
+    }
+    h = uir_digest_i32(h, c.x)
+    h = uir_digest_i32(h, c.y)
+    h = uir_digest_i32(h, c.width)
+    h = uir_digest_i32(h, c.height)
+    h = uir_digest_i32(h, c.offset_x)
+    h = uir_digest_i32(h, c.offset_y)
+    h = uir_digest_i32(h, c.page)
+    h = uir_digest_i32(h, c.active_page)
+    h = uir_digest_layer(h, c.layer_order)
+    h = uir_digest_bool(h, c.is_disposed)
+    h = uir_digest_bool(h, c.is_visible)
+    h = uir_digest_bool(h, c.is_enabled)
+    h = uir_digest_bool(h, c.accept_mouse_input)
+    h = uir_digest_bool(h, c.accept_keyboard_input)
+    h = uir_digest_bool(h, c.is_focused)
+    h = uir_digest_bool(h, c.is_editable)
+    h = uir_digest_bool(h, c.is_h_slider)
+    h = uir_digest_bool(h, c.allowed_to_draw)
+    h = uir_digest_f32(h, c.alpha)
+    h = uir_digest_bool(h, c.entered)
+    h = uir_digest_mix(h, c.tag.to_u64())
+    h = uir_digest_mix(h, c.server_serial.to_u64())
+    h = uir_digest_mix(h, c.local_serial.to_u64())
+    h = uir_digest_mix(h, c.line_color.to_u64())
+    h = uir_digest_opt_u64(h, c.combobox_source)
+    if c.tooltip is .Some(tip) {
+        h = uir_digest_mix(h, 1u64)
+        h = uir_digest_str(h, tip.text)
+        h = uir_digest_mix(h, tip.entity.to_u64())
+        h = uir_digest_i32(h, tip.max_width)
+    } else {
+        h = uir_digest_mix(h, 0u64)
+    }
+    let b = c.button
+    h = uir_digest_i32(h, b.button_id)
+    h = uir_digest_i32(h, b.to_page)
+    h = uir_digest_mix(h, b.graphic_normal.to_u64())
+    h = uir_digest_mix(h, b.graphic_pressed.to_u64())
+    h = uir_digest_mix(h, b.graphic_over.to_u64())
+    h = uir_digest_str(h, b.caption)
+    h = uir_digest_mix(h, b.font.to_u64())
+    h = uir_digest_bool(h, b.unicode)
+    h = uir_digest_mix(h, b.font_hue.to_u64())
+    h = uir_digest_mix(h, b.hue_hover.to_u64())
+    h = uir_digest_mix(h, b.hue.to_i64().to_u64())
+    h = uir_digest_bool(h, b.is_clicked)
+    h = uir_digest_bool(h, b.font_center)
+    h = uir_digest_bool(h, b.contains_by_bounds)
+    let l = c.label
+    h = uir_digest_str(h, l.text)
+    h = uir_digest_mix(h, l.hue.to_u64())
+    h = uir_digest_mix(h, l.font.to_u64())
+    h = uir_digest_bool(h, l.unicode)
+    h = uir_digest_i32(h, l.max_width)
+    h = uir_digest_align(h, l.align)
+    h = uir_digest_bool(h, l.style.black_border)
+    h = uir_digest_bool(h, l.style.cropped)
+    h = uir_digest_bool(h, l.is_html)
+    h = uir_digest_i32(h, l.text_width)
+    h = uir_digest_i32(h, l.text_height)
+    let hv = c.hovered
+    h = uir_digest_mix(h, hv.over_hue.to_u64())
+    h = uir_digest_mix(h, hv.normal_hue.to_u64())
+    h = uir_digest_mix(h, hv.selected_hue.to_u64())
+    h = uir_digest_bool(h, hv.is_selected)
+    h = uir_digest_bool(h, hv.force_hover)
+    h = uir_digest_bool(h, hv.draw_background_current_index)
+    let cb = c.checkbox
+    h = uir_digest_mix(h, cb.inactive_graphic.to_u64())
+    h = uir_digest_mix(h, cb.active_graphic.to_u64())
+    h = uir_digest_str(h, cb.text)
+    h = uir_digest_mix(h, cb.font.to_u64())
+    h = uir_digest_mix(h, cb.color.to_u64())
+    h = uir_digest_bool(h, cb.unicode)
+    h = uir_digest_i32(h, cb.max_width)
+    h = uir_digest_bool(h, cb.is_checked)
+    h = uir_digest_i32(h, cb.box_width)
+    h = uir_digest_i32(h, cb.box_height)
+    h = uir_digest_i32(h, cb.text_width)
+    h = uir_digest_i32(h, cb.text_height)
+    h = uir_digest_i32(h, c.radio.group_index)
+    h = uir_digest_mix(h, c.static_pic.graphic.to_u64())
+    h = uir_digest_mix(h, c.static_pic.hue.to_u64())
+    h = uir_digest_bool(h, c.static_pic.is_partial_hue)
+    h = uir_digest_bool(h, c.scissor.do_scissor)
+    h = uir_digest_mix(h, c.color_box.hue.to_u64())
+    h = uir_digest_str(h, c.cropped_text.text)
+    h = uir_digest_mix(h, c.cropped_text.hue.to_u64())
+    h = uir_digest_i32(h, c.cropped_text.max_width)
+    h = uir_digest_i32(h, c.cropped_text.text_width)
+    h = uir_digest_i32(h, c.cropped_text.text_height)
+    h = uir_digest_mix(h, c.gump_pic.graphic.to_u64())
+    h = uir_digest_mix(h, c.gump_pic.hue.to_u64())
+    h = uir_digest_bool(h, c.gump_pic.is_partial_hue)
+    h = uir_digest_mix(h, c.gump_pic_tiled.graphic.to_u64())
+    h = uir_digest_mix(h, c.gump_pic_tiled.hue.to_u64())
+    h = uir_digest_i32(h, c.gump_pic_tiled.source_width)
+    h = uir_digest_i32(h, c.gump_pic_tiled.source_height)
+    h = uir_digest_i32(h, c.gump_pic_with_width.percent)
+    h = uir_digest_mix(h, c.resize_pic.graphic.to_u64())
+    h = uir_digest_i32(h, c.resize_pic.max_index)
+    let sc = c.scroll
+    h = uir_digest_opt_u64(h, sc.scroll_label)
+    h = uir_digest_i32(h, sc.value)
+    h = uir_digest_i32(h, sc.min_value)
+    h = uir_digest_i32(h, sc.max_value)
+    h = uir_digest_i32(h, sc.scroll_step)
+    h = uir_digest_i32(h, sc.slider_position)
+    h = uir_digest_i32(h, sc.click_x)
+    h = uir_digest_i32(h, sc.click_y)
+    h = uir_digest_bool(h, sc.bt_up_clicked)
+    h = uir_digest_bool(h, sc.bt_down_clicked)
+    h = uir_digest_bool(h, sc.btn_slider_clicked)
+    h = uir_digest_mix(h, sc.time_until_next_click)
+    h = uir_digest_i32(h, sc.steps_done)
+    h = uir_digest_i32(h, sc.step_changer)
+    h = uir_digest_rect(h, sc.rect_up)
+    h = uir_digest_rect(h, sc.rect_down)
+    h = uir_digest_rect(h, sc.rect_slider)
+    h = uir_digest_rect(h, sc.empty_space)
+    h = uir_digest_i32(h, sc.flag_height)
+    h = uir_digest_i32(h, sc.metrics.up_width)
+    h = uir_digest_i32(h, sc.metrics.up_height)
+    h = uir_digest_i32(h, sc.metrics.down_width)
+    h = uir_digest_i32(h, sc.metrics.down_height)
+    h = uir_digest_i32(h, sc.metrics.background_width)
+    h = uir_digest_i32(h, sc.metrics.background_height)
+    h = uir_digest_i32(h, sc.metrics.slider_width)
+    h = uir_digest_i32(h, sc.metrics.slider_height)
+    h = uir_digest_i32(h, c.scroll_area.scroll_max_height)
+    h = uir_digest_rect(h, c.scroll_area.scissor)
+    h = uir_digest_bool(h, c.scroll_area.is_normal_scroll)
+    h = uir_digest_opt_u64(h, c.scroll_area.scrollbar)
+    let cmb = c.combobox
+    h = uir_digest_i32(h, cmb.selected_index)
+    h = uir_digest_mix(h, cmb.items.len())
+    for i in 0..cmb.items.len() {
+        h = uir_digest_str(h, cmb.items[i])
+    }
+    h = uir_digest_mix(h, cmb.font.to_u64())
+    h = uir_digest_i32(h, cmb.max_height)
+    h = uir_digest_bool(h, cmb.show_arrow)
+    h = uir_digest_str(h, cmb.empty_string)
+    h = uir_digest_opt_u64(h, cmb.label_id)
+    h
+}

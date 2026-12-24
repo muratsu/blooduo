@@ -789,3 +789,95 @@ test "partial hue gump preserves colored pixels while huing gray pixels" {
     assert uir_test_px(frame2, 4, 4) == uir_test_lut_color(1, 131)
     assert uir_test_px(frame2, 5, 4) == uir_test_lut_color(1, 100)
 }
+
+
+test "overlay cache reuses unchanged frames and rerenders on state resize provider and external key changes" {
+    let provider = UiMemoryTextures.new()
+    assert provider.add_gump_solid(0x20, 4, 4, [200, 40, 20, 255])
+    let ui = classicuo.ui.Ui.new(64, 48)
+    let lbl = ui.new_label(ui.root, 4, 4, "AB", 0xFFFF, 40, 12)
+    let _pic = ui.new_gump_pic(ui.root, 20, 20, 4, 4, 0x20, 0)
+    let opts = UiDrawOptions { draw_base_backgrounds: false, draw_placeholders: false }
+    let cache = UiOverlayCache.new()
+
+    let r1 = cache.render_ui_only(64, 48, ui, provider, opts, 7u64, 9u64)?
+    assert !r1.reused
+    assert r1.revision == 1u64
+    assert cache.renders == 1u64 && cache.reused == 0u64
+    assert r1.frame_digest != 0u64
+    assert uir_test_px(r1.frame, 21, 21) == [200, 40, 20, 255]
+    let uploads1 = cache.cache_stats().uploads
+    assert uploads1 >= 1u64
+
+    let r2 = cache.render_ui_only(64, 48, ui, provider, opts, 7u64, 9u64)?
+    assert r2.reused
+    assert r2.revision == 1u64
+    assert r2.frame_digest == r1.frame_digest
+    assert r2.state_digest == r1.state_digest
+    assert r2.frame.pixels.len() == r1.frame.pixels.len()
+    assert cache.renders == 1u64 && cache.reused == 1u64
+    assert cache.cache_stats().uploads == uploads1
+
+    // UI text/hover state changes invalidate the cached frame but keep GPU texture cache.
+    ui.controls[lbl].label.text = "CD"
+    let r3 = cache.render_ui_only(64, 48, ui, provider, opts, 7u64, 9u64)?
+    assert !r3.reused
+    assert r3.revision == 2u64
+    assert r3.frame_digest != r2.frame_digest
+    assert r3.state_digest != r2.state_digest
+    assert cache.renders == 2u64 && cache.reused == 1u64
+    // Existing gump texture stays cached; only the changed text run uploads.
+    assert cache.cache_stats().uploads >= uploads1
+    ui.controls[lbl].entered = true
+    let r3b = cache.render_ui_only(64, 48, ui, provider, opts, 7u64, 9u64)?
+    assert !r3b.reused && r3b.revision == 3u64
+
+    // Resize recreates the persistent renderer and invalidates cached pixels.
+    let r4 = cache.render_ui_only(80, 64, ui, provider, opts, 7u64, 9u64)?
+    assert !r4.reused
+    assert r4.revision == 4u64
+    assert r4.frame.width == 80u32 && r4.frame.height == 64u32
+    assert cache.cache_stats().uploads >= uploads1
+
+    // Provider/dataset key change clears cached textures and rerenders.
+    let provider2 = UiMemoryTextures.new()
+    assert provider2.add_gump_solid(0x20, 4, 4, [32, 64, 220, 255])
+    let r5 = cache.render_ui_only(80, 64, ui, provider2, opts, 8u64, 9u64)?
+    assert !r5.reused
+    assert r5.revision == 5u64
+    assert uir_test_px(r5.frame, 21, 21) == [32, 64, 220, 255]
+
+    // External key change (map/dataset revision) invalidates reuse even with same tree.
+    let r6 = cache.render_ui_only(80, 64, ui, provider2, opts, 8u64, 10u64)?
+    assert !r6.reused && r6.revision == 6u64
+
+    // Explicit invalidation (reappearance/CPU fallback) forces a fresh render.
+    cache.invalidate()
+    assert !cache.is_valid()
+    let r7 = cache.render_ui_only(80, 64, ui, provider2, opts, 8u64, 10u64)?
+    assert !r7.reused && r7.revision == 7u64
+    assert cache.renders == 7u64 && cache.reused == 1u64
+}
+
+test "overlay state digest covers UI options and tooltip state deterministically" {
+    let ui = classicuo.ui.Ui.new(40, 30)
+    let lbl = ui.new_label(ui.root, 2, 2, "AB", 0xFFFF, 30, 10)
+    let opts = UiDrawOptions { draw_base_backgrounds: false }
+    let clear = color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let d0 = ui_overlay_state_digest(40, 30, ui, clear, opts, 1u64)
+    let d0_again = ui_overlay_state_digest(40, 30, ui, clear, opts, 1u64)
+    assert d0 == d0_again
+    assert ui_overlay_state_digest(40, 30, ui, clear, opts, 2u64) != d0
+    assert ui_overlay_state_digest(41, 30, ui, clear, opts, 1u64) != d0
+    let opts2 = UiDrawOptions { draw_base_backgrounds: false, caret_visible: false }
+    assert ui_overlay_state_digest(40, 30, ui, clear, opts2, 1u64) != d0
+    ui.controls[lbl].tooltip = .Some(classicuo.ui.TooltipData.text("Tip", 80))
+    let d1 = ui_overlay_state_digest(40, 30, ui, clear, opts, 1u64)
+    assert d1 != d0
+    ui.controls[lbl].label.text = "XYZ"
+    let d2 = ui_overlay_state_digest(40, 30, ui, clear, opts, 1u64)
+    assert d2 != d1
+    ui.controls[lbl].is_visible = false
+    let d3 = ui_overlay_state_digest(40, 30, ui, clear, opts, 1u64)
+    assert d3 != d2
+}
