@@ -1,0 +1,153 @@
+// Deterministic tests for session server-selection ping I/O lifecycle:
+// rate limiting, completion accounting, timeout and gump label sync.
+
+namespace classicuo.session
+
+priv fn spt_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push_byte(0)
+        written += 1
+    }
+}
+
+priv fn spt_inject(mut s: Session, id: u8, body: Vec<u8>) -> u64 {
+    let table = classicuo.network.PacketsTable.new(s.version)
+    let len = table.get_packet_length(id.to_u64())
+    let out: Vec<u8> = []
+    out.push(id)
+    if len < 0 {
+        out.push_u16_be((body.len() + 3).to_u16())
+        for b in body {
+            out.push(b)
+        }
+    } else {
+        for b in body {
+            out.push(b)
+        }
+        while out.len() < len.to_u64() {
+            out.push(0)
+        }
+    }
+    s.feed_bytes(out.view_of())
+}
+
+priv fn spt_server_list(version: u32) -> Vec<u8> {
+    let _ = version
+    let body: Vec<u8> = []
+    body.push_byte(0)
+    body.push_u16_be(1)
+    body.push_u16_be(3)
+    spt_pad_ascii(mut body, "Atlantic", 32)
+    body.push_byte(50)
+    body.push_byte(1)
+    body.push_u32_be(0x7F00_0001)
+    body
+}
+
+test "session server selection ping times out and completes into gump labels" {
+    let settings = classicuo.configuration.Settings.new()
+    let s = Session.with_version(settings, classicuo.utility.CV_706000)
+    s.resize(640, 480)
+    assert s.connect("alice", "secret")
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    assert spt_inject(mut s, 0xA8, spt_server_list(s.version)) == 1
+    assert s.login_step() == .ServerSelection
+    assert s.server_selection_gump_id().is_some()
+
+    // First tick schedules the initial ping; the session does not expose the
+    // request until the gump's 2000-tick rate limit fires.
+    let _ = s.tick(2000.0f32)
+    assert s.pending_server_ping_requests() == 1
+    let requests = s.take_server_ping_requests()
+    assert requests.len() == 1
+    let req = requests[0]
+    assert req.list_index == 0 && req.server_index == 3
+    assert req.address == 0x7F00_0001
+    assert req.slot == 0
+    assert req.sent_ms == 2000 && req.timeout_ms == SERVER_PING_TIMEOUT_MS
+    assert s.servers()[0].sending
+    assert s.servers()[0].result_index == 1
+    // A second in-flight request for the same shard is rejected.
+    assert !ses_login_server_ping_begin(mut s, 0, 3, 2050)
+
+    // 999 ms elapsed: still pending; +1 ms reaches the 1000 ms timeout.
+    let _ = s.tick(999.0f32)
+    assert s.servers()[0].sending
+    assert !s.servers()[0].ping_timed_out
+    let _ = s.tick(1.0f32)
+    let timed = s.servers()[0]
+    assert !timed.sending
+    assert timed.ping_timed_out
+    assert !timed.ping_status_success
+    assert timed.ping == 0
+    assert timed.packet_loss == 100
+    assert timed.result_index == 1
+    if s.server_selection_gump.clone() is .Some(g) {
+        assert g.entries[0].entry.ping_status is .TimedOut
+        assert g.entries[0].ping_text == "time out"
+        assert g.entries[0].packet_loss_text == "100%"
+    } else {
+        assert false
+    }
+
+    // Advancing past the 2000-tick gump rate limit sends the next ping.
+    let _ = s.tick(1001.0f32)
+    let requests2 = s.take_server_ping_requests()
+    assert requests2.len() == 1
+    let req2 = requests2[0]
+    assert req2.slot == 1
+    assert s.servers()[0].result_index == 2
+    // Host reports a successful reply for the second slot.
+    assert s.complete_server_ping_success(0, 37)
+    // Duplicate/stale reply is ignored.
+    assert !s.complete_server_ping_success(0, 99)
+    let done = s.servers()[0]
+    assert done.ping == 37 && done.ping_status_success
+    assert !done.ping_timed_out && !done.sending
+    assert done.packet_loss == 0
+    let info = s.login_info()
+    assert info.servers[0].ping == 37 && info.servers[0].ping_status_success
+    if s.server_selection_gump.clone() is .Some(g) {
+        assert g.entries[0].entry.ping_status is .Success
+        assert g.entries[0].ping_text == "37"
+        assert g.entries[0].packet_loss_text == "0%"
+        assert g.entries[0].entry.packet_loss == 0
+    } else {
+        assert false
+    }
+}
+
+test "session server selection ping ring wraps at ten samples and unreachable status" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    s.login.servers.push(classicuo.scenes.ServerListEntry.new())
+    s.login.servers[0].index = 7
+    s.login.servers[0].name = "Loop"
+    s.login.servers[0].address = 0x7F00_0001
+    s.login.current_login_step = .ServerSelection
+    for i in 0..10u64 {
+        if s.login.servers[0].begin_ping_at(i.to_i64()) is .Some(slot) {
+            assert slot == i
+        } else {
+            assert false
+        }
+        assert s.login.servers[0].result_index == i + 1
+        assert s.complete_server_ping_success(0, i.to_i32())
+    }
+    assert s.login.servers[0].result_index == 10
+    assert s.login.servers[0].begin_ping_at(10) is .Some(0)
+    assert s.login.servers[0].result_index == 1
+    assert s.complete_server_ping_unreachable(0)
+    assert !s.login.servers[0].ping_status_success
+    assert !s.login.servers[0].ping_timed_out
+    assert s.login.servers[0].packet_loss == 100
+    s.login.servers[0].dispose()
+    assert s.login.servers[0].begin_ping_at(11).is_none()
+}

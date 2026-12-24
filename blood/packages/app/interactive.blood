@@ -18,6 +18,7 @@ priv const APP11_CANVAS_HEIGHT: u32 = 480u32
 priv struct App11Interactive {
     pub login: classicuo.login_ui.LoginUi
     pub ui_dataset: Option<classicuo.asset_set.UODataSet>
+    pub server_pings: Vec<classicuo.netio.ServerPingProbe>
     pub servers_synced: bool
     pub characters_synced: bool
     pub cities_synced: bool
@@ -132,6 +133,7 @@ priv fn app11_interactive_new(
     App11Interactive {
         login,
         ui_dataset,
+        server_pings: Vec.new(),
         servers_synced: false,
         characters_synced: false,
         cities_synced: false,
@@ -301,6 +303,10 @@ priv fn app11_build_servers(
     for info in infos {
         let status: classicuo.gumps.PingStatus = if info.ping_status_success {
             .Success
+        } else if info.ping_timed_out {
+            .TimedOut
+        } else if info.ping > -1 {
+            .DestinationHostUnreachable
         } else {
             .Unknown(0)
         }
@@ -565,7 +571,71 @@ priv fn app11_apply_login_actions(
     }
 }
 
-priv fn app11_interactive_pre_tick(mut rt: App8LiveRuntime) needs { std.sys.Net, std.sys.Dns } {
+priv fn app11_complete_server_ping(
+    mut s: classicuo.session.Session,
+    list_index: u64,
+    outcome: classicuo.netio.ServerPingOutcome,
+) {
+    match outcome {
+        .Success { roundtrip_ms } => {
+            let _ = s.complete_server_ping_success(list_index, roundtrip_ms)
+        },
+        .TimedOut => {
+            let _ = s.complete_server_ping_timeout(list_index)
+        },
+        .Unreachable => {
+            let _ = s.complete_server_ping_unreachable(list_index)
+        },
+    }
+}
+
+priv fn app11_pump_server_pings(
+    mut state: App11Interactive,
+    mut rt: App8LiveRuntime,
+) needs { std.sys.Net, std.sys.Poll } {
+    let now = (rt.tick_count * 16u64).to_i64()
+    let requests = rt.session.take_server_ping_requests()
+    for req in requests {
+        let port: u16 = if rt.port != 0u16 { rt.port } else { 2593u16 }
+        let started = classicuo.netio.start_server_ping(
+            req.address,
+            port,
+            req.list_index,
+            req.server_index,
+            now,
+            req.timeout_ms,
+        )
+        let probe = started.0
+        match started.1 {
+            .Some(outcome) => {
+                app11_complete_server_ping(mut rt.session, req.list_index, outcome)
+            },
+            .None => {
+                state.server_pings.push(probe)
+            },
+        }
+    }
+    if state.server_pings.len() == 0 {
+        return
+    }
+    let probes = std.mem.take(mut state.server_pings)
+    for base in move probes {
+        let probe = base
+        let list_index = probe.list_index
+        let step = classicuo.netio.poll_server_ping(mut probe, 0u64, now)
+        match step {
+            .Pending => {
+                state.server_pings.push(probe)
+            },
+            .Complete(outcome) => {
+                app11_complete_server_ping(mut rt.session, list_index, outcome)
+            },
+        }
+    }
+}
+
+priv fn app11_interactive_pre_tick(mut rt: App8LiveRuntime)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
     let state_opt = std.mem.take(mut rt.interactive)
     match move state_opt {
         .None => {
@@ -577,6 +647,7 @@ priv fn app11_interactive_pre_tick(mut rt: App8LiveRuntime) needs { std.sys.Net,
             let now = rt.tick_count * 16u64
             classicuo.login_ui.LoginUi.update(mut state.login, now)
             app11_apply_login_actions(mut state, mut rt)
+            app11_pump_server_pings(mut state, mut rt)
             app11_sync_login_state(mut state, rt.session)
             if state.quit_requested {
                 rt.should_close = true

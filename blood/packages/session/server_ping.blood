@@ -1,0 +1,143 @@
+// Server-selection ping orchestration for `Session`.
+//
+// Mirrors `LoginScene.ServerListEntry.DoPing` / `PingerOnPingCompleted`: the
+// session rate-limits one in-flight ping per shard, advances the 10-sample ring
+// at send time, completes the entry after a 1000 ms timeout and mirrors every
+// result into the interactive ServerSelectionGump. Network probing is host-owned
+// and reported back through `complete_server_ping`.
+
+namespace classicuo.session
+
+pub const SERVER_PING_TIMEOUT_MS: i64 = 1000
+
+pub fn Session.take_server_ping_requests(mut s: Session) -> Vec<SessionServerPingRequest> {
+    std.mem.take(mut s.server_ping_requests)
+}
+
+pub fn Session.pending_server_ping_requests(s: Session) -> u64 {
+    s.server_ping_requests.len()
+}
+
+priv fn ses_server_ping_sync_gump(
+    mut s: Session,
+    list_index: u64,
+    status: classicuo.gumps.PingStatus,
+) {
+    let .Some(g_base) = s.server_selection_gump.clone() else { return }
+    if g_base.gump >= s.p5.ui.controls.len() || s.p5.ui.controls[g_base.gump].is_disposed {
+        return
+    }
+    let g = g_base
+    if list_index >= g.entries.len() || list_index >= s.login.servers.len() {
+        s.server_selection_gump = .Some(g)
+        return
+    }
+    let entry = s.login.servers[list_index]
+    classicuo.gumps.ServerSelectionGump.apply_ping_result(
+        mut g,
+        list_index,
+        entry.ping,
+        entry.packet_loss,
+        status,
+    )
+    classicuo.gumps.ServerSelectionGump.refresh_ping_labels(mut g, mut s.p5.ui, list_index)
+    s.server_selection_gump = .Some(g)
+}
+
+pub fn ses_login_server_ping_begin(
+    mut s: Session,
+    list_index: u64,
+    server_index: u16,
+    now_ms: i64,
+) -> bool {
+    if s.login.current_login_step != .ServerSelection {
+        return false
+    }
+    if list_index >= s.login.servers.len() {
+        return false
+    }
+    if s.login.servers[list_index].index != server_index {
+        return false
+    }
+    let accepted = s.login.servers[list_index].begin_ping_at(now_ms)
+    if accepted is .Some(slot) {
+        let address = s.login.servers[list_index].address
+        s.server_ping_requests.push(SessionServerPingRequest {
+            list_index,
+            server_index,
+            address,
+            slot,
+            sent_ms: now_ms,
+            timeout_ms: SERVER_PING_TIMEOUT_MS,
+        })
+        return true
+    }
+    false
+}
+
+/// Applies one host ping result. Returns false when the entry is unknown or no
+/// ping is in flight (stale/duplicate reply).
+pub fn Session.complete_server_ping(
+    mut s: Session,
+    list_index: u64,
+    ping_ms: i32,
+    success: bool,
+    timed_out: bool,
+) -> bool {
+    if list_index >= s.login.servers.len() {
+        return false
+    }
+    if !s.login.servers[list_index].sending {
+        return false
+    }
+    s.login.servers[list_index].complete_ping(ping_ms, success, timed_out)
+    let status: classicuo.gumps.PingStatus = if success {
+        .Success
+    } else if timed_out {
+        .TimedOut
+    } else {
+        .DestinationHostUnreachable
+    }
+    ses_server_ping_sync_gump(mut s, list_index, status)
+    true
+}
+
+/// Convenience: report a successful probe response.
+pub fn Session.complete_server_ping_success(
+    mut s: Session,
+    list_index: u64,
+    ping_ms: i32,
+) -> bool {
+    s.complete_server_ping(list_index, ping_ms, true, false)
+}
+
+/// Convenience: report an unreachable/refused probe.
+pub fn Session.complete_server_ping_unreachable(
+    mut s: Session,
+    list_index: u64,
+) -> bool {
+    s.complete_server_ping(list_index, 0, false, false)
+}
+
+/// Convenience: report a timed-out probe.
+pub fn Session.complete_server_ping_timeout(
+    mut s: Session,
+    list_index: u64,
+) -> bool {
+    s.complete_server_ping(list_index, 0, false, true)
+}
+
+/// Expires pending pings whose 1000 ms timeout elapsed. Called once per tick.
+pub fn ses_server_ping_update(mut s: Session, now_ms: i64) {
+    for i in 0..s.login.servers.len() {
+        if !s.login.servers[i].sending {
+            continue
+        }
+        if s.login.servers[i].ping_elapsed_ms(now_ms) < SERVER_PING_TIMEOUT_MS {
+            continue
+        }
+        if s.login.servers[i].timeout_pending_ping() {
+            ses_server_ping_sync_gump(mut s, i, .TimedOut)
+        }
+    }
+}
