@@ -1,0 +1,351 @@
+// Session tooltip controller porting GameCursor.DrawToolTip + Tooltip/OPL behavior.
+//
+// World hover and control entity/string tooltips share one classicuo.ui.Tooltip.
+// Hover timing uses profile tooltip_delay_before_display; missing OPL entries queue
+// PacketHandlers.AddMegaClilocRequest and emit the version-appropriate request
+// packet once. Layout uses the ported Tooltip.layout clamp/zoom rules.
+
+namespace classicuo.session
+
+pub struct SessionTooltipRuntime {
+    pub tooltip: classicuo.ui.Tooltip,
+    pub visible: bool,
+    pub last_now: u64,
+    pub layout: Option<classicuo.ui.TooltipLayout>,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+}
+
+pub fn SessionTooltipRuntime.new() -> SessionTooltipRuntime {
+    SessionTooltipRuntime {
+        tooltip: classicuo.ui.Tooltip.new(),
+        visible: false,
+        last_now: 0,
+        layout: .None,
+        anchor_x: 0,
+        anchor_y: 0,
+    }
+}
+
+pub struct SessionTooltipSnapshot {
+    pub text: str
+    pub html: str
+    pub serial: u32
+    pub max_width: i32
+    pub visible: bool
+    pub layout: Option<classicuo.ui.TooltipLayout>
+    pub last_hover_time: u64
+}
+
+priv fn ses_tooltip_delay(s: Session) -> u64 {
+    if s.profile.tooltip_delay_before_display > 0 {
+        return s.profile.tooltip_delay_before_display.to_u64()
+    }
+    0
+}
+
+pub fn Session.tooltip_state(s: Session) -> classicuo.ui.Tooltip {
+    s.extras.tooltip_runtime.tooltip.clone()
+}
+
+pub fn Session.tooltip_text(s: Session) -> Option<str> {
+    let tip = s.extras.tooltip_runtime.tooltip.clone()
+    if tip.is_empty() {
+        return .None
+    }
+    .Some(tip.text.clone())
+}
+
+pub fn Session.tooltip_html(s: Session) -> Option<str> {
+    let tip = s.extras.tooltip_runtime.tooltip.clone()
+    if tip.is_empty() {
+        return .None
+    }
+    .Some(tip.html.clone())
+}
+
+pub fn Session.tooltip_serial(s: Session) -> Option<u32> {
+    let tip = s.extras.tooltip_runtime.tooltip.clone()
+    if tip.serial == 0 {
+        return .None
+    }
+    .Some(tip.serial)
+}
+
+pub fn Session.tooltip_visible(s: Session) -> bool {
+    s.extras.tooltip_runtime.visible
+}
+
+pub fn Session.tooltip_ready(s: Session, now: u64) -> bool {
+    let tip = s.extras.tooltip_runtime.tooltip.clone()
+    !tip.is_empty() && classicuo.ui.Tooltip.is_ready(tip, now)
+}
+
+pub fn Session.tooltip_snapshot(s: Session) -> Option<SessionTooltipSnapshot> {
+    let tip = s.extras.tooltip_runtime.tooltip.clone()
+    if tip.is_empty() {
+        return .None
+    }
+    .Some(SessionTooltipSnapshot {
+        text: tip.text.clone(),
+        html: tip.html.clone(),
+        serial: tip.serial,
+        max_width: tip.max_width,
+        visible: s.extras.tooltip_runtime.visible,
+        layout: s.extras.tooltip_runtime.layout.clone(),
+        last_hover_time: tip.last_hover_time,
+    })
+}
+
+/// Layout the current tooltip at the cursor (+24 Y like GameCursor) with explicit
+/// rendered text dimensions; returns none until the hover delay has elapsed.
+pub fn Session.tooltip_layout(
+    s: Session,
+    text_width: i32,
+    text_height: i32,
+) -> Option<classicuo.ui.TooltipLayout> {
+    let tip = s.extras.tooltip_runtime.tooltip.clone()
+    if tip.is_empty() || !classicuo.ui.Tooltip.is_ready(tip, s.now_ms.to_u64()) {
+        return .None
+    }
+    let mouse = s.p5.ui.mouse_position
+    let zoom = s.profile.tooltip_display_zoom.to_f32() / 100.0f32
+    .Some(classicuo.ui.Tooltip.layout(
+        tip,
+        mouse.x,
+        mouse.y + 24,
+        text_width,
+        text_height,
+        zoom,
+        s.p5.ui.client_width,
+        s.p5.ui.client_height,
+    ))
+}
+
+priv fn ses_tooltip_estimate_dims(t: classicuo.ui.Tooltip) -> (i32, i32) {
+    if t.text.is_empty() {
+        return (0, 0)
+    }
+    let lines: i32 = 1
+    let current: i32 = 0
+    let max_cols: i32 = 0
+    for ch in t.text.chars() {
+        let cp: u32 = ch
+        if cp == '\n' {
+            if current > max_cols {
+                max_cols = current
+            }
+            current = 0
+            lines += 1
+        } else {
+            current += 1
+        }
+    }
+    if current > max_cols {
+        max_cols = current
+    }
+    let width = max_cols * 6
+    let max_width = t.max_width
+    if max_width > 0 && width > max_width {
+        return (max_width, lines * 14)
+    }
+    (width, lines * 14)
+}
+
+pub fn Session.update_tooltip(mut s: Session, now: u64) -> bool {
+    let tip = s.extras.tooltip_runtime.tooltip.clone()
+    let profile = s.profile.clone()
+    let tooltips_enabled = s.p5.features.tooltips_enabled
+    let delay = ses_tooltip_delay(s)
+    let mouse_over = s.p5.ui.mouse_over
+    let mouse_is_dragging = s.p5.ui.dragging is .Some(_) || s.ui_manager.is_dragging
+    let is_world = s.phase == .InGame
+        && mouse_over is .None
+        && s.p5.ui.dragging is .None
+        && !s.ui_manager.is_dragging
+        && !s.ui_manager.is_modal_open
+    let item_hold = s.state.cursor.item_hold
+    let selected = s.extras.selected_object.object_serial
+
+    let disabled = false
+    if !tooltips_enabled {
+        disabled = true
+    } else if item_hold.is_enabled() && !item_hold.is_fixed_position {
+        disabled = true
+    } else if is_world && selected is .Some(sel64) {
+        if s.state.world.get_item(sel64) is .Some(it) {
+            let is_container = it.layer == .Backpack || !it.children.is_empty()
+            if it.is_locked && it.weight == 255 && !is_container {
+                if !ses_tooltip_opl_contains(mut s, sel64.to_u32()) {
+                    disabled = true
+                }
+            }
+        }
+    }
+
+    let entity_selected = false
+    if disabled {
+        if !tip.is_empty() && (mouse_over is .None || is_world) {
+            classicuo.ui.Tooltip.clear(mut tip)
+        }
+    } else if s.phase == .InGame {
+        if is_world && selected is .Some(sel64) {
+            let serial = sel64.to_u32()
+            let entity_ok = s.state.world.get_item(sel64) is .Some(_)
+                || s.state.world.get_mobile(sel64) is .Some(_)
+            if entity_ok && ses_tooltip_opl_contains(mut s, serial) {
+                ses_tooltip_apply_entity(mut s, mut tip, serial, now, delay)
+                entity_selected = true
+            }
+        }
+        if !entity_selected {
+            if mouse_over is .Some(ctrl) {
+                if ctrl < s.p5.ui.controls.len() && !s.p5.ui.controls[ctrl].is_disposed {
+                    if s.p5.ui.controls[ctrl].tooltip is .Some(data) {
+                        if data.kind == .Entity {
+                            let serial = data.entity
+                            if classicuo.game.is_valid(serial)
+                                && ses_tooltip_opl_contains(mut s, serial)
+                            {
+                                ses_tooltip_apply_entity(mut s, mut tip, serial, now, delay)
+                                entity_selected = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !entity_selected {
+        if mouse_over is .Some(ctrl)
+            && ctrl < s.p5.ui.controls.len()
+            && !s.p5.ui.controls[ctrl].is_disposed
+            && !mouse_is_dragging
+            && s.p5.ui.controls[ctrl].tooltip is .Some(data)
+            && data.kind == .Text
+        {
+            if tip.is_empty() || tip.text != data.text || tip.max_width != data.max_width {
+                let _ = classicuo.ui.Tooltip.set_text(
+                    mut tip,
+                    data.text.clone(),
+                    data.max_width,
+                    now,
+                    delay,
+                    profile.use_tooltip,
+                )
+            }
+        } else if !tip.is_empty() {
+            classicuo.ui.Tooltip.clear(mut tip)
+        }
+    }
+
+    let ready = tip.has_text && classicuo.ui.Tooltip.is_ready(tip, now)
+    let mouse = s.p5.ui.mouse_position
+    let zoom = profile.tooltip_display_zoom.to_f32() / 100.0f32
+    let layout: Option<classicuo.ui.TooltipLayout> = if ready {
+        let dims = ses_tooltip_estimate_dims(tip)
+        .Some(classicuo.ui.Tooltip.layout(
+            tip,
+            mouse.x,
+            mouse.y + 24,
+            dims.0,
+            dims.1,
+            zoom,
+            s.p5.ui.client_width,
+            s.p5.ui.client_height,
+        ))
+    } else {
+        .None
+    }
+    s.extras.tooltip_runtime.tooltip = tip
+    s.extras.tooltip_runtime.visible = ready
+    s.extras.tooltip_runtime.last_now = now
+    s.extras.tooltip_runtime.anchor_x = mouse.x
+    s.extras.tooltip_runtime.anchor_y = mouse.y + 24
+    s.extras.tooltip_runtime.layout = layout
+    ready
+}
+
+priv fn ses_tooltip_apply_entity(
+    mut s: Session,
+    mut tip: classicuo.ui.Tooltip,
+    serial: u32,
+    now: u64,
+    delay: u64,
+) {
+    let revision = s.ctx2.opl.try_get_revision(serial) ?? 0
+    if tip.is_empty() || tip.serial != serial {
+        let (text, html) = ses_tooltip_read_properties(s, serial)
+        let _ = classicuo.ui.Tooltip.set_game_object(
+            mut tip,
+            serial,
+            text,
+            html,
+            revision,
+            now,
+            delay,
+        )
+    } else if tip.hash != revision {
+        let (text, html) = ses_tooltip_read_properties(s, serial)
+        let _ = classicuo.ui.Tooltip.refresh_entity(mut tip, revision, text, html)
+    }
+}
+
+priv fn ses_tooltip_read_properties(s: Session, serial: u32) -> (str, str) {
+    if !classicuo.game.is_valid(serial) {
+        return ("", "")
+    }
+    let .Some(pair) = s.ctx2.opl.try_get_name_and_data(serial) else {
+        return ("", "")
+    }
+    let name = pair.0.clone()
+    let data = pair.1.clone()
+    let plain = classicuo.ui.tooltip_property_text(name.clone(), data.clone())
+    let html = ""
+    let has_start = false
+    if !name.is_empty() {
+        if classicuo.game.is_item(serial) {
+            html.push("<basefont color=\"yellow\">")
+            has_start = true
+        } else if s.state.world.get_mobile(serial.to_u64()) is .Some(mob) {
+            html.push(classicuo.game.html_hue(mob.notoriety))
+            has_start = true
+        }
+        html.push(name)
+        if has_start {
+            html.push("<basefont color=\"#FFFFFFFF\">")
+        }
+    }
+    if !data.is_empty() {
+        html.push("\n")
+        html.push(data)
+    }
+    (plain, html)
+}
+
+/// Mirrors `World.OPL.Contains`: absent entries enqueue a MegaCliloc request and
+/// flush it once when newly queued.
+priv fn ses_tooltip_opl_contains(mut s: Session, serial: u32) -> bool {
+    if !classicuo.game.is_valid(serial) {
+        return false
+    }
+    if s.ctx2.opl.contains(serial) {
+        return true
+    }
+    let already = s.state.cliloc_requests.contains(serial)
+    classicuo.packets.add_mega_cliloc_request(mut s.state, serial)
+    if !already {
+        s.state.context.tooltips_enabled = s.p5.features.tooltips_enabled
+        s.state.context.version = s.version
+        let actions = classicuo.packets.send_mega_cliloc_requests(mut s.state)
+        if actions.len() > 0 {
+            ses_apply_packet1_actions(mut s, actions)
+        }
+    }
+    false
+}
+
+pub fn ses_tooltip_update(mut s: Session, now: u64) {
+    let _ = Session.update_tooltip(mut s, now)
+}
