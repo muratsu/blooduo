@@ -277,18 +277,103 @@ priv fn uor_push_sprite(
     })
 }
 
+@overflow(wrap)
+priv fn uor_cache_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x0000_0100_0000_01b3u64
+}
+
+@overflow(wrap)
+priv fn uor_cache_hash_str(h_in: u64, text: str) -> u64 {
+    let h = uor_cache_mix(h_in, text.len())
+    for i in 0..text.len() {
+        h = uor_cache_mix(h, text.byte(i).to_u64())
+    }
+    h
+}
+
+/// Cheap dataset identity fingerprint for static-chunk cache invalidation. Map
+/// patch/live content revisions are supplied separately by `UorScene.map_revision`.
+priv fn uor_dataset_cache_key(set: classicuo.asset_set.UODataSet) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    h = uor_cache_mix(h, set.version().to_u64())
+    h = uor_cache_hash_str(h, set.base_path())
+    h = uor_cache_hash_str(h, set.maps_layouts())
+    h = uor_cache_mix(h, set.static_count())
+    h = uor_cache_mix(h, set.art_entries_count())
+    h = uor_cache_mix(h, set.map_patch_count())
+    h = uor_cache_mix(h, set.live_map_files_count())
+    h = uor_cache_mix(h, set.loaded_files().len())
+    h
+}
+
+priv fn uor_static_chunk_key(scene: UorScene, bx: i32, by: i32) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15u64
+    h = uor_cache_mix(h, scene.camera.map)
+    h = uor_cache_mix(h, bx.to_i64().to_u64())
+    h = uor_cache_mix(h, by.to_i64().to_u64())
+    h = uor_cache_mix(h, scene.season.code().to_u64())
+    h = uor_cache_mix(h, scene.old_season.code().to_u64())
+    h = uor_cache_mix(h, if scene.season_foliage { 1u64 } else { 0u64 })
+    h = uor_cache_mix(h, if scene.use_seasonal_graphics { 1u64 } else { 0u64 })
+    h = uor_cache_mix(h, if scene.hide_roofs { 1u64 } else { 0u64 })
+    h = uor_cache_mix(h, std.f32.to_bits(scene.season_progress).to_u64())
+    h
+}
+
+priv fn uor_push_static_sprite(mut sprites: Vec<UorSprite>, s: UorStaticSprite) {
+    uor_push_sprite(
+        mut sprites,
+        .MapStatic,
+        s.x,
+        s.y,
+        s.z,
+        s.graphic,
+        s.hue,
+        s.partial_hue,
+        s.alpha,
+        -1,
+        s.light_id,
+    )
+}
+
+priv fn uor_sprite_placeholder() -> UorSprite {
+    UorSprite {
+        layer: .MapStatic,
+        x: 0,
+        y: 0,
+        z: 0,
+        graphic: 0u16,
+        hue: 0u16,
+        partial_hue: false,
+        alpha: 255u8,
+        order: 0i64,
+        entity_index: -1i64,
+        light_id: 0u8,
+        off_x: 0,
+        off_y: 0,
+        off_z: 0,
+        offset_x: 0.0f32,
+        offset_y: 0.0f32,
+        offset_z: 0.0f32,
+        effect_angle: 0.0f32,
+        effect_blend: .Normal,
+    }
+}
+
 priv fn uor_collect_map_statics(
+    mut cache: UorAssetCache,
     mut sprites: Vec<UorSprite>,
     set: classicuo.asset_set.UODataSet,
     scene: UorScene,
     range: UorTileRange,
     table: classicuo.game.SeasonTable,
-) {
-    let .Some(bsize) = set.map_block_size(scene.camera.map) else { return }
+    mut stats: UorFrameStats,
+) -> UorFrameStats {
+    let .Some(bsize) = set.map_block_size(scene.camera.map) else { return stats }
     let bw = bsize.width()
     let bh = bsize.height()
     if bw <= 0 || bh <= 0 || range.is_empty() {
-        return
+        return stats
     }
     let bx0 = range.min_x >> 3
     let bx1 = range.max_x >> 3
@@ -298,54 +383,71 @@ priv fn uor_collect_map_statics(
     while bx <= bx1 {
         let by = by0
         while by <= by1 {
-            let block_index = (bx.to_i64() * bh + by.to_i64()).to_u64()
-            let statics = set.map_statics(scene.camera.map, block_index)
-            for sb in statics {
-                let color = sb.color()
-                if color == 0 || color == 0xFFFF {
-                    continue
+            let chunk_key = uor_static_chunk_key(scene, bx, by)
+            if cache.static_chunk_lookup(chunk_key) is .Some(_) {
+                stats.static_chunk_hits += 1u64
+                cache.note_static_chunk_hit()
+                if cache.static_chunk_lookup(chunk_key) is .Some(cached) {
+                    for i in 0..cached.len() {
+                        let s = cached[i]
+                        if range.contains(s.x, s.y) {
+                            uor_push_static_sprite(mut sprites, s)
+                        }
+                    }
                 }
-                let wx = bx * 8 + sb.x().to_i32()
-                let wy = by * 8 + sb.y().to_i32()
-                if !range.contains(wx, wy) {
-                    continue
+            } else {
+                stats.static_chunk_misses += 1u64
+                cache.note_static_chunk_miss()
+                let built: Vec<UorStaticSprite> = Vec.new()
+                let block_index = (bx.to_i64() * bh + by.to_i64()).to_u64()
+                let statics = set.map_statics(scene.camera.map, block_index)
+                for sb in statics {
+                    let color = sb.color()
+                    if color == 0 || color == 0xFFFF {
+                        continue
+                    }
+                    let wx = bx * 8 + sb.x().to_i32()
+                    let wy = by * 8 + sb.y().to_i32()
+                    let graphic = if scene.use_seasonal_graphics {
+                        uor_season_static_graphic(table, scene.season, color)
+                    } else {
+                        color
+                    }
+                    let z = sb.z().to_i32()
+                    if uor_static_is_hidden_roof(set, scene, graphic, z) {
+                        continue
+                    }
+                    let (skip, partial, falpha) = uor_foliage_state(set, scene, graphic)
+                    if skip {
+                        continue
+                    }
+                    let alpha = uor_static_alpha(set, graphic, if falpha < 255u8 { falpha } else { 255u8 })
+                    if alpha == 0u8 {
+                        continue
+                    }
+                    let light_id = uor_static_light_id(set, graphic, false)
+                    let cached_s = UorStaticSprite {
+                        x: wx,
+                        y: wy,
+                        z,
+                        graphic,
+                        hue: sb.hue(),
+                        partial_hue: partial,
+                        alpha,
+                        light_id,
+                    }
+                    built.push(cached_s)
+                    if range.contains(wx, wy) {
+                        uor_push_static_sprite(mut sprites, cached_s)
+                    }
                 }
-                let graphic = if scene.use_seasonal_graphics {
-                    uor_season_static_graphic(table, scene.season, color)
-                } else {
-                    color
-                }
-                let z = sb.z().to_i32()
-                if uor_static_is_hidden_roof(set, scene, graphic, z) {
-                    continue
-                }
-                let (skip, partial, falpha) = uor_foliage_state(set, scene, graphic)
-                if skip {
-                    continue
-                }
-                let alpha = uor_static_alpha(set, graphic, if falpha < 255u8 { falpha } else { 255u8 })
-                if alpha == 0u8 {
-                    continue
-                }
-                let light_id = uor_static_light_id(set, graphic, false)
-                uor_push_sprite(
-                    mut sprites,
-                    .MapStatic,
-                    wx,
-                    wy,
-                    z,
-                    graphic,
-                    sb.hue(),
-                    partial,
-                    alpha,
-                    -1,
-                    light_id,
-                )
+                let _ = cache.static_chunk_store(chunk_key, move built)
             }
             by += 1
         }
         bx += 1
     }
+    stats
 }
 
 priv fn uor_collect_entities(
@@ -1304,7 +1406,21 @@ priv fn uor_draw_sprites(
     mut sprites: Vec<UorSprite>,
     mut stats: UorFrameStats,
 ) -> UorFrameStats fails { classicuo.graphics.GraphicsError } {
-    sprites.sort_by { a, b => a.order.cmp(b.order) }
+    let sorted = true
+    if sprites.len() > 1u64 {
+        for i in 1..sprites.len() {
+            if sprites[i - 1u64].order > sprites[i].order {
+                sorted = false
+                break
+            }
+        }
+    }
+    if sorted {
+        stats.sprite_sort_skips += 1u64
+    } else {
+        sprites.sort_by { a, b => a.order.cmp(b.order) }
+        stats.sprite_sort_runs += 1u64
+    }
     let vw = batcher.width()
     let vh = batcher.height()
     let zoom = scene.camera.zoom
@@ -1883,10 +1999,38 @@ priv fn uor_draw_gumps(
     if !scene.draw_gumps || scene.gumps.is_empty() {
         return stats
     }
-    let ordered = scene.gumps.clone()
-    ordered.sort_by { a, b => a.layer.cmp(b.layer) }
+    let n = scene.gumps.len()
+    let sorted = true
+    if n > 1u64 {
+        for i in 1..n {
+            if scene.gumps[i - 1u64].layer > scene.gumps[i].layer {
+                sorted = false
+                break
+            }
+        }
+    }
+    let order: Vec<u64> = []
+    if sorted {
+        stats.gump_order_reuses += 1u64
+    } else {
+        stats.gump_sorts += 1u64
+        for i in 0..n {
+            order.push(i)
+        }
+        order.sort_by { ai, bi =>
+            let a = scene.gumps[ai]
+            let b = scene.gumps[bi]
+            if a.layer != b.layer {
+                a.layer.cmp(b.layer)
+            } else {
+                ai.cmp(bi)
+            }
+        }
+    }
     let batch = UorQuadBatch.new()
-    for g in ordered {
+    for k in 0..n {
+        let idx = if sorted { k } else { order[k] }
+        let g = scene.gumps[idx]
         if g.alpha == 0 {
             continue
         }
@@ -1964,10 +2108,38 @@ priv fn uor_draw_texts(
     if !scene.draw_texts || scene.texts.is_empty() {
         return stats
     }
-    let ordered = scene.texts.clone()
-    ordered.sort_by { a, b => a.layer.cmp(b.layer) }
+    let n = scene.texts.len()
+    let sorted = true
+    if n > 1u64 {
+        for i in 1..n {
+            if scene.texts[i - 1u64].layer > scene.texts[i].layer {
+                sorted = false
+                break
+            }
+        }
+    }
+    let order: Vec<u64> = []
+    if sorted {
+        stats.text_order_reuses += 1u64
+    } else {
+        stats.text_sorts += 1u64
+        for i in 0..n {
+            order.push(i)
+        }
+        order.sort_by { ai, bi =>
+            let a = scene.texts[ai]
+            let b = scene.texts[bi]
+            if a.layer != b.layer {
+                a.layer.cmp(b.layer)
+            } else {
+                ai.cmp(bi)
+            }
+        }
+    }
     let batch = UorQuadBatch.new()
-    for t in ordered {
+    for k in 0..n {
+        let idx = if sorted { k } else { order[k] }
+        let t = scene.texts[idx]
         if t.alpha == 0 || t.text.is_empty() {
             continue
         }
@@ -2170,17 +2342,34 @@ pub fn render_scene(
     } else {
         classicuo.game.SeasonTable.new()
     }
+    cache.prepare_static_chunks(
+        uor_dataset_cache_key(set),
+        scene.camera.map,
+        scene.map_revision,
+    )
     stats = uor_draw_land_layer(set, mut batcher, mut cache, scene, range, table, mut stats)?
     let sprites: Vec<UorSprite> = []
     if scene.draw_map_statics {
-        uor_collect_map_statics(mut sprites, set, scene, range, table)
+        stats = uor_collect_map_statics(
+            mut cache,
+            mut sprites,
+            set,
+            scene,
+            range,
+            table,
+            mut stats,
+        )
     }
     if scene.draw_entities {
         uor_collect_entities(mut sprites, set, scene, table)
     }
     let dz = uor_compute_max_draw_z(set, scene, sprites.view_of())
-    let visible: Vec<UorSprite> = Vec.with_capacity(sprites.len())
-    for sp in sprites {
+    // Filter hidden roofs/sprites in place instead of allocating a second vector.
+    let kept = 0u64
+    let si = 0u64
+    while si < sprites.len() {
+        let sp = sprites[si]
+        si += 1u64
         if dz.no_draw_roofs && sp.layer != .Effect && sp.layer != .Mobile {
             if sp.z >= dz.max_z {
                 stats.roofs_hidden += 1
@@ -2195,11 +2384,17 @@ pub fn render_scene(
                 }
             }
         }
-        visible.push(sp)
+        if kept != si - 1u64 {
+            sprites[kept] = sp
+        }
+        kept += 1u64
+    }
+    while sprites.len() > kept {
+        let _ = sprites.pop() ?? uor_sprite_placeholder()
     }
     let extra_lights: Vec<UorLight> = Vec.new()
     if scene.draw_lights {
-        for sp in visible {
+        for sp in sprites {
             if sp.light_id > 0 {
                 let (lx, ly) = tile_center(scene.camera, vw, vh, sp.x, sp.y, sp.z)
                 let cid = sp.light_id.to_u16()
@@ -2253,7 +2448,7 @@ pub fn render_scene(
             }
         }
     }
-    stats = uor_draw_sprites(set, mut batcher, mut cache, scene, mut visible, mut stats)?
+    stats = uor_draw_sprites(set, mut batcher, mut cache, scene, mut sprites, mut stats)?
     if scene.use_lights && scene.ambient_light < 0.999f32 {
         let dark = std.f32.clamp(1.0f32 - scene.ambient_light, 0.0f32, 1.0f32)
         if dark > 0.005f32 {

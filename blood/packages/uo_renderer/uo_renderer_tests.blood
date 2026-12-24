@@ -121,6 +121,7 @@ priv fn uor_test_map_archive() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
 priv fn uor_test_gump_archive() -> (Vec<u8>, Vec<u8>) {
     let body: Vec<u8> = []
+    let magenta_start = body.len()
     for r in 0..4u64 {
         body.push_u32_le((4u64 + r).to_u32())
     }
@@ -128,11 +129,25 @@ priv fn uor_test_gump_archive() -> (Vec<u8>, Vec<u8>) {
         body.push_u16_le(0x7C1F)
         body.push_u16_le(4)
     }
-    let idx = Vec.zeroed_u8(6u64 * 12u64)
+    let magenta_len = body.len() - magenta_start
+    let blue_start = body.len()
+    for r in 0..4u64 {
+        body.push_u32_le((4u64 + r).to_u32())
+    }
+    for _ in 0..4u64 {
+        body.push_u16_le(0x001F)
+        body.push_u16_le(4)
+    }
+    let blue_len = body.len() - blue_start
+    let idx = Vec.zeroed_u8(7u64 * 12u64)
     let base = 5u64 * 12u64
-    idx.put_u32_le(base, 0)
-    idx.put_u32_le(base + 4u64, body.len().to_u32())
+    idx.put_u32_le(base, magenta_start.to_u32())
+    idx.put_u32_le(base + 4u64, magenta_len.to_u32())
     idx.put_u32_le(base + 8u64, (4u32 << 16) | 4u32)
+    let base6 = 6u64 * 12u64
+    idx.put_u32_le(base6, blue_start.to_u32())
+    idx.put_u32_le(base6 + 4u64, blue_len.to_u32())
+    idx.put_u32_le(base6 + 8u64, (4u32 << 16) | 4u32)
     (body, idx)
 }
 
@@ -1121,4 +1136,271 @@ test "tooltip overlay expands for html background margins and size" {
         // Outside the expanded rect the scene clear colour remains.
         assert uor_test_pixel_is(frame, 80, 45, [255, 255, 255])
     }
+}
+
+
+test "static map chunk cache reuses geometry and invalidates on revision or live map changes" {
+    provide { std.sys.MemFs } {
+        let set = uor_test_dataset()
+        let batcher = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache = UorAssetCache.new()
+        let software = classicuo.graphics.SoftwareBackend.new(160, 120)
+
+        let scene1 = uor_test_scene()
+        let clear = scene1.clear
+        let (frame1, stats1) = render_scene_to_software(
+            set.clone(),
+            mut batcher,
+            mut cache,
+            scene1,
+            clear,
+            mut software,
+        )?
+        let cache1 = cache.stats()
+        let chunk_count = cache1.static_chunk_entries
+        assert chunk_count >= 1u64
+        assert stats1.static_chunk_misses == chunk_count && stats1.static_chunk_hits == 0u64
+        assert stats1.sprite_sort_runs + stats1.sprite_sort_skips >= 1u64
+        assert uor_test_pixel_is(frame1, 80, 78, [0, 0, 255])
+        let digest1 = classicuo.graphics.SoftwareFrame.content_digest(frame1)
+        assert cache1.static_chunk_sprites == 1u64
+        assert cache1.static_chunk_hits == 0u64 && cache1.static_chunk_misses == chunk_count
+        assert cache1.static_cache_invalidations == 0u64
+
+        // Same map/revision/dataset hits the chunk cache and renders identical pixels.
+        let scene2 = uor_test_scene()
+        let (frame2, stats2) = render_scene_to_software(
+            set.clone(),
+            mut batcher,
+            mut cache,
+            scene2,
+            clear,
+            mut software,
+        )?
+        assert stats2.static_chunk_hits == chunk_count && stats2.static_chunk_misses == 0u64
+        assert classicuo.graphics.SoftwareFrame.content_digest(frame2) == digest1
+        assert cache.stats().static_chunk_hits == chunk_count
+        assert cache.stats().static_chunk_misses == chunk_count
+        assert cache.stats().static_chunk_entries == chunk_count
+
+        // Map revision bump (patch/live edit) invalidates the cached chunks.
+        let scene3 = uor_test_scene()
+        scene3.map_revision = 1u64
+        let (frame3, stats3) = render_scene_to_software(
+            set.clone(),
+            mut batcher,
+            mut cache,
+            scene3,
+            clear,
+            mut software,
+        )?
+        assert stats3.static_chunk_misses == chunk_count && stats3.static_chunk_hits == 0u64
+        assert classicuo.graphics.SoftwareFrame.content_digest(frame3) == digest1
+        assert cache.stats().static_cache_invalidations == 1u64
+        assert cache.stats().static_chunk_entries == chunk_count
+
+        // UltimaLive chunk override with the same block replaces blue art 10 with red art 11.
+        let live_map = Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE)
+        live_map.put_u16_le(4 + (3u64 * 8u64 + 3u64) * 3u64, 3u16)
+        let live_staidx = Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE)
+        live_staidx.put_u32_le(0, 0u32)
+        live_staidx.put_u32_le(4, 7u32)
+        let live_statics = Vec.zeroed_u8(classicuo.assets.STATICS_BLOCK_SIZE)
+        live_statics.put_u16_le(0, 11u16)
+        live_statics[2] = 3
+        live_statics[3] = 3
+        live_statics[4] = 0
+        live_statics.put_u16_le(5, 0u16)
+        let live = set.clone().with_live_map_files(
+            0u64,
+            live_map.view_of(),
+            live_staidx.view_of(),
+            live_statics.view_of(),
+        )
+        let scene4 = uor_test_scene()
+        scene4.map_revision = 2u64
+        let (frame4, stats4) = render_scene_to_software(
+            live,
+            mut batcher,
+            mut cache,
+            scene4,
+            clear,
+            mut software,
+        )?
+        assert stats4.static_chunk_misses == chunk_count && stats4.static_chunk_hits == 0u64
+        assert cache.stats().static_cache_invalidations == 2u64
+        assert uor_test_pixel_is(frame4, 80, 78, [255, 0, 0])
+        assert classicuo.graphics.SoftwareFrame.content_digest(frame4) != digest1
+
+        // Explicit map/dataset key change clears cached chunks even without a render.
+        cache.prepare_static_chunks(12345u64, 0u64, 2u64)
+        assert cache.stats().static_cache_invalidations == 3u64
+        assert cache.stats().static_chunk_entries == 0u64
+        assert cache.stats().static_chunk_sprites == 0u64
+    }
+}
+
+test "gump and text ordering matches stable layer sort with zero per-frame clones" {
+    provide { std.sys.MemFs } {
+        let set = uor_test_dataset()
+        let clear = color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+
+        // Unsorted gumps: blue (layer 1) paints before magenta (layer 5).
+        let unsorted = UorScene.new(UorCamera.new(3, 3, 0))
+        unsorted.clear = clear
+        unsorted.draw_land = false
+        unsorted.draw_map_statics = false
+        unsorted.draw_entities = false
+        unsorted.draw_texts = false
+        unsorted.draw_lights = false
+        unsorted.draw_weather = false
+        unsorted.draw_world_map = false
+        unsorted.add_gump(UorGump.new(5, 10, 8).with_layer(5))
+        unsorted.add_gump(UorGump.new(6, 10, 8).with_layer(1))
+        let batcher1 = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache1 = UorAssetCache.new()
+        let software1 = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame1, stats1) = render_scene_to_software(
+            set.clone(),
+            mut batcher1,
+            mut cache1,
+            unsorted,
+            clear,
+            mut software1,
+        )?
+        assert stats1.gump_sorts == 1u64 && stats1.gump_order_reuses == 0u64
+        assert uor_test_pixel_is(frame1, 11, 9, [255, 0, 255])
+
+        // Already-sorted gumps reuse the source order without cloning or sorting.
+        let sorted = UorScene.new(UorCamera.new(3, 3, 0))
+        sorted.clear = clear
+        sorted.draw_land = false
+        sorted.draw_map_statics = false
+        sorted.draw_entities = false
+        sorted.draw_texts = false
+        sorted.draw_lights = false
+        sorted.draw_weather = false
+        sorted.draw_world_map = false
+        sorted.add_gump(UorGump.new(6, 10, 8).with_layer(1))
+        sorted.add_gump(UorGump.new(5, 10, 8).with_layer(5))
+        let batcher2 = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache2 = UorAssetCache.new()
+        let software2 = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame2, stats2) = render_scene_to_software(
+            set.clone(),
+            mut batcher2,
+            mut cache2,
+            sorted,
+            clear,
+            mut software2,
+        )?
+        assert stats2.gump_order_reuses == 1u64 && stats2.gump_sorts == 0u64
+        assert uor_test_pixel_is(frame2, 11, 9, [255, 0, 255])
+        assert classicuo.graphics.SoftwareFrame.content_digest(frame1)
+            == classicuo.graphics.SoftwareFrame.content_digest(frame2)
+
+        // Text layer ordering: unsorted renders identically to stable sorted order.
+        let tu = UorScene.new(UorCamera.new(3, 3, 0))
+        tu.clear = clear
+        tu.draw_land = false
+        tu.draw_map_statics = false
+        tu.draw_entities = false
+        tu.draw_gumps = false
+        tu.draw_lights = false
+        tu.draw_weather = false
+        tu.draw_world_map = false
+        let tu_top = UorText.new("AB", 10, 20)
+        tu_top.layer = 5
+        let tu_low = UorText.new("AC", 10, 20)
+        tu_low.layer = 1
+        tu.add_text(tu_top)
+        tu.add_text(tu_low)
+        let batcher3 = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache3 = UorAssetCache.new()
+        let software3 = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame3, stats3) = render_scene_to_software(
+            set.clone(),
+            mut batcher3,
+            mut cache3,
+            tu,
+            clear,
+            mut software3,
+        )?
+        assert stats3.text_sorts == 1u64 && stats3.text_order_reuses == 0u64
+        assert uor_test_pixel_is(frame3, 10, 20, [255, 255, 255])
+
+        let ts = UorScene.new(UorCamera.new(3, 3, 0))
+        ts.clear = clear
+        ts.draw_land = false
+        ts.draw_map_statics = false
+        ts.draw_entities = false
+        ts.draw_gumps = false
+        ts.draw_lights = false
+        ts.draw_weather = false
+        ts.draw_world_map = false
+        let ts_low = UorText.new("AC", 10, 20)
+        ts_low.layer = 1
+        let ts_top = UorText.new("AB", 10, 20)
+        ts_top.layer = 5
+        ts.add_text(ts_low)
+        ts.add_text(ts_top)
+        let batcher4 = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache4 = UorAssetCache.new()
+        let software4 = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (frame4, stats4) = render_scene_to_software(
+            set.clone(),
+            mut batcher4,
+            mut cache4,
+            ts,
+            clear,
+            mut software4,
+        )?
+        assert stats4.text_order_reuses == 1u64 && stats4.text_sorts == 0u64
+        assert classicuo.graphics.SoftwareFrame.content_digest(frame3)
+            == classicuo.graphics.SoftwareFrame.content_digest(frame4)
+
+        // A single sprite is already ordered -> sprite sort is skipped.
+        let skip = UorScene.new(UorCamera.new(3, 3, 0))
+        skip.clear = clear
+        skip.draw_land = false
+        skip.draw_map_statics = false
+        skip.draw_gumps = false
+        skip.draw_texts = false
+        skip.draw_lights = false
+        skip.add_entity(UorEntity.new(1, .Mobile, 4, 3, 0, 11))
+        let batcher5 = classicuo.renderer.GpuBatcher2D.new(160, 120)
+        let cache5 = UorAssetCache.new()
+        let software5 = classicuo.graphics.SoftwareBackend.new(160, 120)
+        let (_, stats5) = render_scene_to_software(
+            set,
+            mut batcher5,
+            mut cache5,
+            skip,
+            clear,
+            mut software5,
+        )?
+        assert stats5.sprite_sort_skips == 1u64 && stats5.sprite_sort_runs == 0u64
+    }
+}
+
+test "static chunk cache stays bounded by entry and sprite limits" {
+    let cache = UorAssetCache.new()
+    let i = 0u64
+    while i < UOR_STATIC_CHUNK_MAX_ENTRIES + 10u64 {
+        let sprites: Vec<UorStaticSprite> = Vec.new()
+        sprites.push(UorStaticSprite { x: i.to_i32(), y: 0, z: 0, graphic: 10u16, hue: 0u16 })
+        assert cache.static_chunk_store(i, move sprites)
+        i += 1u64
+    }
+    let st = cache.stats()
+    assert st.static_chunk_entries == UOR_STATIC_CHUNK_MAX_ENTRIES
+    assert st.static_chunk_sprites == UOR_STATIC_CHUNK_MAX_ENTRIES
+    assert st.static_chunk_evictions == 10u64
+    assert cache.static_chunk_lookup(0u64) is .None
+    assert cache.static_chunk_lookup(UOR_STATIC_CHUNK_MAX_ENTRIES + 9u64) is .Some(_)
+    let too_big: Vec<UorStaticSprite> = Vec.new()
+    for _ in 0..(UOR_STATIC_CHUNK_MAX_SPRITES + 1u64) {
+        too_big.push(UorStaticSprite {})
+    }
+    assert !cache.static_chunk_store(99999u64, move too_big)
 }

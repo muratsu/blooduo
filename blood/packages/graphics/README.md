@@ -235,6 +235,18 @@ Still needs FFI/native packages: audio device + codec; Metal/Vulkan/D3D12/WebGPU
 rasterization; direct window surface / GPU canvas integration (or native view
 hosting); `ui` already provides the FFI window shell on desktop.
 
+### Window image upload caching and dirty-region boundary
+
+`UiWindowBackend.present_frame` / `present_world_overlay` hash each
+`SoftwareFrame` with `SoftwareFrame.content_digest` and keep a
+`UiImageUploadTracker`. Identical RGBA bytes at the same dimensions skip
+`ui.Window.upload_image` / `replace_image` while still stepping and presenting the
+scene; resize, overlay removal, close and explicit invalidation clear the cached
+digest. Counters (`UiWindowBackend.upload_stats`: uploads, skips, bytes uploaded,
+revision, digest) are exposed for reports/tests. `pkg/ui` currently has no partial
+`update_image`/dirty-rect host entry point, so updates remain whole-image; this
+tracker is the boundary where a dirty-region uploader could be added later.
+
 ## Verification
 
 From the isolated workspace root (`a8`):

@@ -131,6 +131,31 @@ to `map_block*`/`map_cell_at`/`map_statics*` and the world renderer.
   `TextureAtlas`/`SpriteFont` pages; fine for headless correctness, not yet batched into few draw
   calls.
 
+## Frame caching and traversal counters
+
+- **Static map-chunk cache (`UorAssetCache`)** — pre-filtered map statics (buildings,
+  walls, trees, etc.) are cached per `(map, 8x8 block, season/foliage/roof flags)`
+  in a bounded FIFO (`UOR_STATIC_CHUNK_MAX_ENTRIES = 128`,
+  `UOR_STATIC_CHUNK_MAX_SPRITES = 8192`). Cached entries store immutable static
+  descriptors; depth `order`/sequence numbers are assigned when merging into the
+  frame so painter order and pixels stay identical to uncached traversal. The cache
+  is invalidated when `UorScene.map_revision` changes (session map patches,
+  UltimaLive edits, map changes) or when the dataset fingerprint/map changes.
+- **Dynamic state stays per-frame** — mobiles, equipment layers, mounts, items,
+  multis/house entities, spell effects, weather, lights, gumps, texts, tooltips,
+  world-map overlays and land/texmap water animation are never cached in static
+  chunks. Land cells are still streamed per frame because stretched texmap normals
+  sample neighboring tiles across block boundaries.
+- **Allocation/sort reductions** — hidden roof filtering compacts the sprite buffer
+  in place; sprite sorting is skipped when already depth-ordered; gump/text layer
+  ordering avoids cloning element vectors, reuses source order when already sorted
+  and otherwise sorts a small index buffer with stable `(layer, original index)`
+  tie-breaks matching `sort_by` stability.
+- **Counters** — `UorFrameStats` exposes `static_chunk_hits/misses`,
+  `sprite_sort_runs/skips`, `gump_sorts/gump_order_reuses` and
+  `text_sorts/text_order_reuses`; `UorCacheStats` exposes bounded entry/sprite
+  counts, total hits/misses, evictions and invalidations.
+
 ## Verification
 
 ```sh

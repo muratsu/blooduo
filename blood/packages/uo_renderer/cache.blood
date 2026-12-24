@@ -11,6 +11,24 @@ namespace classicuo.uo_renderer
 
 const UOR_ATLAS_SIZE: u32 = 1024u32
 
+/// Bounded static map-chunk sprite cache. Chunks hold pre-filtered map statics
+/// (terrain buildings/trees/walls) keyed by map/block/season/revision; mobile,
+/// item, multi/building-entity, effect and light state stays per-frame dynamic.
+pub const UOR_STATIC_CHUNK_MAX_ENTRIES: u64 = 128u64
+pub const UOR_STATIC_CHUNK_MAX_SPRITES: u64 = 8192u64
+
+@derive(Copy, Eq)
+pub struct UorStaticSprite {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    pub graphic: u16 = 0
+    pub hue: u16 = 0
+    pub partial_hue: bool = false
+    pub alpha: u8 = 255
+    pub light_id: u8 = 0
+}
+
 @derive(Copy, Eq)
 priv struct UorAtlasPage {
     texture: classicuo.graphics.TextureId
@@ -129,6 +147,17 @@ pub struct UorAssetCache {
     priv texmap_atlas: UorAtlas
     priv light_atlas: UorAtlas
     priv text_atlas: UorAtlas
+    priv static_chunks: Map<u64, Vec<UorStaticSprite>>
+    priv static_chunk_order: Vec<u64>
+    priv static_chunk_sprite_count: u64
+    priv static_cache_ready: bool
+    priv static_cache_dataset_key: u64
+    priv static_cache_map: u64
+    priv static_cache_revision: u64
+    priv static_cache_hits: u64
+    priv static_cache_misses: u64
+    priv static_cache_evictions: u64
+    priv static_cache_invalidations: u64
     priv hits: u64
     priv misses: u64
     priv textures_created: u64
@@ -161,6 +190,17 @@ pub fn UorAssetCache.new() -> UorAssetCache {
         texmap_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
         light_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
         text_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
+        static_chunks: Map.new(),
+        static_chunk_order: Vec.new(),
+        static_chunk_sprite_count: 0u64,
+        static_cache_ready: false,
+        static_cache_dataset_key: 0u64,
+        static_cache_map: 0u64,
+        static_cache_revision: 0u64,
+        static_cache_hits: 0u64,
+        static_cache_misses: 0u64,
+        static_cache_evictions: 0u64,
+        static_cache_invalidations: 0u64,
         hits: 0,
         misses: 0,
         textures_created: 0,
@@ -194,6 +234,12 @@ pub fn UorAssetCache.stats(c: UorAssetCache) -> UorCacheStats {
             + c.texmap_atlas.page_count()
             + c.light_atlas.page_count()
             + c.text_atlas.page_count(),
+        static_chunk_entries: c.static_chunks.len(),
+        static_chunk_sprites: c.static_chunk_sprite_count,
+        static_chunk_hits: c.static_cache_hits,
+        static_chunk_misses: c.static_cache_misses,
+        static_chunk_evictions: c.static_cache_evictions,
+        static_cache_invalidations: c.static_cache_invalidations,
     }
 }
 
@@ -217,6 +263,110 @@ pub fn UorAssetCache.clear(mut c: UorAssetCache) {
     c.texmap_atlas = UorAtlas.new(UOR_ATLAS_SIZE)
     c.light_atlas = UorAtlas.new(UOR_ATLAS_SIZE)
     c.text_atlas = UorAtlas.new(UOR_ATLAS_SIZE)
+    c.static_chunks.clear()
+    c.static_chunk_order.clear()
+    c.static_chunk_sprite_count = 0u64
+    c.static_cache_ready = false
+    c.static_cache_dataset_key = 0u64
+    c.static_cache_map = 0u64
+    c.static_cache_revision = 0u64
+    c.static_cache_hits = 0u64
+    c.static_cache_misses = 0u64
+    c.static_cache_evictions = 0u64
+    c.static_cache_invalidations = 0u64
+}
+
+/// Invalidates cached static map chunks whenever the dataset identity, active map
+/// or map-data revision (patches/UltimaLive/map change) advances.
+pub fn UorAssetCache.prepare_static_chunks(
+    mut c: UorAssetCache,
+    dataset_key: u64,
+    map: u64,
+    revision: u64,
+) {
+    if c.static_cache_ready
+        && (c.static_cache_dataset_key != dataset_key
+            || c.static_cache_map != map
+            || c.static_cache_revision != revision)
+    {
+        c.static_chunks.clear()
+        c.static_chunk_order.clear()
+        c.static_chunk_sprite_count = 0u64
+        c.static_cache_invalidations += 1u64
+    }
+    c.static_cache_ready = true
+    c.static_cache_dataset_key = dataset_key
+    c.static_cache_map = map
+    c.static_cache_revision = revision
+}
+
+pub fn UorAssetCache.static_chunk_lookup(c: UorAssetCache, key: u64) -> Option<view Vec<UorStaticSprite>> {
+    c.static_chunks.get_view(key)
+}
+
+pub fn UorAssetCache.note_static_chunk_hit(mut c: UorAssetCache) {
+    c.static_cache_hits += 1u64
+}
+
+pub fn UorAssetCache.note_static_chunk_miss(mut c: UorAssetCache) {
+    c.static_cache_misses += 1u64
+}
+
+pub fn UorAssetCache.static_chunk_store(
+    mut c: UorAssetCache,
+    key: u64,
+    move sprites: Vec<UorStaticSprite>,
+) -> bool {
+    let count = sprites.len()
+    if count > UOR_STATIC_CHUNK_MAX_SPRITES {
+        return false
+    }
+    if c.static_chunks.contains(key) {
+        if c.static_chunks.remove(key) is .Some(old) {
+            c.static_chunk_sprite_count -= old.len()
+        }
+        let found_idx: Option<u64> = .None
+        for i in 0..c.static_chunk_order.len() {
+            if c.static_chunk_order[i] == key {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        if found_idx is .Some(idx) {
+            let _ = c.static_chunk_order.remove(idx) ?? 0u64
+        }
+    }
+    while c.static_chunks.len() >= UOR_STATIC_CHUNK_MAX_ENTRIES
+        || c.static_chunk_sprite_count + count > UOR_STATIC_CHUNK_MAX_SPRITES
+    {
+        if c.static_chunk_order.is_empty() {
+            break
+        }
+        let old_key = c.static_chunk_order[0u64]
+        let _ = c.static_chunk_order.remove(0u64) ?? 0u64
+        if c.static_chunks.remove(old_key) is .Some(old) {
+            c.static_chunk_sprite_count -= old.len()
+            c.static_cache_evictions += 1u64
+        }
+    }
+    if c.static_chunks.len() >= UOR_STATIC_CHUNK_MAX_ENTRIES
+        || c.static_chunk_sprite_count + count > UOR_STATIC_CHUNK_MAX_SPRITES
+    {
+        return false
+    }
+    c.static_chunks.insert(key, move sprites)
+    c.static_chunk_order.push(key)
+    c.static_chunk_sprite_count += count
+    true
+}
+
+/// Clears cached static map chunks explicitly (e.g. on dataset replacement).
+pub fn UorAssetCache.invalidate_static_chunks(mut c: UorAssetCache) {
+    c.static_chunks.clear()
+    c.static_chunk_order.clear()
+    c.static_chunk_sprite_count = 0u64
+    c.static_cache_ready = false
+    c.static_cache_invalidations += 1u64
 }
 
 /// Converts ClassicUO packed pixels (`0xAABBGGRR`: R in the low byte, matching

@@ -173,6 +173,21 @@ draw_ui(mut renderer, ui, UiNoTextures.new())?
 - No culling/atlas packing: each texture/gump/text is its own cached texture;
   fallback tiled/checker fills cap cell counts for very large controls.
 
+## Overlay caching
+
+`UiOverlayCache` wraps a persistent `UiRenderer` and caches the transparent
+in-game overlay frame by a deterministic digest of the full render-relevant UI
+tree (controls, children, geometry, labels/button/checkbox/scroll/combobox state,
+tooltips, hover/focus), `UiDrawOptions`/style, viewport, clear colour, provider
+(dataset) identity and a caller external key (map/dataset revision/cursor/animation
+inputs). Unchanged frames reuse cached pixels and stats; resize, provider changes
+or explicit invalidation (login/reappearance/CPU fallback) recreate the renderer or
+clear cached textures. `UiWindowBackend` separately hashes frame pixels
+(`SoftwareFrame.content_digest`) and skips `upload_image`/`replace_image` when
+content and dimensions are unchanged, counting `uploads`, `skips`,
+`bytes_uploaded` and monotonic upload revisions. Dirty-region uploads are not yet
+possible because the `pkg/ui` host ABI exposes only whole-image replacement.
+
 ## Verification
 
 ```sh
