@@ -14,6 +14,7 @@ decoding or playback, so it is intentionally not a dependency.
 | `types.blood` | `PcmFormat` (mono/stereo, 16-bit LE output), `ClipId`/`VoiceId`, `PlaybackState`, `VoiceParams`, `WavError`, `BackendStatus`. |
 | `pcm.blood` | `PcmClip` normalized `f32` buffer, exact PCM16 LE round-trip (`/32768` decode, rounded `*32768` encode clamped to `[-32768,32767]`), PCM16 byte conversion, helpers. |
 | `wav.blood` | RIFF/WAVE decoder (PCM 8/16/24/32 and IEEE float32, mono/stereo), WAV encoder, `classicuo.assets.read_wave_samples` UO fast path (`decode_uo_wave`), raw PCM `UOSound.wave_buffer` decoding (`decode_uosound_wave`). |
+| `music.blood` | `decode_music_bytes`/`decode_music_file`: auto-detects WAV or MP3 (`classicuo.mp3`/MP3Sharp) and returns a `PcmClip` for music playback. |
 | `mixer.blood` | `Mixer`: clip registry, generation-tagged voice slots, spam guard, priority/voice stealing, per-clip instance cap, distance/pan/volume/fade envelopes, looping clips, streaming buffers with underrun tracking, `mix_frames`/`mix_samples`/`mix_into`. |
 | `backend.blood` | Pure `AudioBackend` trait, `MemoryAudioBackend` (deterministic sink + write-limit fault injection), `WavFileBackend` (WAV render/save), `AudioEngine<B>` pump + backend-underun stats, `mix_to_wav`, `render_wav_file`. |
 | `device.blood` | `classicuo.io` adapters: `MixerAudioDevice` (`AudioDevice`), `WavMusicStream` and `PcmMusicStream` (`MusicStream`), `MusicStreamFeeder<S>`, `add_uosound_clip` / `play_uosound`. |
@@ -24,6 +25,7 @@ decoding or playback, so it is intentionally not a dependency.
 ## API summary
 
 - **Decode/render:** `decode_wav` / `try_decode_wav`, `decode_uo_wave`, `decode_uosound_wave`,
+  `decode_music_bytes`, `decode_music_file(path) needs { std.sys.Fs }`,
   `encode_wav_pcm`, `PcmClip.to_wav`, `mix_to_wav(mixer, frames)`,
   `render_wav_file(path, mixer, frames) needs { std.sys.Fs }`.
 - **Mixer:** `Mixer.new(format)` / `with_max_voices(format, n)`, `add_clip` / `remove_clip`,

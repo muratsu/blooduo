@@ -31,14 +31,22 @@ either the deterministic synthetic Gpu pipeline or `classicuo.uo_renderer.UorWor
 
 ### Audio (`audio.blood`)
 
-`AudioEngineAdapter` drives `classicuo.audio_engine.Mixer` and
-`AudioEngine<MemoryAudioBackend>` with deterministic synthesized clips for
-`SessionEvent.Sound`, `SoundPosition`, and `Music`. `apply_profile` integrates
-`Profile.enable_sound` / `enable_music` / `sound_volume` / `music_volume` plus mute;
-`process_frames` pumps PCM16 LE into the memory backend (512 frames per live tick);
-`app9_audio_to_wav` / `app9_audio_write_wav` produce canonical WAV output. If the
-backend is unavailable every play/process call is a safe no-op. `NoopAudio` remains
-as the recording sink for the legacy adapter test, but live runs use `AudioEngineAdapter`.
+`AudioEngineAdapter` drives `classicuo.audio_engine.Mixer` over either the deterministic
+`MemoryAudioBackend` (default) or the guarded macOS `CoreAudioBackend`, selected with
+`--audio-backend memory|coreaudio|native|auto`, `settings.json` `"audio_backend"`, or the
+`CLASSICUO_AUDIO_BACKEND` / `BLOODUO_AUDIO_BACKEND` environment variable. CoreAudio open
+failures and non-Apple stubs fall back to memory without trapping; live frames pump through
+`process_frames_native` and close the device on shutdown. Attaching a `UODataSet` wires real
+assets: `UODataSet.sound` / loose `Sounds/<id>.wav` decode through `decode_uosound_wave` with
+the C# `UOSound.Delay` spam guard, and music config tracks resolve case-insensitive
+`Music/Digital` / `Music` `.mp3`/`.wav` files through `prepare_music` + `decode_music_bytes`
+(MP3Sharp/WAV) with the config loop flag. Without a data set the adapter keeps its
+deterministic synthesized tones for `SessionEvent.Sound`, `SoundPosition`, and `Music`.
+`apply_profile` integrates `Profile.enable_sound` / `enable_music` / `sound_volume` /
+`music_volume` plus mute; `process_frames` pumps PCM16 LE into the memory backend (512 frames
+per live tick); `app9_audio_to_wav` / `app9_audio_write_wav` produce canonical WAV output. If
+the backend is unavailable every play/process call is a safe no-op. `NoopAudio` remains as the
+recording sink for the legacy adapter test, but live runs use `AudioEngineAdapter`.
 
 ### World rendering (`world.blood`)
 

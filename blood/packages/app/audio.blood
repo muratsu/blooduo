@@ -2,9 +2,13 @@
 //
 // `AudioAdapter` is the pure sound/music event sink used by the live runtime.
 // `NoopAudio` remains as the deterministic recording sink for legacy tests, while
-// `AudioEngineAdapter` integrates the real `classicuo.audio_engine` mixer/engine
-// over a deterministic `MemoryAudioBackend` (PCM/WAV output, profile volumes/mute,
-// graceful no-op when unavailable). Tests never require audio hardware.
+// `AudioEngineAdapter` integrates the real `classicuo.audio_engine` mixer over
+// either a deterministic `MemoryAudioBackend` (default, PCM/WAV output) or the
+// guarded macOS `CoreAudioBackend` selected through settings/env with a safe
+// fallback to memory. UO sound archives (`UODataSet.sound`) and MP3/WAV music
+// assets (`prepare_music` / preloaded files) are decoded into mixer clips when a
+// data set is attached; without one the adapter keeps its deterministic tone
+// fallback so headless tests never need audio hardware or UO files.
 
 namespace classicuo.app
 
@@ -55,13 +59,68 @@ impl AudioAdapter for NoopAudio {
     }
 }
 
-/// Real audio adapter over `classicuo.audio_engine.AudioEngine<MemoryAudioBackend>`.
-///
-/// Drives the software `Mixer` with small deterministic synthesized PCM clips for
-/// sound/music events (no UO sound archive required), applies profile sound/music
-/// enable flags and 0..100 volumes plus mute, pumps mixed PCM16 LE into the
-/// memory backend, and can emit canonical WAV bytes/files. If the backend cannot
-/// open (or the adapter is created unavailable), every operation is a safe no-op.
+/// Output backend selection resolved from settings/env/CLI.
+@derive(Copy, Eq)
+pub enum AudioBackendMode {
+    Memory
+    CoreAudio
+    Auto
+}
+
+pub fn AudioBackendMode.name(mode: AudioBackendMode) -> str {
+    match mode {
+        .Memory => "memory",
+        .CoreAudio => "coreaudio",
+        .Auto => "auto",
+    }
+}
+
+/// Parses `memory`/`software`/`deterministic`, `coreaudio`/`native`, or `auto`.
+pub fn parse_audio_backend(text: str) -> Option<AudioBackendMode> {
+    let lower = std.text.lower(text.trim())
+    if lower == "memory" || lower == "software" || lower == "deterministic" || lower == "null" {
+        return .Some(.Memory)
+    }
+    if lower == "coreaudio" || lower == "core-audio" || lower == "core_audio"
+        || lower == "native" || lower == "device" {
+        return .Some(.CoreAudio)
+    }
+    if lower == "auto" || lower == "default" {
+        return .Some(.Auto)
+    }
+    .None
+}
+
+priv fn app9_audio_env_mode() -> Option<AudioBackendMode> needs { std.sys.Env } {
+    if std.sys.Env.var("CLASSICUO_AUDIO_BACKEND") is .Some(raw) {
+        if parse_audio_backend(raw) is .Some(mode) {
+            return .Some(mode)
+        }
+    }
+    if std.sys.Env.var("BLOODUO_AUDIO_BACKEND") is .Some(raw) {
+        if parse_audio_backend(raw) is .Some(mode) {
+            return .Some(mode)
+        }
+    }
+    .None
+}
+
+/// Resolves the backend: `CLASSICUO_AUDIO_BACKEND` (or `BLOODUO_AUDIO_BACKEND`)
+/// wins over `settings.audio_backend`; empty/invalid values select memory.
+pub fn resolve_audio_backend(
+    settings: classicuo.configuration.Settings,
+) -> AudioBackendMode needs { std.sys.Env } {
+    if app9_audio_env_mode() is .Some(mode) {
+        return mode
+    }
+    if parse_audio_backend(settings.audio_backend) is .Some(mode) {
+        return mode
+    }
+    .Memory
+}
+
+/// Real audio adapter over `classicuo.audio_engine.Mixer` with a deterministic
+/// memory backend by default and optional guarded CoreAudio output.
 pub struct AudioEngineAdapter {
     pub sound_calls: u64
     pub music_calls: u64
@@ -84,9 +143,22 @@ pub struct AudioEngineAdapter {
     pub sound_volume: f32
     pub music_volume: f32
     pub login_music_volume: f32
-    priv engine: classicuo.audio_engine.AudioEngine<classicuo.audio_engine.MemoryAudioBackend>
+    pub backend_requested: str
+    pub backend_fallback: bool
+    priv mixer: classicuo.audio_engine.Mixer
+    priv memory_backend: classicuo.audio_engine.MemoryAudioBackend
+    priv native_backend: Option<classicuo.audio_engine.CoreAudioBackend>
+    priv backend_name_value: str
+    priv backend_underruns: u64
+    priv dropped_bytes: u64
+    priv chunks_processed: u64
     priv clips: Map<u64, classicuo.audio_engine.ClipId>
     priv music_voice: Option<classicuo.audio_engine.VoiceId>
+    priv dataset: Option<classicuo.asset_set.UODataSet>
+    priv sound_guards: Map<u64, u32>
+    priv sound_voices: Map<u64, classicuo.audio_engine.VoiceId>
+    priv prepared_music: Map<u64, Vec<u8>>
+    priv music_sources: Map<u64, str>
 }
 
 priv fn app9_volume_fraction(percent: i64) -> f32 {
@@ -139,26 +211,28 @@ priv fn app9_audio_clip_key(track: u16, music: bool) -> u64 {
     }
 }
 
-priv fn app9_ensure_clip(
-    mut a: AudioEngineAdapter,
-    key: u64,
-    frames: u64,
-) -> classicuo.audio_engine.ClipId {
-    if a.clips.lookup(key) is .Some(existing) {
-        return existing
+/// C# `UOSound.Delay = (uint)((Length - 32) / 88.2f)` saturating at zero.
+priv fn app9_audio_uosound_delay(bytes: u64) -> u32 {
+    if bytes < 32u64 {
+        0u32
+    } else {
+        ((bytes - 32u64).to_f32() / 88.2f32).to_u32()
     }
-    let clip = app9_make_tone_clip(key, frames)
-    let id = a.engine.mixer.add_clip(move clip)
-    a.clips.insert(key, id)
-    id
 }
 
-pub fn AudioEngineAdapter.new() -> AudioEngineAdapter {
-    let engine = classicuo.audio_engine.AudioEngine.new(
-        classicuo.audio_engine.MemoryAudioBackend.new(),
-        classicuo.audio_engine.PcmFormat.cd(),
-    )
-    let available = engine.is_ready()
+priv fn app9_audio_build_adapter(
+    move mixer: classicuo.audio_engine.Mixer,
+    move memory_backend: classicuo.audio_engine.MemoryAudioBackend,
+    move native_backend: Option<classicuo.audio_engine.CoreAudioBackend>,
+    backend_name: str,
+    backend_requested: str,
+    backend_fallback: bool,
+) -> AudioEngineAdapter {
+    let available = if native_backend is .Some(_) {
+        true
+    } else {
+        memory_backend.backend_status() is .Ready
+    }
     AudioEngineAdapter {
         sound_calls: 0,
         music_calls: 0,
@@ -181,29 +255,154 @@ pub fn AudioEngineAdapter.new() -> AudioEngineAdapter {
         sound_volume: 1.0f32,
         music_volume: 1.0f32,
         login_music_volume: 1.0f32,
-        engine,
+        backend_requested: backend_requested.clone(),
+        backend_fallback,
+        mixer,
+        memory_backend,
+        native_backend,
+        backend_name_value: backend_name.clone(),
+        backend_underruns: 0,
+        dropped_bytes: 0,
+        chunks_processed: 0,
         clips: Map.new(),
         music_voice: .None,
+        dataset: .None,
+        sound_guards: Map.new(),
+        sound_voices: Map.new(),
+        prepared_music: Map.new(),
+        music_sources: Map.new(),
     }
 }
 
-pub fn AudioEngineAdapter.backend_name(a: AudioEngineAdapter) -> str {
-    a.engine.backend_name()
+/// Deterministic memory-backed adapter (no hardware services required).
+pub fn AudioEngineAdapter.new() -> AudioEngineAdapter {
+    let format = classicuo.audio_engine.PcmFormat.cd()
+    let mixer = classicuo.audio_engine.Mixer.new(format)
+    let memory = classicuo.audio_engine.MemoryAudioBackend.new()
+    let _opened = memory.open_format(format)
+    app9_audio_build_adapter(move mixer, move memory, .None, "memory", "memory", false)
 }
 
-pub fn AudioEngineAdapter.backend_status(a: AudioEngineAdapter) -> classicuo.audio_engine.BackendStatus {
-    a.engine.backend_status()
+/// Creates an adapter for the requested backend. CoreAudio opens through the
+/// guarded shim; `.Unavailable`/`.Failed` falls back to the memory backend.
+pub fn AudioEngineAdapter.new_with_mode(
+    mode: AudioBackendMode,
+) -> AudioEngineAdapter needs { classicuo.audio_engine.NativeCoreAudio } {
+    let format = classicuo.audio_engine.PcmFormat.cd()
+    let mixer = classicuo.audio_engine.Mixer.new(format)
+    let memory = classicuo.audio_engine.MemoryAudioBackend.new()
+    let _opened = memory.open_format(format)
+    let requested = mode.name()
+    if mode is .Memory {
+        return app9_audio_build_adapter(move mixer, move memory, .None, "memory", requested, false)
+    }
+    let try_native = if mode is .Auto {
+        classicuo.audio_engine.native_platform_supported()
+    } else {
+        true
+    }
+    if try_native {
+        let backend = classicuo.audio_engine.CoreAudioBackend.new()
+        if backend.open_native(format) {
+            return app9_audio_build_adapter(
+                move mixer,
+                move memory,
+                .Some(backend),
+                "coreaudio",
+                requested,
+                false,
+            )
+        }
+    }
+    app9_audio_build_adapter(move mixer, move memory, .None, "memory", requested, true)
+}
+
+/// Attaches loaded UO sound/music metadata. Sound samples decode lazily and
+/// purely from the in-memory archive; music files require `prepare_music` or
+/// preloaded `Music/...` entries.
+pub fn AudioEngineAdapter.attach_dataset(
+    mut a: AudioEngineAdapter,
+    move dataset: classicuo.asset_set.UODataSet,
+) {
+    let keys: Vec<u64> = []
+    for key in a.clips.keys_view() {
+        keys.push(key)
+    }
+    for key in keys {
+        if a.clips.lookup(key) is .Some(id) {
+            let _ = a.mixer.remove_clip(id)
+        }
+    }
+    a.clips = Map.new()
+    a.sound_guards = Map.new()
+    a.sound_voices = Map.new()
+    a.prepared_music = Map.new()
+    a.music_sources = Map.new()
+    a.dataset = .Some(dataset)
+}
+
+pub fn AudioEngineAdapter.dataset_attached(a: AudioEngineAdapter) -> bool {
+    a.dataset is .Some(_)
+}
+
+pub fn AudioEngineAdapter.backend_name(a: AudioEngineAdapter) -> str {
+    a.backend_name_value.clone()
+}
+
+pub fn AudioEngineAdapter.requested_backend_name(a: AudioEngineAdapter) -> str {
+    a.backend_requested.clone()
+}
+
+pub fn AudioEngineAdapter.fell_back_to_memory(a: AudioEngineAdapter) -> bool {
+    a.backend_fallback
+}
+
+pub fn AudioEngineAdapter.native_active(a: AudioEngineAdapter) -> bool {
+    a.native_backend is .Some(_)
+}
+
+pub fn AudioEngineAdapter.backend_status(
+    a: AudioEngineAdapter,
+) -> classicuo.audio_engine.BackendStatus {
+    if a.native_backend is .Some(backend) {
+        return classicuo.audio_engine.CoreAudioBackend.backend_status(backend)
+    }
+    a.memory_backend.backend_status()
+}
+
+pub fn AudioEngineAdapter.backend_underruns(a: AudioEngineAdapter) -> u64 {
+    a.backend_underruns
+}
+
+pub fn AudioEngineAdapter.dropped_bytes(a: AudioEngineAdapter) -> u64 {
+    a.dropped_bytes
+}
+
+pub fn AudioEngineAdapter.chunks_processed(a: AudioEngineAdapter) -> u64 {
+    a.chunks_processed
 }
 
 pub fn AudioEngineAdapter.active_voices(a: AudioEngineAdapter) -> u64 {
-    a.engine.mixer.active_voice_count()
+    a.mixer.active_voice_count()
 }
 
 pub fn AudioEngineAdapter.music_voice_volume(a: AudioEngineAdapter) -> Option<f32> {
     if a.music_voice is .Some(voice) {
-        return a.engine.mixer.voice_volume(voice)
+        return a.mixer.voice_volume(voice)
     }
     .None
+}
+
+pub fn AudioEngineAdapter.sound_guard_ms(a: AudioEngineAdapter, sound: u16) -> Option<u32> {
+    a.sound_guards.lookup(sound.to_u64())
+}
+
+pub fn AudioEngineAdapter.prepared_music_count(a: AudioEngineAdapter) -> u64 {
+    a.prepared_music.len()
+}
+
+pub fn AudioEngineAdapter.music_source_path(a: AudioEngineAdapter, track: u16) -> Option<str> {
+    a.music_sources.lookup(track.to_u64())
 }
 
 pub fn AudioEngineAdapter.effective_sound_volume(a: AudioEngineAdapter) -> f32 {
@@ -227,15 +426,15 @@ priv fn app9_audio_refresh_music_voice(mut a: AudioEngineAdapter) {
         if a.available && !a.muted {
             if a.music_is_login {
                 let volume = if a.login_music_enabled { a.login_music_volume } else { 0.0f32 }
-                a.engine.mixer.set_volume(voice, a.master_volume * volume)
+                a.mixer.set_volume(voice, a.master_volume * volume)
             } else if a.music_enabled {
-                a.engine.mixer.set_volume(voice, a.master_volume * a.music_volume)
+                a.mixer.set_volume(voice, a.master_volume * a.music_volume)
             } else {
-                let _ = a.engine.mixer.stop(voice)
+                let _ = a.mixer.stop(voice)
                 a.music_voice = .None
             }
         } else {
-            let _ = a.engine.mixer.stop(voice)
+            let _ = a.mixer.stop(voice)
             a.music_voice = .None
         }
     }
@@ -248,9 +447,9 @@ pub fn AudioEngineAdapter.apply_profile(mut a: AudioEngineAdapter, profile: clas
     a.sound_volume = app9_volume_fraction(profile.sound_volume)
     a.music_volume = app9_volume_fraction(profile.music_volume)
     if a.muted || !a.available {
-        a.engine.mixer.set_master_volume(0.0f32)
+        a.mixer.set_master_volume(0.0f32)
     } else {
-        a.engine.mixer.set_master_volume(a.master_volume)
+        a.mixer.set_master_volume(a.master_volume)
     }
     if !a.sound_enabled {
         a.stop_sounds()
@@ -278,9 +477,9 @@ pub fn AudioEngineAdapter.apply_audio_settings(
         a.master_volume = 0.0f32
     }
     if a.muted || !a.available {
-        a.engine.mixer.set_master_volume(0.0f32)
+        a.mixer.set_master_volume(0.0f32)
     } else {
-        a.engine.mixer.set_master_volume(a.master_volume)
+        a.mixer.set_master_volume(a.master_volume)
     }
     if !a.sound_enabled {
         a.stop_sounds()
@@ -291,13 +490,13 @@ pub fn AudioEngineAdapter.apply_audio_settings(
 priv fn app9_audio_set_muted(mut a: AudioEngineAdapter, muted: bool) {
     a.muted = muted
     if muted || !a.available {
-        a.engine.mixer.set_master_volume(0.0f32)
+        a.mixer.set_master_volume(0.0f32)
     } else {
-        a.engine.mixer.set_master_volume(a.master_volume)
+        a.mixer.set_master_volume(a.master_volume)
     }
     if muted {
         if a.music_voice is .Some(voice) {
-            let _ = a.engine.mixer.stop(voice)
+            let _ = a.mixer.stop(voice)
         }
         a.music_voice = .None
         a.music_is_login = false
@@ -307,15 +506,15 @@ priv fn app9_audio_set_muted(mut a: AudioEngineAdapter, muted: bool) {
 priv fn app9_audio_set_master_volume(mut a: AudioEngineAdapter, volume: f32) {
     a.master_volume = app9_clamp_f32(volume, 0.0f32, 1.0f32)
     if a.muted || !a.available {
-        a.engine.mixer.set_master_volume(0.0f32)
+        a.mixer.set_master_volume(0.0f32)
     } else {
-        a.engine.mixer.set_master_volume(a.master_volume)
+        a.mixer.set_master_volume(a.master_volume)
     }
 }
 
 pub fn AudioEngineAdapter.stop_music(mut a: AudioEngineAdapter) {
     if a.music_voice is .Some(voice) {
-        let _ = a.engine.mixer.stop(voice)
+        let _ = a.mixer.stop(voice)
     }
     a.music_voice = .None
     a.music_is_login = false
@@ -324,13 +523,195 @@ pub fn AudioEngineAdapter.stop_music(mut a: AudioEngineAdapter) {
 /// Stops active sound-effect voices while leaving the current music voice alone.
 pub fn AudioEngineAdapter.stop_sounds(mut a: AudioEngineAdapter) {
     if a.music_voice is .Some(voice) {
-        a.engine.mixer.stop_all_except(voice)
+        a.mixer.stop_all_except(voice)
     } else {
-        a.engine.mixer.stop_all()
+        a.mixer.stop_all()
     }
 }
 
-/// Music event with explicit looping flag from `SessionEvent.Music`.
+// ---------------------------------------------------------------------------
+// UO sound archive / music file decoding
+// ---------------------------------------------------------------------------
+
+/// `(has_asset_source, sample_bytes)` for a UO sound id. Loose `Sounds/<id>.wav`
+/// replacements are already folded into `UODataSet.sound`.
+priv fn app9_audio_lookup_sound(
+    a: AudioEngineAdapter,
+    sound: u16,
+) -> (bool, Option<Vec<u8>>) {
+    if a.dataset is .Some(set) {
+        let has_assets = set.sounds_loaded() || set.sound_ours_count() > 0u64
+        if has_assets {
+            if set.sound(sound.to_i64()) is .Some(entry) {
+                return (true, .Some(entry.data().to_vec()))
+            }
+            return (true, .None)
+        }
+    }
+    (false, .None)
+}
+
+priv fn app9_audio_ensure_sound_clip(
+    mut a: AudioEngineAdapter,
+    sound: u16,
+) -> Option<classicuo.audio_engine.ClipId> {
+    let key = sound.to_u64()
+    if a.clips.lookup(key) is .Some(existing) {
+        return .Some(existing)
+    }
+    let pair = app9_audio_lookup_sound(a, sound)
+    if pair.0 {
+        if pair.1 is .Some(raw) {
+            if classicuo.audio_engine.decode_uosound_wave(raw) is .Some(clip) {
+                let delay = app9_audio_uosound_delay(raw.len())
+                let id = a.mixer.add_clip(move clip)
+                a.clips.insert(key, id)
+                a.sound_guards.insert(key, delay)
+                return .Some(id)
+            }
+        }
+        return .None
+    }
+    let clip = app9_make_tone_clip(key, 2205u64)
+    let id = a.mixer.add_clip(move clip)
+    a.clips.insert(key, id)
+    a.sound_guards.insert(key, 20u32)
+    .Some(id)
+}
+
+priv fn app9_audio_preloaded_music(
+    dataset: classicuo.asset_set.UODataSet,
+    track_name: str,
+) -> Option<Vec<u8>> {
+    let stem = std.text.lower(track_name.trim())
+    if stem.is_empty() {
+        return .None
+    }
+    let suffix_mp3 = "/${stem}.mp3"
+    let suffix_wav = "/${stem}.wav"
+    let bare_mp3 = "music/${stem}.mp3"
+    let bare_wav = "music/${stem}.wav"
+    for key in dataset.preloaded_keys() {
+        if !key.starts_with("music/") {
+            continue
+        }
+        if key.ends_with(suffix_mp3) || key.ends_with(suffix_wav)
+            || key == bare_mp3 || key == bare_wav {
+            if dataset.preloaded_file(key) is .Some(raw) {
+                return .Some(raw)
+            }
+        }
+    }
+    .None
+}
+
+priv fn app9_audio_music_track_info(
+    a: AudioEngineAdapter,
+    track: u16,
+) -> Option<(str, bool, str)> {
+    if a.dataset is .Some(set) {
+        if set.music_track(track.to_i32()) is .Some(info) {
+            return .Some((info.name(), info.does_loop(), set.base_path()))
+        }
+    }
+    .None
+}
+
+/// Locates and reads the music file for `track` from the attached data set
+/// (`Music/Digital` preferred, case-insensitive `.mp3`/`.wav`). Live playback
+/// calls this before `play_music_looped` because trait methods stay pure.
+pub fn AudioEngineAdapter.prepare_music(
+    mut a: AudioEngineAdapter,
+    track: u16,
+) -> bool needs { std.sys.Fs } {
+    if a.prepared_music.lookup(track.to_u64()) is .Some(_) {
+        return true
+    }
+    let info = app9_audio_music_track_info(a, track)
+    if info is .None {
+        return false
+    }
+    let (name, _loop, base) = info ?? ("", false, "")
+    if classicuo.assets.find_music_file(base, name) is .Some(path) {
+        let raw: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if raw is .Some(bytes) {
+            a.prepared_music.insert(track.to_u64(), bytes)
+            a.music_sources.insert(track.to_u64(), path)
+            return true
+        }
+    }
+    if a.dataset is .Some(set) {
+        if app9_audio_preloaded_music(set, name) is .Some(bytes) {
+            a.prepared_music.insert(track.to_u64(), bytes)
+            return true
+        }
+    }
+    false
+}
+
+priv fn app9_audio_ensure_music_clip(
+    mut a: AudioEngineAdapter,
+    track: u16,
+    track_name: str,
+) -> Option<classicuo.audio_engine.ClipId> {
+    let key = app9_audio_clip_key(track, true)
+    if a.clips.lookup(key) is .Some(existing) {
+        return .Some(existing)
+    }
+    if a.prepared_music.get_cloned(track.to_u64()) is .Some(raw) {
+        if classicuo.audio_engine.decode_music_bytes(raw) is .Some(clip) {
+            let id = a.mixer.add_clip(move clip)
+            a.clips.insert(key, id)
+            return .Some(id)
+        }
+        return .None
+    }
+    if a.dataset is .Some(set) {
+        if app9_audio_preloaded_music(set, track_name) is .Some(raw) {
+            if classicuo.audio_engine.decode_music_bytes(raw) is .Some(clip) {
+                let id = a.mixer.add_clip(move clip)
+                a.clips.insert(key, id)
+                a.prepared_music.insert(track.to_u64(), raw)
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn app9_audio_select_music_clip(
+    mut a: AudioEngineAdapter,
+    track: u16,
+    looped: bool,
+) -> Option<(classicuo.audio_engine.ClipId, bool)> {
+    if a.dataset is .Some(_) {
+        let info = app9_audio_music_track_info(a, track)
+        if info is .None {
+            return .None
+        }
+        let (name, config_loop, _base) = info ?? ("", false, "")
+        if app9_audio_ensure_music_clip(mut a, track, name) is .Some(id) {
+            return .Some((id, config_loop))
+        }
+        return .None
+    }
+    let key = app9_audio_clip_key(track, true)
+    if a.clips.lookup(key) is .Some(existing) {
+        return .Some((existing, looped))
+    }
+    let clip = app9_make_tone_clip(key, 11025u64)
+    let id = a.mixer.add_clip(move clip)
+    a.clips.insert(key, id)
+    .Some((id, looped))
+}
+
+/// Music event with explicit looping flag from `SessionEvent.Music`. When a UO
+/// data set is attached the track must exist and its `Config.txt` loop flag
+/// wins, matching `UOMusic`'s `m_Repeat`; otherwise deterministic tone playback.
 pub fn AudioEngineAdapter.play_music_looped(
     mut a: AudioEngineAdapter,
     track: u16,
@@ -347,14 +728,15 @@ pub fn AudioEngineAdapter.play_music_looped(
         return false
     }
     a.music_is_login = false
-    let key = app9_audio_clip_key(track, true)
-    let clip_id = app9_ensure_clip(mut a, key, 11025u64)
+    let selected = app9_audio_select_music_clip(mut a, track, looped) ?? return false
+    let clip_id = selected.0
+    let track_loop = selected.1
     let params = classicuo.audio_engine.VoiceParams.default()
     params.volume = a.master_volume * a.music_volume
     params.priority = 0
-    params.looping = looped
+    params.looping = track_loop
     params.fade_in_ms = 25.0f32
-    if a.engine.mixer.play_clip(clip_id, params) is .Some(voice) {
+    if a.mixer.play_clip(clip_id, params) is .Some(voice) {
         a.music_voice = .Some(voice)
         a.music_started += 1
         true
@@ -393,14 +775,15 @@ pub fn AudioEngineAdapter.play_login_music_looped(
         return false
     }
     let volume = if a.login_music_enabled { a.login_music_volume } else { 0.0f32 }
-    let key = app9_audio_clip_key(track, true)
-    let clip_id = app9_ensure_clip(mut a, key, 11025u64)
+    let selected = app9_audio_select_music_clip(mut a, track, looped) ?? return false
+    let clip_id = selected.0
+    let track_loop = selected.1
     let params = classicuo.audio_engine.VoiceParams.default()
     params.volume = a.master_volume * volume
     params.priority = 0
-    params.looping = looped
+    params.looping = track_loop
     params.fade_in_ms = 25.0f32
-    if a.engine.mixer.play_clip(clip_id, params) is .Some(voice) {
+    if a.mixer.play_clip(clip_id, params) is .Some(voice) {
         a.music_voice = .Some(voice)
         a.music_is_login = true
         a.music_started += 1
@@ -428,17 +811,25 @@ pub fn AudioEngineAdapter.play_sound_positioned(
     if a.effective_sound_volume() <= 0.0f32 {
         return false
     }
-    a.engine.mixer.set_listener(listener_x, listener_y, view_range)
-    let key = app9_audio_clip_key(sound, false)
-    let clip_id = app9_ensure_clip(mut a, key, 2205u64)
+    a.mixer.set_listener(listener_x, listener_y, view_range)
+    let clip_id = app9_audio_ensure_sound_clip(mut a, sound) ?? return false
+    let key = sound.to_u64()
+    let guard = a.sound_guards.lookup(key) ?? 20u32
     let params = classicuo.audio_engine.VoiceParams.default()
     params.volume = a.master_volume * a.sound_volume
     params.priority = 1
-    params.spam_guard_ms = 20u32
+    params.spam_guard_ms = guard
     params.distance = true
     params.x = x
     params.y = y
-    if a.engine.mixer.play_clip(clip_id, params) is .Some(_voice) {
+    if a.mixer.play_clip(clip_id, params) is .Some(voice) {
+        let old = a.sound_voices.lookup(key)
+        if old is .Some(previous) {
+            if previous != voice {
+                let _ = a.mixer.stop(previous)
+            }
+        }
+        a.sound_voices.insert(key, voice)
         a.sounds_started += 1
         true
     } else {
@@ -446,22 +837,93 @@ pub fn AudioEngineAdapter.play_sound_positioned(
     }
 }
 
-/// Pumps `frames` frames of mixed PCM16 LE into the memory backend.
+/// Decodes a `PcmClip` and starts it as a sound; exposed for offline tests.
+pub fn AudioEngineAdapter.clip_count(a: AudioEngineAdapter) -> u64 {
+    a.mixer.clip_count()
+}
+
+// ---------------------------------------------------------------------------
+// Output pumping
+// ---------------------------------------------------------------------------
+
+/// Pumps `frames` frames of mixed PCM16 LE into the deterministic memory sink.
+/// Always deterministic/headless; live native output uses `process_frames_native`.
 pub fn AudioEngineAdapter.process_frames(mut a: AudioEngineAdapter, frames: u64) -> u64 {
     if !a.available {
         return 0u64
     }
-    a.engine.process(frames)
+    let pcm = a.mixer.mix_frames(frames)
+    let accepted = a.memory_backend.write_pcm(pcm)
+    a.chunks_processed += 1
+    if accepted < pcm.len() {
+        a.backend_underruns += 1
+        a.dropped_bytes += pcm.len() - accepted
+    }
+    accepted
+}
+
+/// Pumps frames into the active backend: guarded CoreAudio when selected/ready,
+/// otherwise the deterministic memory sink.
+pub fn AudioEngineAdapter.process_frames_native(
+    mut a: AudioEngineAdapter,
+    frames: u64,
+) -> u64 needs { classicuo.audio_engine.NativeCoreAudio } {
+    if !a.available {
+        return 0u64
+    }
+    if a.native_backend is .None {
+        return a.process_frames(frames)
+    }
+    let pcm = a.mixer.mix_frames(frames)
+    let maybe = std.mem.take(mut a.native_backend)
+    match move maybe {
+        .Some(backend) => {
+            let accepted = backend.write_native(pcm)
+            a.chunks_processed += 1
+            if accepted < pcm.len() {
+                a.backend_underruns += 1
+                a.dropped_bytes += pcm.len() - accepted
+            }
+            a.native_backend = .Some(backend)
+            accepted
+        },
+        .None => {
+            a.native_backend = .None
+            0u64
+        },
+    }
+}
+
+/// Flushes/closes the active native device (if any); memory sink closes cleanly.
+pub fn AudioEngineAdapter.close_device(
+    mut a: AudioEngineAdapter,
+) needs { classicuo.audio_engine.NativeCoreAudio } {
+    a.mixer.stop_all()
+    if a.native_backend is .Some(_) {
+        let maybe = std.mem.take(mut a.native_backend)
+        match move maybe {
+            .Some(backend) => {
+                let device = backend
+                device.close_native()
+                a.native_backend = .Some(device)
+            },
+            .None => {
+                a.native_backend = .None
+            },
+        }
+    } else {
+        a.memory_backend.close_backend()
+    }
 }
 
 priv fn app9_audio_pcm_bytes(a: AudioEngineAdapter) -> [u8] {
-    a.engine.backend.pcm_bytes()
+    a.memory_backend.pcm_bytes()
 }
 
 /// Canonical WAV bytes (44-byte header) for everything pumped into the memory backend.
 priv fn app9_audio_to_wav(a: AudioEngineAdapter) -> Vec<u8> {
-    let format = a.engine.mixer.format()
-    let pcm = a.engine.backend.pcm_bytes()
+    let format = a.mixer.format()
+    let pcm = a.memory_backend.pcm_bytes()
     classicuo.audio_engine.encode_wav_pcm(format, pcm)
 }
 
@@ -481,13 +943,21 @@ impl AudioAdapter for AudioEngineAdapter {
         if a.effective_sound_volume() <= 0.0f32 {
             return false
         }
-        let key = app9_audio_clip_key(sound, false)
-        let clip_id = app9_ensure_clip(mut a, key, 2205u64)
+        let clip_id = app9_audio_ensure_sound_clip(mut a, sound) ?? return false
+        let key = sound.to_u64()
+        let guard = a.sound_guards.lookup(key) ?? 20u32
         let params = classicuo.audio_engine.VoiceParams.default()
         params.volume = a.master_volume * a.sound_volume
         params.priority = 1
-        params.spam_guard_ms = 20u32
-        if a.engine.mixer.play_clip(clip_id, params) is .Some(_voice) {
+        params.spam_guard_ms = guard
+        if a.mixer.play_clip(clip_id, params) is .Some(voice) {
+            let old = a.sound_voices.lookup(key)
+            if old is .Some(previous) {
+                if previous != voice {
+                    let _ = a.mixer.stop(previous)
+                }
+            }
+            a.sound_voices.insert(key, voice)
             a.sounds_started += 1
             true
         } else {
@@ -501,7 +971,7 @@ impl AudioAdapter for AudioEngineAdapter {
 
     fn stop_all(mut a: AudioEngineAdapter) {
         a.stop_calls += 1
-        a.engine.mixer.stop_all()
+        a.mixer.stop_all()
         a.music_voice = .None
         a.music_is_login = false
     }
