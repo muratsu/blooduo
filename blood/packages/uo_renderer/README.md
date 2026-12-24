@@ -53,7 +53,10 @@ Public entry points:
 `draw_land`, `draw_map_statics`, `draw_entities`, `draw_gumps`, `draw_texts`, `draw_lights`,
 `brightlight`, `clear`. Runtime overlays: `scene.set_tooltip(UorTooltip { ... })` draws the
 session tooltip snapshot/layout (black background, gray outline, text/HTML-strip fallback)
-after world/UI text; `scene.set_animated_static_offset(graphic, offset)` applies the session
+after world/UI text; `scene.set_death_screen(UorDeathScreen { ... })` draws the centered
+`GameScene.CheckDeathScreen` "You are dead." overlay (white text, black border, font 3)
+last and counts it in `UorFrameStats.death_screens_drawn`;
+`scene.set_animated_static_offset(graphic, offset)` applies the session
 `AnimatedStaticsManager` art offset to statics/multis/items. `UODataSet.with_map_patches` and
 `with_live_map_files` make map-patch (`mapdif`/`stadif`) and UltimaLive chunk overrides visible
 to `map_block*`/`map_cell_at`/`map_statics*` and the world renderer.

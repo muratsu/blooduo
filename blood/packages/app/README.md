@@ -63,11 +63,12 @@ window, and live pipelines compose a scene from the loaded map/art/gumps/fonts
 is used unchanged and stays deterministic. The stage synchronizes its dataset/map index from
 session map-loader revisions, map patches (`0xBF 0x18`), UltimaLive `0x3F`/`0x40` chunk
 overrides and `MapChanged`/`MapDestroyed` events, and applies `AnimatedStaticsManager` offsets
-plus the session tooltip overlay (background, border, OPL/HTML-stripped text) and journal/
-overhead text into live frames. Tests cover a synthetic preloaded `UODataSet` (render-demo
-frames, PNG, metadata-file loading, live attachment), deterministic patched map/static
-rendering, UltimaLive terrain/statics updates, tooltip overlay pixels and journal/overhead
-scene composition.
+plus the session tooltip overlay (background, border, OPL/HTML-stripped text), the
+death-screen "You are dead." overlay when `Session.death_screen_active()` is armed, and
+journal/overhead text into live frames. Tests cover a synthetic preloaded `UODataSet`
+(render-demo frames, PNG, metadata-file loading, live attachment), deterministic patched
+map/static rendering, UltimaLive terrain/statics updates, tooltip overlay pixels,
+death-screen overlay pixels and journal/overhead scene composition.
 
 ### Transport encryption (`transport.blood`, `live.blood`)
 
