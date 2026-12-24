@@ -380,6 +380,57 @@ class Playtest(unittest.TestCase):
             execute(c, "set", {"target": "login.volume", "value": 35})["scroll"], 35
         )
 
+    def test_slider_scaled_and_endpoints(self):
+        c = self.c
+        self.addCleanup(c.request, "resize", x=640, y=480)
+        for width, height in [(640, 480), (1024, 768), (480, 360)]:
+            execute(c, "resize", {"width": width, "height": height})
+            for v in (0, 37, 40, 100):
+                r = execute(c, "set", {"target": "login.volume", "value": v})
+                self.assertEqual(r["requested_value"], v)
+                self.assertEqual(r["applied_value"], r["scroll"])
+                self.assertLessEqual(abs(r["scroll"] - v), 2 if v in (37, 40) else 0)
+        for v in (-1, 101, True, 0.5):
+            with self.assertRaisesRegex(Error, "INVALID_SLIDER"):
+                execute(c, "set", {"target": "login.volume", "value": v})
+
+    def test_wheel_over_server_text(self):
+        c = self.c
+        fixture(c, "world")
+        layout = "resizepic 0 0 0x0D60 300 200\nhtmlgump 10 10 120 80 0 1 1\nhtmlgump 150 10 120 80 0 1 2\n"
+        c.request("feed", packet=list(gump(layout, ["row\n" * 20])))
+
+        def bars():
+            return sorted(
+                [n for n in c.request()["nodes"] if n["role"] == "scrollbar"],
+                key=lambda n: n["x"],
+            )
+
+        self.assertEqual([n["scroll"] for n in bars()], [0, 0])
+        execute(c, "scroll", {"target": [145, 170], "count": 2})
+        self.assertEqual([n["scroll"] for n in bars()], [100, 0])
+        execute(c, "scroll", {"target": [290, 170]})
+        self.assertEqual([n["scroll"] for n in bars()], [100, 50])
+        execute(c, "scroll", {"target": [145, 170], "count": 3, "button": "up"})
+        self.assertEqual([n["scroll"] for n in bars()], [0, 50])
+
+    def test_direct_activation_trace(self):
+        c = self.c
+        dispatch(c, "record", {"fixture": "gump"})
+        self.assertIn(
+            "activate", select(c.request(), "gump.7.34.checkbox.21")["actions"]
+        )
+        result = dispatch(c, "activate", {"target": "gump.7.34.checkbox.21"})
+        self.assertEqual(result["input_mode"], "direct")
+        events = json.loads((c.path / "events.json").read_text())
+        self.assertEqual(
+            next(e for e in reversed(events) if e["op"] == "activate")["input_mode"],
+            "direct",
+        )
+        tape = json.loads((c.path / "tape.json").read_text())
+        self.assertEqual(tape["steps"][-1]["input_mode"], "direct")
+        dispatch(c, "reset", {})
+
     def test_render_layers_and_diff(self):
         c = self.c
         fixture(c, "gump")

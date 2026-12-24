@@ -27,7 +27,24 @@ Use `sessions` to discover clients and put `--session ID` before a command
 to choose one. Use `reset` between login, servers, characters, creation,
 world, paperdoll, container and gump fixtures. Re-query references after changing
 screens. Use `why`, `pick X Y` and `audit` to investigate blocked input.
-Direct activation bypasses hit testing.
+
+## Sliders, scrolling and direct activation
+
+On the login screen, use `$uo set login.volume 35` with an integer from
+0 to 100. The client clicks the closest reachable pixel and returns
+`requested_value` and `applied_value`. Intermediate values may differ
+because the slider has fewer pixels than settings. The existing `scroll`
+field also contains the applied value.
+
+Use `$uo scroll 145 170 --button down --count 2` to move the pointer
+and send two wheel events. A control selector also works in place of
+the coordinates. Hovering over a server HTML text region scrolls its
+own linked bar or flag. The count must be between 1 and 100.
+
+Use `$uo activate gump.7.34.checkbox.21` in the gump fixture to invoke
+a supported in-game control directly. This bypasses pointer hit testing.
+The result, event log, recording and scenario report mark the action
+with `"input_mode": "direct"`. Use `click` to test pointer reachability.
 
 ## Inspect and move inventory
 

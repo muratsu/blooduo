@@ -54,14 +54,14 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 40. Support separate key-down and key-up events across ticks.
 - [x] 41. Support separate pointer-down and pointer-up events with button selection.
 - [x] 42. Drag and drop items and controls across valid targets.
-- [ ] 43. Route wheel events to the hovered scrollable region.
-- [ ] 44. Adjust sliders through their legal range and report the applied value.
+- [x] 43. Route wheel events to the hovered scrollable region.
+- [x] 44. Adjust sliders through their legal range and report the applied value.
 - [x] 45. Select radio options and set checkboxes idempotently.
 - [ ] 46. Move and resize supported windows through their handles.
 - [x] 47. Accept viewport coordinates with explicit coordinate-space validation.
 - [ ] 48. Execute timed sequences, gestures and concurrent held inputs.
 - [ ] 49. Release automation-owned inputs and cancel incomplete gestures on reset or disconnect.
-- [ ] 50. Expose direct semantic activation separately and label it in traces.
+- [x] 50. Expose direct semantic activation separately and label it in traces.
 
 ## Phase 4 — Capture
 

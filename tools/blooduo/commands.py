@@ -413,6 +413,8 @@ def pointer(c, op, p):
     if op in ("check", "uncheck") and select(out, target)["checked"] != (op == "check"):
         raise Error("VALUE_UNCHANGED")
     result = small(out)
+    if op == "activate":
+        result["input_mode"] = "direct"
     if op in ("focus", "fill", "clear"):
         if out["keyboard_owner"] != n["ref"]:
             raise Error("FOCUS_FAILED", owner=out["keyboard_owner"], applied=True)
@@ -848,11 +850,25 @@ def execute(c, op, p):
     if op == "set":
         obs = c.request()
         n = select(obs, p["target"])
-        if n["role"] != "slider" or not n["actionable"] or not 0 <= p["value"] <= 100:
-            raise Error("INVALID_SLIDER")
-        x = n["x"] + min(n["w"] - 1, round(n["w"] * p["value"] / 100))
-        pointer(c, "click", {"target": [x, n["py"]]})
-        return select(c.request(), p["target"])
+        value = p["value"]
+        if (
+            n["role"] != "slider"
+            or not n["actionable"]
+            or type(value) is not int
+            or not n["min_value"] <= value <= n["max_value"]
+        ):
+            raise Error("INVALID_SLIDER", applied=False)
+        out = c.request(
+            "set",
+            target=n["id"],
+            screen=obs["screen"],
+            generation=obs["generation"],
+            view_epoch=obs["view_epoch"],
+            content_version=n["content_version"],
+            value=value,
+        )
+        actual = select(out, n["ref"])
+        return {**actual, "requested_value": value, "applied_value": actual["scroll"]}
     if op in ("drag", "move"):
         return drag(c, p, move_window=op == "move")
     if op in ("keydown", "keyup", "press"):

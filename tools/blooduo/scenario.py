@@ -66,6 +66,8 @@ def run(file, **overrides):
                     "tick": o["tick"],
                     "state": fingerprint(o),
                 }
+                if method == "activate":
+                    record["input_mode"] = result["input_mode"]
                 report["steps"].append(record)
                 if "baseline" in step:
                     diff = compare(

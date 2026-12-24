@@ -193,6 +193,7 @@ ROLES = {
     "HoveredLabel": "link",
     "ScrollArea": "list",
     "ScrollBar": "scrollbar",
+    "ScrollFlag": "scrollbar",
     "Combobox": "combobox",
     "ClickableColorBox": "button",
     "DataBox": "group",
@@ -321,6 +322,14 @@ def enrich(obs, session):
             if actionable
             else []
         )
+        if (
+            obs["screen"] == "in-game"
+            and not obs["read_only"]
+            and n["visible"]
+            and n["enabled"]
+            and (n["kind"] in ("Button", "Checkbox", "RadioButton") or n["editable"])
+        ):
+            actions.append("activate")
         if actionable and role in ("textbox", "password"):
             actions.extend(["fill", "clear", "focus"])
         if actionable and (
@@ -503,6 +512,8 @@ class Client:
                 "packets_in": obs["packets_in"],
                 "packets_out": obs["packets_out"],
             }
+            if op == "activate":
+                event["input_mode"] = "direct"
             history = self.path / "events.json"
             atomic(
                 history, ((load(history) if history.exists() else []) + [event])[-512:]

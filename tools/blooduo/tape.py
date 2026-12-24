@@ -112,6 +112,9 @@ def dispatch(client, method, p):
     ):
         raise Error("SECRET_INPUT_EXCLUDED")
     result = execute(client, method, clean)
-    tape["steps"].append({"method": method, "params": clean, "state": stamp(client)})
+    step = {"method": method, "params": clean, "state": stamp(client)}
+    if method == "activate":
+        step["input_mode"] = result["input_mode"]
+    tape["steps"].append(step)
     atomic(current, tape)
     return result
