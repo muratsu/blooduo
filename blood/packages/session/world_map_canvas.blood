@@ -33,6 +33,9 @@ pub struct WorldMapCanvasPoint {
     pub x: i32
     pub y: i32
     pub color: u32
+    pub icon_width: i32 = 0
+    pub icon_height: i32 = 0
+    pub using_icon: bool = false
 }
 
 pub struct WorldMapCanvasText {
@@ -395,6 +398,47 @@ priv fn wmc_put_pixel(
     }
 }
 
+priv fn wmc_blend_pixel(
+    mut pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+    clip: classicuo.renderer.Rect,
+    x: i32,
+    y: i32,
+    color: u32,
+) {
+    if x < clip.x || y < clip.y || x >= clip.x + clip.width || y >= clip.y + clip.height {
+        return
+    }
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return
+    }
+    let at = y.to_u64() * width.to_u64() + x.to_u64()
+    if at >= pixels.len() {
+        return
+    }
+    let sa = ((color >> 24) & 255u32).to_i32()
+    if sa == 0 {
+        return
+    }
+    if sa >= 255 {
+        pixels[at] = color
+        return
+    }
+    let dst = pixels[at]
+    let sr = (color & 255u32).to_i32()
+    let sg = ((color >> 8) & 255u32).to_i32()
+    let sb = ((color >> 16) & 255u32).to_i32()
+    let dr = (dst & 255u32).to_i32()
+    let dg = ((dst >> 8) & 255u32).to_i32()
+    let db = ((dst >> 16) & 255u32).to_i32()
+    let ia = 255 - sa
+    let out_r = (sr * sa + dr * ia + 127) / 255
+    let out_g = (sg * sa + dg * ia + 127) / 255
+    let out_b = (sb * sa + db * ia + 127) / 255
+    pixels[at] = wmc_pack(out_r.to_u8(), out_g.to_u8(), out_b.to_u8(), 255u8)
+}
+
 priv fn wmc_fill_rect(
     mut pixels: Vec<u32>,
     width: i32,
@@ -750,6 +794,89 @@ priv fn wmc_draw_dot(
         color,
     })
     pos
+}
+
+/// Draws one marker (dot or alpha-blended icon) using `WorldMapGump.DrawMarker`
+/// rules and records its point metadata/dimensions.
+priv fn wmc_draw_marker_visual(
+    mut canvas: WorldMapCanvas,
+    s: Session,
+    st: classicuo.gumps.WorldMapState,
+    gx: i32,
+    gy: i32,
+    half_w: i32,
+    half_h: i32,
+    clip: classicuo.renderer.Rect,
+    marker: classicuo.gumps.MapMarker,
+    kind: WorldMapCanvasPointKind,
+    serial: u64,
+) -> Option<classicuo.renderer.Point> {
+    let pos = wmc_world_to_gump(st, gx, gy, half_w, half_h, marker.x, marker.y)
+    if pos.x < gx || pos.x > gx + canvas.width - 8 - WORLD_MAP_DOT_SIZE
+        || pos.y < gy || pos.y > gy + canvas.height - 8 - WORLD_MAP_DOT_SIZE
+    {
+        return .None
+    }
+    let use_icon = st.settings.show_marker_icons
+        && st.settings.zoom_index >= marker.zoom_index
+        && !marker.icon_name.is_empty()
+    let icon_opt: Option<WorldMapIcon> = if use_icon {
+        ses_map_icon_lookup(s, marker.icon_name)
+    } else {
+        .None
+    }
+    if icon_opt is .Some(icon) {
+        let origin_x = pos.x - (icon.width >> 1)
+        let origin_y = pos.y - (icon.height >> 1)
+        let iy: i32 = 0
+        while iy < icon.height {
+            let ix: i32 = 0
+            while ix < icon.width {
+                let p = icon.pixel(ix, iy) ?? 0u32
+                wmc_blend_pixel(
+                    mut canvas.pixels,
+                    canvas.width,
+                    canvas.height,
+                    clip,
+                    origin_x + ix,
+                    origin_y + iy,
+                    p,
+                )
+                ix += 1
+            }
+            iy += 1
+        }
+        canvas.points.push(WorldMapCanvasPoint {
+            kind,
+            serial,
+            x: pos.x,
+            y: pos.y,
+            color: marker.color,
+            icon_width: icon.width,
+            icon_height: icon.height,
+            using_icon: true,
+        })
+        return .Some(pos)
+    }
+    wmc_fill_rect(
+        mut canvas.pixels,
+        canvas.width,
+        canvas.height,
+        clip,
+        pos.x - (WORLD_MAP_DOT_SIZE >> 1),
+        pos.y - (WORLD_MAP_DOT_SIZE >> 1),
+        WORLD_MAP_DOT_SIZE,
+        WORLD_MAP_DOT_SIZE,
+        marker.color,
+    )
+    canvas.points.push(WorldMapCanvasPoint {
+        kind,
+        serial,
+        x: pos.x,
+        y: pos.y,
+        color: marker.color,
+    })
+    .Some(pos)
 }
 
 priv fn wmc_draw_mobile_name(
@@ -1139,30 +1266,22 @@ pub fn ses_world_map_canvas_build(
                 if st.settings.zoom_index < marker.zoom_index && marker.color == 0u32 {
                     continue
                 }
-                let pos = wmc_world_to_gump(st, gx, gy, half_w, half_h, marker.x, marker.y)
-                if pos.x < gx || pos.x > gx + mut_w - 8 - WORLD_MAP_DOT_SIZE
-                    || pos.y < gy || pos.y > gy + mut_h - 8 - WORLD_MAP_DOT_SIZE
-                {
+                let pos_opt = wmc_draw_marker_visual(
+                    mut canvas,
+                    s,
+                    st,
+                    gx,
+                    gy,
+                    half_w,
+                    half_h,
+                    clip,
+                    marker,
+                    .Marker,
+                    0u64,
+                )
+                if pos_opt is .None {
                     continue
                 }
-                wmc_fill_rect(
-                    mut canvas.pixels,
-                    canvas.width,
-                    canvas.height,
-                    clip,
-                    pos.x - (WORLD_MAP_DOT_SIZE >> 1),
-                    pos.y - (WORLD_MAP_DOT_SIZE >> 1),
-                    WORLD_MAP_DOT_SIZE,
-                    WORLD_MAP_DOT_SIZE,
-                    marker.color,
-                )
-                canvas.points.push(WorldMapCanvasPoint {
-                    kind: .Marker,
-                    serial: 0u64,
-                    x: pos.x,
-                    y: pos.y,
-                    color: marker.color,
-                })
                 canvas.marker_count += 1
                 let show_name = st.settings.show_marker_names
                     && !marker.name.is_empty()
@@ -1210,29 +1329,19 @@ pub fn ses_world_map_canvas_build(
     if st.goto_marker is .Some(marker) {
         if marker.map_id == st.map_index {
             if !(st.settings.zoom_index < marker.zoom_index && marker.color == 0u32) {
-                let pos = wmc_world_to_gump(st, gx, gy, half_w, half_h, marker.x, marker.y)
-                if pos.x >= gx && pos.x <= gx + mut_w - 8 - WORLD_MAP_DOT_SIZE
-                    && pos.y >= gy && pos.y <= gy + mut_h - 8 - WORLD_MAP_DOT_SIZE
-                {
-                    wmc_fill_rect(
-                        mut canvas.pixels,
-                        canvas.width,
-                        canvas.height,
-                        clip,
-                        pos.x - (WORLD_MAP_DOT_SIZE >> 1),
-                        pos.y - (WORLD_MAP_DOT_SIZE >> 1),
-                        WORLD_MAP_DOT_SIZE,
-                        WORLD_MAP_DOT_SIZE,
-                        marker.color,
-                    )
-                    canvas.points.push(WorldMapCanvasPoint {
-                        kind: .GotoMarker,
-                        serial: 0u64,
-                        x: pos.x,
-                        y: pos.y,
-                        color: marker.color,
-                    })
-                }
+                let _ = wmc_draw_marker_visual(
+                    mut canvas,
+                    s,
+                    st,
+                    gx,
+                    gy,
+                    half_w,
+                    half_h,
+                    clip,
+                    marker,
+                    .GotoMarker,
+                    0u64,
+                )
             }
         }
     }

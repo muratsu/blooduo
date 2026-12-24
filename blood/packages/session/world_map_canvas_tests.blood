@@ -368,3 +368,191 @@ test "session world map canvas refreshes after ultima live and map patch updates
         assert c_patch.pixel(29, 29) == .Some(blue)
     }
 }
+
+priv fn wmc_test_icon_png() -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    pixels.push_bytes([255u8, 0, 0, 255]) // red
+    pixels.push_bytes([0u8, 255, 0, 255]) // green
+    pixels.push_bytes([255u8, 255, 0, 255]) // yellow
+    pixels.push_bytes([0u8, 0, 0, 0]) // transparent
+    let img = image.Image { w: 2u32, h: 2u32, pixels }
+    image.png_encode(img)?
+}
+
+priv fn wmc_test_icon_ico_glow() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_byte(1) // width
+    out.push_byte(1) // height
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    out.push_u32_le(48)
+    out.push_u32_le(22)
+    out.push_u32_le(40)
+    out.push_u32_le(1)
+    out.push_u32_le(2)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_bytes([0x10u8, 0x20, 0x30, 0x80])
+    out.push_bytes([0u8, 0, 0, 0])
+    out
+}
+
+priv fn wmc_test_add_icon_marker(
+    mut s: Session,
+    x: i32,
+    y: i32,
+    color_name: str,
+    icon: str,
+    zoom_index: i32,
+) {
+    if s.world_map_state() is .Some(st0) {
+        let st = st0
+        let marker = classicuo.gumps.MapMarker {
+            name: "IconSpot",
+            x,
+            y,
+            map_id: st.map_index,
+            color: classicuo.gumps.map_color_packed(color_name),
+            icon_name: icon.clone(),
+            zoom_index,
+            color_name: color_name.clone(),
+        }
+        st.marker_files[0].markers.push(marker)
+        s.world_map_state = .Some(st)
+    }
+}
+
+priv fn wmc_test_find_point(c: WorldMapCanvas, kind: WorldMapCanvasPointKind) -> Option<WorldMapCanvasPoint> {
+    for i in 0..c.points.len() {
+        let p = c.points[i]
+        if p.kind == kind {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+test "session world map canvas marker icons blend from MapIcons files and dataset preloads" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game/Data/Client/MapIcons")?
+        std.sys.Fs.write("/game/Data/Client/MapIcons/flag.png", wmc_test_icon_png()?)?
+        std.sys.Fs.write("/game/Data/Client/MapIcons/glow.ico", wmc_test_icon_ico_glow())?
+        std.sys.write_text("/game/Data/Client/userMarkers.usr", "")?
+
+        let s = Session.new(classicuo.configuration.Settings.new())
+        let p = wmc_test_profile()
+        p.world_map_show_markers_names = false
+        s.set_profile(p)
+        s.set_marker_directory("/game/Data/Client")
+        assert ses_stage_login(mut s, 0x1122_3344)
+        wmc_test_set_player(mut s, 16u16, 16u16)
+        let _ = s.load_markers()
+        assert s.marker_icons.len() == 2u64
+        assert s.marker_icons[0] == "flag" && s.marker_icons[1] == "glow"
+        s.set_dataset(wmc_test_dataset(5u16))
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert s.request_action(.OpenWorldMap)
+        let _ = s.tick(16.0f32)
+        wmc_test_add_icon_marker(mut s, 20, 16, "red", "flag", 3)
+        wmc_test_add_icon_marker(mut s, 12, 16, "white", "glow", 3)
+        ses_world_map_request_update(mut s)
+        let _ = s.tick(16.0f32)
+        let c = s.world_map_canvas() ?? return
+        // flag.png 2x2 centered at marker point (36, 32): origin (35, 31).
+        assert c.pixel(35, 31) == .Some(0xFF00_00FFu32)
+        assert c.pixel(36, 31) == .Some(0xFF00_FF00u32)
+        assert c.pixel(35, 32) == .Some(0xFF00_FFFFu32)
+        // Transparent icon pixel leaves the blue map tile behind.
+        assert c.pixel(36, 32) == .Some(0xFFFF_0000u32)
+        // glow.ico 1x1 at marker point (28, 32): 50% alpha over blue tile.
+        assert c.pixel(28, 32) == .Some(0xFF87_1018u32)
+        let first = wmc_test_find_point(c, .Marker) ?? return
+        assert first.using_icon && first.icon_width == 2 && first.icon_height == 2
+        let saw_icon_point = false
+        for i in 0..c.points.len() {
+            let pt = c.points[i]
+            if pt.kind == .Marker && pt.using_icon && pt.icon_width == 1 && pt.icon_height == 1 {
+                assert pt.x == 28 && pt.y == 32
+                saw_icon_point = true
+            }
+        }
+        assert saw_icon_point
+
+        // show_marker_icons = false falls back to the 4x4 colored dot.
+        if s.world_map_state() is .Some(st0) {
+            let st = st0
+            st.settings.show_marker_icons = false
+            s.world_map_state = .Some(st)
+        }
+        ses_world_map_request_update(mut s)
+        let _ = s.tick(16.0f32)
+        let c2 = s.world_map_canvas() ?? return
+        assert c2.pixel(36, 31) == .Some(0xFF00_00FFu32)
+        let first2 = wmc_test_find_point(c2, .Marker) ?? return
+        assert !first2.using_icon && first2.icon_width == 0 && first2.icon_height == 0
+
+        // Zoom below marker zoom uses the dot even when icons are enabled.
+        if s.world_map_state() is .Some(st0) {
+            let st = st0
+            st.settings.show_marker_icons = true
+            s.world_map_state = .Some(st)
+        }
+        wmc_test_add_icon_marker(mut s, 12, 12, "green", "flag", 6)
+        ses_world_map_request_update(mut s)
+        let _ = s.tick(16.0f32)
+        let c3 = s.world_map_canvas() ?? return
+        let saw_low_zoom_dot = false
+        for i in 0..c3.points.len() {
+            let pt = c3.points[i]
+            if pt.kind == .Marker && pt.x == 28 && pt.y == 28 {
+                assert !pt.using_icon
+                saw_low_zoom_dot = true
+            }
+        }
+        assert saw_low_zoom_dot
+
+        // Dataset-preloaded MapIcons asset resolves without touching the disk.
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.version = classicuo.utility.CV_6000
+        opts.maps_layouts = "64,32"
+        opts.add_preload("map0.mul", wmc_test_map_bytes(32u64, 5u16))
+        opts.add_preload("staidx0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE))
+        opts.add_preload("statics0.mul", Vec.new<u8>())
+        opts.add_preload("tiledata.mul", Vec.zeroed_u8(
+            512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE + classicuo.assets.OLD_STATIC_GROUP_SIZE,
+        ))
+        opts.add_preload("hues.mul", Vec.zeroed_u8(classicuo.assets.HUES_GROUP_SIZE))
+        opts.add_preload("radarcol.mul", wmc_test_radar())
+        opts.add_preload("MapIcons/flag.png", wmc_test_icon_png()?)
+        let set2 = classicuo.asset_set.UODataSet.load(opts)
+        let s2 = Session.new(classicuo.configuration.Settings.new())
+        let p2 = wmc_test_profile()
+        p2.world_map_show_markers_names = false
+        s2.set_profile(p2)
+        assert ses_stage_login(mut s2, 0x1122_3344)
+        wmc_test_set_player(mut s2, 16u16, 16u16)
+        s2.set_dataset(set2)
+        let _ = s2.drain_events()
+        let _ = s2.drain_outgoing()
+        assert s2.request_action(.OpenWorldMap)
+        let _ = s2.tick(16.0f32)
+        wmc_test_add_icon_marker(mut s2, 20, 16, "red", "flag", 3)
+        ses_world_map_request_update(mut s2)
+        let _ = s2.tick(16.0f32)
+        let c4 = s2.world_map_canvas() ?? return
+        assert c4.pixel(35, 31) == .Some(0xFF00_00FFu32)
+        assert c4.pixel(36, 31) == .Some(0xFF00_FF00u32)
+    }
+}
