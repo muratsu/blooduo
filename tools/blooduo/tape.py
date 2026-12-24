@@ -3,16 +3,37 @@
 import re
 
 from client import Error, atomic, load, select
+from scenario import replay_step, state_stamp, timing, verify
 
 RECORDABLE = set(
-    ["click", "rightclick", "dblclick", "hover", "focus", "check", "uncheck", "scroll", "mousedown", "mouseup", "activate", "press", "keydown", "keyup", "drag", "move", "set", "step", "advance"]
+    [
+        "click",
+        "rightclick",
+        "dblclick",
+        "hover",
+        "focus",
+        "check",
+        "uncheck",
+        "scroll",
+        "mousedown",
+        "mouseup",
+        "activate",
+        "press",
+        "keydown",
+        "keyup",
+        "drag",
+        "move",
+        "set",
+        "step",
+        "advance",
+    ]
 )
 
 
-def stamp(client):
-    from scenario import fingerprint
-
-    return fingerprint(client.request(entities=True))
+def stamp(client, tape):
+    return state_stamp(
+        client.request(entities=True), tape.get("fingerprint_version", 1)
+    )
 
 
 def checkpoint(client, method, p):
@@ -27,6 +48,7 @@ def checkpoint(client, method, p):
         result = execute(client, "fixture", {"name": name})
         tape = {
             "version": 1,
+            "fingerprint_version": 2,
             "fixture": name,
             "steps": [],
             "width": result["width"],
@@ -44,7 +66,7 @@ def checkpoint(client, method, p):
         if not path.exists() and len(list(client.path.glob("checkpoint-*.json"))) >= 32:
             raise Error("CHECKPOINT_LIMIT")
         tape = load(current)
-        tape["final"] = stamp(client)
+        tape["final"] = stamp(client, tape)["state"]
         atomic(path, tape)
         return {
             "steps": len(tape["steps"]),
@@ -55,13 +77,18 @@ def checkpoint(client, method, p):
     current.unlink(missing_ok=True)
     client.request("reset")
     execute(client, "fixture", {"name": tape["fixture"]})
+    previous = None
     for i, step in enumerate(tape["steps"]):
-        execute(client, step["method"], step["params"])
-        actual = stamp(client)
-        if actual != step["state"]:
-            raise Error("DIVERGED", index=i, expected=step["state"], actual=actual)
-    if stamp(client) != tape["final"]:
-        raise Error("DIVERGED", index=len(tape["steps"]))
+        _, previous = replay_step(
+            client,
+            tape.get("fingerprint_version", 1),
+            i,
+            previous,
+            step,
+            step["params"],
+        )
+        verify(i, step, previous)
+    verify(len(tape["steps"]), {"state": tape["final"]}, stamp(client, tape))
     atomic(current, tape)
     return execute(client, "snapshot", {})
 
@@ -75,6 +102,7 @@ def dispatch(client, method, p):
     if not current.exists() or method in (
         "stop",
         "status",
+        "fingerprint",
         "snapshot",
         "inspect",
         "why",
@@ -101,7 +129,10 @@ def dispatch(client, method, p):
         if k in ("target", "to", "count", "button", "key", "value", "ms")
     }
     for field in ("target", "to"):
-        if str(clean.get(field, "")).startswith("@"):
+        target = clean.get(field)
+        if (isinstance(target, str) and target.startswith("@")) or (
+            isinstance(target, dict) and "ref" in target
+        ):
             n = select(client.request(), clean[field])
             if not n["key"]:
                 raise Error("NEED_STABLE_SELECTOR")
@@ -111,8 +142,11 @@ def dispatch(client, method, p):
         and client.request(tree=False)["screen"] == "login"
     ):
         raise Error("SECRET_INPUT_EXCLUDED")
+    before = timing(
+        tape["steps"][-1] if tape["steps"] else None, client.request(tree=False)["tick"]
+    )
     result = execute(client, method, clean)
-    step = {"method": method, "params": clean, "state": stamp(client)}
+    step = {"method": method, "params": clean, **before, **stamp(client, tape)}
     if method == "activate":
         step["input_mode"] = result["input_mode"]
     tape["steps"].append(step)

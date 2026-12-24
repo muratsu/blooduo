@@ -118,6 +118,7 @@ blocks the remote stop command.
 
 ```sh
 python3 tests/automation/test_client.py
+python3 tests/automation/test_regression.py
 tools/blooduo/blooduo suite tests/automation --jobs 3
 tools/blooduo/blooduo test tests/automation/gump.json --width 1280 --height 720
 # Optional macOS window and Metal checks with installed assets
@@ -129,6 +130,39 @@ checkpoints and replay reconstruct supported inputs and check fingerprints.
 They do not save the entire VM or guarantee identical animation timing.
 Some graphics have fallback names. See the [research checklist](../../docs/research/implementation.md)
 for remaining coverage, diagnostics and performance goals.
+
+## Reproduce a command sequence
+
+```sh
+uo=tools/blooduo/blooduo
+$uo launch
+$uo record --fixture gump
+$uo advance 50
+$uo click gump.7.34.checkbox.21
+$uo fingerprint
+$uo checkpoint toggled
+$uo restore toggled
+$uo stop
+```
+
+Use `replay FILE` with the scenario path returned by `checkpoint` to
+repeat the run in a fresh client. Recording covers supported commands in
+a writable offline headless session. Text entry and credentials are excluded.
+A recorded step includes its starting tick, zero-based order within that tick,
+semantic command and parameters, ending tick and state fingerprint.
+
+`advance MS` rounds nonnegative integer milliseconds up to whole session
+ticks, with a 6,000 tick limit. At 60 FPS the session clock adds 16 ms each
+tick, so `advance 50` takes four ticks and reports 64 elapsed milliseconds.
+Zero reads the clock without stepping. Use `step COUNT` for exact tick counts.
+
+`fingerprint` returns a state digest and separate digests for the clock,
+view, player, input, network, world and visible controls. Session-specific
+references and presentation frame counts are excluded. New recordings use
+`fingerprint_version` 2. Replay checks timing before each command and checks
+the resulting tick and state afterward. On divergence, inspect the first
+failing step, tick and changed groups. Legacy recordings without a version
+use the original state digest and nominal frame rounding.
 
 ## Find controls and compare snapshots
 
@@ -213,9 +247,40 @@ runtime before crops, scaling or raw export.
 Pass the previous pixel digest via `--if-changed SHA256` (JSON `if_changed`)
 for the same capture settings. Identical pixels return `unchanged: true`
 and metadata without writing an image. Sampling and hashing still run.
-Use `compare a.png b.png --output delta.png` for a changed-pixel count,
-bounding rectangle and difference image. Selector failures and timeouts
-on the agent interface include a path to local evidence when available.
+## Compare screenshots
+
+```sh
+tools/blooduo/blooduo compare approved.png actual.png --output delta.png \
+  --mask 10 15 80 20 --threshold 3 --allow-pixels 8
+```
+
+Repeat `--mask X Y WIDTH HEIGHT` to exclude rectangles in the final image
+after cropping and scaling. Masks must fit inside the image and leave at
+least one pixel for comparison. A pixel counts when the largest absolute
+difference across red, green, blue and alpha exceeds `threshold` (0–255).
+The result passes when at most `allow_pixels` pixels count. Both default to
+zero. The difference image and bounds include only counted pixels.
+
+A scenario resolves the approved PNG relative to the scenario file.
+For example, this step tolerates small rendering differences and ignores
+a changing counter.
+
+```json
+{
+  "method": "screenshot",
+  "baseline": "approved.png",
+  "masks": [[10, 15, 80, 20]],
+  "threshold": 3,
+  "allow_pixels": 8
+}
+```
+
+A mismatch fails the scenario. Scenario failures and agent selector or wait
+failures include an evidence path when capture succeeds. The runtime returns
+the image, tree, player, entities and event history in one observation.
+`failure.json` links to `failure.png` and includes up to 64 recent events
+and 32 request summaries. The capture shows the first diagnostic observation
+after the error. A running client may already have advanced.
 
 ## Diagnose a missed click
 

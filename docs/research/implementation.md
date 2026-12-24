@@ -105,13 +105,13 @@ Unchecked items include partial implementations and features still awaiting test
 - [ ] 82. Inject a virtual clock into offline client timers and update paths.
 - [x] 83. Pause and resume offline execution while keeping commands responsive.
 - [x] 84. Step an exact number of simulation ticks and report presented frames separately.
-- [ ] 85. Advance virtual milliseconds with defined tick rounding.
+- [x] 85. Advance virtual milliseconds with defined tick rounding.
 - [ ] 86. Remove real-time pacing from offline headless runs.
 - [ ] 87. Seed and record random inputs that affect a scenario.
 - [x] 88. Run until a condition matches and report why progression stopped.
 - [x] 89. Detect stable UI properties across ticks without waiting for the whole world to stop animating.
 - [ ] 90. Inspect animation frames, tooltip delays and double-click thresholds at boundary times.
-- [ ] 91. Fingerprint canonical observable state at chosen ticks.
+- [x] 91. Fingerprint canonical observable state at chosen ticks.
 - [ ] 92. Limit ticks, wall time, output size and pending work, including cancellation.
 
 ## Phase 7 — Scenarios
@@ -123,17 +123,17 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 97. Wait for an event after a specified sequence number.
 - [x] 98. Assert text, focus, role, state, geometry and accessibility.
 - [x] 99. Assert session, world, player and inventory conditions.
-- [ ] 100. Compare screenshots to approved baselines with masks and thresholds.
+- [x] 100. Compare screenshots to approved baselines with masks and thresholds.
 - [ ] 101. Parse and validate versioned, declarative scenario files before running them.
 - [x] 102. Provide login, character selection, in-game and server-gump fixtures.
 - [x] 103. Run filtered suites with independent setup and cleanup.
-- [ ] 104. Capture a synchronized image, tree, state and recent diagnostics on failure.
+- [x] 104. Capture a synchronized image, tree, state and recent diagnostics on failure.
 - [ ] 105. Explain timeouts with expected and last observed values, candidates and blockers.
 - [x] 106. Emit machine-readable results, artifact paths, durations and meaningful exit codes.
 
 ## Phase 8 — Reproduction
 
-- [ ] 107. Record ordered inputs with their original tick, intra-tick order and semantic intent.
+- [x] 107. Record ordered inputs with their original tick, intra-tick order and semantic intent.
 - [ ] 108. Record sanitized inbound session events with timing and schema versions.
 - [ ] 109. Feed supported recorded packet fixtures into an offline transport with no external network.
 - [ ] 110. Script loopback server responses, delays, disconnects and failure cases.
@@ -142,7 +142,7 @@ Unchecked items include partial implementations and features still awaiting test
 - [ ] 113. Replay a selected range from a compatible checkpoint.
 - [ ] 114. Maintain an opt-in rolling history bounded by time and bytes.
 - [ ] 115. Export a sanitized reproduction bundle with manifest, actions, observations and environment metadata.
-- [ ] 116. Verify replay against recorded expectations and state fingerprints.
+- [x] 116. Verify replay against recorded expectations and state fingerprints.
 - [ ] 117. Identify the first divergent tick and report differing properties.
 - [ ] 118. Generate an editable scenario from a human recording with stable selectors and assertions.
 

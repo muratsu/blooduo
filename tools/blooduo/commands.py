@@ -60,6 +60,7 @@ ACTIONS = POINTER + [
 ]
 READS = [
     "status",
+    "fingerprint",
     "snapshot",
     "inspect",
     "why",
@@ -528,13 +529,17 @@ def drag(c, p, move_window=False):
     return result
 
 
-def capture(c, p):
+def capture(c, p, *, diagnostics=False):
     from PIL import ImageDraw
 
     layer = p.get("layer", "full")
     if layer not in ("full", "ui", "world"):
         raise Error("INVALID_LAYER")
-    o = c.request(layer=layer)
+    o = (
+        c.request(layer=layer, entities=True, events=True, fresh=True)
+        if diagnostics
+        else c.request(layer=layer)
+    )
     image = o.pop("_image")
     if p.get("cursor"):
         draw = ImageDraw.Draw(image)
@@ -628,8 +633,51 @@ def capture(c, p):
     )
 
 
-def compare(first, second, destination):
-    from PIL import Image, ImageChops
+def failure_evidence(c):
+    # One fresh observation keeps pixels, tree, world and the event cursor together.
+    data = capture(
+        c,
+        {"observe": True, "full": True, "output": c.path / "failure.png"},
+        diagnostics=True,
+    )
+    events = data["events"][-64:]
+    data["events"] = {
+        "v": 1,
+        "generation": data["generation"],
+        "cursor": data["event_count"],
+        "dropped": max(0, data["event_count"] - 512),
+        "events": events,
+    }
+    data["requests"] = execute(c, "logs", {"last": 32})
+    path = c.path / "failure.json"
+    atomic(path, data)
+    return str(path)
+
+
+def validate_comparison(masks, threshold, allow_pixels):
+    if type(threshold) is not int or not 0 <= threshold <= 255:
+        raise Error("INVALID_THRESHOLD")
+    if type(allow_pixels) is not int or allow_pixels < 0:
+        raise Error("INVALID_PIXEL_BUDGET")
+    if not isinstance(masks, (list, tuple)) or len(masks) > 256:
+        raise Error("INVALID_MASK")
+    for rect in masks:
+        if (
+            not isinstance(rect, (list, tuple))
+            or len(rect) != 4
+            or any(type(i) is not int for i in rect)
+            or min(rect[:2]) < 0
+            or min(rect[2:]) <= 0
+        ):
+            raise Error("INVALID_MASK")
+
+
+def compare(first, second, destination, *, masks=(), threshold=0, allow_pixels=0):
+    from PIL import Image, ImageChops, ImageDraw
+
+    validate_comparison(masks, threshold, allow_pixels)
+    if Path(destination).resolve() in (Path(first).resolve(), Path(second).resolve()):
+        raise Error("WOULD_OVERWRITE_INPUT")
 
     with Image.open(first) as a, Image.open(second) as b:
         if a.size != b.size:
@@ -638,9 +686,25 @@ def compare(first, second, destination):
         diff = ImageChops.lighter(
             ImageChops.lighter(*bands[:2]), ImageChops.lighter(*bands[2:])
         )
+        if masks:
+            ignored = Image.new("1", a.size)
+            draw = ImageDraw.Draw(ignored)
+            for x, y, w, h in masks:
+                if x + w > a.width or y + h > a.height:
+                    raise Error("MASK_OUT_OF_BOUNDS", rect=[x, y, w, h], size=a.size)
+                draw.rectangle((x, y, x + w - 1, y + h - 1), fill=1)
+            if ignored.getextrema() == (1, 1):
+                raise Error("EMPTY_COMPARISON")
+            diff.paste(0, mask=ignored)
+        if threshold:
+            diff = diff.point(lambda value: value if value > threshold else 0)
+        changed = diff.width * diff.height - diff.histogram()[0]
         diff.save(destination)
         return {
-            "changed": diff.width * diff.height - diff.histogram()[0],
+            "passed": changed <= allow_pixels,
+            "threshold": threshold,
+            "allow_pixels": allow_pixels,
+            "changed": changed,
             "bounds": diff.getbbox(),
             "maximum": diff.getextrema()[1],
             "difference": str(destination),
@@ -883,9 +947,34 @@ def execute(c, op, p):
         )
     if op == "type":
         return small(c.request(op, text=p["text"]))
+    if op == "fingerprint":
+        from scenario import state_stamp
+
+        return state_stamp(c.request(entities=True))
     if op == "advance":
-        fps = c.request(tree=False)["fps"]
-        return small(c.request("step", count=math.ceil(p["ms"] * fps / 1000)))
+        ms = p["ms"]
+        if type(ms) is not int or ms < 0:
+            raise Error("INVALID_DURATION", applied=False)
+        before = c.request(tree=False)
+        if not before["offline"]:
+            raise Error("OFFLINE_ONLY", applied=False)
+        fps = before["fps"]
+        # ses_tick adds the integer part of the per-frame duration to now_ms.
+        tick_ms = 1000 // max(fps, 1)
+        if not tick_ms:
+            raise Error("CLOCK_STALLED", applied=False)
+        ticks = (ms + tick_ms - 1) // tick_ms
+        if ticks > 6000:
+            raise Error("STEP_LIMIT", applied=False)
+        after = c.request("step", count=ticks, tree=False) if ticks else before
+        return {
+            **small(after),
+            "requested_ms": ms,
+            "fps": fps,
+            "tick_ms": tick_ms,
+            "ticks": ticks,
+            "elapsed_ms": after["now_ms"] - before["now_ms"],
+        }
     if op in ("pause", "resume", "stop", "step", "reset", "release"):
         return small(c.request(op, count=p.get("count", 1), tree=False))
     if op in ("expect", "wait", "settle"):

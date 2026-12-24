@@ -6,8 +6,16 @@ import sys
 import time
 from pathlib import Path
 
-from client import Client, Error, atomic
-from commands import ACTIONS, READS, PRESENCE, batch_steps, execute, validate_condition
+from client import Client, Error
+from commands import (
+    failure_evidence,
+    ACTIONS,
+    READS,
+    PRESENCE,
+    batch_steps,
+    execute,
+    validate_condition,
+)
 
 # Restrict agent requests to the attached instance. Paths and credentials
 # are supplied by the user at launch, never by a tool argument.
@@ -27,7 +35,7 @@ PROPERTIES = {
         ],
     },
     "to": {"description": "Drag destination selector or [x,y]"},
-    "ms": {"type": "integer", "minimum": 1},
+    "ms": {"type": "integer", "minimum": 0},
     "width": {"type": "integer", "minimum": 64, "maximum": 4096},
     "height": {"type": "integer", "minimum": 64, "maximum": 4096},
     "value": {"type": "integer"},
@@ -197,14 +205,7 @@ def call(session, method, params):
                 "STALE_REF",
             }:
                 try:
-                    evidence = execute(
-                        client,
-                        "observe",
-                        {"full": True, "output": str(client.path / "failure.png")},
-                    )
-                    evidence["events"] = execute(client, "events", {"last": 32})
-                    atomic(client.path / "failure.json", evidence)
-                    err.data["evidence"] = str(client.path / "failure.json")
+                    err.data["evidence"] = failure_evidence(client)
                 except Exception as unavailable:
                     err.data["capture_error"] = type(unavailable).__name__
             raise err

@@ -309,6 +309,43 @@ class Playtest(unittest.TestCase):
             execute(c, "events", {"since": events["cursor"]})["events"], []
         )
 
+    def test_virtual_time_and_replay(self):
+        from scenario import run
+
+        c = self.c
+        dispatch(c, "record", {"fixture": "gump"})
+        start = dispatch(c, "fingerprint", {})
+        for value, expected in [(0, 0), (1, 1), (16, 1), (17, 2), (50, 4)]:
+            result = dispatch(c, "advance", {"ms": value})
+            self.assertEqual(result["ticks"], expected)
+            self.assertEqual(result["elapsed_ms"], expected * 16)
+        ref = select(c.request(), "gump.7.34.checkbox.21")["ref"]
+        dispatch(c, "click", {"target": {"ref": ref}})
+        end = dispatch(c, "fingerprint", {})
+        checkpoint = dispatch(c, "checkpoint", {"name": "clock"})
+        file = Path(checkpoint["scenario"])
+        tape = json.loads(file.read_text())
+        self.assertEqual(tape["steps"][0]["start_tick"], start["tick"])
+        self.assertEqual(tape["steps"][1]["order"], 1)
+        self.assertEqual(tape["steps"][2]["order"], 0)
+        self.assertEqual(tape["steps"][-1]["params"]["target"], "gump.7.34.checkbox.21")
+        self.assertEqual(tape["final"], end["state"])
+        dispatch(c, "restore", {"name": "clock"})
+        self.assertEqual(dispatch(c, "fingerprint", {}), end)
+        dispatch(c, "reset", {})
+        self.assertTrue(run(file)["passed"])
+        tape["steps"][-1]["method"] = "hover"
+        file.write_text(json.dumps(tape))
+        with self.assertRaisesRegex(Error, "SCENARIO_FAILED") as failure:
+            run(file)
+        error = failure.exception.data["error"]
+        self.assertEqual(error["code"], "DIVERGED")
+        self.assertEqual(error["index"], 5)
+        self.assertIn("ui", error["changed"])
+        for invalid in (-1, True, 0.1, 96001):
+            with self.assertRaises(Error):
+                execute(c, "advance", {"ms": invalid})
+
     def test_checkpoint_and_fresh_generation(self):
         c = self.c
         dispatch(c, "record", {"fixture": "gump"})
