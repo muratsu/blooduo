@@ -198,3 +198,151 @@ test "mobile footsteps sound decision" {
     }
     assert m.step_sound_offset == 0
 }
+
+test "mobile try_get_sitting_info checks identity mount movement and chair tiles" {
+    let m = MobileState.new(1, 0, 0)
+    m.base.base.graphic = 0x0190
+    m.base.base.x = 100
+    m.base.base.y = 200
+    m.base.base.z = 0
+    let chair = SittingTile.new(0x0459, 0)
+    let far = SittingTile.new(0x0459, 2)
+    let ineligible = SittingTile { graphic: 0x0459, z: 0, is_chair_eligible: false }
+
+    let passive: Vec<SittingTile> = Vec.new()
+    assert m.try_get_sitting_info(true, false, 4, passive.view_of()).is_none()
+
+    let far_tiles: [SittingTile] = [far]
+    assert m.try_get_sitting_info(true, false, 4, far_tiles).is_none()
+    let bad_eligibility: [SittingTile] = [ineligible]
+    assert m.try_get_sitting_info(true, false, 4, bad_eligibility).is_none()
+
+    let tiles: [SittingTile] = [far, ineligible, chair]
+    let found = m.try_get_sitting_info(true, false, 4, tiles) ?? classicuo.assets.SittingInfoData.empty()
+    assert found.graphic() == 0x0459 && found.direction3() == 4
+    assert m.try_get_sitting_info(true, false, 4, tiles) is .Some(_)
+
+    // Mounted/flying/non-human mobiles cannot sit.
+    assert m.try_get_sitting_info(true, true, 4, tiles).is_none()
+    m.base.flags = FLAG_POISONED
+    assert m.try_get_sitting_info(true, false, 4, tiles).is_none()
+    assert m.try_get_sitting_info(false, false, 4, tiles) is .Some(_)
+    m.base.flags = 0
+    m.base.base.graphic = 0x0015
+    assert m.try_get_sitting_info(true, false, 4, tiles).is_none()
+
+    // Walking group with a front step to another tile blocks sitting; same-tile
+    // direction-change steps still allow it.
+    m.base.base.graphic = 0x0190
+    m.steps.push(MobileStep { x: 100, y: 200, z: 0, direction: 0, run: false })
+    assert m.try_get_sitting_info(true, false, 0, tiles) is .Some(_)
+    m.steps.clear()
+    m.steps.push(MobileStep { x: 101, y: 200, z: 0, direction: 2, run: false })
+    assert m.try_get_sitting_info(true, false, 0, tiles).is_none()
+    assert m.try_get_sitting_info(true, false, 4, tiles) is .Some(_)
+    assert mobile_test_step_no_change_direction(m, 23)
+    assert !mobile_test_step_no_change_direction(m, 4)
+}
+
+test "mobile set_idle_animation mirrors idle table flags and existence fallback" {
+    let m = MobileState.new(1, 0, 0)
+    m.base.base.graphic = 0x0190
+    m.animation_group = 0xFF
+    let ctx = IdleAnimationContext {
+        is_mounted: false,
+        in_war_mode: false,
+        is_gargoyle: false,
+        is_flying: false,
+        anim_type: .Human,
+        anim_flags: classicuo.assets.ANIM_FLAG_NONE,
+        max_animation_count: 2048,
+        random_first: 1,
+        random_gargoyle: 0,
+    }
+    m.set_idle_animation(
+        40000,
+        0,
+        ctx,
+        { _g, _a => true },
+        { _g, a => a },
+    )
+    assert m.animation_group() == 6
+    assert m.base.anim_index == 0 && m.animation_frame_count == 0
+    assert m.animation_interval() == 1
+    assert m.animation_repeat_mode() == 1 && m.animation_repeat_mode_count() == 1
+    assert m.animation_forward() && !m.animation_repeat() && m.animation_from_server
+    assert m.last_animation_idle_delay() == 70000
+
+    // Mounted / war mode / disabled animation leave the animation untouched but still
+    // refill the idle timer.
+    let before = m.animation_group()
+    let mounted = ctx
+    mounted.is_mounted = true
+    m.set_idle_animation(50000, 3, mounted, { _g, _a => true }, { _g, a => a })
+    assert m.animation_group() == before
+    assert m.last_animation_idle_delay() == 80003
+    let war = ctx
+    war.in_war_mode = true
+    m.base.execute_animation = false
+    war.anim_type = .Human
+    m.set_idle_animation(51000, 0, war, { _g, _a => true }, { _g, a => a })
+    assert m.animation_group() == before
+    m.base.execute_animation = true
+
+    // Unknown type leaves the state fields updated but picks no group.
+    let unknown = ctx
+    unknown.anim_type = .Unknown
+    m.animation_group = 0x44
+    m.set_idle_animation(60000, 0, unknown, { _g, _a => true }, { _g, a => a })
+    assert m.animation_group() == 0x44
+    assert m.animation_interval() == 1 && m.animation_from_server
+
+    // Low-extended monster branch picks high Fidget2 (18) and uses replacement when
+    // 18 is missing but 17 exists.
+    let low_ext = ctx
+    low_ext.anim_type = .Monster
+    low_ext.anim_flags = classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED
+    low_ext.random_first = 1
+    m.set_idle_animation(
+        61000,
+        0,
+        low_ext,
+        { g, a => g == 0x0190 && (a == 17 || a == 99) },
+        { _g, _a => 99 },
+    )
+    assert m.animation_group() == 99
+
+    // UOP monster idle and flying gargoyle idle groups.
+    let uop = ctx
+    uop.anim_type = .Monster
+    uop.anim_flags = classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION
+    m.set_idle_animation(62000, 0, uop, { _g, _a => true }, { _g, a => a })
+    assert m.animation_group() == 26
+    let garg = ctx
+    garg.anim_type = .Human
+    garg.anim_flags = classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION
+    garg.is_gargoyle = true
+    garg.is_flying = true
+    garg.random_gargoyle = 1
+    m.set_idle_animation(63000, 0, garg, { _g, _a => true }, { _g, a => a })
+    assert m.animation_group() == 66
+
+    // No animation exists: try alternate idle group, then restore original via
+    // set_animation (which resets anim_index and timestamps).
+    let missing = ctx
+    missing.anim_type = .Human
+    m.animation_group = 0xFF
+    m.set_idle_animation(
+        64000,
+        0,
+        missing,
+        { _g, _a => false },
+        { _g, a => a },
+    )
+    assert m.animation_group() == 0xFF
+    assert m.base.last_animation_change_time == 64000
+    assert m.last_animation_idle_delay() == 94000
+    assert mobile_graphic_for_animation(0x0192) == 0x0190
+    assert mobile_graphic_for_animation(0x02B6) == 667
+    assert mobile_graphic_for_animation(0x02B7) == 666
+}

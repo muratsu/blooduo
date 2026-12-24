@@ -7,10 +7,11 @@
 //   (the adapter resolves `FindItemByLayer(Layer.Mount)`).
 // - `ProcessSteps` returns walker-sync facts (`is_player`, `ouch`) instead of touching
 //   `PlayerMobile.Walker`; the adapter advances/consumes walk steps.
-// - Animation frame lookups (`AnimationsLoader`), sound playback, text layout, sitting
-//   tile chains (`ChairTable`/tile links) and gump/socket side effects are omitted.
-//   Frame-index progression is driven by `set_animation` state; `ProcessSteps` and
-//   footstep timing are fully ported.
+// - Animation frame lookups (`AnimationsLoader`), sound playback, text layout and
+//   gump/socket side effects are omitted. Frame-index progression is driven by
+//   `set_animation` state; `ProcessSteps` and footstep timing are fully ported.
+// - `TryGetSittingInfo` takes the tile chain (`SittingTile`) from the adapter; the
+//   embedded `ChairTable` defaults live in `classicuo.assets.chair_table`.
 
 namespace classicuo.game
 
@@ -566,6 +567,186 @@ pub fn mobile_secure_trade_box(items: [EntityItemNode]) -> Option<u64> {
         }
     }
     .None
+}
+
+/// One solid tile-chain node considered by `Mobile.TryGetSittingInfo`.
+/// `is_chair_eligible` corresponds to C#'s `start is Item || start is Static || start is Multi`.
+@derive(Copy, Eq)
+pub struct SittingTile {
+    pub graphic: u16
+    pub z: i8
+    pub is_chair_eligible: bool
+}
+
+pub fn SittingTile.new(graphic: u16, z: i8) -> SittingTile {
+    SittingTile { graphic, z, is_chair_eligible: true }
+}
+
+/// Mirrors `MobileAnimation.TestStepNoChangeDirection`: walking/running animation
+/// groups block sitting when the front step moves to a different tile.
+pub fn mobile_test_step_no_change_direction(s: MobileState, group: u8) -> bool {
+    let walking = group == 0
+        || group == 1
+        || group == 2
+        || group == 3
+        || group == 16
+        || group == 23
+        || group == 24
+    if walking && !s.steps.is_empty() {
+        let step = s.steps[0]
+        if step.x != s.base.base.x.to_i32() || step.y != s.base.base.y.to_i32() {
+            return true
+        }
+    }
+    false
+}
+
+/// Mirrors `Mobile.TryGetSittingInfo`. The adapter supplies the mounted flag, the
+/// `GetGroupForAnimation(..., isParent: true)` result and the tile chain ordered
+/// from `TPrevious` to `TNext`. Returns the first chair entry within +/-1 Z of the
+/// mobile, or `.None`.
+pub fn MobileState.try_get_sitting_info(
+    s: MobileState,
+    version_ge_7000: bool,
+    is_mounted: bool,
+    group: u8,
+    tiles: [SittingTile],
+) -> Option<classicuo.assets.SittingInfoData> {
+    if !s.is_human() || is_mounted || s.is_flying(version_ge_7000) {
+        return .None
+    }
+    if mobile_test_step_no_change_direction(s, group) {
+        return .None
+    }
+    let mz = s.base.base.z.to_i32()
+    for tile in tiles {
+        if tile.is_chair_eligible && (mz - tile.z.to_i32()).abs() <= 1 {
+            if classicuo.assets.chair_table_lookup(tile.graphic) is .Some(data) {
+                return .Some(data)
+            }
+        }
+    }
+    .None
+}
+
+/// Mirrors `Mobile.GetGraphicForAnimation` body remaps.
+pub fn mobile_graphic_for_animation(graphic: u16) -> u16 {
+    if graphic == 0x0192 || graphic == 0x0193 {
+        graphic - 2
+    } else if graphic == 0x02B6 {
+        667
+    } else if graphic == 0x02B7 {
+        666
+    } else {
+        graphic
+    }
+}
+
+@derive(Copy, Eq)
+pub struct IdleAnimationContext {
+    pub is_mounted: bool
+    pub in_war_mode: bool
+    pub is_gargoyle: bool
+    pub is_flying: bool
+    pub anim_type: classicuo.assets.AnimationGroupsType
+    pub anim_flags: u32
+    pub max_animation_count: u16
+    pub random_first: i32
+    pub random_gargoyle: i32
+}
+
+fn idle_group(anim_group: classicuo.assets.AnimationGroups, first: i32) -> u8 {
+    let idx = if first < 0 { 0 } else if first > 1 { 2 } else { first }
+    match anim_group {
+        .Low => if idx == 0 { 9 } else if idx == 1 { 10 } else { 9 },
+        .High => if idx == 0 { 17 } else if idx == 1 { 18 } else { 17 },
+        .People => if idx == 0 { 5 } else if idx == 1 { 6 } else { 34 },
+        .None => 0xFF,
+    }
+}
+
+/// Mirrors `Mobile.SetIdleAnimation` with adapter-supplied animation type/flags,
+/// animation-existence and object-replacement callbacks.
+pub fn MobileState.set_idle_animation(
+    mut s: MobileState,
+    now: i64,
+    idle_random: i32,
+    ctx: IdleAnimationContext,
+    animation_exists: (u16, u8) -> bool,
+    replace_animation: (u16, u8) -> u8,
+) {
+    s.calculate_random_idle_time(now, idle_random)
+    if ctx.is_mounted || ctx.in_war_mode || !s.base.execute_animation {
+        return
+    }
+    s.base.anim_index = 0
+    s.animation_frame_count = 0
+    s.animation_interval = 1
+    s.animation_repeat_mode = 1
+    s.animation_repeat_mode_count = 1
+    s.animation_forward = true
+    s.animation_repeat = false
+    s.animation_from_server = true
+
+    let graphic = mobile_graphic_for_animation(s.base.base.graphic)
+    if graphic.to_u64() >= ctx.max_animation_count.to_u64() {
+        return
+    }
+    let anim_type = ctx.anim_type
+    let low_extended = (ctx.anim_flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED) != 0
+    if low_extended {
+        anim_type = .Monster
+    } else if (ctx.anim_flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP) != 0 {
+        anim_type = .Animal
+    }
+    let anim_group: classicuo.assets.AnimationGroups = match anim_type {
+        .SeaMonster | .Monster => .High,
+        .Animal => .Low,
+        .Human | .Equipment => .People,
+        .Unknown => .None,
+    }
+    if anim_group is .None {
+        return
+    }
+    if (ctx.anim_flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0 {
+        if anim_group != .People {
+            s.animation_group = if ctx.in_war_mode { 28 } else { 26 }
+            return
+        }
+        if ctx.is_gargoyle && ctx.is_flying {
+            s.animation_group = if ctx.random_gargoyle != 0 { 66 } else { 67 }
+            return
+        }
+    }
+    let first = ctx.random_first
+    let original = s.animation_group
+    s.animation_group = idle_group(anim_group, first)
+    if low_extended && s.animation_group == 18 {
+        if !animation_exists(graphic, 18) && animation_exists(graphic, 17) {
+            s.animation_group = replace_animation(graphic, 17)
+        } else {
+            s.animation_group = 1
+        }
+    }
+    if !animation_exists(graphic, s.animation_group) {
+        let second = if first == 0 { 1 } else { 0 }
+        s.animation_group = idle_group(anim_group, second)
+        if !animation_exists(graphic, s.animation_group) {
+            s.set_animation(
+                original,
+                0,
+                0,
+                0,
+                AnimationSetOptions {
+                    repeat: false,
+                    forward: false,
+                    from_server: false,
+                },
+                now,
+                idle_random,
+            )
+        }
+    }
 }
 
 pub fn MobileState.destroy(mut s: MobileState) {

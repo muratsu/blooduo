@@ -1,0 +1,387 @@
+// Deterministic tests for UOAssist inbound request handling, mobile sitting
+// detection in render state and DenyWalk mobile-step clearing.
+
+namespace classicuo.session
+
+priv fn mf_req(
+    msg: classicuo.world.UoaMessage,
+    w_param: i32,
+    l_param: i32,
+) -> classicuo.world.UoaRequest {
+    classicuo.world.UoaRequest.new(msg.code(), w_param, l_param)
+}
+
+test "mechanics_followup uoassist inbound requests commands and responses" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let player_serial = s.state.world.player_serial ?? 0u64
+    if s.state.world.mobiles.get_cloned(player_serial) is .Some(p) {
+        p.x = 0x1234
+        p.y = 0x5678
+        p.z = -5
+        p.hits = 70
+        p.hits_max = 100
+        p.strength = 60
+        p.intelligence = 40
+        p.dexterity = 50
+        p.weight = 120
+        p.tithing_points = 77
+        p.is_poisoned = true
+        let _ = s.state.world.mobiles.insert(player_serial, p)
+    }
+    let multi = classicuo.world.WorldItem.new(0x4000_0A10u64)
+    multi.graphic = 0x4000
+    multi.x = 100
+    multi.y = 200
+    multi.amount = 1
+    multi.is_multi = true
+    assert s.state.world.add_item(move multi)
+
+    let reg = s.handle_uoa_assist(classicuo.world.UoaMessage.Register.code(), 100, 1)
+    assert reg.return_value == 1
+    assert s.uoa_is_registered(100)
+    assert s.uoa_registration_count() == 1
+    assert s.snapshot().uoa_registrations == 1
+    let reg_events = s.drain_events()
+    let saw_multi_post = false
+    for ev in reg_events {
+        if ev is .UoAssistWindowPost { handle, msg, w_param, l_param, .. } {
+            if handle == 100
+                && msg == classicuo.world.UoaMessage.AddMulti.code()
+                && w_param == classicuo.world.packed_position(100, 200).to_i32().to_i64()
+                && l_param == 0x4000
+            {
+                saw_multi_post = true
+            }
+        }
+    }
+    assert saw_multi_post
+
+    assert s.handle_uoa_assist(classicuo.world.UoaMessage.Register.code(), 100, 1).return_value == 2
+    assert !s.uoa_is_registered(100)
+    assert s.uoa_registration_count() == 0
+    let _ = s.drain_events()
+
+    assert s.handle_uoa_assist(classicuo.world.UoaMessage.Register.code(), 101, 0).return_value == 1
+    assert s.uoa_registered_handles()[0] == 101
+    let coords = s.handle_uoa_assist(classicuo.world.UoaMessage.GetCoords.code(), 0, 0)
+    assert coords.return_value == classicuo.world.packed_position(0x1234, 0x5678).to_i32()
+    assert s.handle_uoa_assist(classicuo.world.UoaMessage.GetCoords.code(), 1, 0).return_value == -5
+    let want: [i32; 6] = [60, 40, 50, 120, 100, 77]
+    for i in 0..6 {
+        let stat = s.handle_uoa_assist(classicuo.world.UoaMessage.GetStat.code(), i.to_i32(), 0)
+        assert stat.return_value == want[i]
+    }
+    assert s.handle_uoa_assist(classicuo.world.UoaMessage.GetStat.code(), 6, 0).return_value == 0
+    assert s.handle_uoa_assist(classicuo.world.UoaMessage.GetUid.code(), 0, 0).return_value
+        == 0x1122_3344u32.to_i32()
+    assert s.handle_uoa_assist(classicuo.world.UoaMessage.GetPoison.code(), 0, 0).return_value == 1
+    assert s.handle_uoa_assist(classicuo.world.UoaMessage.RequestMultis.code(), 0, 0).return_value == 1
+    let hwnd_req = mf_req(.GetUoHwnd, 0, 0)
+    hwnd_req.uoa_hwnd = 0x1234_5678
+    assert s.handle_uoa_assist_request(hwnd_req).return_value == 0x1234_5678
+
+    // DisplayText routes system and object messages through the session message path.
+    let _ = s.drain_events()
+    let sys = s.handle_uoa_assist_text(
+        classicuo.world.UoaMessage.DisplayText.code(),
+        0x0001_0042,
+        0,
+        "hello uoa",
+    )
+    assert sys.return_value == 1
+    let sys_events = s.drain_events()
+    let saw_sys = false
+    for ev in sys_events {
+        if ev is .Message { name, text, hue, .. } {
+            if name == "System" && text == "hello uoa" && hue == 0x0042 {
+                saw_sys = true
+            }
+        }
+    }
+    assert saw_sys
+
+    let obj = s.handle_uoa_assist_text(
+        classicuo.world.UoaMessage.DisplayText.code(),
+        0x0043,
+        0,
+        "hey uoa",
+    )
+    assert obj.return_value == 1
+    let obj_events = s.drain_events()
+    let saw_obj = false
+    for ev in obj_events {
+        if ev is .Message { name, text, hue, .. } {
+            if name == "" && text == "hey uoa" && hue == 0x0043 {
+                saw_obj = true
+            }
+        }
+    }
+    assert saw_obj
+    let overheads = s.world_text_messages(player_serial)
+    let saw_overhead = false
+    for t in overheads {
+        if t.text == "hey uoa" {
+            saw_overhead = true
+        }
+    }
+    assert saw_overhead
+
+    // AddCmd registers a CommandManager callback and invokes it back to the window.
+    let _ = s.drain_events()
+    let add_cmd = mf_req(.AddCmd, 555, 0)
+    add_cmd.atom_text = .Some("uoatest")
+    let added = s.handle_uoa_assist_request(add_cmd)
+    let cmd_id = classicuo.world.UOA_CMD_ID_START
+    assert added.return_value == cmd_id.to_i32()
+    assert s.uoa_command_count() == 1 && s.snapshot().uoa_commands == 1
+    assert s.command_manager().has_command("uoatest")
+    assert s.uoa_command_ids()[0] == cmd_id
+    let added_events = s.drain_events()
+    let saw_added = false
+    for ev in added_events {
+        if ev is .UoAssistCommand { command_id, name, handle, msg } {
+            if command_id == cmd_id && name == "uoatest" && handle == 555 && msg == cmd_id {
+                saw_added = true
+            }
+        }
+    }
+    assert saw_added
+
+    let _ = s.drain_events()
+    assert s.execute_command_text("uoatest a b")
+    let exec_events = s.drain_events()
+    let saw_invoked = false
+    let saw_log = false
+    for ev in exec_events {
+        if ev is .UoAssistCommandInvoked { handle, msg, atom_text } {
+            if handle == 555 && msg == cmd_id && atom_text == .Some("uoatest a b") {
+                saw_invoked = true
+            }
+        }
+        if ev is .Log { message } {
+            if message == "custom_command:${cmd_id.to_u64()}" {
+                saw_log = true
+            }
+        }
+    }
+    assert saw_invoked && saw_log
+    let explicit = s.invoke_uoa_command(cmd_id, ["x", "y"])
+    match explicit {
+        .Some(inv) => {
+            assert inv.handle == 555 && inv.msg == cmd_id && inv.atom_text == .Some("x y")
+        }
+        .None => assert false
+    }
+    assert s.invoke_uoa_command(9999u32, ["z"]).is_none()
+
+    let _ = s.drain_events()
+    let rem_cmd = mf_req(.AddCmd, 0, 0)
+    rem_cmd.atom_text = .Some("uoatest")
+    let removed = s.handle_uoa_assist_request(rem_cmd)
+    assert removed.return_value == 0
+    assert !s.command_manager().has_command("uoatest")
+    assert s.uoa_command_count() == 0 && s.snapshot().uoa_commands == 0
+    let rem_events = s.drain_events()
+    let saw_removed = false
+    for ev in rem_events {
+        if ev is .UoAssistCommandRemoved { name } {
+            if name == "uoatest" {
+                saw_removed = true
+            }
+        }
+    }
+    assert saw_removed
+
+    let _ = s.drain_events()
+    assert s.handle_uoa_assist(0x4C7u32, 0, 0).return_value == 0
+    assert s.handle_uoa_assist(0x53Bu32, 0, 0).return_value == 0
+    assert s.drain_events().len() == 0
+}
+
+test "mechanics_followup mobile sitting info exposed in render state" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let player_serial = s.state.world.player_serial ?? 0u64
+    let .Some(player) = s.state.world.mobiles.get_cloned(player_serial) else {
+        assert false
+        return
+    }
+    let px = player.x
+    let py = player.y
+    let pz = player.z
+
+    // No chair at the player's tile yet.
+    assert s.mobile_sitting_info(player_serial).is_none()
+
+    let chair_serial: u64 = 0x4000_0A20u64
+    let chair = classicuo.world.WorldItem.new(chair_serial)
+    chair.graphic = 0x0459
+    chair.x = px
+    chair.y = py
+    chair.z = pz
+    chair.amount = 1
+    assert s.state.world.add_item(move chair)
+    let seat = s.mobile_sitting_info(player_serial) ?? classicuo.assets.SittingInfoData.empty()
+    assert seat.graphic() == 0x0459
+    assert seat.direction1() == 0 && seat.direction3() == 4
+    let found_render = false
+    for m in s.render_mobiles() {
+        if m.serial == player_serial {
+            if m.sitting is .Some(info) {
+                if info.graphic() == 0x0459 {
+                    found_render = true
+                }
+            }
+        }
+    }
+    assert found_render
+
+    // Z difference > 1 hides sitting.
+    if s.state.world.items.get_cloned(chair_serial) is .Some(it) {
+        it.z = pz + 2
+        let _ = s.state.world.items.insert(chair_serial, it)
+    }
+    assert s.mobile_sitting_info(player_serial).is_none()
+    if s.state.world.items.get_cloned(chair_serial) is .Some(it) {
+        it.z = pz
+        let _ = s.state.world.items.insert(chair_serial, it)
+    }
+    assert s.mobile_sitting_info(player_serial) is .Some(_)
+
+    // Mounting blocks sitting even with a valid chair under the mobile.
+    let mount_serial: u64 = 0x4000_0A21u64
+    let mount = classicuo.world.WorldItem.new(mount_serial)
+    mount.graphic = 0x3E90
+    mount.layer = .Mount
+    mount.container = player_serial.to_u32()
+    assert s.state.world.add_item(move mount)
+    if s.state.world.mobiles.get_cloned(player_serial) is .Some(p) {
+        p.children.push(mount_serial)
+        let _ = s.state.world.mobiles.insert(player_serial, p)
+    }
+    assert s.mobile_sitting_info(player_serial).is_none()
+    let found_render2 = false
+    for m in s.render_mobiles() {
+        if m.serial == player_serial && m.sitting.is_some() {
+            found_render2 = true
+        }
+    }
+    assert !found_render2
+}
+
+test "mechanics_followup denywalk clears queued mobile steps and syncs direction" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let player_serial = s.state.world.player_serial ?? 0u64
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    assert ses_inject(mut s, 0x97, [0x02]) == 1
+    if s.mobile_state(player_serial) is .Some(st) {
+        assert st.steps.len() == 1
+    } else {
+        assert false
+    }
+    let deny: Vec<u8> = []
+    deny.push_byte(0)
+    deny.push_u16_be(1050)
+    deny.push_u16_be(1060)
+    deny.push_byte(2)
+    deny.push_byte(0xFD)
+    assert ses_inject(mut s, 0x21, deny) == 1
+    let p = s.state.world.player() ?? classicuo.world.WorldMobile.new(0)
+    assert p.x == 1050 && p.y == 1060 && p.z == -3
+    assert p.direction is .East
+    if s.mobile_state(player_serial) is .Some(st) {
+        assert st.steps.is_empty()
+        assert st.base.base.offset_x == 0.0 && st.base.base.offset_y == 0.0
+    } else {
+        assert false
+    }
+    assert s.state.walker.steps_count == 0 && !s.state.walker.walking_failed
+    assert s.state.walker_player.direction == 2 && s.state.walker_player.server_direction == 2
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // 0x20 UpdatePlayer invokes WalkerDenyWalk; queued Mobile.Steps are also cleared.
+    let _ = s.tick(500.0f32)
+    assert ses_inject(mut s, 0x97, [0x02]) == 1
+    if s.mobile_state(player_serial) is .Some(st) {
+        assert st.steps.len() == 1
+    } else {
+        assert false
+    }
+    let upd: Vec<u8> = []
+    upd.push_u32_be(0x1122_3344)
+    upd.push_u16_be(0x0190)
+    upd.push_byte(0)
+    upd.push_u16_be(0x0123)
+    upd.push_byte(0)
+    upd.push_u16_be(1005)
+    upd.push_u16_be(1006)
+    upd.push_u16_be(0)
+    upd.push_byte(2)
+    upd.push_byte(7)
+    assert ses_inject(mut s, 0x20, upd) == 1
+    let p2 = s.state.world.player() ?? classicuo.world.WorldMobile.new(0)
+    assert p2.x == 1005 && p2.y == 1006 && p2.z == 7 && p2.direction is .East
+    if s.mobile_state(player_serial) is .Some(st) {
+        assert st.steps.is_empty()
+    } else {
+        assert false
+    }
+    assert s.state.walker.steps_count == 0 && s.walk_sequence == 0
+    assert s.state.walker_player.server_direction == classicuo.game.Direction.code(.East)
+}
+
+test "mechanics_followup remove mobile disposes paperdoll and target cancel clears multi house" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    let other_serial: u64 = 0x0000_0200
+    let mob = classicuo.world.WorldMobile.new(other_serial)
+    mob.graphic = 0x0190
+    mob.x = 1001
+    mob.y = 1000
+    assert s.state.world.add_mobile(mob)
+    s.state_actions.mobile_states.insert(other_serial, classicuo.game.MobileState.new(0x200, 0, 0))
+    let pd = ses_paperdoll_open_gump(mut s, other_serial, false, 80, 100)
+    assert pd != 0u64
+    assert s.paperdoll_states.len() == 1
+    let _ = s.drain_events()
+
+    let delete: Vec<u8> = []
+    delete.push_u32_be(other_serial.to_u32())
+    assert ses_inject(mut s, 0x1D, delete) == 1
+    assert s.state.world.get_mobile(other_serial) is .None
+    assert s.paperdoll_states.len() == 0
+    assert s.state_actions.mobile_states.contains(other_serial) == false
+    assert s.p5.ui.controls.len() > pd && s.p5.ui.controls[pd].is_disposed
+    let del_events = s.drain_events()
+    let saw_disposed = false
+    for ev in del_events {
+        if ev is .GumpDisposed { gump } {
+            if gump == pd {
+                saw_disposed = true
+            }
+        }
+    }
+    assert saw_disposed
+
+    // TargetManager.CancelTarget removes the house preview when leaving MultiPlacement.
+    s.state.world.house_manager.add(0u32, 1u64)
+    assert s.state.world.house_manager.exists(0u32)
+    let t = s.state.world.target
+    let _ = t.set_targeting(.MultiPlacement, 0x4000_00AAu32, .Neutral)
+    s.state.world.target = t
+    assert s.request_action(.CancelTarget {
+        state: .MultiPlacement,
+        cursor_id: 0x4000_00AAu32,
+        target_type: .Neutral,
+    })
+    assert !s.state.world.house_manager.exists(0u32)
+}
