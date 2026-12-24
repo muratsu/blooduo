@@ -40,8 +40,9 @@ trapping; live frames pump through `process_frames_native` and close the device 
 Attaching a `UODataSet` wires real assets: `UODataSet.sound` / loose `Sounds/<id>.wav` decode
 through `decode_uosound_wave` with the C# `UOSound.Delay` spam guard, and music config tracks
 resolve case-insensitive `Music/Digital` / `Music` `.mp3`/`.wav` files through `prepare_music` +
-`decode_music_bytes` (MP3Sharp/WAV) with the config loop flag. Dataset music plays through
-`classicuo.audio_engine.UOMusicPump`, streaming 0x8000-byte chunks into a mixer stream voice
+WAV is decoded via `decode_music_bytes`; MP3 files are incrementally frame-decoded on demand.
+Dataset music plays through `classicuo.audio_engine.UOMusicPump`, streaming 0x8000-byte chunks
+into a mixer stream voice
 with repeat-on-EOF and top-ups before each pump so long tracks loop without underrun. Without a
 data set the adapter keeps its deterministic synthesized tones for `SessionEvent.Sound`,
 `SoundPosition`, and `Music`. `apply_profile` integrates `Profile.enable_sound` /

@@ -15,13 +15,13 @@ decoding or playback, so it is intentionally not a dependency.
 | `pcm.blood` | `PcmClip` normalized `f32` buffer, exact PCM16 LE round-trip (`/32768` decode, rounded `*32768` encode clamped to `[-32768,32767]`), PCM16 byte conversion, helpers. |
 | `wav.blood` | RIFF/WAVE decoder (PCM 8/16/24/32 and IEEE float32, mono/stereo), WAV encoder, `classicuo.assets.read_wave_samples` UO fast path (`decode_uo_wave`), raw PCM `UOSound.wave_buffer` decoding (`decode_uosound_wave`). |
 | `music.blood` | `decode_music_bytes`/`decode_music_file`: auto-detects WAV or MP3 (`classicuo.mp3`/MP3Sharp) and returns a `PcmClip` for music playback. |
-| `streaming.blood` | `UOMusicPump`: concrete UOMusic-style 0x8000-byte chunk pump over `PcmMusicStream`/`MusicStreamFeeder` with repeat-on-EOF, `pump_until` queue targets and clean close. |
+| `streaming.blood` | `UOMusicPump`: concrete UOMusic-style 0x8000-byte chunk pump over `PcmMusicStream` or lazy `classicuo.mp3.StreamDecoder` (`new_mp3`), with repeat-on-EOF, `pump_until` queue targets and clean close. |
 | `mixer.blood` | `Mixer`: clip registry, generation-tagged voice slots, spam guard, priority/voice stealing, per-clip instance cap, distance/pan/volume/fade envelopes, looping clips, streaming buffers with underrun tracking, `mix_frames`/`mix_samples`/`mix_into`. |
 | `backend.blood` | Pure `AudioBackend` trait, `MemoryAudioBackend` (deterministic sink + write-limit fault injection), `WavFileBackend` (WAV render/save), `AudioEngine<B>` pump + backend-underun stats, `mix_to_wav`, `render_wav_file`. |
 | `device.blood` | `classicuo.io` adapters: `MixerAudioDevice` (`AudioDevice`), `WavMusicStream` and `PcmMusicStream` (`MusicStream`), `MusicStreamFeeder<S>` (`pump`, `pump_until`, `close`), `add_uosound_clip` / `play_uosound`. |
 | `native.blood` | Extern service `NativeCoreAudio`, `CoreAudioBackend` (inherent guarded API), `CoreAudioEngine`, platform probe/error helpers, `native_backend_name` (`coreaudio`/`alsa`). |
 | `native/aud_coreaudio.c` | C shim: macOS AudioQueue output over 16-bit signed LE PCM with a C-only callback draining a ring buffer; Linux ALSA `default` PCM with non-blocking S16_LE writes and `snd_pcm_recover`; guarded stubs elsewhere. |
-| `audio_engine_tests.blood` | 33 deterministic tests: WAV formats/errors, volume/pan/distance/master, clamping/resampling, spam/priority/instances, looping, fades, pause/resume/stop/stale ids, streaming underrun/loop/feed, `UOMusicPump` chunk/loop/eof, backend lifecycle/engine controls, WAV file render/save, UOSound/UOMusic integration, CoreAudio guard. |
+| `audio_engine_tests.blood` | 34 deterministic tests: WAV formats/errors, volume/pan/distance/master, clamping/resampling, spam/priority/instances, looping, fades, pause/resume/stop/stale ids, streaming underrun/loop/feed, `UOMusicPump` chunk/loop/eof, backend lifecycle/engine controls, WAV file render/save, UOSound/UOMusic integration, CoreAudio guard. |
 
 ## API summary
 
@@ -112,4 +112,4 @@ decoding or playback, so it is intentionally not a dependency.
 ## Verification
 
 From the workspace copy: `blood check packages/audio_engine`, `blood test packages/audio_engine`
-(33 passed), `blood lint packages/audio_engine` (0 findings).
+(34 passed), `blood lint packages/audio_engine` (0 findings).
