@@ -118,6 +118,106 @@ class Playtest(unittest.TestCase):
         with self.assertRaisesRegex(Error, "STALE_CURSOR"):
             execute(c, "events", {"since": 0, "generation": cursor["generation"]})
 
+    def test_same_window_refresh_rejects_old_refs_in_game_thread(self):
+        c = self.c
+        before = fixture(c, "gump")
+        original = select(before, "gump.7.34")
+        child = select(before, "gump.7.34.button.7")
+        after = fixture(c, "gump")
+        current = select(after, "gump.7.34")
+        self.assertEqual(original["id"], current["id"])
+        self.assertNotEqual(original["ref"], current["ref"])
+        for target in (original["ref"], {"ref": child["ref"]}):
+            with self.assertRaisesRegex(Error, "STALE_REF"):
+                execute(c, "click", {"target": target})
+        # Simulate a refresh between Python selection and native dispatch.
+        with self.assertRaisesRegex(Error, "STALE_REF"):
+            c.request(
+                "activate",
+                target=original["id"],
+                content_version=original["content_version"],
+                generation=before["generation"],
+                view_epoch=before["view_epoch"],
+                screen=before["screen"],
+            )
+        self.assertEqual(select(c.request(), "gump.7.34")["ref"], current["ref"])
+
+    def test_screen_return_does_not_revive_refs(self):
+        c = self.c
+        before = c.request()
+        old = select(before, "login.submit")
+        fixture(c, "servers")
+        execute(c, "click", {"target": "servers.back"})
+        after = c.request()
+        self.assertEqual(after["generation"], before["generation"])
+        self.assertEqual(select(after, "login.submit")["id"], old["id"])
+        self.assertNotEqual(after["view_epoch"], before["view_epoch"])
+        with self.assertRaisesRegex(Error, "STALE_REF"):
+            execute(c, "click", {"target": old["ref"]})
+        with self.assertRaisesRegex(Error, "STALE_REF"):
+            c.request(
+                "click",
+                target=old["id"],
+                generation=before["generation"],
+                view_epoch=before["view_epoch"],
+                screen="login",
+            )
+
+    def test_focus_type_and_clear(self):
+        c = self.c
+        password = {"target": "login.password"}
+        execute(c, "fill", {**password, "text": "fixture-secret"})
+        self.assertTrue(execute(c, "clear", password)["cleared"])
+        submit = select(c.request(), "login.submit")
+        hover = execute(c, "hover", {"target": submit["ref"]})
+        self.assertEqual(hover["hover_owner"], submit["ref"])
+        self.assertIn("tooltip", hover)
+        field = select(fixture(c, "gump"), "gump.7.34.textbox.22")
+        params = {"target": field["ref"]}
+        self.assertEqual(execute(c, "focus", params)["keyboard_owner"], field["ref"])
+        execute(c, "clear", params)
+        execute(c, "type", {"text": "hé世界"})
+        self.assertEqual(execute(c, "inspect", params)["value"], "hé世界")
+        execute(c, "press", {"key": "Ctrl+A"})
+        execute(c, "press", {"key": "Backspace"})
+        self.assertEqual(execute(c, "inspect", params)["value"], "")
+
+    def test_held_input_and_button_routing(self):
+        c = self.c
+        for button in ("right", "left"):
+            params = {"target": [30, 30], "button": button}
+            execute(c, "mousedown", params)
+            self.assertTrue(execute(c, "step", {"count": 2})[button + "_down"])
+            self.assertFalse(execute(c, "mouseup", params)[button + "_down"])
+        execute(c, "keydown", {"key": "Ctrl+K"})
+        self.assertEqual(execute(c, "step", {"count": 2})["keys_down"], 1)
+        self.assertEqual(execute(c, "keyup", {"key": "Ctrl+K"})["keys_down"], 0)
+        for params, error in [
+            ({"target": [True, 10]}, "INVALID_COORDINATES"),
+            ({"target": [10, 10], "space": "world"}, "INVALID_COORDINATE_SPACE"),
+            ({"target": [10, 10], "button": "wrong"}, "INVALID_BUTTON"),
+            ({"target": [640, 10]}, "OUT_OF_BOUNDS"),
+        ]:
+            with self.assertRaisesRegex(Error, error):
+                execute(c, "mousedown", params)
+        fixture(c, "gump")
+        execute(c, "rightclick", {"target": "gump.7.34.button.7"})
+        self.assertFalse(select(c.request(), "gump.7.34", True))
+
+    def test_double_click_does_not_click_through_closed_window(self):
+        c = self.c
+        fixture(c, "gump")
+        with self.assertRaisesRegex(Error, "DOUBLE_CLICK_TARGET_CHANGED") as error:
+            execute(c, "dblclick", {"target": "gump.7.34.button.7"})
+        self.assertEqual(error.exception.data["clicks_completed"], 1)
+        c.request("step")
+        replies = [
+            e["value"]
+            for e in execute(c, "events", {})["events"]
+            if e["kind"] == "gump-reply"
+        ]
+        self.assertEqual(replies, [7])
+
     def test_screen_refs_and_held_clock(self):
         c = self.c
         o = c.request()
@@ -135,6 +235,62 @@ class Playtest(unittest.TestCase):
             c.request("step", count=6001)
         with self.assertRaisesRegex(Error, "OUT_OF_BOUNDS"):
             c.request("click", x=-1, y=0)
+
+    def test_presence_stability_and_typed_assertions(self):
+        c = self.c
+        hidden = {"target": "servers.back"}
+        execute(c, "expect", {**hidden, "presence": "exists"})
+        execute(c, "expect", {**hidden, "presence": "hidden"})
+        with self.assertRaisesRegex(Error, "ASSERTION") as outcome:
+            execute(c, "expect", {**hidden, "presence": "removed"})
+        self.assertEqual(outcome.exception.data["last"]["presence"], "hidden")
+        execute(c, "expect", {"path": "paused", "equals": True})
+        with self.assertRaisesRegex(Error, "ASSERTION"):
+            execute(c, "expect", {"path": "paused", "equals": 1})
+        button = select(c.request(), "login.submit")
+        result = execute(
+            c,
+            "wait",
+            {
+                "target": "login.submit",
+                "presence": "actionable",
+                "is": {"role": "button", "x": button["x"], "name": "Login"},
+                "stable_ticks": 3,
+            },
+        )
+        self.assertEqual(result["stable_ticks"], 3)
+        self.assertEqual(result["attempts"], 3)
+        obs = fixture(c, "gump")
+        field = select(obs, "gump.7.34.textbox.22")
+        execute(c, "fill", {"target": field["ref"], "text": "updated"})
+        execute(
+            c,
+            "expect",
+            {
+                "target": field["ref"],
+                "presence": "mismatch",
+                "is": {"value": field["value"]},
+            },
+        )
+        execute(
+            c,
+            "expect",
+            {"target": field["ref"], "is": {"value": "updated", "focused": True}},
+        )
+        execute(c, "click", {"target": "gump.7.34.button.7"})
+        execute(c, "expect", {"target": field["ref"], "presence": "removed"})
+        with self.assertRaisesRegex(Error, "ASSERTION"):
+            execute(
+                c,
+                "expect",
+                {
+                    "target": field["ref"],
+                    "presence": "mismatch",
+                    "is": {"value": "updated"},
+                },
+            )
+        with self.assertRaisesRegex(Error, "INVALID_CONDITION"):
+            execute(c, "wait", {"target": "unknown", "presence": "any"})
 
     def test_gump_and_event_cursor(self):
         c = self.c

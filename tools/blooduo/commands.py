@@ -109,6 +109,9 @@ def small(obs):
             "packets_in",
             "packets_out",
             "last_packet",
+            "keys_down",
+            "left_down",
+            "right_down",
         )
     }
 
@@ -185,6 +188,64 @@ def property_at(obj, path):
     return obj
 
 
+PRESENCE = ["exists", "visible", "actionable", "hidden", "removed", "mismatch"]
+
+
+def validate_condition(params):
+    if not isinstance(params, dict) or not params.keys() & {
+        "screen",
+        "target",
+        "path",
+        "event",
+    }:
+        raise Error("EMPTY_CONDITION")
+    target = params.get("target")
+    mode = params.get("presence", "visible")
+    fields = params.get("is", {})
+    timeout = params.get("timeout", 5)
+    stable = params.get("stable_ticks", 1)
+    if (
+        mode not in PRESENCE
+        or not isinstance(fields, dict)
+        or type(timeout) not in (int, float)
+        or not 0 <= timeout <= 120
+        or type(stable) is not int
+        or not 1 <= stable <= 6000
+        or ("path" in params) != ("equals" in params)
+        or any(
+            not isinstance(params[k], str) or not params[k]
+            for k in ("screen", "path", "event")
+            if k in params
+        )
+        or ("target" in params and (not isinstance(target, (str, dict)) or not target))
+        or (target is None and (fields or "presence" in params or params.get("gone")))
+        or (params.get("gone") and ("presence" in params or fields))
+        or (mode == "removed" and fields)
+        or (
+            mode == "mismatch"
+            and (
+                not fields or not isinstance(target, str) or not target.startswith("@")
+            )
+        )
+    ):
+        raise Error("INVALID_CONDITION")
+
+
+def typed_equal(actual, expected):
+    # Python otherwise treats True as 1, including in nested lists.
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            typed_equal(actual[k], v) for k, v in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            typed_equal(a, b) for a, b in zip(actual, expected)
+        )
+    return actual == expected
+
+
 def match(obs, params):
     if "event" in params and not any(
         e["kind"] == params["event"] for e in obs["events"]
@@ -194,26 +255,43 @@ def match(obs, params):
         return False
     if "path" in params:
         try:
-            if property_at(obs, params["path"]) != params["equals"]:
+            if not typed_equal(property_at(obs, params["path"]), params["equals"]):
                 return False
         except Error:
             return False
-    if "target" in params:
-        nodes = select(obs, params["target"], True)
-        if params.get("gone"):
-            return not nodes
-        return any(
-            all(n.get(k) == v for k, v in params.get("is", {}).items()) for n in nodes
-        )
-    if "screen" not in params and "path" not in params and "event" not in params:
-        raise Error("EMPTY_CONDITION")
-    return True
+    if "target" not in params:
+        return True
+    nodes = select(obs, params["target"], True, include_hidden=True)
+    if params.get("gone"):
+        return not any(n["visible"] for n in nodes)
+    mode = params.get("presence", "visible")
+    if mode == "removed":
+        return not nodes
+    fields = params.get("is", {})
+    for n in nodes:
+        if mode == "visible" and not n["visible"]:
+            continue
+        if mode == "hidden" and n["visible"]:
+            continue
+        if mode == "actionable" and not n["actionable"]:
+            continue
+        if not fields.keys() <= n.keys():
+            continue
+        equal = all(typed_equal(n[k], v) for k, v in fields.items())
+        if equal != (mode == "mismatch"):
+            return True
+    return False
 
 
 def wait(c, params, once=False, settle=False):
+    if not settle:
+        validate_condition(params)
+    required = params.get("stable_ticks", 1)
+    if once and required != 1:
+        raise Error("INVALID_CONDITION")
     until = time.monotonic() + min(120, float(params.get("timeout", 5)))
-    obs = None
-    previous = None
+    obs = previous = last_tick = None
+    consecutive = 0
     for index in range(6000):
         obs = c.request(
             "observe"
@@ -224,27 +302,46 @@ def wait(c, params, once=False, settle=False):
             since=params.get("since", 0),
         )
         ready = obs["revision"] == previous if settle else match(obs, params)
-        if ready:
-            return small(obs)
+        if not ready:
+            consecutive = 0
+        elif obs["tick"] != last_tick:
+            consecutive += 1
+        if ready and consecutive >= required:
+            return {**small(obs), "attempts": index + 1, "stable_ticks": consecutive}
+        last_tick = obs["tick"]
         previous = obs["revision"]
-        if once or time.monotonic() >= until:
-            last = small(obs)
+        if once or time.monotonic() >= until or index == 5999:
+            last = {**small(obs), "stable_ticks": consecutive}
             if "target" in params:
-                last["candidates"] = select(obs, params["target"], True)[:4]
+                nodes = select(obs, params["target"], True, include_hidden=True)
+                last["candidates"] = nodes[:4]
+                last["presence"] = (
+                    "absent"
+                    if not nodes
+                    else "visible"
+                    if any(n["visible"] for n in nodes)
+                    else "hidden"
+                )
             if "path" in params:
                 try:
                     last["value"] = property_at(obs, params["path"])
                 except Error:
                     last["unavailable"] = True
             raise Error(
-                "ASSERTION" if once else "TIMEOUT", last=last, attempts=index + 1
+                "ASSERTION" if once else "STEP_LIMIT" if index == 5999 else "TIMEOUT",
+                last=last,
+                attempts=index + 1,
             )
-    raise Error("STEP_LIMIT")
 
 
 def pointer(c, op, p):
     target = p["target"]
-    req = {"button": p.get("button", "left"), "count": p.get("count", 1)}
+    button = p.get("button", "down" if op == "scroll" else "left")
+    if button not in (("up", "down") if op == "scroll" else ("left", "right")):
+        raise Error("INVALID_BUTTON")
+    if p.get("space", "viewport") != "viewport":
+        raise Error("INVALID_COORDINATE_SPACE")
+    req = {"button": button, "count": p.get("count", 1)}
     if isinstance(target, dict) and "entity" in target:
         if op not in (
             "click",
@@ -269,13 +366,23 @@ def pointer(c, op, p):
             screen="in-game",
         )
     elif isinstance(target, list):
-        if op in ("fill", "clear", "activate", "check", "uncheck"):
+        if len(target) != 2 or not all(
+            type(v) is int and -(2**31) <= v < 2**31 for v in target
+        ):
+            raise Error("INVALID_COORDINATES")
+        if op in ("fill", "clear", "activate", "check", "uncheck", "focus"):
             raise Error("NEED_ELEMENT")
         req["x"], req["y"] = target
     else:
         obs = c.request()
         n = select(obs, target)
-        req.update(target=n["id"], screen=obs["screen"])
+        req.update(
+            target=n["id"],
+            screen=obs["screen"],
+            generation=obs["generation"],
+            view_epoch=obs["view_epoch"],
+            content_version=n["content_version"],
+        )
         if op != "activate" and not n["actionable"]:
             raise Error(
                 "NOT_ACTIONABLE",
@@ -288,6 +395,8 @@ def pointer(c, op, p):
                 raise Error("NOT_CHECKABLE")
             if n["checked"] == (op == "check"):
                 return small(obs)
+        if op == "focus" and n["role"] not in ("password", "textbox"):
+            raise Error("NOT_EDITABLE")
         if op in ("fill", "clear"):
             if n["role"] not in ("password", "textbox"):
                 raise Error("NOT_EDITABLE")
@@ -301,7 +410,19 @@ def pointer(c, op, p):
     out = c.request(action, **req)
     if op in ("check", "uncheck") and select(out, target)["checked"] != (op == "check"):
         raise Error("VALUE_UNCHANGED")
-    return small(out)
+    result = small(out)
+    if op in ("focus", "fill", "clear"):
+        if out["keyboard_owner"] != n["ref"]:
+            raise Error("FOCUS_FAILED", owner=out["keyboard_owner"], applied=True)
+        result["keyboard_owner"] = out["keyboard_owner"]
+        if op == "clear":
+            field = select(out, n["ref"])
+            if not n["key"].startswith("login.") and field.get("value") != "":
+                raise Error("CLEAR_FAILED", applied=True)
+            result["cleared"] = True
+    if op == "hover":
+        result.update(hover_owner=out["hover_owner"], tooltip=out["tooltip"])
+    return result
 
 
 def capture(c, p):

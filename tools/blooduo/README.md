@@ -165,9 +165,12 @@ on the agent interface include a path to local evidence when available.
 
 Run `why KEY` or `inspect KEY`. Both accept hidden controls, including by
 ref from `snapshot --full`. A ref such as `@e15-a707cbb7b0` contains the
-element number and a suffix scoped to this session, reset generation and
-screen. Refresh refs after a transition. Re-query dynamic controls after
-replacement within a screen. A ref alone cannot detect every reused slot.
+element number and a suffix scoped to this session, reset, screen visit
+and control version. Refresh refs after a transition or server refresh.
+A resent gump can reuse its window ID. Clearing the old contents advances
+the window version. The client checks these versions again immediately
+before dispatch. On STALE_REF, query the tree again and verify the target
+before retrying. Event cursors remain valid across ordinary screen changes.
 
 - `layout.ancestry` runs from the root to the control. Each entry has local
   and screen rectangles in x, y, width, height order, its own offset,
@@ -187,3 +190,71 @@ replacement within a screen. A ref alone cannot detect every reused slot.
   `selected`, `checked` and editable `value` for interaction results. Login
   fields omit their values. Use `audit` for empty, transparent or off-screen
   nodes. The dashboard outlines the clip and marks actionable points in gold.
+
+## Exercise input and wait for results
+
+The [input scenario](../../tests/automation/input.json) checks a server
+textbox, Unicode editing, keyboard shortcuts and right-button release.
+Run it with `tools/blooduo/blooduo test tests/automation/input.json`.
+
+```sh
+uo=tools/blooduo/blooduo
+$uo launch
+$uo fixture gump
+$uo wait --target gump.7.34.textbox.22 --presence actionable --stable-ticks 3
+$uo focus gump.7.34.textbox.22
+$uo clear gump.7.34.textbox.22
+$uo type 'hé世界'
+$uo expect --target gump.7.34.textbox.22 --is '{"value":"hé世界","focused":true}'
+$uo press Ctrl+A
+$uo press Backspace
+$uo hover gump.7.34.button.7
+$uo mousedown gump.7.34.button.7 --button right
+$uo step 2
+$uo expect --path right_down --equals true
+$uo mouseup gump.7.34.button.7 --button right
+$uo expect --target gump.7.34 --presence removed
+$uo stop
+```
+
+- `focus` and `clear` return the resulting keyboard owner. The game verifies
+  cleared login fields internally. Other fields are checked against the
+  updated tree. Use synthetic text for tests.
+- `hover` returns the actual hover owner and tooltip metadata (text or entity
+  serial) when present. This describes the control, independent of any delay
+  before the client draws a tooltip.
+- `keydown Ctrl+K` and `keyup Ctrl+K` can span ticks. Use `keys_down`,
+  `left_down` and `right_down` to inspect automation-held inputs.
+  `rightclick` uses ordinary press and release handling. Coordinate targets
+  are integer viewport pixels. The JSON `space` parameter accepts only
+  `viewport`. Points in the login letterbox are rejected.
+- `dblclick` uses the game's left-button recognizer (350 ms and four pixels
+  per axis in game or login canvas coordinates). A recent press can complete
+  the pair. Otherwise, the game processes the first click before rechecking
+  the target on the next tick. If it changed, DOUBLE_CLICK_TARGET_CHANGED
+  reports one completed click. Inspect the result before taking another action.
+
+### Wait conditions
+
+`expect` checks once. `wait` advances paused offline ticks or observes a
+running session until all conditions match. It returns the attempt count
+and number of matching observed ticks. Use `--stable-ticks N` to require
+the specified conditions on N distinct successive tick observations. Other
+UI updates do not reset the count. The default timeout is five seconds.
+Failures include the last observation, up to four candidates for a target,
+and the observed value for a state path when available.
+
+| Presence | Matching condition |
+| --- | --- |
+| `exists` | Present anywhere in the current tree |
+| `visible` | Visible in the current tree (default) |
+| `actionable` | Reachable through input |
+| `hidden` | Still present with visibility off |
+| `removed` | No matching node, including hidden nodes |
+| `mismatch` | The specified ref still exists and at least one supplied property changed |
+
+Use `--is` with a JSON object of node fields such as role, value, x, y,
+focused or actionable. For mismatch, supply a ref and the previous field
+values. Missing fields never satisfy a property assertion. The older
+`--gone` accepts either hidden or removed. State queries use `--path` and
+`--equals` with typed JSON values. For example, true and 1 are distinct.

@@ -38,27 +38,27 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 27. Return additions, changes and removals since a snapshot revision.
 - [ ] 28. Link controls to package, file and constructor or server layout origin.
 - [ ] 29. Audit every control kind and fixture for missing names, unsupported actions and unreachable nodes.
-- [ ] 30. Reject stale references after disposal, replacement, slot reuse or scene changes.
+- [x] 30. Reject stale references after disposal, replacement, slot reuse or scene changes.
 
 ## Phase 3 — Input
 
 - [x] 31. Click through pointer movement, press and release using normal hit testing.
-- [ ] 32. Double-click using the client's existing timing and distance rules.
-- [ ] 33. Right-click with normal close and context-menu behavior.
-- [ ] 34. Hover and expose tooltip state.
-- [ ] 35. Focus a field and report the resulting keyboard owner.
-- [ ] 36. Type Unicode through the text input path.
+- [x] 32. Double-click using the client's existing timing and distance rules.
+- [x] 33. Right-click with normal close and context-menu behavior.
+- [x] 34. Hover and expose tooltip state.
+- [x] 35. Focus a field and report the resulting keyboard owner.
+- [x] 36. Type Unicode through the text input path.
 - [x] 37. Replace a field's contents while respecting edit restrictions.
-- [ ] 38. Clear editable fields and verify the result.
-- [ ] 39. Send keys and modifier combinations through normal shortcut handling.
-- [ ] 40. Support separate key-down and key-up events across ticks.
-- [ ] 41. Support separate pointer-down and pointer-up events with button selection.
+- [x] 38. Clear editable fields and verify the result.
+- [x] 39. Send keys and modifier combinations through normal shortcut handling.
+- [x] 40. Support separate key-down and key-up events across ticks.
+- [x] 41. Support separate pointer-down and pointer-up events with button selection.
 - [ ] 42. Drag and drop items and controls across valid targets.
 - [ ] 43. Route wheel events to the hovered scrollable region.
 - [ ] 44. Adjust sliders through their legal range and report the applied value.
 - [x] 45. Select radio options and set checkboxes idempotently.
 - [ ] 46. Move and resize supported windows through their handles.
-- [ ] 47. Accept viewport coordinates with explicit coordinate-space validation.
+- [x] 47. Accept viewport coordinates with explicit coordinate-space validation.
 - [ ] 48. Execute timed sequences, gestures and concurrent held inputs.
 - [ ] 49. Release automation-owned inputs and cancel incomplete gestures on reset or disconnect.
 - [ ] 50. Expose direct semantic activation separately and label it in traces.
@@ -108,20 +108,20 @@ Unchecked items include partial implementations and features still awaiting test
 - [ ] 85. Advance virtual milliseconds with defined tick rounding.
 - [ ] 86. Remove real-time pacing from offline headless runs.
 - [ ] 87. Seed and record random inputs that affect a scenario.
-- [ ] 88. Run until a condition matches and report why progression stopped.
-- [ ] 89. Detect stable UI properties across ticks without waiting for the whole world to stop animating.
+- [x] 88. Run until a condition matches and report why progression stopped.
+- [x] 89. Detect stable UI properties across ticks without waiting for the whole world to stop animating.
 - [ ] 90. Inspect animation frames, tooltip delays and double-click thresholds at boundary times.
 - [ ] 91. Fingerprint canonical observable state at chosen ticks.
 - [ ] 92. Limit ticks, wall time, output size and pending work, including cancellation.
 
 ## Phase 7 — Scenarios
 
-- [ ] 93. Wait for an element to exist, be visible or become actionable.
-- [ ] 94. Distinguish hidden, removed and no-longer-matching elements.
+- [x] 93. Wait for an element to exist, be visible or become actionable.
+- [x] 94. Distinguish hidden, removed and no-longer-matching elements.
 - [x] 95. Wait for a screen or session transition.
-- [ ] 96. Wait for a typed state comparison.
+- [x] 96. Wait for a typed state comparison.
 - [x] 97. Wait for an event after a specified sequence number.
-- [ ] 98. Assert text, focus, role, state, geometry and accessibility.
+- [x] 98. Assert text, focus, role, state, geometry and accessibility.
 - [x] 99. Assert session, world, player and inventory conditions.
 - [ ] 100. Compare screenshots to approved baselines with masks and thresholds.
 - [ ] 101. Parse and validate versioned, declarative scenario files before running them.

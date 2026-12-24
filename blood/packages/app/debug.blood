@@ -8,7 +8,9 @@ priv struct DebugRequest {
     layer: str = ""
     screen: str = ""
     generation: u64 = 0
+    view_epoch: u64 = 0
     entity: u64 = 0
+    content_version: u64 = 0
     target: i64 = -1
     x: i32 = 0
     y: i32 = 0
@@ -24,9 +26,19 @@ priv struct DebugRequest {
     since: u64 = 0
 }
 
+priv struct DebugClick {
+    x: i32
+    y: i32
+    hit: i64
+    screen: str
+    view_epoch: u64
+}
+
 priv struct DebugState {
     dir: str = ""
     generation: u64 = 0
+    view_epoch: u64 = 0
+    last_view: str = ""
     held_keys: Vec<u32> = Vec.new()
     held_left: bool = false
     held_right: bool = false
@@ -35,6 +47,7 @@ priv struct DebugState {
     read_only: bool = false
     seq: u64 = 1
     pending: bool = false
+    second_click: Option<DebugClick> = .None
     events: Vec<DebugEvent> = Vec.new()
     event_count: u64 = 0
     elapsed_ns: u64 = 0
@@ -54,6 +67,7 @@ priv struct DebugState {
 @derive(Default, std.Json)
 priv struct DebugNode {
     id: u64 = 0
+    content_version: u64 = 0
     parent: i64 = -1
     kind: str = ""
     gump_type: str = ""
@@ -96,6 +110,7 @@ priv struct DebugNode {
     button: i32 = 0
     scroll: i32 = 0
     tooltip: str = ""
+    tooltip_entity: Option<u32> = .None
     alpha: f32 = 1.0
     selected: i32 = -1
     min_value: i32 = 0
@@ -153,6 +168,21 @@ priv fn debug_login_key(m: classicuo.login_ui.LoginUi, id: u64) -> str {
 priv fn debug_screen(rt: App8LiveRuntime) -> str {
     let s = rt.session.snapshot()
     if s.in_game || s.phase == .InGame { return "in-game" }
+    debug_login_view(rt)
+}
+
+// Monitor login transitions independently of the session event cursor.
+// Returning to an earlier screen must not revive references to its old visit.
+priv fn debug_track_view(mut rt: App8LiveRuntime) {
+    let view = debug_login_view(rt)
+    if view != rt.automation.last_view {
+        rt.automation.last_view = view
+        rt.automation.view_epoch += 1
+        rt.automation.cached = ""
+    }
+}
+
+priv fn debug_login_view(rt: App8LiveRuntime) -> str {
     if rt.interactive is .Some(a) {
         if a.login.popup_visible { return "popup" }
         return match a.login.screen {
@@ -192,7 +222,7 @@ priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), lo
     let x = tree.screen_x(id) + c.offset_x
     let y = tree.screen_y(id) + c.offset_y
     let n = DebugNode {
-        id, local_x: c.x, local_y: c.y, page: c.page, active: c.active_page,
+        id, content_version: c.content_version, local_x: c.x, local_y: c.y, page: c.page, active: c.active_page,
         local_w: c.width, local_h: c.height, offset_x: c.offset_x, offset_y: c.offset_y,
         layer: match c.layer_order { .Under => "under", .Default => "default", .Over => "over" },
         own_visible: c.is_visible, own_enabled: c.is_enabled,
@@ -205,7 +235,10 @@ priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), lo
         selected: c.combobox.selected_index, min_value: c.scroll.min_value, max_value: c.scroll.max_value,
         active_graphic: c.checkbox.active_graphic, pressed_graphic: c.button.graphic_pressed,
     }
-    if c.tooltip is .Some(tip) && tip.kind == .Text { n.tooltip = tip.text.clone() }
+    if c.tooltip is .Some(tip) {
+        if tip.kind == .Text { n.tooltip = tip.text.clone() }
+        else { n.tooltip_entity = .Some(tip.entity) }
+    }
     n.kind = match c.kind {
         .Base => "Base",
         .Gump => "Gump",
@@ -413,7 +446,9 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str {
         return ""
     }
     let screen = debug_screen(rt)
-    if q.target >= 0 && q.generation != rt.automation.generation { return "STALE_REF" }
+    if q.target >= 0 && (q.generation != rt.automation.generation || q.view_epoch != rt.automation.view_epoch) {
+        return "STALE_REF"
+    }
     if !q.screen.is_empty() && screen != q.screen { return "STALE_REF" }
     let x = q.x
     let y = q.y
@@ -428,6 +463,7 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str {
         let tree = debug_tree(rt, screen)
         let id = q.target.to_u64()
         if id >= tree.controls.len() || tree.controls[id].is_disposed { return "STALE_REF" }
+        if q.content_version != tree.controls[id].content_version { return "STALE_REF" }
         let n = debug_node(tree, id, debug_fit(rt, screen != "in-game"), screen != "in-game")
         if !n.visible || !n.enabled { return "NOT_ACTIONABLE" }
         if op == "activate" && screen == "in-game" {
@@ -463,6 +499,13 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str {
         app8_live_apply_event(mut rt, .Resize { width: x.to_u32(), height: y.to_u32() })
         return ""
     }
+    if op == "mousedown" || op == "mouseup" {
+        if q.button != "left" && q.button != "right" { return "INVALID_BUTTON" }
+    }
+    if op == "scroll" {
+        if q.count < 1 || q.count > 100 { return "SCROLL_LIMIT" }
+        if q.button != "up" && q.button != "down" { return "INVALID_BUTTON" }
+    }
     if q.text.len() > 4096 { return "TEXT_LIMIT" }
     if op != "type" {
         if x < 0 || y < 0 || x >= rt.width.to_i32() || y >= rt.height.to_i32() { return "OUT_OF_BOUNDS" }
@@ -474,8 +517,20 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str {
             classicuo.input.MouseButtonType.Right
         } else { classicuo.input.MouseButtonType.Left }
         if op == "dblclick" {
+            if button != .Left { return "INVALID_BUTTON" }
+            if rt.automation.held_left { return "BUTTON_HELD" }
+            // The same recognizer as physical input decides whether this down
+            // completes a pair. Never send another click through a closed gump.
             let (dx, dy) = if screen == "in-game" { (x, y) } else { app11_login_map_point(rt, x, y) }
-            app11_interactive_mouse_double_click(mut rt, dx, dy, button)
+            let hit = debug_hit(debug_tree(rt, screen), dx, dy)
+            app8_live_apply_event(mut rt, .MouseMove { x, y })
+            app8_live_apply_event(mut rt, .MouseDown { x, y, button })
+            let recognized = if rt.interactive is .Some(a) { a.suppress_mouse_up } else { false }
+            app8_live_apply_event(mut rt, .MouseUp { x, y, button })
+            if !recognized {
+                rt.automation.second_click = .Some(DebugClick { x, y, hit, screen, view_epoch: rt.automation.view_epoch })
+                rt.automation.remaining = 2
+            }
             return ""
         }
         if op != "hover" && op != "click" && op != "rightclick" && op != "mousedown"
@@ -483,7 +538,6 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str {
         app8_live_apply_event(mut rt, .MouseMove { x, y })
         if op == "hover" { return "" }
         if op == "scroll" {
-            if q.count > 100 { return "SCROLL_LIMIT" }
             for _ in 0..q.count {
                 app8_live_apply_event(mut rt, .MouseWheel { dx: 0, dy: 0, up: q.button == "up" })
             }
@@ -503,11 +557,49 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str {
         }
     }
     for scalar in q.text.chars() { app8_live_apply_event(mut rt, .Text { scalar }) }
+    // Verify empty secret fields here, before their values are redacted.
+    if op == "fill" && q.text.is_empty() && screen == "login" && rt.interactive is .Some(a) {
+        let id = q.target.to_u64()
+        if id == a.login.login_model.account_field && !a.login.account.is_empty() { return "CLEAR_FAILED" }
+        if id == a.login.login_model.password_field && !a.login.password.is_empty() { return "CLEAR_FAILED" }
+    }
+    ""
+}
+
+// Session input is queued. The first up must reach Session.tick before
+// deciding whether another down at this pixel still lands on the same UI.
+priv fn debug_finish_click(mut rt: App8LiveRuntime, click: DebugClick) -> str {
+    let screen = debug_screen(rt)
+    let x = click.x
+    let y = click.y
+    let login = screen != "in-game"
+    let (dx, dy) = if login { app11_login_map_point(rt, x, y) } else { (x, y) }
+    if screen != click.screen || rt.automation.view_epoch != click.view_epoch
+        || x >= rt.width.to_i32() || y >= rt.height.to_i32()
+        || debug_hit(debug_tree(rt, screen), dx, dy) != click.hit {
+        return "DOUBLE_CLICK_TARGET_CHANGED"
+    }
+    let entity = rt.automation.request.entity
+    if entity != 0 {
+        let .Some(hit) = rt.session.world_hit_test(x, y) else { return "DOUBLE_CLICK_TARGET_CHANGED" }
+        if hit.serial != entity { return "DOUBLE_CLICK_TARGET_CHANGED" }
+    }
+    let .Some(a) = rt.interactive else { return "DOUBLE_CLICK_MISSED" }
+    if !app11_is_double_click(a, rt.tick_count * 16u64, dx, dy, .Left) { return "DOUBLE_CLICK_MISSED" }
+    app8_live_apply_event(mut rt, .MouseDown { x, y, button: .Left })
+    app8_live_apply_event(mut rt, .MouseUp { x, y, button: .Left })
     ""
 }
 
 priv fn debug_begin(mut rt: App8LiveRuntime) -> bool needs { std.sys.Fs } {
-    if rt.automation.dir.is_empty() || rt.automation.pending { return true }
+    if rt.automation.dir.is_empty() { return true }
+    if rt.automation.pending {
+        if std.mem.take(mut rt.automation.second_click) is .Some(click) {
+            debug_track_view(mut rt)
+            rt.automation.error = debug_finish_click(mut rt, click)
+        }
+        return true
+    }
     let path = "${rt.automation.dir}/${rt.automation.seq}.req"
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if !exists { return !rt.automation.paused }
@@ -525,6 +617,7 @@ priv fn debug_begin(mut rt: App8LiveRuntime) -> bool needs { std.sys.Fs } {
             true
         } catch { std.sys.IoError { .. } => false }
     }
+    debug_track_view(mut rt)
     rt.automation.pending = true
     rt.automation.error = debug_apply(mut rt, q)
     rt.automation.layer = q.layer.clone()
@@ -569,6 +662,7 @@ priv struct DebugObservation {
     error: str = ""
     screen: str = ""
     generation: u64 = 0
+    view_epoch: u64 = 0
     now_ms: i64 = 0
     login_step: u8 = 0
     map: Option<i32> = .None
@@ -583,6 +677,10 @@ priv struct DebugObservation {
     pointer_y: i32 = 0
     keys_down: u64 = 0
     pointer_down: bool = false
+    left_down: bool = false
+    right_down: bool = false
+    keyboard_owner: Option<u64> = .None
+    hover_owner: Option<u64> = .None
     journal: Vec<str> = Vec.new()
     sounds: u64 = 0
     music: u64 = 0
@@ -633,7 +731,7 @@ priv fn debug_observe(rt: App8LiveRuntime) -> DebugObservation {
     let snap = rt.session.snapshot()
     let o = DebugObservation {
         event_count: rt.automation.event_count, elapsed_ns: rt.automation.elapsed_ns,
-        generation: rt.automation.generation, now_ms: snap.now_ms, login_step: snap.login_step.code(), map: snap.map_index, pending: snap.pending_outgoing,
+        generation: rt.automation.generation, view_epoch: rt.automation.view_epoch, now_ms: snap.now_ms, login_step: snap.login_step.code(), map: snap.map_index, pending: snap.pending_outgoing,
         received: snap.last_packet_id, target_cursor: rt.session.active_target_cursor(),
         dragging: rt.session.dragging_control(), sounds: rt.audio.sound_calls, music: rt.audio.music_calls,
         voices: rt.audio.active_voices(),
@@ -674,7 +772,9 @@ priv fn debug_observe(rt: App8LiveRuntime) -> DebugObservation {
             o.pointer_y = fit.1 + a.mouse_y * fit.3.to_i32() / 480
         }
         o.keys_down = rt.automation.held_keys.len()
-        o.pointer_down = rt.automation.held_left || rt.automation.held_right
+        o.left_down = rt.automation.held_left
+        o.right_down = rt.automation.held_right
+        o.pointer_down = o.left_down || o.right_down
         o.draws = a.last_stats.draw_calls
         o.sprites = a.last_stats.sprites_drawn
         o.fallbacks = a.last_stats.fallback_textures
@@ -702,6 +802,8 @@ priv fn debug_observe(rt: App8LiveRuntime) -> DebugObservation {
     }
     if q.tree || q.op == "pick" || !q.layer.is_empty() {
         let tree = debug_tree(rt, screen)
+        o.keyboard_owner = tree.keyboard_focus
+        o.hover_owner = tree.mouse_over
         let fit = debug_fit(rt, login)
         if q.op == "pick" {
             let (tx, ty) = if login { app11_login_map_point(rt, q.x, q.y) } else { (q.x, q.y) }
@@ -796,6 +898,7 @@ priv fn debug_publish(mut rt: App8LiveRuntime) needs { std.sys.Fs } fails { std.
 }
 
 priv fn debug_end(mut rt: App8LiveRuntime) needs { std.sys.Fs } {
+    debug_track_view(mut rt)
     if !rt.automation.pending { return }
     if rt.automation.remaining > 1 {
         rt.automation.remaining -= 1
@@ -858,7 +961,11 @@ priv fn debug_event(mut d: DebugState, tick: u64, event: classicuo.session.Sessi
         .Music { index, .. } => { row.kind = "music"; row.value = index.to_i64() },
         .Connected { .. } => { row.kind = "connected" },
         .Disconnected => { row.kind = "disconnected" },
-        .SceneChanged { .. } => { row.kind = "scene" },
+        .SceneChanged { .. } => {
+            d.view_epoch += 1
+            d.cached = ""
+            row.kind = "scene"
+        },
         .PlayerEnteredWorld { .. } => { row.kind = "world" },
         .Unhandled { packet_id, .. } => { row.kind = "unhandled"; row.value = packet_id.to_i64() },
         .TargetCursor { cursor_id, .. } => { row.kind = "target"; row.value = cursor_id.to_i64() },

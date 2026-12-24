@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from client import Client, Error, atomic
-from commands import ACTIONS, READS, batch_steps, execute
+from commands import ACTIONS, READS, PRESENCE, batch_steps, execute, validate_condition
 
 # Restrict agent requests to the attached instance. Paths and credentials
 # are supplied by the user at launch, never by a tool argument.
@@ -35,6 +35,8 @@ PROPERTIES = {
     "since": {"type": "integer", "minimum": 0},
     "event": {"type": "string"},
     "key": {"type": "string"},
+    "button": {"enum": ["left", "right", "up", "down"]},
+    "space": {"enum": ["viewport"]},
     "text": {"type": "string"},
     "screen": {"type": "string"},
     "path": {"type": "string"},
@@ -56,6 +58,9 @@ PROPERTIES = {
     "revision": {"type": "string"},
     "generation": {"type": "integer", "minimum": 0},
     "gone": {"type": "boolean"},
+    "presence": {"enum": PRESENCE},
+    "is": {"type": "object"},
+    "stable_ticks": {"type": "integer", "minimum": 1, "maximum": 6000},
     "name": {"type": "string"},
     "x": {"type": "integer"},
     "y": {"type": "integer"},
@@ -93,6 +98,8 @@ def allowed(method, p, depth=0):
         or "raw" in p
     ):
         raise Error("UNSUPPORTED_REQUEST")
+    if method in ("wait", "expect"):
+        validate_condition(p)
     if method == "batch":
         if depth:
             raise Error("INVALID_BATCH")
@@ -108,17 +115,10 @@ def allowed(method, p, depth=0):
         ):
             raise Error("INVALID_AFTER")
         if "wait" in after:
-            wait = after["wait"]
-            if not isinstance(wait, dict) or not wait.keys() & {
-                "screen",
-                "target",
-                "path",
-                "event",
-            }:
-                raise Error("INVALID_AFTER")
-            timeout = wait.get("timeout", 5)
-            if not isinstance(timeout, (int, float)) or not 0 <= timeout <= 120:
-                raise Error("INVALID_AFTER")
+            try:
+                validate_condition(after["wait"])
+            except Error as exc:
+                raise Error("INVALID_AFTER") from exc
 
 
 def call(session, method, params):

@@ -212,7 +212,8 @@ NAMES = {
 def enrich(obs, session):
     nodes = {n["id"]: n for n in obs["nodes"]}
     children = {}
-    scope = digest([session, obs["generation"], obs["screen"]])[:10]
+    scope = [session, obs["generation"], obs["view_epoch"], obs["screen"]]
+    versions = {}
     for n in nodes.values():
         children.setdefault(n["parent"], []).append(n["id"])
     for n in reversed(list(nodes.values())):
@@ -335,11 +336,14 @@ def enrich(obs, session):
             source = "gumps/paperdoll_gump.blood"
         if role == "window" and not name and n["gump_type"] != "None":
             name = n["gump_type"]
+        version = n["content_version"]
+        if version not in versions:
+            versions[version] = digest([*scope, version])[:10]
         n.update(
             key=key,
             role=role,
             name=name,
-            ref=f"@e{n['id']}-{scope}",
+            ref=f"@e{n['id']}-{versions[version]}",
             owner=ancestor["id"],
             clip=clip,
             actionable=actionable,
@@ -360,6 +364,16 @@ def enrich(obs, session):
                 if obs["read_only"]
                 else f"blocked or missed, hit {n['hit']}"
             )
+    for field in ("keyboard_owner", "hover_owner"):
+        owner = nodes.get(obs[field])
+        if field == "hover_owner":
+            obs["tooltip"] = None
+            if owner and (owner["tooltip"] or owner["tooltip_entity"] is not None):
+                obs["tooltip"] = {
+                    "text": owner["tooltip"],
+                    "entity": owner["tooltip_entity"],
+                }
+        obs[field] = owner["ref"] if owner else None
     obs["revision"] = digest(obs["nodes"])
     return obs
 
@@ -383,6 +397,8 @@ class Client:
         self.lock = (self.path / "lock").open("a+")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         self.cache = {}
+        self.generation = 0
+        self.view_epoch = 0
         return self
 
     def __exit__(self, *args):
@@ -431,6 +447,7 @@ class Client:
             ):
                 obs = saved["data"]
                 self.generation = obs["generation"]
+                self.view_epoch = obs["view_epoch"]
                 if params.get("layer"):
                     from PIL import Image
 
@@ -438,8 +455,9 @@ class Client:
                         "RGBA", (obs["width"], obs["height"]), pixels.read_bytes()
                     )
                 return obs
-        if "target" in params and "generation" not in params:
-            params["generation"] = self.generation
+        if "target" in params:
+            params.setdefault("generation", self.generation)
+            params.setdefault("view_epoch", self.view_epoch)
         payload = {"op": op, **params}
         if len(json.dumps(payload)) > 300000:
             raise Error("REQUEST_TOO_LARGE")
@@ -456,6 +474,7 @@ class Client:
         try:
             obs = enrich(load(part("json")), self.id)
             self.generation = obs["generation"]
+            self.view_epoch = obs["view_epoch"]
             event = {
                 "id": seq,
                 "tick": obs["tick"],
@@ -471,6 +490,14 @@ class Client:
             atomic(
                 history, ((load(history) if history.exists() else []) + [event])[-512:]
             )
+            if obs["error"] in ("DOUBLE_CLICK_TARGET_CHANGED", "DOUBLE_CLICK_MISSED"):
+                raise Error(
+                    obs["error"],
+                    **event,
+                    applied=True,
+                    clicks_completed=1,
+                    hint="Inspect the new UI before sending further input",
+                )
             if obs["error"]:
                 raise Error(obs["error"], **event)
             if op == "stop":
@@ -554,6 +581,11 @@ def select(obs, selector, multiple=False, include_hidden=False):
             if matches
             else "STALE_REF"
             if str(selector).startswith("@")
+            or (
+                isinstance(selector, dict)
+                and "ref" in selector
+                and not any(n["ref"] == selector["ref"] for n in nodes.values())
+            )
             else "NOT_FOUND",
             candidates=[n["ref"] for n in matches[:10]]
             or difflib.get_close_matches(str(selector), options),
