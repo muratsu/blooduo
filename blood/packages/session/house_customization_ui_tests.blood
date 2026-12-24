@@ -1,0 +1,575 @@
+// Session integration tests for HouseCustomizationGump state, catalog, UI
+// controls, placement/erase targeting, packet refresh and cleanup.
+
+namespace classicuo.session
+
+priv fn hc_ui_preloads(mut opts: classicuo.asset_set.AssetSetOptions) {
+    opts.add_preload("walls.txt", std.bytes.of_str(
+        "0 0 0 101 102 103 104 105 106 107 108 201 202 203 204 205 206 0\n1 0 0 111 112 113 114 115 116 117 118 211 212 213 214 215 216 0\n",
+    ))
+    opts.add_preload("floors.txt", std.bytes.of_str(
+        "0 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 0\n",
+    ))
+    opts.add_preload("doors.txt", std.bytes.of_str(
+        "16 401 402 403 404 405 406 407 408 0\n",
+    ))
+    opts.add_preload("misc.txt", std.bytes.of_str(
+        "0 0 0 701 702 703 704 705 706 707 708 0\n",
+    ))
+    opts.add_preload("stairs.txt", std.bytes.of_str(
+        "0 400 500 510 520 530 401 402 403 404 777 778 779 780 0\n",
+    ))
+    opts.add_preload("teleprts.txt", std.bytes.of_str(
+        "0 900 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+    ))
+    opts.add_preload("roof.txt", std.bytes.of_str(
+        "0 0 0 601 602 603 604 605 606 607 608 609 610 611 612 613 614 615 616 0\n",
+    ))
+    opts.add_preload("suppinfo.txt", std.bytes.of_str(
+        "0 103 1 2 3 4 5 6 7 8 9 10 11 1 1 1\n",
+    ))
+}
+
+priv fn hc_ui_add_foundation(mut s: Session, serial: u32, x: u16, y: u16, z: i8) {
+    let it = classicuo.world.WorldItem.new(serial.to_u64())
+    it.graphic = 0x4000
+    it.x = x
+    it.y = y
+    it.z = z
+    it.is_multi = true
+    it.multi_info = .Some(classicuo.game.HouseRect.new(0, 0, 10, 10))
+    let _ = s.state.world.add_item(move it)
+    s.state.world.house_manager.add(serial, 5)
+    s.house_manager = s.state.world.house_manager.clone()
+}
+
+priv fn hc_ui_send_house_custom(mut s: Session, serial: u32, update_type: u8) -> u64 {
+    let p: Vec<u8> = []
+    p.push_u16_be(0x20)
+    p.push_u32_be(serial)
+    p.push_byte(update_type)
+    p.push_u16_be(0x4000)
+    p.push_u16_be(100)
+    p.push_u16_be(200)
+    p.push_byte(0)
+    ses_inject(mut s, 0xBF, p)
+}
+
+priv fn hc_ui_find_button(s: Session, gump: u64, button_id: i32) -> Option<u64> {
+    let snap = s.ui_snapshot()
+    for c in snap.controls {
+        if !c.is_disposed
+            && c.kind == .Button
+            && c.button_id == button_id
+            && c.parent_gump == .Some(gump)
+        {
+            return .Some(c.id)
+        }
+    }
+    .None
+}
+
+priv fn hc_ui_find_static(s: Session, gump: u64, local_serial: u32) -> Option<u64> {
+    let snap = s.ui_snapshot()
+    for c in snap.controls {
+        if !c.is_disposed
+            && c.kind == .StaticPic
+            && c.local_serial == local_serial
+            && c.parent_gump == .Some(gump)
+        {
+            return .Some(c.id)
+        }
+    }
+    .None
+}
+
+priv fn hc_ui_has_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> bool {
+    for p in packets {
+        if p.id == id {
+            return true
+        }
+    }
+    false
+}
+
+test "house customization gump open catalog controls and menu actions" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        hc_ui_preloads(mut opts)
+        s.load_dataset(opts)
+        let serial: u32 = 0x4000_0100
+        hc_ui_add_foundation(mut s, serial, 100, 200, 0)
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+
+        assert hc_ui_send_house_custom(mut s, serial, 4) == 1
+        assert s.house_customization_open()
+        assert s.house_customization_serial() == .Some(serial)
+        let gump = s.house_customization_gump() ?? 0
+        assert gump != 0
+        let snap = s.ui_snapshot()
+        let g = snap.controls[gump]
+        assert g.kind == .Gump
+        assert g.x == 50 && g.y == 50
+        assert g.width >= 649 && g.height >= 171
+        assert g.can_move && g.can_close_with_right_click
+        assert g.local_serial == 0 && g.server_serial == serial
+
+        let st = s.house_customization_state() ?? classicuo.gumps.HouseCustomizationState.new(
+            serial,
+            classicuo.game.HouseRect.new(0, 0, 0, 0),
+            0, 0, 0, 0, 0, 3, 0, 0,
+        )
+        assert st.bounds.x == 100 && st.bounds.y == 200
+        assert st.bounds.width == 11 && st.bounds.height == 12
+        assert st.floor_count == 3 && st.max_components > 0 && st.max_fixtures > 0
+        assert st.components == 0 && st.fixtures == 0
+        let cat = s.house_customization_catalog() ?? classicuo.gumps.CustomHouseCatalog.new()
+        assert cat.walls.len() == 2 && cat.walls[0].items.len() == 1
+        assert cat.floors.len() == 1 && cat.floors[0].graphics[0] == 301
+        assert cat.doors.len() == 1 && cat.doors[0].graphics[0] == 401
+        assert cat.miscs.len() == 1 && cat.miscs[0].items[0].graphics[0] == 701
+        assert cat.stairs.len() == 1 && cat.stairs[0].multi_north == 777
+        assert cat.teleports.len() == 1 && cat.teleports[0].graphics[0] == 900
+        assert cat.roofs.len() == 1 && cat.roofs[0].items[0].graphics[4] == 605
+        assert cat.objects_info.get_cloned(103) is .Some(_)
+
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_WALL) is .Some(_)
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_MENU) is .Some(_)
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_ERASE) is .Some(_)
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_EYEDROPPER) is .Some(_)
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_VISIBILITY_STORY_3) is .Some(_)
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_GO_FLOOR_3) is .Some(_)
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_VISIBILITY_STORY_4) is .None
+        assert hc_ui_find_static(s, gump, classicuo.gumps.ID_GCH_ITEM_IN_LIST.to_u32() + 1) is .Some(_)
+
+        // Labels list zero components/fixtures/cost.
+        let saw_zero_label = false
+        for c in snap.controls {
+            if !c.is_disposed && c.kind == .Label && c.text == "0" {
+                saw_zero_label = true
+            }
+        }
+        assert saw_zero_label
+
+        // Enter wall category then select the first wall graphic.
+        let wall_cat = hc_ui_find_static(s, gump, classicuo.gumps.ID_GCH_ITEM_IN_LIST.to_u32()) ?? 0
+        assert s.ui_click_control(wall_cat)
+        let st2 = s.house_customization_state() ?? st
+        assert st2.category == 0 && st2.state == .Wall
+        let wall_pic = hc_ui_find_static(s, gump, classicuo.gumps.ID_GCH_ITEM_IN_LIST.to_u32()) ?? 0
+        assert wall_pic != 0
+        assert s.ui_click_control(wall_pic)
+        let st3 = s.house_customization_state() ?? st
+        assert st3.selected_graphic == 101
+        assert s.state.world.target.targeting_state == .MultiPlacement
+        assert s.state.world.target.is_targeting
+
+        // Floor visibility cycles state and updates the button graphic.
+        let vis1 = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_VISIBILITY_STORY_1) ?? 0
+        assert s.ui_click_control(vis1)
+        let st4 = s.house_customization_state() ?? st
+        assert st4.floor_vision_state[0] == 1
+        let vis1b = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_VISIBILITY_STORY_1) ?? 0
+        let snap2 = s.ui_snapshot()
+        assert snap2.controls[vis1b].graphic == classicuo.gumps.house_vision_graphic(1, 1)
+
+        // Go to floor 2 sends 0xD7 and resets vision state.
+        let _ = s.drain_outgoing()
+        let gf2 = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_GO_FLOOR_2) ?? 0
+        assert s.ui_click_control(gf2)
+        assert (s.house_customization_state() ?? st).current_floor == 2
+        assert (s.house_customization_state() ?? st).floor_vision_state[0] == 0
+        assert hc_ui_has_outgoing(s.drain_outgoing(), 0xD7)
+
+        // Open menu and verify all six actions.
+        let menu_btn = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_MENU) ?? 0
+        assert s.ui_click_control(menu_btn)
+        assert (s.house_customization_state() ?? st).state == .Menu
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_MENU_BACKUP) is .Some(_)
+        assert hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_MENU_REVERT) is .Some(_)
+        let captions: i32 = 0
+        let _ = captions
+        for bid in [
+            classicuo.gumps.ID_GCH_MENU_BACKUP,
+            classicuo.gumps.ID_GCH_MENU_RESTORE,
+            classicuo.gumps.ID_GCH_MENU_SYNCH,
+            classicuo.gumps.ID_GCH_MENU_CLEAR,
+            classicuo.gumps.ID_GCH_MENU_REVERT,
+        ] {
+            let _ = s.drain_outgoing()
+            let btn = hc_ui_find_button(s, gump, bid) ?? 0
+            assert s.ui_click_control(btn)
+            assert hc_ui_has_outgoing(s.drain_outgoing(), 0xD7)
+        }
+        let _ = s.drain_outgoing()
+        let commit_btn = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_MENU_COMMIT) ?? 0
+        assert s.ui_click_control(commit_btn)
+        assert hc_ui_has_outgoing(s.drain_outgoing(), 0xD7)
+
+        // Packet dispose removes the gump, clears flags and sends building exit.
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert hc_ui_send_house_custom(mut s, serial, 5) == 1
+        assert !s.house_customization_open()
+        assert s.house_customization_gump() is .None
+        assert s.house_customization_state() is .None
+        assert s.house_customization_serial() is .None
+        assert s.p5.ui.controls[gump].is_disposed
+        assert hc_ui_has_outgoing(s.drain_outgoing(), 0xD7)
+        let saw_closed = false
+        for ev in s.drain_events() {
+            if ev is .HouseCustomization { serial: s2, open } {
+                if s2 == serial && !open {
+                    saw_closed = true
+                }
+            }
+        }
+        assert saw_closed
+    }
+}
+
+test "house customization placement erase eyedropper and counts" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        // Move player into the foundation area for targeting z-range checks.
+        if s.state.world.get_mobile(0x1122_3344) is .Some(pl) {
+            pl.x = 104
+            pl.y = 204
+            pl.z = 0
+            let _ = s.state.world.mobiles.insert(0x1122_3344, pl)
+        }
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        hc_ui_preloads(mut opts)
+        s.load_dataset(opts)
+        let serial: u32 = 0x4000_0101
+        hc_ui_add_foundation(mut s, serial, 100, 200, 0)
+        assert hc_ui_send_house_custom(mut s, serial, 4) == 1
+        let gump = s.house_customization_gump() ?? 0
+        assert gump != 0
+
+        // Select wall and place via target position request.
+        assert s.house_customization_select(101)
+        assert s.request_action(.TargetPosition {
+            x: 102,
+            y: 202,
+            z: 0,
+            graphic: 0,
+            cursor_id: 0,
+            target_type: .Neutral,
+        })
+        assert s.house_pieces(serial).len() == 1
+        let wall_piece = s.house_pieces(serial)[0]
+        assert wall_piece.x == 102 && wall_piece.y == 202 && wall_piece.z == 7
+        assert (s.house_customization_state() ?? classicuo.gumps.HouseCustomizationState.new(
+            serial,
+            classicuo.game.HouseRect.new(0, 0, 0, 0),
+            0, 0, 0, 0, 0, 3, 0, 0,
+        )).components == 1
+
+        // Floor and door (fixture) counts.
+        assert s.house_customization_select(301)
+        assert s.request_action(.TargetPosition {
+            x: 105,
+            y: 205,
+            z: 0,
+            graphic: 0,
+            cursor_id: 0,
+            target_type: .Neutral,
+        })
+        let st_floor = s.house_customization_state() ?? classicuo.gumps.HouseCustomizationState.new(
+            serial,
+            classicuo.game.HouseRect.new(0, 0, 0, 0),
+            0, 0, 0, 0, 0, 3, 0, 0,
+        )
+        assert st_floor.components == 2
+        assert s.house_customization_select(401)
+        assert s.request_action(.TargetPosition {
+            x: 106,
+            y: 206,
+            z: 0,
+            graphic: 0,
+            cursor_id: 0,
+            target_type: .Neutral,
+        })
+        let st_door = s.house_customization_state() ?? st_floor
+        assert st_door.fixtures == 1 && st_door.components == 2
+        assert s.house_pieces(serial).len() == 3
+
+        // Erase tool deletes the clicked pieces and sends 0xD7 delete packets.
+        let erase_btn = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_ERASE) ?? 0
+        assert erase_btn != 0 && s.ui_click_control(erase_btn)
+        assert (s.house_customization_state() ?? st_door).erasing
+        let _ = s.drain_outgoing()
+        assert s.request_action(.TargetPosition {
+            x: 102,
+            y: 202,
+            z: 0,
+            graphic: 0,
+            cursor_id: 0,
+            target_type: .Neutral,
+        })
+        assert hc_ui_has_outgoing(s.drain_outgoing(), 0xD7)
+        assert s.house_pieces(serial).len() == 2
+        assert s.request_action(.TargetPosition {
+            x: 105,
+            y: 205,
+            z: 0,
+            graphic: 0,
+            cursor_id: 0,
+            target_type: .Neutral,
+        })
+        assert s.house_pieces(serial).len() == 1
+        assert (s.house_pieces(serial)[0]).x == 106
+
+        // Eyedropper picks the remaining door graphic and state.
+        let eye_btn = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_EYEDROPPER) ?? 0
+        assert eye_btn != 0 && s.ui_click_control(eye_btn)
+        assert (s.house_customization_state() ?? st_door).seek_tile
+        assert s.request_action(.TargetPosition {
+            x: 106,
+            y: 206,
+            z: 0,
+            graphic: 0,
+            cursor_id: 0,
+            target_type: .Neutral,
+        })
+        let st_eye = s.house_customization_state() ?? st_door
+        assert st_eye.state == .Door && st_eye.selected_graphic == 401
+
+        // Cancel target clears the armed tool flags.
+        let _ = s.request_action(.CancelTarget {
+            state: .MultiPlacement,
+            cursor_id: 0,
+            target_type: .Neutral,
+        })
+        let st_cancel = s.house_customization_state() ?? st_eye
+        assert !st_cancel.seek_tile && st_cancel.selected_graphic == 0
+    }
+}
+
+test "house customization commit warning and refresh removal map change" {
+    provide { std.sys.MemFs } {
+        // Commit without foundation prints the unavailable error and does not send commit.
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        hc_ui_preloads(mut opts)
+        s.load_dataset(opts)
+        let serial: u32 = 0x4000_0102
+        assert hc_ui_send_house_custom(mut s, serial, 4) == 1
+        let gump = s.house_customization_gump() ?? 0
+        let menu_btn = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_MENU) ?? 0
+        assert s.ui_click_control(menu_btn)
+        let commit_btn = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_MENU_COMMIT) ?? 0
+        let _ = s.drain_outgoing()
+        let _ = s.drain_events()
+        assert s.ui_click_control(commit_btn)
+        assert !hc_ui_has_outgoing(s.drain_outgoing(), 0xD7)
+        let saw_warning = false
+        for ev in s.drain_events() {
+            if ev is .Message { text, hue, .. } {
+                if text == classicuo.gumps.HOUSE_DATA_UNAVAILABLE_MESSAGE && hue == 0x0021 {
+                    saw_warning = true
+                }
+            }
+        }
+        assert saw_warning
+
+        // World removal closes the customization gump and removes house state.
+        let s2 = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s2, 0x1122_3344)
+        s2.load_dataset(opts)
+        hc_ui_add_foundation(mut s2, serial, 100, 200, 0)
+        // Put the house outside view range to let WorldState.update emit HouseRemoved.
+        if s2.state.world.mobiles.get_cloned(0x1122_3344) is .Some(pl) {
+            pl.x = 1000
+            pl.y = 1000
+            let _ = s2.state.world.mobiles.insert(0x1122_3344, pl)
+        }
+        s2.state.world.range_x = 1000
+        s2.state.world.range_y = 1000
+        s2.state.world.view_range = 5
+        assert hc_ui_send_house_custom(mut s2, serial, 4) == 1
+        assert s2.house_customization_open()
+        let _ = s2.drain_events()
+        let _ = s2.tick(100.0f32)
+        assert !s2.house_customization_open()
+        assert s2.house_state(serial) is .None
+        assert s2.snapshot().houses == 0
+        let saw_closed = false
+        for ev in s2.drain_events() {
+            if ev is .HouseCustomization { serial: sr, open } {
+                if sr == serial && !open {
+                    saw_closed = true
+                }
+            }
+        }
+        assert saw_closed
+
+        // Map change clears houses and closes the customization gump.
+        let s3 = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s3, 0x1122_3344)
+        s3.load_dataset(opts)
+        hc_ui_add_foundation(mut s3, serial, 1000, 1000, 0)
+        assert hc_ui_send_house_custom(mut s3, serial, 4) == 1
+        assert s3.house_customization_open()
+        let _ = s3.drain_events()
+        let map_pkt: Vec<u8> = []
+        map_pkt.push_u16_be(8)
+        map_pkt.push_byte(1)
+        assert ses_inject(mut s3, 0xBF, map_pkt) == 1
+        assert !s3.house_customization_open()
+        assert s3.house_state(serial) is .None
+        assert s3.house_customization_gump() is .None
+    }
+}
+
+test "house customization custom house packet and house data request wiring" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        hc_ui_preloads(mut opts)
+        s.load_dataset(opts)
+        let serial: u32 = 0x4000_0103
+        hc_ui_add_foundation(mut s, serial, 100, 200, 10)
+        assert hc_ui_send_house_custom(mut s, serial, 4) == 1
+        let gump = s.house_customization_gump() ?? 0
+        assert gump != 0
+        let _ = s.drain_events()
+
+        // HouseData request uses 0xBF custom-house request packet.
+        let _ = s.drain_outgoing()
+        assert s.request_action(.HouseData { serial })
+        let out = s.drain_outgoing()
+        assert out.len() == 1 && out[0].id == 0xBF
+        assert out[0].bytes[0] == 0xBF
+
+        // 0xD8 packet with one floor plane refreshes the open gump and stores house data.
+        let raw: Vec<u8> = [0x01, 0x2D, 2, 3, 4]
+        let comp = classicuo.utility.compress(raw)
+        let dlen: u32 = 5
+        let clen: u32 = comp.len().to_u32()
+        let header: u32 = ((dlen & 0xFF) << 16)
+            | (((dlen >> 8) & 0xF) << 4)
+            | ((clen & 0xFF) << 8)
+            | ((clen >> 8) & 0xF)
+            | (0u32 << 24)
+            | (0u32 << 28)
+        let body: Vec<u8> = []
+        body.push_byte(0x03)
+        body.push_byte(1)
+        body.push_u32_be(serial)
+        body.push_u32_be(42)
+        body.push_bytes([1, 2, 3, 4])
+        body.push_byte(1)
+        body.push_u32_be(header)
+        for b in comp {
+            body.push(b)
+        }
+        let _ = s.drain_events()
+        assert ses_inject(mut s, 0xD8, body) == 1
+        let hs = s.house_state(serial) ?? classicuo.game.HouseState.new(serial, 0, false)
+        assert hs.revision == 42 && hs.is_custom
+        assert hs.components.len() == 1
+        assert hs.components[0].base.graphic == 301
+        assert s.state.world.house_manager.try_get_house(serial) == .Some(42)
+        let st = s.house_customization_state() ?? classicuo.gumps.HouseCustomizationState.new(
+            serial,
+            classicuo.game.HouseRect.new(0, 0, 0, 0),
+            0, 0, 0, 0, 0, 3, 0, 0,
+        )
+        assert st.components == 1
+        let saw_data = false
+        let saw_refresh = false
+        for ev in s.drain_events() {
+            if ev is .HouseData { serial: sr, custom, revision } {
+                if sr == serial.to_u64() && custom && revision == 42 {
+                    saw_data = true
+                }
+            }
+            if ev is .HouseCustomization { serial: sr, open } {
+                if sr == serial && open {
+                    saw_refresh = true
+                }
+            }
+        }
+        assert saw_data && saw_refresh
+    }
+}
+
+test "house customization gump drag right click close and gump response" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.base_path = "/missing_uo"
+        hc_ui_preloads(mut opts)
+        s.load_dataset(opts)
+        let serial: u32 = 0x4000_0104
+        hc_ui_add_foundation(mut s, serial, 100, 200, 0)
+        assert hc_ui_send_house_custom(mut s, serial, 4) == 1
+        let gump = s.house_customization_gump() ?? 0
+        assert gump != 0
+
+        // GumpResponse routes to the house button handler without sending 0xB1.
+        let menu_btn = hc_ui_find_button(s, gump, classicuo.gumps.ID_GCH_STATE_MENU) ?? 0
+        assert s.ui_click_control(menu_btn)
+        let _ = s.drain_outgoing()
+        assert s.request_action(.GumpResponse {
+            gump,
+            button: classicuo.gumps.ID_GCH_MENU_BACKUP,
+        })
+        let out = s.drain_outgoing()
+        assert hc_ui_has_outgoing(out, 0xD7)
+        let saw_b1 = false
+        for p in out {
+            if p.id == 0xB1 {
+                saw_b1 = true
+            }
+        }
+        assert !saw_b1
+
+        // Drag the window using its tiled background.
+        s.ui_mouse_down(400, 190, .Left)
+        s.ui_mouse_move(450, 220)
+        s.ui_mouse_up(450, 220, .Left)
+        let snap = s.ui_snapshot()
+        assert snap.controls[gump].x != 50 || snap.controls[gump].y != 50
+
+        // Right click closes the gump and sends the building exit.
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        let gx = snap.controls[gump].x
+        let gy = snap.controls[gump].y
+        s.ui_mouse_down(gx + 350, gy + 150, .Right)
+        s.ui_mouse_up(gx + 350, gy + 150, .Right)
+        assert !s.house_customization_open()
+        assert s.house_customization_gump() is .None
+        assert s.p5.ui.controls[gump].is_disposed
+        assert hc_ui_has_outgoing(s.drain_outgoing(), 0xD7)
+        let saw_closed = false
+        let saw_disposed = false
+        for ev in s.drain_events() {
+            if ev is .HouseCustomization { serial: sr, open } {
+                if sr == serial && !open {
+                    saw_closed = true
+                }
+            }
+            if ev is .GumpDisposed { gump: gd } {
+                if gd == gump {
+                    saw_disposed = true
+                }
+            }
+        }
+        assert saw_closed && saw_disposed
+    }
+}
