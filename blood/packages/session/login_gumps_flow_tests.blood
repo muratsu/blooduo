@@ -1,0 +1,221 @@
+// Deterministic tests for session-owned login loading/creation gumps, credits
+// and login settings routing.
+
+namespace classicuo.session
+
+priv fn lgf_click_control(mut s: Session, id: u64) -> bool {
+    s.ui_click_control(id)
+}
+
+test "session login loading gump uses dataset cliloc and cancel returns to main" {
+    provide { std.sys.MemFs } {
+        let payload: Vec<u8> = Vec.new()
+        payload.push_u32_le(0)
+        payload.push_u16_le(0)
+        let entries: [(i32, str)] = [
+            (3000002, "Dialing shard..."),
+            (3000003, "Checking credentials..."),
+        ]
+        for entry in entries {
+            payload.push_u32_le(entry.0.to_u32())
+            payload.push_byte(0)
+            payload.push_u16_le(entry.1.len().to_u16())
+            payload.push_str(entry.1)
+        }
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.version = classicuo.utility.CV_706000
+        opts.base_path = "/missing_uo"
+        opts.add_preload("Cliloc.enu", payload.view_of())
+        let set = classicuo.asset_set.UODataSet.load(opts)
+
+        let settings = classicuo.configuration.Settings.new()
+        let s = Session.with_version(settings, classicuo.utility.CV_706000)
+        s.set_dataset(set)
+        s.resize(640, 480)
+        s.sync_login_gumps()
+        assert s.login_gump_id().is_some()
+        assert s.loading_gump_id().is_none()
+
+        assert s.connect("alice", "secret")
+        let loading_id = s.loading_gump_id() ?? 0
+        assert loading_id != 0u64
+        assert s.login_gump_id().is_none()
+        let .Some(loading) = s.loading_gump.clone() else { assert false; return }
+        assert loading.text == "Checking credentials..."
+        assert loading.show_buttons.bits == classicuo.gumps.LOGIN_BUTTONS_CANCEL.bits
+        assert loading.button_controls.len() == 1
+        let cancel = loading.button_controls[0]
+        assert lgf_click_control(mut s, cancel)
+        assert s.login_step() == .Main
+        assert !s.snapshot().connected
+        assert s.loading_gump_id().is_none()
+        assert s.login_gump_id().is_some()
+    }
+}
+
+test "session creation gump flow routes ui events through creation flow" {
+    let settings = classicuo.configuration.Settings.new()
+    settings.client_version = "7.0.16.0"
+    let version = classicuo.utility.CV_70160
+    let s = Session.with_version(settings.clone(), version)
+    s.resize(640, 480)
+    assert s.connect("alice", "secret")
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    s.login.current_login_step = .CharacterSelection
+    s.login.characters.push("Hero")
+    s.sync_login_gumps()
+    assert s.character_selection_gump_id().is_some()
+    assert s.request_action(.StartCharacterCreation)
+    assert s.snapshot().login_step == .CharacterCreation
+    let cgid = s.creation_gump_id() ?? 0
+    assert cgid != 0u64
+    assert s.character_selection_gump_id().is_none()
+    let name_field: u64 = if s.creation_flow.clone() is .Some(f) {
+        assert f.orchestrator.gump == cgid
+        assert f.orchestrator.current_step is .Appearance
+        f.appearance.name_field
+    } else {
+        assert false
+        0u64
+    }
+
+    // Type the name through the real appearance name field.
+    assert s.ui_focus_control(name_field)
+    for ch in "Alice".chars() {
+        let cp: u32 = ch
+        s.p5.ui.text_input(cp)
+        let _ = s.process_ui_events()
+    }
+    let next_button: u64 = if s.creation_flow.clone() is .Some(f) {
+        assert f.appearance.name_text == "Alice"
+        assert s.p5.ui.controls[name_field].label.text == "Alice"
+        f.appearance.next_button
+    } else {
+        assert false
+        0u64
+    }
+
+    // Appearance Next -> profession page; choose Warrior (desc 10 -> city page).
+    assert lgf_click_control(mut s, next_button)
+    let prof_choice: u64 = if s.creation_flow.clone() is .Some(f) {
+        assert f.orchestrator.current_step is .ChooseProfession
+        if f.profession.clone() is .Some(p) {
+            assert p.choices.len() == 5
+            p.choices[0].control
+        } else {
+            assert false
+            0u64
+        }
+    } else {
+        assert false
+        0u64
+    }
+    assert lgf_click_control(mut s, prof_choice)
+    let city_button: u64 = if s.creation_flow.clone() is .Some(f) {
+        assert f.orchestrator.current_step is .ChooseCity
+        if f.city.clone() is .Some(city) {
+            assert city.city_controls.len() == 8
+            city.city_controls[1].button
+        } else {
+            assert false
+            0u64
+        }
+    } else {
+        assert false
+        0u64
+    }
+    // Select Magincia and finish.
+    assert lgf_click_control(mut s, city_button)
+    let finish_button: u64 = if s.creation_flow.clone() is .Some(f) {
+        assert f.orchestrator.city_index == 1
+        if f.city.clone() is .Some(city) {
+            city.finish_button
+        } else {
+            assert false
+            0u64
+        }
+    } else {
+        assert false
+        0u64
+    }
+    assert lgf_click_control(mut s, finish_button)
+    assert s.snapshot().login_step == .CharacterCreationDone
+    assert s.creation_gump_id().is_none()
+    let loading_id = s.loading_gump_id() ?? 0
+    assert loading_id != 0u64
+    if s.loading_gump.clone() is .Some(loading) {
+        assert loading.text == "Creating character..."
+    } else {
+        assert false
+    }
+    let out = s.drain_outgoing()
+    let saw_create = false
+    for p in out {
+        if p.id == 0x00 || p.id == 0xF8 {
+            saw_create = true
+        }
+    }
+    assert saw_create
+    let events = s.drain_events()
+    let saw_event = false
+    for ev in events {
+        if ev is .CharacterCreateRequested { name, slot } {
+            if name == "Alice" && slot == 1 {
+                saw_event = true
+            }
+        }
+    }
+    assert saw_event
+}
+
+test "session login settings helpers persist dirty flags and refresh music volume" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    s.profile_storage.settings_dirty = false
+    s.set_login_options(true, true)
+    assert s.settings.save_account && s.settings.auto_login
+    assert s.profile_storage.settings_dirty
+    s.profile_storage.settings_dirty = false
+    let _ = s.drain_events()
+    s.update_login_music(false, 45)
+    assert !s.settings.login_music && s.settings.login_music_volume == 45
+    assert s.profile_storage.settings_dirty
+    assert s.audio_settings().login_music_volume == 112.5f32
+    let events = s.drain_events()
+    let saw_volume = false
+    for ev in events {
+        if ev is .MusicVolume { .. } {
+            saw_volume = true
+        }
+    }
+    assert saw_volume
+}
+
+test "session login gump opens credits overlay and plays credits music track" {
+    let settings = classicuo.configuration.Settings.new()
+    let s = Session.with_version(settings, classicuo.utility.CV_706000)
+    s.resize(640, 480)
+    s.sync_login_gumps()
+    let gid = s.login_gump_id() ?? 0
+    assert gid != 0u64
+    let _ = s.drain_events()
+    s.p5.ui.push_event(classicuo.ui.UiEvent {
+        kind: .ButtonClick,
+        target: gid,
+        code: classicuo.gumps.LOGIN_BUTTON_CREDITS.to_i64(),
+    })
+    let _ = s.process_ui_events()
+    let credits_id = s.credits_gump_id() ?? 0
+    assert credits_id != 0u64
+    let events = s.drain_events()
+    let saw_track = false
+    for ev in events {
+        if ev is .Music { index, looped } {
+            if index == 8 && !looped {
+                saw_track = true
+            }
+        }
+    }
+    assert saw_track
+    assert s.music_is_login()
+}
