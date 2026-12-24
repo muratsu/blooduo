@@ -45,6 +45,9 @@ a linear `std.os.Fd` when closing. Call `disconnect()` or `dispose()` before dro
   (real read, decrypt/Twofish-MD5 + Huffman decode), `wait_readable`, `disconnect`, `dispose`.
 - `TcpSocketDriver` (`socket_driver.blood`): same loop for `TcpSocketWrapper` +
   `SocketStateModel`, including `Connected`/`Disconnected`/`Error` events.
+- `WsNetClient` (`ws_net_client_driver.blood`): drives `NetClient` over
+  `WebSocketTransport` (`connect_start`/`finish_connect` or blocking `connect`, login/game
+  encryption, Huffman compression, binary frames, statistics and events).
 
 ### WebSocket transport (`ws_transport.blood`)
 

@@ -268,3 +268,117 @@ test "websocket transport rejects oversized message headers" {
         assert !ws.is_open()
     }
 }
+
+test "websocket net client handshakes sends binary frames and collects plaintext" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WsNetClient.new()
+        defer ws.dispose()
+
+        let endpoint = ws.connect_start("ws://127.0.0.1", server.port(), "/uo")?
+        assert endpoint.is_websocket && endpoint.host == "127.0.0.1"
+        assert !ws.is_connected()
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = ws_test_read_request(peer)?
+        assert request.starts_with("GET /uo HTTP/1.1\r\n")
+        ws_test_send_accept(peer, ws_test_header_value(request, "sec-websocket-key"))?
+        assert ws.finish_connect()? is .None
+        assert ws.is_connected()
+        assert ws.local_ip() == 0x0100_007F
+
+        let events = ws.client.take_events()
+        assert events.len() == 2
+        assert events[0] is .SocketSetup(classicuo.network.SocketWrapperType.WebSocket)
+        assert events[1] is .Connected
+
+        let ping = classicuo.network.build_ping(-1, 0x2A)
+        assert ws.send(ping, true)
+        assert ws.client.send_queue_len() == 4
+        assert ws.flush(100) is .None
+        assert ws.client.send_queue_len() == 0
+        assert ws.client.statistics.total_bytes_sent == 4
+        assert ws.client.statistics.total_packets_sent == 1
+
+        let frame = ws_test_read_frame(peer)?
+        assert frame.fin && frame.opcode == 2
+        assert std.bytes.eq(frame.payload, ping)
+
+        let response = classicuo.network.build_ping(-1, 0x2B)
+        ws_test_send_frame(peer, true, 2, response.view_of())?
+        assert ws.wait_readable(1_000_000_000)
+        let decoded = ws.collect_available_data()
+        assert std.bytes.eq(decoded, response)
+        assert ws.client.statistics.total_bytes_received == 4
+        assert ws.collect_available_data().len() == 0
+    }
+}
+
+test "websocket net client game stream encrypts and decrypts huffman frames" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WsNetClient.new()
+        defer ws.dispose()
+
+        let scheme = ws.load(0x0700_6800, classicuo.network.EncryptionType.TwofishMd5)
+        assert scheme is .TwofishMd5
+        ws.initialize_encryption(false, 0x1234_5678)
+        let _ = ws.connect_start("127.0.0.1", server.port(), "/ws")?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = ws_test_read_request(peer)?
+        ws_test_send_accept(peer, ws_test_header_value(request, "sec-websocket-key"))?
+        assert ws.finish_connect()? is .None
+        ws.enable_compression()
+        assert ws.client.compression_enabled()
+
+        let plain: [u8; 4] = [0x73, 0x00, 0x04, 0x2A]
+        let reference = classicuo.network.EncryptionHelper.new(0x0700_6800)
+        reference.initialize(false, 0x1234_5678)
+        let expected = Vec.zeroed_u8(4)
+        for i in 0..4 {
+            expected[i] = plain[i]
+        }
+        reference.encrypt_in_place(false, mut expected, 4)
+        assert ws.send(plain, false)
+        assert ws.flush(0) is .None
+        let frame = ws_test_read_frame(peer)?
+        assert frame.fin && frame.opcode == 2
+        assert std.bytes.eq(frame.payload, expected)
+
+        let server_plain: [u8; 5] = [0x11, 0x22, 0x33, 0x44, 0x55]
+        let compressed = classicuo.network.Huffman.compress(server_plain)
+        let server_helper = classicuo.network.EncryptionHelper.new(0x0700_6800)
+        server_helper.initialize(false, 0x1234_5678)
+        let cipher = Vec.zeroed_u8(compressed.len())
+        server_helper.decrypt(compressed.view_of(), mut cipher, compressed.len())
+        ws_test_send_frame(peer, true, 2, cipher.view_of())?
+        assert ws.wait_readable(1_000_000_000)
+        let decoded = ws.collect_available_data()
+        assert std.bytes.eq(decoded, server_plain)
+    }
+}
+
+test "websocket net client reports handshake failure through disconnected event" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Poll.Live } {
+        let server = LoopbackServer.start()?
+        defer server.stop()
+        let ws = WsNetClient.new()
+        defer ws.dispose()
+        let _ = ws.connect_start("ws://127.0.0.1", server.port(), "/")?
+        let peer = server.accept()?
+        defer std.sys.Net.close_quiet(move peer)
+        let _ = ws_test_read_request(peer)?
+        let resp = std.bytes.Bytes.new()
+        resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: bogus\r\n\r\n")
+        std.sys.Net.send(peer, resp.view_of())?
+        assert ws.finish_connect()? is .Some(.SocketError)
+        assert !ws.is_connected()
+        let events = ws.client.take_events()
+        assert events.len() == 2
+        assert events[0] is .SocketSetup(classicuo.network.SocketWrapperType.WebSocket)
+        assert events[1] is .Disconnected(code) && code is .SocketError
+    }
+}

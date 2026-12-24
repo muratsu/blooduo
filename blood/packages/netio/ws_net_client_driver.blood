@@ -1,0 +1,204 @@
+// Drives the classicuo.network.NetClient state machine over the real
+// WebSocketTransport (RFC 6455 client). The handshake is split into
+// `connect_start`/`finish_connect` so single-threaded loopback tests can play the
+// server between the two calls, matching WebSocketTransport and WebSocketWrapper.
+
+namespace classicuo.netio
+
+pub struct WsNetClient {
+    pub client: classicuo.network.NetClient
+    pub transport: WebSocketTransport
+    priv adapter: StagedSocketAdapter
+    priv connect_host: str
+    priv connect_port: u16
+    priv pending_error: Option<classicuo.network.SocketErrorCode>
+}
+
+pub fn WsNetClient.new() -> WsNetClient {
+    WsNetClient {
+        client: classicuo.network.NetClient.new(),
+        transport: WebSocketTransport.new(),
+        adapter: StagedSocketAdapter.new(),
+        connect_host: "",
+        connect_port: 0,
+        pending_error: Option.None,
+    }
+}
+
+pub fn WsNetClient.load(
+    mut c: WsNetClient,
+    client_version: u32,
+    encryption: classicuo.network.EncryptionType,
+) -> classicuo.network.EncryptionType {
+    c.client.load(client_version, encryption)
+}
+
+pub fn WsNetClient.initialize_encryption(mut c: WsNetClient, is_login: bool, seed: u32) {
+    c.client.initialize_encryption(is_login, seed)
+}
+
+pub fn WsNetClient.enable_compression(mut c: WsNetClient) {
+    c.client.enable_compression()
+}
+
+priv fn ws_net_client_internal_host(
+    original: str,
+    endpoint: classicuo.network.ParsedEndpoint,
+) -> str {
+    if endpoint.is_websocket {
+        return original.clone()
+    }
+    let host = "ws://"
+    if endpoint.host.contains(":") {
+        host.push("[")
+        host.push(endpoint.host)
+        host.push("]")
+    } else {
+        host.push(endpoint.host)
+    }
+    host
+}
+
+/// Parses the endpoint, disposes any previous WebSocket transport, and sends the HTTP
+/// Upgrade request. Call `finish_connect` after the server writes its 101 response.
+pub fn WsNetClient.connect_start(
+    mut c: WsNetClient,
+    host: str,
+    port: u16,
+    path: str = "/",
+) -> classicuo.network.ParsedEndpoint needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Poll,
+} fails { classicuo.network.NetClientError } {
+    let endpoint = classicuo.network.parse_endpoint(host, port)?
+    if c.transport.is_open() || c.transport.is_handshake_pending() {
+        c.transport.dispose()
+    }
+    c.connect_host = ws_net_client_internal_host(host, endpoint)
+    c.connect_port = port
+    c.pending_error = c.transport.connect_start(endpoint.host, endpoint.port, path)
+    endpoint
+}
+
+/// Completes the WebSocket handshake and initializes NetClient state/events. Returns
+/// the handshake error (if any); `.None` means the socket is connected and open.
+pub fn WsNetClient.finish_connect(
+    mut c: WsNetClient,
+) -> Option<classicuo.network.SocketErrorCode>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { classicuo.network.NetClientError } {
+    let failure: Option<classicuo.network.SocketErrorCode> = if c.pending_error is .Some(code) {
+        Option.Some(code)
+    } else {
+        c.transport.finish_connect()
+    }
+    c.pending_error = Option.None
+    c.adapter.prepare_connect(failure, c.transport.local_ip())
+    let _ = c.client.connect(mut c.adapter, c.connect_host, c.connect_port)?
+    failure
+}
+
+/// Combined start/finish helper for callers that can wait for the server concurrently.
+pub fn WsNetClient.connect(
+    mut c: WsNetClient,
+    host: str,
+    port: u16,
+    path: str = "/",
+) -> classicuo.network.ParsedEndpoint needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.Poll,
+} fails { classicuo.network.NetClientError } {
+    let endpoint = c.connect_start(host, port, path)?
+    let _ = c.finish_connect()?
+    endpoint
+}
+
+pub fn WsNetClient.is_connected(c: WsNetClient) -> bool {
+    c.client.is_connected() && c.transport.is_open()
+}
+
+pub fn WsNetClient.local_ip(mut c: WsNetClient) -> u32 {
+    c.client.local_ip(c.adapter)
+}
+
+pub fn WsNetClient.pending_write_len(c: WsNetClient) -> u64 {
+    c.transport.pending_write_len()
+}
+
+pub fn WsNetClient.send(mut c: WsNetClient, message: [u8], skip_encryption: bool) -> bool {
+    c.client.try_send(message, skip_encryption)
+}
+
+/// Dequeues NetClient's encrypted queue, frames staged bytes as masked WebSocket binary
+/// frames and resumes any partial TCP outbox writes. Transport failures are fed back as
+/// adapter read errors so NetClient emits `Disconnected(code)` and disconnects.
+pub fn WsNetClient.flush(
+    mut c: WsNetClient,
+    tick: u32,
+) -> Option<classicuo.network.SocketErrorCode> needs { std.sys.Net } {
+    c.client.flush(mut c.adapter, tick)
+    let staged = c.adapter.take_sent()
+    let failure: Option<classicuo.network.SocketErrorCode> = Option.None
+    if !staged.is_empty() {
+        failure = c.transport.send(staged.view_of())
+    } else if c.transport.pending_write_len() > 0 {
+        failure = c.transport.flush_writes()
+    }
+    if failure is .Some(code) {
+        c.transport.dispose()
+        c.adapter.feed_error(code)
+        let _ = c.client.collect_available_data(mut c.adapter)
+    }
+    failure
+}
+
+/// Reads one decoded WebSocket binary payload chunk and returns the plaintext produced
+/// by NetClient.collect_available_data (decryption/Huffman when compression is on).
+pub fn WsNetClient.collect_available_data(
+    mut c: WsNetClient,
+) -> Vec<u8> needs { std.sys.Net } {
+    if !c.client.is_connected() {
+        return Vec.new()
+    }
+    let scratch = Vec.zeroed_u8(4096)
+    let read_result = c.transport.read(mut scratch)
+    match read_result {
+        .Data(n) => {
+            if n > 0 {
+                c.adapter.feed(scratch[0..n])
+            }
+        }
+        .Empty => return Vec.new(),
+        .Disconnected => {
+            c.transport.dispose()
+            c.adapter.feed_eof()
+        }
+        .Error(code) => {
+            c.transport.dispose()
+            c.adapter.feed_error(code)
+        }
+    }
+    c.client.collect_available_data(mut c.adapter)
+}
+
+pub fn WsNetClient.wait_readable(c: WsNetClient, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    c.transport.wait_readable(timeout_ns)
+}
+
+pub fn WsNetClient.wait_writable(c: WsNetClient, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    c.transport.wait_writable(timeout_ns)
+}
+
+pub fn WsNetClient.disconnect(mut c: WsNetClient) needs { std.sys.Net } {
+    c.client.disconnect(mut c.adapter)
+    c.transport.disconnect()
+}
+
+pub fn WsNetClient.dispose(mut c: WsNetClient) needs { std.sys.Net } {
+    c.client.disconnect(mut c.adapter)
+    c.transport.dispose()
+}
