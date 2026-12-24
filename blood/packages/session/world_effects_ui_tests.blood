@@ -260,3 +260,159 @@ test "session world text overhead and damage render data cleanup" {
     }
     assert saw_corpse
 }
+
+priv fn we_weather_packet(kind: u8, count: u8, temp: u8) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_byte(kind)
+    body.push_byte(count)
+    body.push_byte(temp)
+    body
+}
+
+priv fn we_find_weather_sound(events: Vec<SessionEvent>, low: u16, high: u16) -> Option<SessionEvent> {
+    for ev in events {
+        if ev is .SoundPosition { sound, .. } {
+            if sound >= low && sound <= high {
+                return .Some(ev.clone())
+            }
+        }
+    }
+    .None
+}
+
+test "session weather generation emits chat messages and distance sounds" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    we_test_set_player_tile(mut s, 0x1122_3344, 1000, 1000)
+    let _ = s.drain_events()
+
+    // Rain: message only, hue 1154 System font 3 ASCII; no sound.
+    assert ses_inject(mut s, 0x65, we_weather_packet(0, 10, 5)) == 1
+    let rain_events = s.drain_events()
+    let latest = s.journal_latest() ?? return
+    assert latest.text == "It begins to rain."
+    assert latest.name == "System"
+    assert latest.hue == 1154
+    assert latest.message_type is .System
+    assert latest.text_type is .System
+    assert !latest.is_unicode
+    let saw_message = false
+    let saw_rain_sound = false
+    for ev in rain_events {
+        if ev is .Message { text, name, hue, message_type, font } {
+            if text == "It begins to rain." && name == "System" && hue == 1154
+                && message_type is .System && font == 3
+            {
+                saw_message = true
+            }
+        }
+        if ev is .Sound { .. } || ev is .SoundPosition { .. } {
+            saw_rain_sound = true
+        }
+    }
+    assert saw_message && !saw_rain_sound
+    let count_before = s.snapshot().journal_entries
+
+    // Duplicate type packet is ignored by SetWeather: no new message or sound.
+    let _ = ses_inject(mut s, 0x65, we_weather_packet(0, 20, 5))
+    let _ = s.drain_events()
+    assert s.snapshot().journal_entries == count_before
+    assert s.snapshot().weather_count == 10
+
+    // Snow: message + wind sound (0x14..0x16) offset 10..18 tiles from player.
+    assert ses_inject(mut s, 0x65, we_weather_packet(2, 4, 0)) == 1
+    let snow_events = s.drain_events()
+    assert (s.journal_latest() ?? latest).text == "It begins to snow."
+    let snow_sound = we_find_weather_sound(snow_events, 0x014, 0x016)
+    assert snow_sound is .Some(.SoundPosition { .. })
+    if snow_sound is .Some(.SoundPosition { sound, x, y, .. }) {
+        assert sound >= 0x014 && sound <= 0x016
+        let dx = x.to_i32() - 1000
+        let dy = y.to_i32() - 1000
+        let adx = if dx < 0 { -dx } else { dx }
+        let ady = if dy < 0 { -dy } else { dy }
+        assert adx >= 10 && adx <= 18
+        assert ady >= 10 && ady <= 18
+    }
+
+    // Storm approach / brewing: message + thunder sound (0x28 or 0x206).
+    assert ses_inject(mut s, 0x65, we_weather_packet(1, 4, 0)) == 1
+    let storm_events = s.drain_events()
+    assert (s.journal_latest() ?? latest).text == "A fierce storm approaches."
+    let storm_sound = we_find_weather_sound(storm_events, 0x028, 0x206)
+    assert storm_sound is .Some(.SoundPosition { .. })
+    if storm_sound is .Some(.SoundPosition { sound, x, y, .. }) {
+        assert sound == 0x028 || sound == 0x206
+        let adx = (x.to_i32() - 1000).abs()
+        let ady = (y.to_i32() - 1000).abs()
+        assert adx >= 10 && adx <= 18 && ady >= 10 && ady <= 18
+    }
+
+    assert ses_inject(mut s, 0x65, we_weather_packet(3, 4, 0)) == 1
+    let brewing_events = s.drain_events()
+    assert (s.journal_latest() ?? latest).text == "A storm is brewing."
+    assert we_find_weather_sound(brewing_events, 0x028, 0x206) is .Some(.SoundPosition { .. })
+}
+
+priv fn we_weather_session() -> Session {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let _ = ses_stage_login(mut s, 0x1122_3344)
+    we_test_set_player_tile(mut s, 0x1122_3344, 1000, 1000)
+    let _ = s.drain_events()
+    s
+}
+
+test "session weather rng is stateful deterministic and update sounds are positioned" {
+    let s1 = we_weather_session()
+    let s2 = we_weather_session()
+    let _ = ses_inject(mut s1, 0x65, we_weather_packet(0, 5, 0))
+    let _ = ses_inject(mut s2, 0x65, we_weather_packet(0, 5, 0))
+    let _ = s1.drain_events()
+    let _ = s2.drain_events()
+    // Packet generation advanced the shared RNG state identically on both sessions.
+    let r1 = s1.weather_rng
+    let r2 = s2.weather_rng
+    assert r1.value(0, 10_000_000) == r2.value(0, 10_000_000)
+
+    // Switching to snow produces identical sound rolls on both sessions.
+    let _ = ses_inject(mut s1, 0x65, we_weather_packet(2, 2, 0))
+    let _ = ses_inject(mut s2, 0x65, we_weather_packet(2, 2, 0))
+    let ev1 = s1.drain_events()
+    let ev2 = s2.drain_events()
+    let p1 = we_find_weather_sound(ev1, 0x014, 0x016)
+    let p2 = we_find_weather_sound(ev2, 0x014, 0x016)
+    assert p1 is .Some(.SoundPosition { .. }) && p2 is .Some(.SoundPosition { .. })
+    if p1 is .Some(.SoundPosition { sound: a_sound, x: a_x, y: a_y, .. })
+        && p2 is .Some(.SoundPosition { sound: b_sound, x: b_x, y: b_y, .. })
+    {
+        assert a_sound == b_sound && a_x == b_x && a_y == b_y
+    }
+
+    // Rain first advances the RNG, so snow rolled after rain differs from a fresh session.
+    let fresh = we_weather_session()
+    let _ = ses_inject(mut fresh, 0x65, we_weather_packet(2, 2, 0))
+    let fresh_events = fresh.drain_events()
+    let p_fresh = we_find_weather_sound(fresh_events, 0x014, 0x016)
+    assert p_fresh is .Some(.SoundPosition { .. })
+    if p2 is .Some(.SoundPosition { sound: b_sound, x: b_x, y: b_y, .. })
+        && p_fresh is .Some(.SoundPosition { sound: c_sound, x: c_x, y: c_y, .. })
+    {
+        assert !(b_sound == c_sound && b_x == c_x && b_y == c_y)
+    }
+
+    // Weather.Draw wind change emits per-effect positioned wind sounds on tick.
+    let _ = s1.tick(16.0f32)
+    let tick_events = s1.drain_events()
+    let wind_count = 0u64
+    for ev in tick_events {
+        if ev is .SoundPosition { sound, x, y, .. } {
+            if sound >= 0x014 && sound <= 0x016 {
+                let adx = (x.to_i32() - 1000).abs()
+                let ady = (y.to_i32() - 1000).abs()
+                assert adx >= 10 && adx <= 18 && ady >= 10 && ady <= 18
+                wind_count += 1
+            }
+        }
+    }
+    assert wind_count > 0
+}
