@@ -1,0 +1,1522 @@
+// Deterministic software canvas for `WorldMapGump` — mirrors the map texture,
+// marker/mobile/party/WMapEntity dots, HP bars, zones and zoomed grid from
+// `WorldMapGump.AddToRenderLists` / `DrawAll`, plus marker/screen coordinate
+// text spans consumed by `uo_renderer` and the app world overlay.
+//
+// The session stores radar-colored (15-bit UO palette) map pixels in XNA packed
+// ABGR (`0xAABBGGRR`) with the same layout used by the ported mini-map, so the
+// canvas is renderer-backend independent and deterministically testable.
+
+namespace classicuo.session
+
+pub const WORLD_MAP_BORDER: i32 = 4
+pub const WORLD_MAP_DOT_SIZE: i32 = 4
+pub const WORLD_MAP_GRID_SKIP: i32 = 8
+pub const WORLD_MAP_GRID_ADD: i32 = 56
+pub const WORLD_MAP_HP_BAR_WIDTH: i32 = 25
+pub const WORLD_MAP_HP_BAR_HEIGHT: i32 = 3
+
+@derive(Copy, Eq)
+pub enum WorldMapCanvasPointKind {
+    Marker
+    GotoMarker
+    Player
+    Party
+    Mobile
+    WMapEntity
+}
+
+@derive(Copy, Eq)
+pub struct WorldMapCanvasPoint {
+    pub kind: WorldMapCanvasPointKind
+    pub serial: u64
+    pub x: i32
+    pub y: i32
+    pub color: u32
+}
+
+pub struct WorldMapCanvasText {
+    pub text: str
+    pub x: i32
+    pub y: i32
+    pub hue: u16
+    pub font: u8
+    pub layer: i32
+    pub background: bool
+}
+
+pub struct WorldMapCanvas {
+    pub width: i32
+    pub height: i32
+    pub x: i32
+    pub y: i32
+    pub pixels: Vec<u32>
+    pub map_index: i32
+    pub map_width: i32
+    pub map_height: i32
+    pub center: classicuo.renderer.Point
+    pub zoom_index: i32
+    pub flip_map: bool
+    pub grid_drawn: bool
+    pub marker_count: u64
+    pub mobile_count: u64
+    pub party_count: u64
+    pub wmap_entity_count: u64
+    pub player_drawn: bool
+    pub data_revision: u64
+    pub render_revision: u64
+    pub points: Vec<WorldMapCanvasPoint>
+    pub texts: Vec<WorldMapCanvasText>
+}
+
+pub fn WorldMapCanvas.pixel(c: WorldMapCanvas, x: i32, y: i32) -> Option<u32> {
+    if x < 0 || y < 0 || x >= c.width || y >= c.height {
+        return .None
+    }
+    let at = y.to_u64() * c.width.to_u64() + x.to_u64()
+    if at >= c.pixels.len() {
+        return .None
+    }
+    .Some(c.pixels[at])
+}
+
+pub fn WorldMapCanvas.rgba(c: WorldMapCanvas, x: i32, y: i32) -> Option<[u8; 4]> {
+    if c.pixel(x, y) is .Some(p) {
+        return .Some([
+            (p & 255u32).to_u8(),
+            ((p >> 8) & 255u32).to_u8(),
+            ((p >> 16) & 255u32).to_u8(),
+            ((p >> 24) & 255u32).to_u8(),
+        ])
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct WmcSample {
+    color: u32
+    z: i8
+}
+
+priv struct WmcBlock {
+    colors: Vec<u32>
+    zs: Vec<i8>
+}
+
+priv struct WmcSampler {
+    map_u: u64
+    map_w: i32
+    map_h: i32
+    block_h: i64
+    block_count: u64
+    blocks: Vec<WmcBlock>
+    block_indices: Map<u64, u64>
+}
+
+priv fn wmc_is_blank(color: u32) -> bool {
+    ((color >> 24) & 0xFFu32) == 0u32
+}
+
+priv fn wmc_color16(color: u16) -> u32 {
+    classicuo.utility.color16_to_32(color) | 0xFF00_0000u32
+}
+
+priv fn wmc_pack(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+}
+
+priv fn wmc_unpack_r(color: u32) -> u8 { (color & 255u32).to_u8() }
+priv fn wmc_unpack_g(color: u32) -> u8 { ((color >> 8) & 255u32).to_u8() }
+priv fn wmc_unpack_b(color: u32) -> u8 { ((color >> 16) & 255u32).to_u8() }
+
+priv fn wmc_color_white() -> u32 { 0xFFFF_FFFFu32 }
+priv fn wmc_color_black() -> u32 { 0xFF00_0000u32 }
+priv fn wmc_color_red() -> u32 { wmc_pack(255, 0, 0, 255) }
+priv fn wmc_color_lime() -> u32 { wmc_pack(0, 255, 0, 255) }
+priv fn wmc_color_yellow() -> u32 { wmc_pack(255, 255, 0, 255) }
+priv fn wmc_color_limegreen() -> u32 { wmc_pack(50, 205, 50, 255) }
+priv fn wmc_color_darkgray() -> u32 { wmc_pack(169, 169, 169, 255) }
+priv fn wmc_color_cornflower() -> u32 { wmc_pack(100, 149, 237, 255) }
+
+priv fn wmc_mix(key: u64, value: u64) -> u64 {
+    ((key << 7) | (key >> 57)) ^ value
+}
+
+priv fn wmc_string_hash(text: str) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+/// Dynamic canvas repaint digest: player/mobiles/party/markers/WMap entities and
+/// map revision. Used by `ses_world_map_display_key` so overlay movement or name
+/// changes repaint even when the map centre is pinned in free view.
+pub fn ses_world_map_canvas_state_key(s: Session, st: classicuo.gumps.WorldMapState) -> u64 {
+    let key: u64 = 0u64
+    if s.state.world.player() is .Some(p) {
+        key = wmc_mix(key, p.serial)
+        key = wmc_mix(key, p.x.to_u64())
+        key = wmc_mix(key, p.y.to_u64())
+        key = wmc_mix(key, p.hits.to_u64())
+        key = wmc_mix(key, p.hits_max.to_u64())
+        key = wmc_mix(key, p.z.to_i64().to_u64())
+        key = wmc_mix(key, classicuo.game.NotorietyFlag.code(p.notoriety).to_u64())
+        key = wmc_mix(key, wmc_string_hash(p.name))
+    }
+    let mobiles = s.state.world.mobiles.keys_view().to_vec()
+    mobiles.sort_by { a, b => a.cmp(b) }
+    key = wmc_mix(key, mobiles.len())
+    for serial in mobiles {
+        if s.state.world.get_mobile(serial) is .Some(m) {
+            key = wmc_mix(key, m.serial)
+            key = wmc_mix(key, m.x.to_u64())
+            key = wmc_mix(key, m.y.to_u64())
+            key = wmc_mix(key, m.hits.to_u64())
+            key = wmc_mix(key, m.hits_max.to_u64())
+            key = wmc_mix(key, classicuo.game.NotorietyFlag.code(m.notoriety).to_u64())
+            key = wmc_mix(key, wmc_string_hash(m.name))
+        }
+    }
+    for i in 0..10u64 {
+        if s.ctx3.party.member_serial(i) is .Some(serial) {
+            key = wmc_mix(key, serial.to_u64())
+            if s.ctx3.party.member_name(i) is .Some(name) {
+                key = wmc_mix(key, wmc_string_hash(name))
+            }
+        }
+    }
+    let ent_keys = s.ctx2.wmap.entities.keys_view().to_vec()
+    ent_keys.sort_by { a, b => a.cmp(b) }
+    key = wmc_mix(key, ent_keys.len())
+    for serial in ent_keys {
+        if s.ctx2.wmap.get_entity(serial) is .Some(e) {
+            key = wmc_mix(key, e.serial)
+            key = wmc_mix(key, e.x.to_i64().to_u64())
+            key = wmc_mix(key, e.y.to_i64().to_u64())
+            key = wmc_mix(key, e.map.to_i64().to_u64())
+            key = wmc_mix(key, e.hp.to_i64().to_u64())
+            if e.is_guild { key = wmc_mix(key, 1u64) } else { key = wmc_mix(key, 0u64) }
+            key = wmc_mix(key, wmc_string_hash(e.name))
+        }
+    }
+    for fi in 0..st.marker_files.len() {
+        let file = st.marker_files[fi]
+        if file.hidden { key = wmc_mix(key, 1u64) } else { key = wmc_mix(key, 2u64) }
+        key = wmc_mix(key, wmc_string_hash(file.name))
+        key = wmc_mix(key, file.markers.len())
+        for mi in 0..file.markers.len() {
+            let m = file.markers[mi]
+            key = wmc_mix(key, m.x.to_i64().to_u64())
+            key = wmc_mix(key, m.y.to_i64().to_u64())
+            key = wmc_mix(key, m.map_id.to_i64().to_u64())
+            key = wmc_mix(key, m.color.to_u64())
+            key = wmc_mix(key, m.zoom_index.to_i64().to_u64())
+            key = wmc_mix(key, wmc_string_hash(m.name))
+            key = wmc_mix(key, wmc_string_hash(m.icon_name))
+        }
+    }
+    if st.goto_marker is .Some(gm) {
+        key = wmc_mix(key, 1u64)
+        key = wmc_mix(key, gm.x.to_i64().to_u64())
+        key = wmc_mix(key, gm.y.to_i64().to_u64())
+        key = wmc_mix(key, gm.map_id.to_i64().to_u64())
+        key = wmc_mix(key, wmc_string_hash(gm.name))
+    }
+    key = wmc_mix(key, st.settings.hidden_marker_files.len())
+    for entry in st.settings.hidden_marker_files {
+        key = wmc_mix(key, wmc_string_hash(entry))
+    }
+    key = wmc_mix(key, st.settings.hidden_zone_files.len())
+    for entry in st.settings.hidden_zone_files {
+        key = wmc_mix(key, wmc_string_hash(entry))
+    }
+    key = wmc_mix(key, s.marker_zones.len())
+    for i in 0..s.marker_zones.len() {
+        let zs = s.marker_zones[i]
+        key = wmc_mix(key, zs.map_index.to_i64().to_u64())
+        if zs.hidden { key = wmc_mix(key, 1u64) } else { key = wmc_mix(key, 0u64) }
+        key = wmc_mix(key, zs.zones.len())
+    }
+    if s.dataset is .Some(_) { key = wmc_mix(key, 1u64) } else { key = wmc_mix(key, 0u64) }
+    key = wmc_mix(key, s.map_data_revision)
+    key
+}
+
+priv fn wmc_sampler_new(
+    ds: classicuo.asset_set.UODataSet,
+    map_u: u64,
+    map_w: i32,
+    map_h: i32,
+) -> WmcSampler {
+    let mut_block_w = ((map_w + 7) / 8).to_i64()
+    let mut_block_h = ((map_h + 7) / 8).to_i64()
+    if ds.map_block_size(map_u) is .Some(bs) {
+        if bs.width() > 0 && bs.height() > 0 {
+            mut_block_w = bs.width()
+            mut_block_h = bs.height()
+        }
+    }
+    let block_h = mut_block_h
+    let mut_block_count = (mut_block_w * mut_block_h).to_u64()
+    if ds.map_block_count(map_u) is .Some(c) {
+        mut_block_count = c
+    }
+    WmcSampler {
+        map_u,
+        map_w,
+        map_h,
+        block_h,
+        block_count: mut_block_count,
+        blocks: Vec.new(),
+        block_indices: Map.new(),
+    }
+}
+
+priv fn wmc_can_be_drawn_static(
+    ds: classicuo.asset_set.UODataSet,
+    version: u32,
+    graphic: u16,
+) -> bool {
+    if ds.static_tile(graphic.to_u64()) is .Some(tile) {
+        let lower_name = std.text.lower(tile.name())
+        let data = classicuo.game.CanBeDrawnTile {
+            in_bounds: true,
+            name_is_nodraw: lower_name.starts_with("nodraw"),
+            is_no_diagonal: tile.is_no_diagonal(),
+            is_animated: tile.is_animated(),
+            is_background: tile.is_background(),
+            is_surface: tile.is_surface(),
+        }
+        return classicuo.game.can_be_drawn_graphic(graphic, data, version, false)
+    }
+    true
+}
+
+pub fn WmcSampler.load_block(
+    mut sm: WmcSampler,
+    ds: classicuo.asset_set.UODataSet,
+    version: u32,
+    block_index: u64,
+) -> u64 {
+    if sm.block_indices.get_cloned(block_index) is .Some(idx) {
+        return idx
+    }
+    let slot = sm.blocks.len()
+    if block_index >= sm.block_count {
+        let _ = sm.block_indices.insert(block_index, 0xFFFF_FFFF_FFFF_FFFFu64)
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    let block_opt = ds.map_block(sm.map_u, block_index)
+    if block_opt is .None {
+        let _ = sm.block_indices.insert(block_index, 0xFFFF_FFFF_FFFF_FFFFu64)
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    let .Some(block) = block_opt else {
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    let colors: Vec<u32> = Vec.with_capacity(64)
+    let zs: Vec<i8> = Vec.with_capacity(64)
+    for i in 0..64u64 {
+        if block.cell_at(i) is .Some(cell) {
+            let color16: u16 = 0x8000u16 | ds.radar_color((cell.tile_id() & 0x3FFFu16).to_i64())
+            colors.push(wmc_color16(color16))
+            zs.push(cell.z())
+        } else {
+            colors.push(0u32)
+            zs.push(-128i8)
+        }
+    }
+    let statics = ds.map_statics(sm.map_u, block_index)
+    for st in statics {
+        let sc = st.color()
+        if sc != 0u16 && sc != 0xFFFFu16 && wmc_can_be_drawn_static(ds, version, sc) {
+            let idx = st.y().to_u64() * 8u64 + st.x().to_u64()
+            if idx < 64u64 && st.z() >= zs[idx] {
+                let color16: u16 = if st.hue() != 0u16 {
+                    0x8000u16 | ds.hue_color16(16384u16, st.hue())
+                } else {
+                    0x8000u16 | ds.radar_color(sc.to_i64() + 0x4000i64)
+                }
+                colors[idx] = wmc_color16(color16)
+                zs[idx] = st.z()
+            }
+        }
+    }
+    let _ = sm.blocks.push(WmcBlock { colors, zs })
+    let _ = sm.block_indices.insert(block_index, slot)
+    slot
+}
+
+pub fn WmcSampler.sample(
+    mut sm: WmcSampler,
+    ds: classicuo.asset_set.UODataSet,
+    version: u32,
+    x: i32,
+    y: i32,
+) -> WmcSample {
+    if x < 0 || y < 0 || x >= sm.map_w || y >= sm.map_h {
+        return WmcSample { color: 0u32, z: 0i8 }
+    }
+    let bx = (x >> 3).to_i64()
+    let by = (y >> 3).to_i64()
+    let block_index = (bx * sm.block_h + by).to_u64()
+    let slot = sm.load_block(ds, version, block_index)
+    if slot == 0xFFFF_FFFF_FFFF_FFFFu64 || slot >= sm.blocks.len() {
+        return WmcSample { color: 0u32, z: 0i8 }
+    }
+    let cell_idx = ((y & 7).to_u64() * 8u64 + (x & 7).to_u64())
+    let blk = sm.blocks[slot]
+    WmcSample {
+        color: blk.colors[cell_idx],
+        z: blk.zs[cell_idx],
+    }
+}
+
+priv fn wmc_put_pixel(
+    mut pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+    clip: classicuo.renderer.Rect,
+    x: i32,
+    y: i32,
+    color: u32,
+) {
+    if x < clip.x || y < clip.y || x >= clip.x + clip.width || y >= clip.y + clip.height {
+        return
+    }
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return
+    }
+    let at = y.to_u64() * width.to_u64() + x.to_u64()
+    if at < pixels.len() {
+        pixels[at] = color
+    }
+}
+
+priv fn wmc_fill_rect(
+    mut pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+    clip: classicuo.renderer.Rect,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+) {
+    if w <= 0 || h <= 0 {
+        return
+    }
+    let py = y
+    while py < y + h {
+        let px = x
+        while px < x + w {
+            wmc_put_pixel(mut pixels, width, height, clip, px, py, color)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn wmc_add_pixel(
+    mut pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+    clip: classicuo.renderer.Rect,
+    x: i32,
+    y: i32,
+    add: i32,
+) {
+    if x < clip.x || y < clip.y || x >= clip.x + clip.width || y >= clip.y + clip.height {
+        return
+    }
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return
+    }
+    let at = y.to_u64() * width.to_u64() + x.to_u64()
+    if at >= pixels.len() {
+        return
+    }
+    let p = pixels[at]
+    let mut_r = wmc_unpack_r(p).to_i32() + add
+    let mut_g = wmc_unpack_g(p).to_i32() + add
+    let mut_b = wmc_unpack_b(p).to_i32() + add
+    if mut_r > 255 { mut_r = 255 }
+    if mut_g > 255 { mut_g = 255 }
+    if mut_b > 255 { mut_b = 255 }
+    pixels[at] = wmc_pack(mut_r.to_u8(), mut_g.to_u8(), mut_b.to_u8(), 255u8)
+}
+
+priv fn wmc_draw_line_add(
+    mut pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+    clip: classicuo.renderer.Rect,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    add: i32,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let adx = if dx < 0 { -dx } else { dx }
+    let ady = if dy < 0 { -dy } else { dy }
+    let steps = if adx > ady { adx } else { ady }
+    if steps <= 0 {
+        wmc_add_pixel(mut pixels, width, height, clip, x0, y0, add)
+        return
+    }
+    let n = steps
+    let mut_i: i32 = 0
+    while mut_i <= n {
+        let t = mut_i.to_f32() / n.to_f32()
+        let px = x0.to_f32() + dx.to_f32() * t
+        let py = y0.to_f32() + dy.to_f32() * t
+        wmc_add_pixel(
+            mut pixels,
+            width,
+            height,
+            clip,
+            std.f32.round_ties_even(px).to_i32(),
+            std.f32.round_ties_even(py).to_i32(),
+            add,
+        )
+        mut_i += 1
+    }
+}
+
+priv fn wmc_draw_line(
+    mut pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+    clip: classicuo.renderer.Rect,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: u32,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let adx = if dx < 0 { -dx } else { dx }
+    let ady = if dy < 0 { -dy } else { dy }
+    let steps = if adx > ady { adx } else { ady }
+    if steps <= 0 {
+        wmc_put_pixel(mut pixels, width, height, clip, x0, y0, color)
+        return
+    }
+    let n = steps
+    let mut_i: i32 = 0
+    while mut_i <= n {
+        let t = mut_i.to_f32() / n.to_f32()
+        let px = x0.to_f32() + dx.to_f32() * t
+        let py = y0.to_f32() + dy.to_f32() * t
+        wmc_put_pixel(
+            mut pixels,
+            width,
+            height,
+            clip,
+            std.f32.round_ties_even(px).to_i32(),
+            std.f32.round_ties_even(py).to_i32(),
+            color,
+        )
+        mut_i += 1
+    }
+}
+
+priv fn wmc_world_to_gump(
+    st: classicuo.gumps.WorldMapState,
+    gx: i32,
+    gy: i32,
+    half_w: i32,
+    half_h: i32,
+    wx: i32,
+    wy: i32,
+) -> classicuo.renderer.Point {
+    let zoom = classicuo.gumps.map_zoom(st.settings.zoom_index)
+    classicuo.gumps.map_world_to_gump(
+        st.settings,
+        st.center,
+        wx,
+        wy,
+        gx,
+        gy,
+        half_w,
+        half_h,
+        zoom,
+    )
+}
+
+priv fn wmc_dot_center(
+    st: classicuo.gumps.WorldMapState,
+    gx: i32,
+    gy: i32,
+    half_w: i32,
+    half_h: i32,
+    wx: i32,
+    wy: i32,
+) -> classicuo.renderer.Point {
+    let zoom = classicuo.gumps.map_zoom(st.settings.zoom_index)
+    let angle: f32 = if st.settings.flip_map { 45.0f32 } else { 0.0f32 }
+    let rot = classicuo.gumps.map_rotate_point(wx - st.center.x, wy - st.center.y, zoom, 1, angle)
+    let mut_x = rot.x
+    let mut_y = rot.y
+    if classicuo.gumps.map_adjust_position(mut_x, mut_y, half_w - 4, half_h - 4) is .Some(adj) {
+        mut_x = adj.x
+        mut_y = adj.y
+    }
+    mut_x += gx + half_w
+    mut_y += gy + half_h
+    let max_x = st.settings.width - 8
+    let max_y = st.settings.height - 8
+    if mut_x < gx { mut_x = gx }
+    if mut_x > max_x { mut_x = max_x }
+    if mut_y < gy { mut_y = gy }
+    if mut_y > max_y { mut_y = max_y }
+    classicuo.renderer.Point.new(mut_x, mut_y)
+}
+
+priv fn wmc_text_size(s: Session, font: u8, text: str) -> (i32, i32) {
+    if s.dataset is .Some(ds) {
+        let non_ascii = for i in 0..text.len() {
+            if text.byte(i) >= 128u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        let m = if non_ascii {
+            ds.unicode_text_metrics(font, text)
+        } else {
+            ds.ascii_text_metrics(font, text)
+        }
+        if m.0 > 0i64 && m.1 > 0i64 {
+            return (m.0.to_i32(), m.1.to_i32())
+        }
+    }
+    let chars = classicuo.textedit.char_count(text).to_i32()
+    let w = if chars > 0 { chars * 6 } else { 1 }
+    (w, 12)
+}
+
+priv fn wmc_push_text(
+    mut canvas: WorldMapCanvas,
+    text: str,
+    x: i32,
+    y: i32,
+    hue: u16,
+    font: u8,
+    layer: i32,
+    background: bool,
+) {
+    canvas.texts.push(WorldMapCanvasText {
+        text: text.clone(),
+        x,
+        y,
+        hue,
+        font,
+        layer,
+        background,
+    })
+}
+
+priv fn wmc_notoriety_hue(s: Session, flag: classicuo.game.NotorietyFlag) -> u16 {
+    match flag {
+        .Innocent => s.profile.innocent_hue,
+        .Ally => s.profile.friend_hue,
+        .Criminal => s.profile.criminal_hue,
+        .Gray => s.profile.can_attack_hue,
+        .Enemy => s.profile.enemy_hue,
+        .Murderer => s.profile.murderer_hue,
+        .Invulnerable => 0x0034u16,
+        .Unknown => 0u16,
+    }
+}
+
+priv fn wmc_draw_hp_bar(
+    mut canvas: WorldMapCanvas,
+    clip: classicuo.renderer.Rect,
+    cx: i32,
+    cy: i32,
+    hp: i32,
+) {
+    let mut_pct = hp
+    if mut_pct > 100 { mut_pct = 100 }
+    if mut_pct < 0 { mut_pct = 0 }
+    let bar_x = cx - (WORLD_MAP_HP_BAR_WIDTH >> 1)
+    let bar_y = cy - (WORLD_MAP_HP_BAR_HEIGHT >> 1)
+    wmc_fill_rect(
+        mut canvas.pixels,
+        canvas.width,
+        canvas.height,
+        clip,
+        bar_x - 1,
+        bar_y - 1,
+        WORLD_MAP_HP_BAR_WIDTH + 2,
+        WORLD_MAP_HP_BAR_HEIGHT + 2,
+        wmc_color_black(),
+    )
+    wmc_fill_rect(
+        mut canvas.pixels,
+        canvas.width,
+        canvas.height,
+        clip,
+        bar_x,
+        bar_y,
+        WORLD_MAP_HP_BAR_WIDTH,
+        WORLD_MAP_HP_BAR_HEIGHT,
+        wmc_color_red(),
+    )
+    let mut_fill = mut_pct
+    if mut_fill > 1 {
+        mut_fill = WORLD_MAP_HP_BAR_WIDTH * mut_fill / 100
+    }
+    if mut_fill > 0 {
+        wmc_fill_rect(
+            mut canvas.pixels,
+            canvas.width,
+            canvas.height,
+            clip,
+            bar_x,
+            bar_y,
+            mut_fill,
+            WORLD_MAP_HP_BAR_HEIGHT,
+            wmc_color_cornflower(),
+        )
+    }
+}
+
+priv fn wmc_clamp_text_origin(
+    rot_x: i32,
+    rot_y: i32,
+    tw: i32,
+    th: i32,
+    gx: i32,
+    gy: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    let mut_x = rot_x
+    let mut_y = rot_y
+    let right = gx + width - 8
+    let bottom = gy + height
+    if mut_x + tw / 2 > right {
+        mut_x = right - tw / 2
+    } else if mut_x - tw / 2 < gx {
+        mut_x = gx + tw / 2
+    }
+    if mut_y + th > bottom {
+        mut_y = bottom - th
+    } else if mut_y - th < gy {
+        mut_y = gy + th
+    }
+    (mut_x - tw / 2, mut_y - th)
+}
+
+priv fn wmc_draw_dot(
+    mut canvas: WorldMapCanvas,
+    clip: classicuo.renderer.Rect,
+    st: classicuo.gumps.WorldMapState,
+    gx: i32,
+    gy: i32,
+    half_w: i32,
+    half_h: i32,
+    wx: i32,
+    wy: i32,
+    color: u32,
+    kind: WorldMapCanvasPointKind,
+    serial: u64,
+) -> classicuo.renderer.Point {
+    let pos = wmc_dot_center(st, gx, gy, half_w, half_h, wx, wy)
+    wmc_fill_rect(
+        mut canvas.pixels,
+        canvas.width,
+        canvas.height,
+        clip,
+        pos.x - (WORLD_MAP_DOT_SIZE >> 1),
+        pos.y - (WORLD_MAP_DOT_SIZE >> 1),
+        WORLD_MAP_DOT_SIZE,
+        WORLD_MAP_DOT_SIZE,
+        color,
+    )
+    canvas.points.push(WorldMapCanvasPoint {
+        kind,
+        serial,
+        x: pos.x,
+        y: pos.y,
+        color,
+    })
+    pos
+}
+
+priv fn wmc_draw_mobile_name(
+    mut canvas: WorldMapCanvas,
+    s: Session,
+    st: classicuo.gumps.WorldMapState,
+    gx: i32,
+    gy: i32,
+    half_w: i32,
+    half_h: i32,
+    wx: i32,
+    wy: i32,
+    pos: classicuo.renderer.Point,
+    name: str,
+    is_party: bool,
+    hue: u16,
+) {
+    if name.is_empty() {
+        return
+    }
+    let zoom = classicuo.gumps.map_zoom(st.settings.zoom_index)
+    let angle: f32 = if st.settings.flip_map { 45.0f32 } else { 0.0f32 }
+    let rot = classicuo.gumps.map_rotate_point(wx - st.center.x, wy - st.center.y, zoom, 1, angle)
+    let mut_rx = rot.x + gx + half_w
+    let mut_ry = rot.y + gy + half_h
+    let _ = pos
+    let (tw, th) = wmc_text_size(s, 0u8, name)
+    let mut_rx = if mut_rx + tw / 2 > gx + canvas.width - 8 {
+        gx + canvas.width - 8 - tw / 2
+    } else if mut_rx - tw / 2 < gx {
+        gx + tw / 2
+    } else {
+        mut_rx
+    }
+    let mut_ry = if mut_ry + th > gy + canvas.height {
+        gy + canvas.height - th
+    } else if mut_ry - th < gy {
+        gy + th
+    } else {
+        mut_ry
+    }
+    let xx = mut_rx - tw / 2
+    let yy = mut_ry - th
+    let out_hue = if is_party { 0x0034u16 } else { hue }
+    wmc_push_text(mut canvas, name, xx, yy, out_hue, 0u8, 20, false)
+}
+
+priv fn wmc_draw_mobile(
+    mut canvas: WorldMapCanvas,
+    s: Session,
+    st: classicuo.gumps.WorldMapState,
+    gx: i32,
+    gy: i32,
+    half_w: i32,
+    half_h: i32,
+    clip: classicuo.renderer.Rect,
+    wx: i32,
+    wy: i32,
+    color: u32,
+    serial: u64,
+    kind: WorldMapCanvasPointKind,
+    draw_name: bool,
+    is_party: bool,
+    draw_hp_bar: bool,
+    name: str,
+    hue: u16,
+    hp_percent: i32,
+) {
+    let pos = wmc_draw_dot(
+        mut canvas,
+        clip,
+        st,
+        gx,
+        gy,
+        half_w,
+        half_h,
+        wx,
+        wy,
+        color,
+        kind,
+        serial,
+    )
+    if draw_name {
+        wmc_draw_mobile_name(
+            mut canvas,
+            s,
+            st,
+            gx,
+            gy,
+            half_w,
+            half_h,
+            wx,
+            wy,
+            pos,
+            name,
+            is_party,
+            hue,
+        )
+    }
+    if draw_hp_bar {
+        wmc_draw_hp_bar(mut canvas, clip, pos.x, pos.y + WORLD_MAP_DOT_SIZE + 1, hp_percent)
+    }
+}
+
+priv fn wmc_entity_draw(
+    mut canvas: WorldMapCanvas,
+    s: Session,
+    st: classicuo.gumps.WorldMapState,
+    gx: i32,
+    gy: i32,
+    half_w: i32,
+    half_h: i32,
+    clip: classicuo.renderer.Rect,
+    entity: classicuo.game.WMapEntity,
+    count: bool,
+) {
+    let color = if entity.map != st.map_index {
+        wmc_color_darkgray()
+    } else if entity.is_guild {
+        wmc_color_limegreen()
+    } else {
+        wmc_color_yellow()
+    }
+    let pos = wmc_draw_dot(
+        mut canvas,
+        clip,
+        st,
+        gx,
+        gy,
+        half_w,
+        half_h,
+        entity.x,
+        entity.y,
+        color,
+        .WMapEntity,
+        entity.serial,
+    )
+    let display_name = if entity.name.is_empty() {
+        classicuo.resources.GUMPS_OUT_OF_RANGE.clone()
+    } else {
+        entity.name.clone()
+    }
+    if st.settings.show_group_name {
+        let zoom = classicuo.gumps.map_zoom(st.settings.zoom_index)
+        let angle: f32 = if st.settings.flip_map { 45.0f32 } else { 0.0f32 }
+        let rot = classicuo.gumps.map_rotate_point(entity.x - st.center.x, entity.y - st.center.y, zoom, 1, angle)
+        let mut_rx = rot.x + gx + half_w
+        let mut_ry = rot.y + gy + half_h
+        let (tw, th) = wmc_text_size(s, 0u8, display_name)
+        if mut_rx + tw / 2 > gx + canvas.width - 8 {
+            mut_rx = gx + canvas.width - 8 - tw / 2
+        } else if mut_rx - tw / 2 < gx {
+            mut_rx = gx + tw / 2
+        }
+        if mut_ry + th > gy + canvas.height {
+            mut_ry = gy + canvas.height - th
+        } else if mut_ry - th < gy {
+            mut_ry = gy + th
+        }
+        let xx = mut_rx - tw / 2
+        let yy = mut_ry - th
+        let hue = if entity.map != st.map_index {
+            992u16
+        } else if entity.is_guild {
+            0x0044u16
+        } else {
+            0x0034u16
+        }
+        wmc_push_text(mut canvas, display_name, xx, yy, hue, 0u8, 20, false)
+    }
+    if st.settings.show_group_bar {
+        wmc_draw_hp_bar(mut canvas, clip, pos.x, pos.y + WORLD_MAP_DOT_SIZE + 1, entity.hp)
+    }
+    if count {
+        canvas.wmap_entity_count += 1
+    }
+}
+
+priv fn wmc_mobile_hp_percent(m: classicuo.world.WorldMobile) -> i32 {
+    let mut_ww = m.hits_max.to_i32()
+    if mut_ww > 0 {
+        mut_ww = m.hits.to_i32() * 100 / mut_ww
+        if mut_ww > 100 {
+            mut_ww = 100
+        } else if mut_ww < 1 {
+            mut_ww = 0
+        }
+    }
+    mut_ww
+}
+
+/// Builds one complete world-map canvas snapshot from the session's map state,
+/// dataset (including map patches / UltimaLive live blocks) and world entities.
+pub fn ses_world_map_canvas_build(
+    s: Session,
+    st: classicuo.gumps.WorldMapState,
+) -> WorldMapCanvas {
+    let mut_w = st.settings.width
+    let mut_h = st.settings.height
+    if mut_w <= 0 { mut_w = 1 }
+    if mut_h <= 0 { mut_h = 1 }
+    let total = mut_w.to_u64() * mut_h.to_u64()
+    let pixels: Vec<u32> = Vec.with_capacity(total)
+    for _ in 0..total {
+        pixels.push(0u32)
+    }
+    let canvas = WorldMapCanvas {
+        width: mut_w,
+        height: mut_h,
+        x: st.last_position.x,
+        y: st.last_position.y,
+        pixels,
+        map_index: st.map_index,
+        map_width: st.map_width,
+        map_height: st.map_height,
+        center: st.center,
+        zoom_index: st.settings.zoom_index,
+        flip_map: st.settings.flip_map,
+        grid_drawn: false,
+        marker_count: 0u64,
+        mobile_count: 0u64,
+        party_count: 0u64,
+        wmap_entity_count: 0u64,
+        player_drawn: false,
+        data_revision: s.map_data_revision,
+        render_revision: s.world_map_revision,
+        points: Vec.new(),
+        texts: Vec.new(),
+    }
+    let gx = WORLD_MAP_BORDER
+    let gy = WORLD_MAP_BORDER
+    let g_width = mut_w - WORLD_MAP_BORDER * 2
+    let g_height = mut_h - WORLD_MAP_BORDER * 2
+    if g_width <= 0 || g_height <= 0 {
+        return canvas
+    }
+    let clip = classicuo.renderer.Rect.new(gx, gy, g_width, g_height)
+    let half_w = g_width >> 1
+    let half_h = g_height >> 1
+
+    // Opaque black viewport background.
+    wmc_fill_rect(
+        mut canvas.pixels,
+        canvas.width,
+        canvas.height,
+        clip,
+        gx,
+        gy,
+        g_width,
+        g_height,
+        wmc_color_black(),
+    )
+
+    // Base map pixels sampled through the same zoom / fixed-centre transform used
+    // by markers and mobiles, including C# LoadMap's per-tile z shadow shading.
+    let zoom = classicuo.gumps.map_zoom(st.settings.zoom_index)
+    let inv_zoom = 1.0f32 / zoom
+    let angle: f32 = if st.settings.flip_map { 45.0f32 } else { 0.0f32 }
+    let center_sx = gx + half_w
+    let center_sy = gy + half_h
+    if s.dataset is .Some(ds) {
+        let map_u = if st.map_index < 0 { 0u64 } else { st.map_index.to_u64() }
+        let sampler = wmc_sampler_new(ds, map_u, st.map_width, st.map_height)
+        let py = gy
+        while py < gy + g_height {
+            let px = gx
+            while px < gx + g_width {
+                let dx = px - center_sx
+                let dy = py - center_sy
+                let rel = classicuo.gumps.map_rotate_point(dx, dy, inv_zoom, -1, angle)
+                let wx = st.center.x + rel.x
+                let wy = st.center.y + rel.y
+                let sample = sampler.sample(ds, s.version, wx, wy)
+                let mut_color = sample.color
+                if !wmc_is_blank(mut_color) {
+                    let mut_shaded = mut_color
+                    if wx > 1 && wy > 1 && wx < st.map_width - 1 && wy < st.map_height - 1 {
+                        let next = sampler.sample(ds, s.version, wx, wy + 1)
+                        if sample.z != next.z {
+                            let mut_r = wmc_unpack_r(mut_color).to_f32()
+                            let mut_g = wmc_unpack_g(mut_color).to_f32()
+                            let mut_b = wmc_unpack_b(mut_color).to_f32()
+                            if sample.z < next.z {
+                                mut_r = mut_r * 0.8f32
+                                mut_g = mut_g * 0.8f32
+                                mut_b = mut_b * 0.8f32
+                            } else {
+                                mut_r = mut_r * 1.25f32
+                                mut_g = mut_g * 1.25f32
+                                mut_b = mut_b * 1.25f32
+                            }
+                            if mut_r > 255.0f32 { mut_r = 255.0f32 }
+                            if mut_g > 255.0f32 { mut_g = 255.0f32 }
+                            if mut_b > 255.0f32 { mut_b = 255.0f32 }
+                            mut_shaded = wmc_pack(
+                                mut_r.to_u8(),
+                                mut_g.to_u8(),
+                                mut_b.to_u8(),
+                                255u8,
+                            )
+                        }
+                    }
+                    wmc_put_pixel(
+                        mut canvas.pixels,
+                        canvas.width,
+                        canvas.height,
+                        clip,
+                        px,
+                        py,
+                        mut_shaded,
+                    )
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+
+    // Zones (drawn before markers/mobiles, matching DrawAll).
+    let zones = classicuo.gumps.zone_sets_for_map(s.marker_zones.view_of(), st.map_index)
+    for zone in zones {
+        if zone.vertices.len() < 2 {
+            continue
+        }
+        let zi = 0u64
+        while zi < zone.vertices.len() {
+            let zj = if zi + 1u64 >= zone.vertices.len() { 0u64 } else { zi + 1u64 }
+            let a = zone.vertices[zi]
+            let b = zone.vertices[zj]
+            let p0 = wmc_world_to_gump(st, gx, gy, half_w, half_h, a.x, a.y)
+            let p1 = wmc_world_to_gump(st, gx, gy, half_w, half_h, b.x, b.y)
+            wmc_draw_line(
+                mut canvas.pixels,
+                canvas.width,
+                canvas.height,
+                clip,
+                p0.x,
+                p0.y,
+                p1.x,
+                p1.y,
+                zone.color,
+            )
+            zi += 1u64
+        }
+    }
+
+    // House / boat multis as dark gray 4x4 markers when enabled.
+    if st.settings.show_multis {
+        let item_keys = s.state.world.items.keys_view().to_vec()
+        item_keys.sort_by { a, b => a.cmp(b) }
+        for key in item_keys {
+            if s.state.world.get_item(key) is .Some(it) {
+                if it.is_multi && it.on_ground() && !it.is_destroyed {
+                    let p = wmc_world_to_gump(st, gx, gy, half_w, half_h, it.x.to_i32(), it.y.to_i32())
+                    if p.x >= gx && p.x <= gx + mut_w - 8 - WORLD_MAP_DOT_SIZE
+                        && p.y >= gy && p.y <= gy + mut_h - 8 - WORLD_MAP_DOT_SIZE
+                    {
+                        wmc_fill_rect(
+                            mut canvas.pixels,
+                            canvas.width,
+                            canvas.height,
+                            clip,
+                            p.x,
+                            p.y,
+                            WORLD_MAP_DOT_SIZE,
+                            WORLD_MAP_DOT_SIZE,
+                            wmc_color_darkgray(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Markers (visible files only).
+    if st.settings.show_markers && st.map_markers_loaded {
+        for fi in 0..st.marker_files.len() {
+            let file = st.marker_files[fi]
+            if file.hidden {
+                continue
+            }
+            for mi in 0..file.markers.len() {
+                let marker = file.markers[mi]
+                if marker.map_id != st.map_index {
+                    continue
+                }
+                if st.settings.zoom_index < marker.zoom_index && marker.color == 0u32 {
+                    continue
+                }
+                let pos = wmc_world_to_gump(st, gx, gy, half_w, half_h, marker.x, marker.y)
+                if pos.x < gx || pos.x > gx + mut_w - 8 - WORLD_MAP_DOT_SIZE
+                    || pos.y < gy || pos.y > gy + mut_h - 8 - WORLD_MAP_DOT_SIZE
+                {
+                    continue
+                }
+                wmc_fill_rect(
+                    mut canvas.pixels,
+                    canvas.width,
+                    canvas.height,
+                    clip,
+                    pos.x - (WORLD_MAP_DOT_SIZE >> 1),
+                    pos.y - (WORLD_MAP_DOT_SIZE >> 1),
+                    WORLD_MAP_DOT_SIZE,
+                    WORLD_MAP_DOT_SIZE,
+                    marker.color,
+                )
+                canvas.points.push(WorldMapCanvasPoint {
+                    kind: .Marker,
+                    serial: 0u64,
+                    x: pos.x,
+                    y: pos.y,
+                    color: marker.color,
+                })
+                canvas.marker_count += 1
+                let show_name = st.settings.show_marker_names
+                    && !marker.name.is_empty()
+                    && st.settings.zoom_index > 5
+                if show_name {
+                    let font_u8 = st.settings.font_index.to_u8()
+                    let (tw, th) = wmc_text_size(s, font_u8, marker.name)
+                    let rot = classicuo.gumps.map_rotate_point(
+                        marker.x - st.center.x,
+                        marker.y - st.center.y,
+                        zoom,
+                        1,
+                        angle,
+                    )
+                    let clamped = wmc_clamp_text_origin(
+                        rot.x + gx + half_w,
+                        rot.y + gy + half_h,
+                        tw,
+                        th,
+                        gx,
+                        gy,
+                        mut_w,
+                        mut_h,
+                    )
+                    let xx = clamped.0
+                    let yy = clamped.1 - 5
+                    wmc_fill_rect(
+                        mut canvas.pixels,
+                        canvas.width,
+                        canvas.height,
+                        clip,
+                        xx - 2,
+                        yy - 2,
+                        tw + 4,
+                        th + 4,
+                        wmc_color_black(),
+                    )
+                    wmc_push_text(mut canvas, marker.name.clone(), xx, yy, 0xFFFFu16, font_u8, 30, true)
+                }
+            }
+        }
+    }
+
+    // GoToMarker overlay.
+    if st.goto_marker is .Some(marker) {
+        if marker.map_id == st.map_index {
+            if !(st.settings.zoom_index < marker.zoom_index && marker.color == 0u32) {
+                let pos = wmc_world_to_gump(st, gx, gy, half_w, half_h, marker.x, marker.y)
+                if pos.x >= gx && pos.x <= gx + mut_w - 8 - WORLD_MAP_DOT_SIZE
+                    && pos.y >= gy && pos.y <= gy + mut_h - 8 - WORLD_MAP_DOT_SIZE
+                {
+                    wmc_fill_rect(
+                        mut canvas.pixels,
+                        canvas.width,
+                        canvas.height,
+                        clip,
+                        pos.x - (WORLD_MAP_DOT_SIZE >> 1),
+                        pos.y - (WORLD_MAP_DOT_SIZE >> 1),
+                        WORLD_MAP_DOT_SIZE,
+                        WORLD_MAP_DOT_SIZE,
+                        marker.color,
+                    )
+                    canvas.points.push(WorldMapCanvasPoint {
+                        kind: .GotoMarker,
+                        serial: 0u64,
+                        x: pos.x,
+                        y: pos.y,
+                        color: marker.color,
+                    })
+                }
+            }
+        }
+    }
+
+    // Mobiles (not player).
+    let view_range = s.state.world.view_range.to_i32()
+    if st.settings.show_mobiles {
+        let mobile_keys = s.state.world.mobiles.keys_view().to_vec()
+        mobile_keys.sort_by { a, b => a.cmp(b) }
+        for key in mobile_keys {
+            if s.state.world.player_serial is .Some(ps) && key == ps {
+                continue
+            }
+            let .Some(m) = s.state.world.get_mobile(key) else { continue }
+            if m.is_destroyed {
+                continue
+            }
+            if m.notoriety != .Ally {
+                wmc_draw_mobile(
+                    mut canvas,
+                    s,
+                    st,
+                    gx,
+                    gy,
+                    half_w,
+                    half_h,
+                    clip,
+                    m.x.to_i32(),
+                    m.y.to_i32(),
+                    wmc_color_red(),
+                    m.serial,
+                    .Mobile,
+                    false,
+                    false,
+                    false,
+                    m.name.clone(),
+                    0u16,
+                    wmc_mobile_hp_percent(m),
+                )
+                canvas.mobile_count += 1
+            } else if m.distance <= view_range {
+                let has_wme = s.ctx2.wmap.get_entity(m.serial).is_some()
+                if !has_wme {
+                    wmc_draw_mobile(
+                        mut canvas,
+                        s,
+                        st,
+                        gx,
+                        gy,
+                        half_w,
+                        half_h,
+                        clip,
+                        m.x.to_i32(),
+                        m.y.to_i32(),
+                        wmc_color_lime(),
+                        m.serial,
+                        .Mobile,
+                        true,
+                        true,
+                        st.settings.show_group_bar,
+                        m.name.clone(),
+                        wmc_notoriety_hue(s, m.notoriety),
+                        wmc_mobile_hp_percent(m),
+                    )
+                    canvas.mobile_count += 1
+                }
+            }
+        }
+    }
+
+    // Guild WMap entities not in the party.
+    let ent_keys = s.ctx2.wmap.entities.keys_view().to_vec()
+    ent_keys.sort_by { a, b => a.cmp(b) }
+    for serial in ent_keys {
+        let .Some(entity) = s.ctx2.wmap.get_entity(serial) else { continue }
+        if entity.is_guild && !s.ctx3.party.contains(entity.serial.to_u32()) {
+            wmc_entity_draw(
+                mut canvas,
+                s,
+                st,
+                gx,
+                gy,
+                half_w,
+                half_h,
+                clip,
+                entity,
+                true,
+            )
+        }
+    }
+
+    // Party members.
+    if st.settings.show_party_members {
+        for i in 0..10u64 {
+            let .Some(pserial) = s.ctx3.party.member_serial(i) else { continue }
+            if !classicuo.game.is_valid(pserial) {
+                continue
+            }
+            let serial_u = pserial.to_u64()
+            let mobile_opt = s.state.world.get_mobile(serial_u)
+            if mobile_opt is .Some(m) && m.distance <= view_range {
+                let mut_name = m.name.clone()
+                if mut_name.is_empty() {
+                    if s.ctx3.party.member_name(i) is .Some(pname) {
+                        mut_name = pname
+                    }
+                }
+                if s.ctx2.wmap.get_entity(serial_u) is .Some(wme) {
+                    if wme.name.is_empty() && !mut_name.is_empty() && !wme.is_guild {
+                        // Name is resolved for drawing below.
+                    }
+                }
+                wmc_draw_mobile(
+                    mut canvas,
+                    s,
+                    st,
+                    gx,
+                    gy,
+                    half_w,
+                    half_h,
+                    clip,
+                    m.x.to_i32(),
+                    m.y.to_i32(),
+                    wmc_color_yellow(),
+                    serial_u,
+                    .Party,
+                    st.settings.show_group_name,
+                    true,
+                    st.settings.show_group_bar,
+                    mut_name,
+                    0x0034u16,
+                    wmc_mobile_hp_percent(m),
+                )
+                canvas.party_count += 1
+            } else if s.ctx2.wmap.get_entity(serial_u) is .Some(wme) {
+                if !wme.is_guild {
+                    wmc_entity_draw(
+                        mut canvas,
+                        s,
+                        st,
+                        gx,
+                        gy,
+                        half_w,
+                        half_h,
+                        clip,
+                        wme,
+                        true,
+                    )
+                    canvas.party_count += 1
+                }
+            }
+        }
+    }
+
+    // Player dot / name / HP bar.
+    if s.state.world.player() is .Some(p) {
+        wmc_draw_mobile(
+            mut canvas,
+            s,
+            st,
+            gx,
+            gy,
+            half_w,
+            half_h,
+            clip,
+            p.x.to_i32(),
+            p.y.to_i32(),
+            wmc_color_white(),
+            p.serial,
+            .Player,
+            st.settings.show_player_name,
+            false,
+            st.settings.show_player_bar,
+            p.name.clone(),
+            wmc_notoriety_hue(s, p.notoriety),
+            wmc_mobile_hp_percent(p),
+        )
+        canvas.player_drawn = true
+    }
+
+    // Additive world grid at Zoom >= 4.
+    if classicuo.gumps.map_should_draw_grid(st.settings) {
+        canvas.grid_drawn = true
+        let size_f = std.f32.max(g_width.to_f32() * 1.75f32, g_height.to_f32() * 1.75f32)
+        let size = size_f.to_i32()
+        let size_zoom = (size.to_f32() / zoom).to_i32()
+        let size_zoom_half = size_zoom >> 1
+        let src_x = st.center.x + 1 - size_zoom_half
+        let src_y = st.center.y + 1 - size_zoom_half
+        let src_w = size_zoom
+        let src_h = size_zoom
+        let mut_wy = (src_y / WORLD_MAP_GRID_SKIP) * WORLD_MAP_GRID_SKIP
+        while mut_wy < src_y + src_h {
+            let p0 = wmc_world_to_gump(st, gx, gy, half_w, half_h, src_x, mut_wy)
+            let p1 = wmc_world_to_gump(st, gx, gy, half_w, half_h, src_x + src_w, mut_wy)
+            wmc_draw_line_add(
+                mut canvas.pixels,
+                canvas.width,
+                canvas.height,
+                clip,
+                p0.x,
+                p0.y,
+                p1.x,
+                p1.y,
+                WORLD_MAP_GRID_ADD,
+            )
+            mut_wy += WORLD_MAP_GRID_SKIP
+        }
+        let mut_wx = (src_x / WORLD_MAP_GRID_SKIP) * WORLD_MAP_GRID_SKIP
+        while mut_wx < src_x + src_w {
+            let p0 = wmc_world_to_gump(st, gx, gy, half_w, half_h, mut_wx, src_y)
+            let p1 = wmc_world_to_gump(st, gx, gy, half_w, half_h, mut_wx, src_y + src_h)
+            wmc_draw_line_add(
+                mut canvas.pixels,
+                canvas.width,
+                canvas.height,
+                clip,
+                p0.x,
+                p0.y,
+                p1.x,
+                p1.y,
+                WORLD_MAP_GRID_ADD,
+            )
+            mut_wx += WORLD_MAP_GRID_SKIP
+        }
+    }
+
+    // Coordinate text spans.
+    if s.state.world.player() is .Some(p) {
+        if st.settings.show_coordinates {
+            let text = "${p.x.to_i32()}, ${p.y.to_i32()} (${p.z.to_i32()}) [${st.settings.zoom_index}]"
+            if st.settings.show_sextant_coordinates {
+                if classicuo.game.format_string(
+                    classicuo.game.Point.new(p.x.to_i32(), p.y.to_i32()),
+                    st.map_index.to_u32(),
+                    st.map_width,
+                    st.map_height,
+                ) is .Some(sext) {
+                    text.push("\n")
+                    text.push(sext)
+                }
+            }
+            wmc_push_text(mut canvas, text, gx + 5, gy + 5, 0xFFFFu16, 3u8, 40, false)
+        }
+        if st.settings.show_mouse_coordinates {
+            if st.last_mouse_position is .Some(mouse) {
+                let world = classicuo.gumps.map_canvas_to_world(
+                    st.settings,
+                    st.center,
+                    mouse.x,
+                    mouse.y,
+                )
+                let mut_mouse = "${world.x} ${world.y}"
+                if st.settings.show_sextant_coordinates {
+                    if classicuo.game.format_string(
+                        classicuo.game.Point.new(world.x, world.y),
+                        st.map_index.to_u32(),
+                        st.map_width,
+                        st.map_height,
+                    ) is .Some(sext) {
+                        mut_mouse.push("\n")
+                        mut_mouse.push(sext)
+                    }
+                }
+                let (_, th) = wmc_text_size(s, 3u8, mut_mouse)
+                let my = gy + canvas.height - th - 15
+                wmc_push_text(mut canvas, mut_mouse, gx + 5, my, 0xFFFFu16, 3u8, 40, false)
+            }
+        }
+    }
+
+    canvas
+}
+
+pub fn Session.world_map_canvas(s: Session) -> Option<WorldMapCanvas> {
+    if s.world_map_canvas is .Some(c) {
+        return .Some(c.clone())
+    }
+    .None
+}
+
+pub fn Session.world_map_canvas_pixels(s: Session) -> Option<Vec<u32>> {
+    if s.world_map_canvas is .Some(c) {
+        return .Some(c.pixels.clone())
+    }
+    .None
+}

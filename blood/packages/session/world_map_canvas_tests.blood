@@ -1,0 +1,370 @@
+// Deterministic tests for the session world-map software canvas (map pixels,
+// markers, player/party/mobile/WMapEntity dots, grid, flip/pan/zoom, live map
+// updates and map patches).
+
+namespace classicuo.session
+
+priv fn wmc_test_radar() -> Vec<u8> {
+    let radar = Vec.zeroed_u8(512u64 * 2u64)
+    radar.put_u16_le(0u64, 0x7C00u16)
+    radar.put_u16_le(5u64 * 2u64, 0x001Fu16)
+    radar.put_u16_le(10u64 * 2u64, 0x03E0u16)
+    radar
+}
+
+priv fn wmc_test_map_bytes(blocks: u64, tile: u16) -> Vec<u8> {
+    let map = Vec.zeroed_u8(blocks * classicuo.assets.MAP_BLOCK_SIZE)
+    for block in 0..blocks {
+        let base = block * classicuo.assets.MAP_BLOCK_SIZE + 4u64
+        for cell in 0..64u64 {
+            map.put_u16_le(base + cell * 3u64, tile)
+        }
+    }
+    map
+}
+
+priv fn wmc_test_dataset(tile: u16) -> classicuo.asset_set.UODataSet needs { std.sys.Fs } {
+    let opts = classicuo.asset_set.AssetSetOptions.new()
+    opts.version = classicuo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    opts.add_preload("map0.mul", wmc_test_map_bytes(32u64, tile))
+    opts.add_preload("staidx0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE))
+    opts.add_preload("statics0.mul", Vec.new<u8>())
+    opts.add_preload("tiledata.mul", Vec.zeroed_u8(
+        512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE + classicuo.assets.OLD_STATIC_GROUP_SIZE,
+    ))
+    opts.add_preload("hues.mul", Vec.zeroed_u8(classicuo.assets.HUES_GROUP_SIZE))
+    opts.add_preload("radarcol.mul", wmc_test_radar())
+    classicuo.asset_set.UODataSet.load(opts)
+}
+
+priv fn wmc_test_profile() -> classicuo.configuration.Profile {
+    let p = classicuo.configuration.Profile.new()
+    p.world_map_width = 64
+    p.world_map_height = 64
+    p.world_map_zoom_index = 4
+    p.world_map_flip_map = false
+    p.world_map_show_markers = true
+    p.world_map_show_markers_names = false
+    p.world_map_show_mobiles = true
+    p.world_map_show_multis = false
+    p.world_map_show_party = true
+    p.world_map_show_coordinates = false
+    p.world_map_show_mouse_coordinates = false
+    p.world_map_show_player_name = false
+    p.world_map_show_player_bar = false
+    p.world_map_show_group_name = false
+    p.world_map_show_group_bar = false
+    p.world_map_show_grid_if_zoomed = false
+    p.world_map_free_view = false
+    p
+}
+
+priv fn wmc_test_set_player(mut s: Session, x: u16, y: u16) {
+    if s.state.world.mobiles.get_cloned(0x1122_3344u64) is .Some(p) {
+        p.x = x
+        p.y = y
+        let _ = s.state.world.mobiles.insert(0x1122_3344u64, p)
+    }
+}
+
+priv fn wmc_test_add_mobile(
+    mut s: Session,
+    serial: u64,
+    x: u16,
+    y: u16,
+    name: str,
+    notoriety: classicuo.game.NotorietyFlag,
+) {
+    let m = classicuo.world.WorldMobile.new(serial)
+    m.x = x
+    m.y = y
+    m.name = name.clone()
+    m.notoriety = notoriety
+    m.distance = 1
+    m.hits = 80u16
+    m.hits_max = 100u16
+    let _ = s.state.world.mobiles.insert(serial, m)
+}
+
+priv fn wmc_test_add_marker(mut s: Session, x: i32, y: i32, color_name: str) {
+    if s.world_map_state() is .Some(st0) {
+        let st = st0
+        let marker = classicuo.gumps.MapMarker {
+            name: "Spot",
+            x,
+            y,
+            map_id: st.map_index,
+            color: classicuo.gumps.map_color_packed(color_name),
+            icon_name: "",
+            zoom_index: 3,
+            color_name: color_name.clone(),
+        }
+        st.marker_files[0].markers.push(marker)
+        s.world_map_state = .Some(st)
+    }
+}
+
+priv fn wmc_test_set_party(mut s: Session, player_serial: u32, member_serial: u32) {
+    let bytes: Vec<u8> = []
+    bytes.push_byte(1)
+    bytes.push_byte(2)
+    bytes.push_u32_be(player_serial)
+    bytes.push_u32_be(member_serial)
+    let reader = classicuo.io.StackDataReader.new(bytes.view_of())
+    let party = s.ctx3.party
+    let _ = party.parse_packet(mut reader, player_serial, 0x44u16, false)
+    s.ctx3.party = party
+}
+
+priv fn wmc_test_has_point(
+    c: WorldMapCanvas,
+    kind: WorldMapCanvasPointKind,
+    serial: u64,
+) -> bool {
+    for i in 0..c.points.len() {
+        let p = c.points[i]
+        if p.kind == kind && p.serial == serial {
+            return true
+        }
+    }
+    false
+}
+
+test "session world map canvas composites dataset map markers mobiles party and wmap dots" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        s.set_profile(wmc_test_profile())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        wmc_test_set_player(mut s, 16u16, 16u16)
+        let player_serial = 0x1122_3344u32
+        let party_serial = 0x0000_0077u32
+        // Guild WMap entity at (16, 12).
+        let wopts = classicuo.game.WorldMapUpdateOptions {
+            is_guild: true,
+            from_packet: true,
+            enabled: true,
+        }
+        let _ = s.ctx2.wmap.add_or_update(
+            0x0000_0099u64,
+            16,
+            12,
+            75,
+            0,
+            .Some("GuildMate"),
+            1000u64,
+            wopts,
+        )
+        // Non-ally mobile at (16, 20).
+        wmc_test_add_mobile(mut s, 0x0000_0055u64, 16u16, 20u16, "Orc", .Enemy)
+        // Party member mobile at (12, 16).
+        wmc_test_set_party(mut s, player_serial, party_serial)
+        wmc_test_add_mobile(mut s, party_serial.to_u64(), 12u16, 16u16, "Pal", .Ally)
+        s.set_dataset(wmc_test_dataset(5u16))
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+
+        assert s.request_action(.OpenWorldMap)
+        let _ = s.tick(16.0f32)
+        wmc_test_add_marker(mut s, 20, 16, "red")
+        ses_world_map_request_update(mut s)
+        let _ = s.tick(16.0f32)
+        let c = s.world_map_canvas() ?? return
+        assert c.width == 64 && c.height == 64
+        assert c.x == 100 && c.y == 100
+        assert c.pixels.len() == 4096u64
+        assert c.map_index == 0 && c.map_width == 64 && c.map_height == 32
+        assert c.center.x == 16 && c.center.y == 16
+        assert c.zoom_index == 4 && !c.flip_map
+        assert c.data_revision == s.map_data_revision()
+        assert c.render_revision == s.world_map_revision()
+
+        // Border is transparent; viewport corner outside the map is black.
+        assert c.pixel(0, 0) == .Some(0u32)
+        assert c.pixel(4, 4) == .Some(0xFF00_0000u32)
+        // Land tile 5 -> radar index 5 blue around the player.
+        let blue = classicuo.utility.color16_to_32(0x801Fu16) | 0xFF00_0000u32
+        assert c.pixel(29, 29) == .Some(blue)
+
+        // Canvas player/marker/mobile/party/WMapEntity points.
+        assert c.player_drawn
+        assert wmc_test_has_point(c, .Player, 0x1122_3344u64)
+        assert c.marker_count == 1u64
+        assert wmc_test_has_point(c, .Marker, 0u64)
+        assert c.mobile_count == 1u64
+        assert wmc_test_has_point(c, .Mobile, 0x0000_0055u64)
+        assert c.party_count == 2u64
+        assert wmc_test_has_point(c, .Party, party_serial.to_u64())
+        assert c.wmap_entity_count == 1u64
+        assert wmc_test_has_point(c, .WMapEntity, 0x0000_0099u64)
+
+        // Distinct dot pixels at the fixed zoom-1 layout.
+        assert c.pixel(32, 32) == .Some(0xFFFF_FFFFu32) // player
+        assert c.pixel(36, 32) == .Some(classicuo.gumps.map_color_packed("red"))
+        assert c.pixel(32, 36) == .Some(0xFF00_00FFu32) // red mobile
+        assert c.pixel(28, 32) == .Some(0xFF00_FFFFu32) // yellow party
+        assert c.pixel(32, 28) == .Some(0xFF32_CD32u32) // lime green guild entity
+
+        // Hidden marker file suppresses plotting.
+        if s.world_map_state() is .Some(st0) {
+            let st = st0
+            st.marker_files[0].hidden = true
+            s.world_map_state = .Some(st)
+        }
+        ses_world_map_request_update(mut s)
+        let _ = s.tick(16.0f32)
+        let c2 = s.world_map_canvas() ?? return
+        assert c2.marker_count == 0u64
+        assert !wmc_test_has_point(c2, .Marker, 0u64)
+    }
+}
+
+test "session world map canvas zoom grid flip pan and coordinate texts" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        let p = wmc_test_profile()
+        p.world_map_zoom_index = 7 // 4.0 -> grid threshold
+        p.world_map_show_grid_if_zoomed = true
+        p.world_map_show_coordinates = true
+        p.world_map_flip_map = false
+        s.set_profile(p)
+        assert ses_stage_login(mut s, 0x1122_3344)
+        wmc_test_set_player(mut s, 16u16, 16u16)
+        s.set_dataset(wmc_test_dataset(5u16))
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert s.request_action(.OpenWorldMap)
+        let _ = s.tick(16.0f32)
+        wmc_test_add_marker(mut s, 20, 16, "red")
+        ses_world_map_request_update(mut s)
+        let _ = s.tick(16.0f32)
+        let c1 = s.world_map_canvas() ?? return
+        assert c1.grid_drawn
+        assert c1.zoom_index == 7
+        // Additive grid lightens opaque interior pixels.
+        let saw_grid_change = false
+        for y in 4i32..60 {
+            for x in 4i32..60 {
+                if c1.pixel(x, y) is .Some(v) {
+                    let r = (v & 255u32).to_u8()
+                    let g = ((v >> 8) & 255u32).to_u8()
+                    let b = ((v >> 16) & 255u32).to_u8()
+                    if r > 0u8 && g > 0u8 && b > 0u8 {
+                        saw_grid_change = true
+                    }
+                }
+            }
+        }
+        assert saw_grid_change
+        assert c1.texts.len() >= 1u64
+        let saw_coords = false
+        for t in c1.texts {
+            if t.text.contains("16, 16 (0) [7]") {
+                saw_coords = true
+            }
+        }
+        assert saw_coords
+
+        // Disabling grid refreshes to a different pixel buffer.
+        assert s.world_map_trigger_option(classicuo.gumps.MAP_OPT_SHOW_GRID_IF_ZOOMED)
+        let _ = s.tick(16.0f32)
+        let c2 = s.world_map_canvas() ?? return
+        assert !c2.grid_drawn
+        assert c2.pixels != c1.pixels
+
+        // Flip map changes the sampled canvas and flag.
+        assert s.world_map_trigger_option(classicuo.gumps.MAP_OPT_FLIP_MAP)
+        let _ = s.tick(16.0f32)
+        let c3 = s.world_map_canvas() ?? return
+        assert c3.flip_map
+        assert c3.pixels != c2.pixels
+
+        // Wheel zoom changes zoom index and rebuilds canvas.
+        s.world_map_mouse_wheel(.WheelScrollDown)
+        let _ = s.tick(16.0f32)
+        let c4 = s.world_map_canvas() ?? return
+        assert c4.zoom_index == 6 && c4.flip_map
+
+        // Panning with free view changes centre and canvas.
+        s.world_map_go_to_marker(20, 18, false)
+        let _ = s.tick(16.0f32)
+        let c5 = s.world_map_canvas() ?? return
+        assert c5.center.x == 20 && c5.center.y == 18
+        assert c5.pixels != c4.pixels
+    }
+}
+
+test "session world map canvas refreshes after ultima live and map patch updates" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(classicuo.configuration.Settings.new())
+        let p = wmc_test_profile()
+        p.world_map_show_markers = false
+        s.set_profile(p)
+        assert ses_stage_login(mut s, 0x1122_3344)
+        wmc_test_set_player(mut s, 3u16, 3u16)
+        s.set_dataset(wmc_test_dataset(0u16))
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+        assert s.request_action(.OpenWorldMap)
+        let _ = s.tick(16.0f32)
+        let c0 = s.world_map_canvas() ?? return
+        let red = classicuo.utility.color16_to_32(0xFC00u16) | 0xFF00_0000u32
+        // Player tile is tile 0 red (player dot covers exact centre); sample near it.
+        assert c0.pixel(29, 29) == .Some(red)
+        let data_rev = s.map_data_revision()
+
+        // UltimaLive live map block writes land tile 5 (blue) at world (0,0),
+        // which is the visible pixel 3 tiles left/up from the player centre.
+        let files = classicuo.world.UltimaLiveMapFiles.new()
+        files.map = Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE)
+        let base = 4u64 + (0u64 * 8u64 + 0u64) * 3u64
+        files.map.put_u16_le(base, 5u16)
+        files.staidx = Vec.filled<u8>(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE, 0xFF)
+        files.statics = Vec.new<u8>()
+        s.set_ultima_live_files(0, move files)
+        assert s.map_data_revision() > data_rev
+        ses_world_map_request_update(mut s)
+        let _ = s.tick(16.0f32)
+        let c1 = s.world_map_canvas() ?? return
+        assert c1.data_revision == s.map_data_revision()
+        let blue = classicuo.utility.color16_to_32(0x801Fu16) | 0xFF00_0000u32
+        assert c1.pixel(29, 29) == .Some(blue)
+        assert c1.pixels != c0.pixels
+
+        // Map patch packet replaces block 0 with blue tile 5 bytes.
+        let map_difl: Vec<u8> = []
+        map_difl.push_u32_le(0)
+        // Start from the zeroed preload map so patch bytes are visible.
+        let s2 = Session.new(classicuo.configuration.Settings.new())
+        let p2 = wmc_test_profile()
+        p2.world_map_show_markers = false
+        s2.set_profile(p2)
+        assert ses_stage_login(mut s2, 0x1122_3344)
+        wmc_test_set_player(mut s2, 3u16, 3u16)
+        s2.set_dataset(wmc_test_dataset(0u16))
+        s2.add_map_patch_files(classicuo.assets.MapPatchFiles.new(
+            map_difl,
+            wmc_test_map_bytes(1u64, 5u16),
+            [],
+            [],
+            [],
+        ))
+        let _ = s2.drain_events()
+        let _ = s2.drain_outgoing()
+        assert s2.request_action(.OpenWorldMap)
+        let _ = s2.tick(16.0f32)
+        let c_before = s2.world_map_canvas() ?? return
+        assert c_before.pixel(29, 29) == .Some(red)
+        let patch_body: Vec<u8> = []
+        patch_body.push_u16_be(0x18)
+        patch_body.push_u32_be(1)
+        patch_body.push_u32_be(0)
+        patch_body.push_u32_be(1)
+        assert ses_inject(mut s2, 0xBF, patch_body) == 1
+        assert s2.map_data_revision() > 0u64
+        let _ = s2.tick(16.0f32)
+        let c_patch = s2.world_map_canvas() ?? return
+        assert c_patch.pixels != c_before.pixels
+        assert c_patch.pixel(29, 29) == .Some(blue)
+    }
+}
