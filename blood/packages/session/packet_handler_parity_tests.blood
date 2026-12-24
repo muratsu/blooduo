@@ -1,0 +1,376 @@
+// Deterministic tests for handler/session parity gaps in packets 0x53/0x82/0x85/
+// 0x86/0x8C/0xAF/0xBF/0xD1/0xD6/0xDC/0xDF.
+
+namespace classicuo.session
+
+priv fn php_cliloc_loader(entries: [(i32, str)]) -> classicuo.assets.ClilocLoader {
+    let payload: Vec<u8> = Vec.new()
+    payload.push_u32_le(0)
+    payload.push_u16_le(0)
+    for entry in entries {
+        payload.push_u32_le(entry.0.to_u32())
+        payload.push_byte(0)
+        payload.push_u16_le(entry.1.len().to_u16() + 1)
+        payload.push_str(entry.1)
+        payload.push_byte(0)
+        payload.push_u32_le(0)
+    }
+    classicuo.assets.ClilocLoader.from_payload(payload.view_of())
+}
+
+priv fn php_has_event_message(events: [SessionEvent]) -> bool {
+    for ev in events {
+        if ev is .Message { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn php_count_log(events: [SessionEvent], text: str) -> u64 {
+    let count: u64 = 0
+    for ev in events {
+        if ev is .Log { message } {
+            if message == text {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+test "packet_parity logout town gate and quit question answer paths" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // Gate off: 0xD1 is consumed but does not read the reply byte or disconnect.
+    let d1: Vec<u8> = Vec.new()
+    d1.push_byte(1)
+    assert ses_inject(mut s, 0xD1, d1) == 1
+    assert s.connected
+    let _ = s.drain_events()
+
+    // Gate on: reply 0 logs the server "NO!" warning and stays connected.
+    s.p5.features.flags = classicuo.game.CLF_OWERWRITE_CONFIGURATION_BUTTON
+    s.game.disconnection_requested = true
+    let no: Vec<u8> = Vec.new()
+    no.push_byte(0)
+    assert ses_inject(mut s, 0xD1, no) == 1
+    assert s.connected
+    let no_events = s.drain_events()
+    let saw_no = false
+    for ev in no_events {
+        if ev is .Log { message } {
+            if message.contains("answered 'NO!'") {
+                saw_no = true
+            }
+        }
+    }
+    assert saw_no
+
+    // Gate on with yes disconnects and returns to the login scene.
+    let yes: Vec<u8> = Vec.new()
+    yes.push_byte(1)
+    assert ses_inject(mut s, 0xD1, yes) == 1
+    assert !s.connected
+    assert s.phase == .Login && s.scene == .Login
+    let yes_events = s.drain_events()
+    let saw_disconnect = false
+    let saw_scene = false
+    for ev in yes_events {
+        if ev is .Disconnected {
+            saw_disconnect = true
+        }
+        if ev is .SceneChanged { scene } {
+            if scene == .Login {
+                saw_scene = true
+            }
+        }
+    }
+    assert saw_disconnect && saw_scene
+
+    // Quit question: flag off disconnects without 0xD1; flag on sets request + sends 0xD1.
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    let _ = s2.drain_events()
+    let _ = s2.drain_outgoing()
+    let qgid = ses_misc_open_quit_question(mut s2)
+    assert qgid != 0u64
+    let qkeys = s2.misc_question_states.keys_view().to_vec()
+    let ok_button = if s2.misc_question_states.get_cloned(qkeys[0]) is .Some(q) {
+        q.gump.ok_button
+    } else {
+        0u64
+    }
+    assert ok_button != 0u64
+    assert s2.ui_click_control(ok_button)
+    assert !s2.connected
+    assert ses_find_outgoing(s2.drain_outgoing(), 0xD1) is .None
+
+    let s3 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s3, 0x1122_3344)
+    let _ = s3.drain_outgoing()
+    s3.p5.features.flags = classicuo.game.CLF_OWERWRITE_CONFIGURATION_BUTTON
+    let _ = ses_misc_open_quit_question(mut s3)
+    let qk3 = s3.misc_question_states.keys_view().to_vec()
+    let ok3 = if s3.misc_question_states.get_cloned(qk3[0]) is .Some(q) {
+        q.gump.ok_button
+    } else {
+        0u64
+    }
+    assert s3.ui_click_control(ok3)
+    assert s3.game.disconnection_requested
+    assert ses_find_outgoing(s3.drain_outgoing(), 0xD1) is .Some(_)
+}
+
+test "packet_parity OPLInfo reuses session OPL revision" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    s.state.cliloc_requests.clear()
+    s.p5.features.tooltips_enabled = true
+    let serial: u32 = 0x4000_0042
+    s.ctx2.opl.add(serial, 5, "Name", "Data", 0, [])
+
+    let same: Vec<u8> = Vec.new()
+    same.push_u32_be(serial)
+    same.push_u32_be(5)
+    assert ses_inject(mut s, 0xDC, same) == 1
+    assert !s.state.cliloc_requests.contains(serial)
+
+    let diff: Vec<u8> = Vec.new()
+    diff.push_u32_be(serial)
+    diff.push_u32_be(6)
+    assert ses_inject(mut s, 0xDC, diff) == 1
+    assert s.state.cliloc_requests.contains(serial)
+}
+
+test "packet_parity display death auto opens corpses when profile enabled" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    s.profile.auto_open_corpses = true
+    s.profile.corpse_open_options = 0
+    s.game.use_item_queue.clear()
+
+    let dead_mobile: u32 = 0x1122_3350
+    let mob = classicuo.world.WorldMobile.new(dead_mobile.to_u64())
+    mob.graphic = 0x0190
+    mob.x = 1001
+    mob.y = 1000
+    let _ = s.state.world.add_mobile(mob)
+    let corpse_serial: u32 = 0x4000_0300
+    let corpse = classicuo.world.WorldItem.new(corpse_serial.to_u64())
+    corpse.graphic = 0x2006
+    corpse.x = 1001
+    corpse.y = 1000
+    let _ = s.state.world.add_item(corpse)
+
+    let death: Vec<u8> = Vec.new()
+    death.push_u32_be(dead_mobile)
+    death.push_u32_be(0)
+    death.push_u32_be(0)
+    assert ses_inject(mut s, 0xAF, death) == 1
+    if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(p) {
+        assert p.auto_opened_corpses.contains(corpse_serial.to_u64())
+    } else {
+        assert false
+    }
+}
+
+test "packet_parity delayed click mouse position drives popup placement" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    s.extras.delayed_click.last_mouse_x = 123
+    s.extras.delayed_click.last_mouse_y = 456
+
+    let body: Vec<u8> = Vec.new()
+    body.push_u16_be(0x14)
+    body.push_u16_be(2)
+    body.push_u32_be(0x77)
+    body.push_byte(2)
+    body.push_u32_be(100)
+    body.push_u16_be(1)
+    body.push_u16_be(0)
+    body.push_u32_be(200)
+    body.push_u16_be(2)
+    body.push_u16_be(1)
+    assert ses_inject(mut s, 0xBF, body) == 1
+    let popup = s.popup_menu() ?? {
+        assert false
+        return
+    }
+    assert s.p5.ui.controls[popup.id].x == 123
+    assert s.p5.ui.controls[popup.id].y == 456
+}
+
+test "packet_parity world clear resets quest arrow serial cache" {
+    let settings = classicuo.configuration.Settings.new()
+    let s = Session.with_version(settings, classicuo.utility.CV_7090)
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let serial: u32 = 5
+    let arrow: Vec<u8> = Vec.new()
+    arrow.push_byte(1)
+    arrow.push_u16_be(100)
+    arrow.push_u16_be(200)
+    arrow.push_u32_be(serial)
+    assert ses_inject(mut s, 0xBA, arrow) == 1
+    assert s.quest_arrows.contains(serial)
+
+    let actions: Vec<classicuo.scenes.LoginAction> = Vec.new()
+    actions.push(.ClearWorldEntities)
+    ses_apply_login_actions(mut s, actions)
+    assert !s.quest_arrows.contains(serial)
+    assert s.ctx3.quest_arrow_serials.len() == 0
+    let _ = s.drain_events()
+
+    let arrow2: Vec<u8> = Vec.new()
+    arrow2.push_byte(1)
+    arrow2.push_u16_be(300)
+    arrow2.push_u16_be(400)
+    arrow2.push_u32_be(serial)
+    assert ses_inject(mut s, 0xBA, arrow2) == 1
+    assert s.quest_arrows.contains(serial)
+}
+
+test "packet_parity refresh spellbook book event only when gump exists" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    s.clilocs = php_cliloc_loader([(100, "Blade")])
+    let item_serial: u32 = 0x4000_0044
+    let item = classicuo.world.WorldItem.new(item_serial.to_u64())
+    item.graphic = 0x0EED
+    let _ = s.state.world.add_item(item)
+
+    let mega: Vec<u8> = Vec.new()
+    mega.push_u16_be(1)
+    mega.push_u32_be(item_serial)
+    mega.push_u16_be(0)
+    mega.push_u32_be(7)
+    mega.push_u32_be(100)
+    mega.push_u16_be(0)
+    mega.push_u32_be(0)
+    assert ses_inject(mut s, 0xD6, mega) == 1
+    let events = s.drain_events()
+    let saw_book = false
+    for ev in events {
+        if ev is .Book { .. } {
+            saw_book = true
+        }
+    }
+    assert !saw_book
+}
+
+test "packet_parity buff debuff refreshes gump once per change" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+
+    let add: Vec<u8> = Vec.new()
+    add.push_u32_be(0x1122_3344)
+    add.push_u16_be(0x03ED)
+    add.push_u16_be(1)
+    add.push_u16_be(77)
+    add.push_u16_be(0xAAAA)
+    add.push_u16_be(88)
+    add.push_u16_be(99)
+    for _ in 0..4 {
+        add.push_byte(0)
+    }
+    add.push_u16_be(60)
+    for _ in 0..3 {
+        add.push_byte(0)
+    }
+    add.push_u32_be(0)
+    add.push_u32_be(0)
+    add.push_u32_be(0)
+    add.push_u16_be(0)
+    add.push_u16_be(0)
+    add.push_u16_be(0)
+    assert ses_inject(mut s, 0xDF, add) == 1
+    assert php_count_log(s.drain_events(), "buff_gump_refreshed") == 1
+
+    // Existing buff add does not refresh.
+    assert ses_inject(mut s, 0xDF, add) == 1
+    let same_events = s.drain_events()
+    assert php_count_log(same_events, "buff_gump_refreshed") == 0
+
+    let remove: Vec<u8> = Vec.new()
+    remove.push_u32_be(0x1122_3344)
+    remove.push_u16_be(0x03ED)
+    remove.push_u16_be(0)
+    assert ses_inject(mut s, 0xDF, remove) == 1
+    assert php_count_log(s.drain_events(), "buff_gump_refreshed") == 1
+}
+
+test "packet_parity relay ip zero and popup message clearing" {
+    let scene = classicuo.scenes.LoginScene.new()
+    let relay: Vec<u8> = Vec.new()
+    relay.push_u32_le(0)
+    relay.push_u16_be(2593)
+    relay.push_u32_be(0x1234_5678)
+    let view = relay.view_of()
+    let reader = classicuo.io.StackDataReader.new(view)
+    let actions = scene.handle_relay_server_packet(mut reader, false)
+    let ignore = false
+    for a in actions {
+        if a is .RelayConnect { ignore_relay, .. } {
+            ignore = ignore_relay
+        }
+    }
+    assert ignore
+
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert s.connect("alice", "secret")
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    s.login.current_login_step = .PopUpMessage
+    s.login.popup_message = "Notice"
+    let update: Vec<u8> = Vec.new()
+    update.push_byte(1)
+    ses_pad_ascii(mut update, "Hero", 30)
+    for _ in 0..30 {
+        update.push_byte(0)
+    }
+    assert ses_inject(mut s, 0x86, update) == 1
+    assert s.login.popup_message.is_empty()
+    assert !php_has_event_message(s.drain_events())
+}
+
+test "packet_parity login rejection delay unknown and localized cliloc" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert s.connect("alice", "secret")
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let delay: Vec<u8> = Vec.new()
+    delay.push_byte(5)
+    assert ses_inject(mut s, 0xFD, delay) == 1
+    assert s.login.login_delay_min == 40 && s.login.login_delay_max == 50
+
+    let reject13: Vec<u8> = Vec.new()
+    reject13.push_byte(13)
+    assert ses_inject(mut s, 0x53, reject13) == 1
+    assert s.login.popup_message.contains("40")
+    assert s.login.popup_message.contains("50")
+    assert s.login.login_delay_min == 0 && s.login.login_delay_max == 0
+
+    let reject11: Vec<u8> = Vec.new()
+    reject11.push_byte(11)
+    assert ses_inject(mut s, 0x53, reject11) == 1
+    assert s.login.popup_message == "Unkown error #11"
+
+    s.clilocs = php_cliloc_loader([(3000007, "Cliloc password")])
+    let reject0: Vec<u8> = Vec.new()
+    reject0.push_byte(0)
+    assert ses_inject(mut s, 0x53, reject0) == 1
+    assert s.login.popup_message == "Cliloc password"
+}
