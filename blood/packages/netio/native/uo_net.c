@@ -619,13 +619,13 @@ uint64_t uo_net_tls_server_new_p12(
 #if defined(UO_NET_APPLE)
     CFDataRef data = uo_net_cf_data(p12_der, p12_len);
     CFStringRef cfpass = CFStringCreateWithCString(kCFAllocatorDefault, pass, kCFStringEncodingUTF8);
-    const void *keys[1] = { kSecImportExportPassphrase };
-    const void *vals[1] = { cfpass };
+    const void *keys[2] = { kSecImportExportPassphrase, kSecImportToMemoryOnly };
+    const void *vals[2] = { cfpass, kCFBooleanTrue };
     CFDictionaryRef opts = CFDictionaryCreate(
         kCFAllocatorDefault,
         keys,
         vals,
-        1,
+        2,
         &kCFTypeDictionaryKeyCallBacks,
         &kCFTypeDictionaryValueCallBacks
     );
