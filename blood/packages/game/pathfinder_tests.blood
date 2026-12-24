@@ -25,6 +25,27 @@ priv fn path_is_valid(grid: PathGrid, start_x: i32, start_y: i32, steps: Vec<Pat
     true
 }
 
+priv fn path_test_land(z: i32, avg: i32) -> PathObject {
+    PathObject.land(
+        POF_IMPASSABLE_OR_SURFACE | POF_SURFACE | POF_BRIDGE,
+        z,
+        avg,
+        false,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+priv fn path_test_fill_land(mut grid: PathGrid, w: i32, h: i32, z: i32) {
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            grid.add_object(x.to_i32(), y.to_i32(), path_test_land(z, z))
+        }
+    }
+}
+
 test "pathfinder direction and cost helpers" {
     assert get_new_xy(0, 5, 5) == (5, 4)
     assert get_new_xy(1, 5, 5) == (6, 4)
@@ -198,4 +219,146 @@ test "pathfinder edge cases goal tolerance blocked goal and bounds" {
     assert find_path_limited(open_grid, 0, 0, 9, 9, 0, 0).is_none()
     assert find_path_limited(open_grid, 0, 0, 9, 9, 0, 2).is_none()
     assert find_path_limited(open_grid, 0, 0, 2, 2, 0, 100).is_some()
+}
+
+test "pathfinder terrain z clearance steps and blocked floors" {
+    let grid = PathGrid.new(4, 4)
+    path_test_fill_land(mut grid, 4, 4, 0)
+    assert grid.is_terrain()
+    assert grid.object_count(0, 0) == 1
+    assert grid.calculate_new_z(1, 0, 0, 2) is .Some(0)
+
+    // Step up by 2 is allowed, higher floors are blocked.
+    grid.set_objects(1, 0, [path_test_land(2, 2)])
+    assert grid.calculate_new_z(1, 0, 0, 2) is .Some(2)
+    grid.set_objects(1, 0, [path_test_land(5, 5)])
+    assert grid.calculate_new_z(1, 0, 0, 2).is_none()
+
+    // Dropping down is allowed.
+    grid.set_objects(1, 0, [path_test_land(-3, -3)])
+    assert grid.calculate_new_z(1, 0, 0, 2) is .Some(-3)
+
+    // Landing on a bridge uses half-height average z.
+    grid.set_objects(1, 0, [PathObject.new(POF_IMPASSABLE_OR_SURFACE | POF_SURFACE | POF_BRIDGE, 0, 2, 4)])
+    assert grid.calculate_new_z(1, 0, 0, 2) is .Some(2)
+
+    // A pure blocker without floor/surface blocks the cell.
+    grid.set_objects(1, 0, [PathObject.new(POF_IMPASSABLE_OR_SURFACE, 0, 20, 20)])
+    assert grid.calculate_new_z(1, 0, 0, 2).is_none()
+
+    // Path step z tracks terrain transitions.
+    let stairs = PathGrid.new(4, 3)
+    path_test_fill_land(mut stairs, 4, 3, 0)
+    stairs.set_objects(1, 1, [path_test_land(2, 2)])
+    stairs.set_objects(2, 1, [path_test_land(0, 0)])
+    let steps = find_path(stairs, 0, 1, 3, 1, 0) ?? []
+    assert steps.len() == 3
+    assert steps[0].z == 2 && steps[1].z == 0 && steps[2].z == 0
+}
+
+test "pathfinder terrain diagonal corner rules use z" {
+    let grid = PathGrid.new(4, 4)
+    path_test_fill_land(mut grid, 4, 4, 0)
+    // Block the east cardinal adjacent to the diagonal from (0,2) to (1,1).
+    grid.set_objects(1, 2, [path_test_land(10, 10)])
+    let walked = can_walk(grid, 0, 2, 0, 1) ?? (0, 0, 0, 255u8)
+    // The direct diagonal fails corner clearance; C# falls back to a cardinal.
+    assert walked.3 != 1
+    let steps = find_path(grid, 0, 2, 1, 1, 0) ?? []
+    assert steps.len() == 2
+    assert steps[0].direction == 0
+    assert steps[1].direction == 2
+}
+
+test "pathfinder stretch land averages per direction" {
+    let stretched = PathObject.land(7, 0, 0, true, 0, 40, 80, 120)
+    assert stretched.calculate_current_average_z(0) == 5
+    assert stretched.calculate_current_average_z(1) == 10
+    assert stretched.calculate_current_average_z(2) == 15
+    assert stretched.calculate_current_average_z(3) == 20
+
+    let grid = PathGrid.new(3, 1)
+    path_test_fill_land(mut grid, 3, 1, 0)
+    grid.set_objects(0, 0, [stretched])
+    let mm = grid.calculate_min_max_z(1, 0, 0, 2)
+    assert mm.0 == 15 && mm.1 == 17
+
+    let flat = PathObject.land(7, 0, 0, false, 0, 0, 0, 0)
+    grid.set_objects(0, 0, [flat])
+    let flat_mm = grid.calculate_min_max_z(1, 0, 0, 2)
+    assert flat_mm.0 == 0 && flat_mm.1 == 2
+}
+
+test "pathfinder step state flags doors and no diagonal" {
+    assert path_land_flags(0x10, false, false, false, .Normal) == 7
+    assert path_land_flags(0x10, false, true, false, .Normal) == 1
+    assert path_land_flags(0x10, false, false, true, .Normal) == 7
+    assert path_land_flags(0x10, false, false, true, .Flying) == 15
+    assert path_land_flags(0x10, true, false, false, .OnSeaHorse) == 7
+    assert path_land_flags(0x10, false, false, false, .OnSeaHorse) == 1
+    assert path_land_flags(0x01AE, false, false, false, .Normal) == 0
+
+    let data = TileDataInfo.new()
+    data.is_surface = true
+    data.is_bridge = true
+    data.height = 8
+    let obj = path_static_object(data, 0x0500, 10, .Normal, false) ?? PathObject.new(0, 0, 0, 0)
+    assert obj.flags == 7
+    assert obj.z == 10 && obj.average_z == 14 && obj.height == 8
+
+    let wet = TileDataInfo.new()
+    wet.is_wet = true
+    wet.height = 2
+    assert path_static_flags(wet, 0x0500, .OnSeaHorse, false) == 6
+    assert path_static_flags(wet, 0x0500, .Normal, false) == 0
+
+    let no_diag = TileDataInfo.new()
+    no_diag.is_surface = true
+    no_diag.is_no_diagonal = true
+    assert path_static_flags(no_diag, 0x0500, .Flying, false) == 11
+    assert path_static_flags(no_diag, 0x0500, .Normal, false) == 3
+
+    // Doors drop their blocking flag when smooth doors or dead/GM rules apply.
+    assert path_static_drop_flags(0x0700, true, 200, false, false, .Normal, true)
+    assert !path_static_drop_flags(0x0700, true, 200, false, false, .Normal, false)
+    assert path_static_drop_flags(0x0700, true, 200, true, false, .DeadOrGm, false)
+    assert path_static_drop_flags(0x0700, false, 0x10, false, true, .DeadOrGm, false)
+    assert path_static_drop_flags(0x3946, false, 200, false, false, .Normal, false)
+    assert path_static_drop_flags(0x3946, false, 200, false, false, .DeadOrGm, false)
+
+    // Flying `POF_NO_DIAGONAL` short-circuits CalculateNewZ within 25 z.
+    let grid = PathGrid.new(2, 1)
+    path_test_fill_land(mut grid, 2, 1, 0)
+    grid.set_objects(1, 0, [PathObject.new(POF_NO_DIAGONAL, 0, 5, 0)])
+    grid.set_step_state(.Normal)
+    assert grid.calculate_new_z(1, 0, 0, 2).is_none()
+    grid.set_step_state(.Flying)
+    assert grid.calculate_new_z(1, 0, 0, 2) is .Some(5)
+}
+
+test "pathfinder custom house bounds and player z filter" {
+    let grid = PathGrid.new(3, 3)
+    path_test_fill_land(mut grid, 3, 3, 0)
+    grid.set_objects(1, 1, [path_test_land(12, 12)])
+    assert grid.calculate_new_z(1, 1, 12, 2) is .Some(12)
+    // Inside bounds but objects below player Z are skipped.
+    grid.set_custom_house(true, .Some(HouseRect.new(0, 0, 2, 2)), 13)
+    assert grid.calculate_new_z(1, 1, 12, 2).is_none()
+    grid.set_custom_house(true, .Some(HouseRect.new(0, 0, 2, 2)), 10)
+    assert grid.calculate_new_z(1, 1, 12, 2) is .Some(12)
+    // Outside the custom-house rectangle is rejected.
+    assert grid.calculate_new_z(2, 2, 12, 2).is_none()
+    grid.set_custom_house(false, .None, 0)
+    assert grid.calculate_new_z(2, 2, 0, 2) is .Some(0)
+}
+
+test "pathfinder mobile collision rules" {
+    assert path_mobile_blocks(.Normal, false, false, false, 50, 100, 0, false, false)
+    assert !path_mobile_blocks(.Normal, false, false, false, 100, 100, 0, false, false)
+    assert !path_mobile_blocks(.DeadOrGm, false, false, false, 50, 100, 0, false, false)
+    assert !path_mobile_blocks(.Normal, true, false, false, 50, 100, 0, false, false)
+    assert !path_mobile_blocks(.Normal, false, false, true, 50, 100, 0, false, false)
+    assert !path_mobile_blocks(.Normal, false, false, false, 50, 100, 1, false, false)
+    assert !path_mobile_blocks(.Normal, false, false, false, 50, 100, 0, true, false)
+    assert !path_mobile_blocks(.Normal, false, false, false, 50, 100, 0, false, true)
 }

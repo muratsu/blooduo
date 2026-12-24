@@ -1,17 +1,274 @@
 // Headless port of ClassicUO.Game.Pathfinder.
 //
 // The C# class walks `World.Map` tiles, `GameObject`s, `ProfileManager` and the player's
-// walker. Here the world is adapted into a `PathGrid` of walkable cells with a Z value:
-// `find_path` ports the A* search (eight directions, cardinal cost 1, diagonal cost 2,
-// Chebyshev goal distance, 10000-node cap) and the pure `GetNewXY` / `CanWalk` direction
-// rules. Height clearance, bridges, multis, flying/sea-horse step states and the auto-walk
-// queue are renderer/world adapters and are not part of this module.
+// walker. Here the world is adapted into a `PathGrid` of walkable cells, per-cell
+// `PathObject`s and a Z value: `find_path` ports the A* search (eight directions,
+// cardinal cost 1, diagonal cost 2, Chebyshev goal distance, 10000-node cap) and the
+// pure `GetNewXY` / `CanWalk` / `CalculateNewZ` / `CalculateMinMaxZ` rules. Dataset
+// generation and the auto-walk/follow queues live in `classicuo.session`.
 
 namespace classicuo.game
 
 pub const PATHFINDER_MAX_NODES: u64 = 10000
 pub const STEP_COST_CARDINAL: i32 = 1
 pub const STEP_COST_DIAGONAL: i32 = 2
+
+pub const POF_IMPASSABLE_OR_SURFACE: u64 = 0x00000001
+pub const POF_SURFACE: u64 = 0x00000002
+pub const POF_BRIDGE: u64 = 0x00000004
+pub const POF_NO_DIAGONAL: u64 = 0x00000008
+
+pub const PSS_NORMAL: u8 = 0
+pub const PSS_DEAD_OR_GM: u8 = 1
+pub const PSS_ON_SEA_HORSE: u8 = 2
+pub const PSS_FLYING: u8 = 3
+
+@derive(Copy, Eq)
+pub enum PathStepState {
+    Normal
+    DeadOrGm
+    OnSeaHorse
+    Flying
+}
+
+pub fn PathStepState.code(s: PathStepState) -> u8 {
+    match s {
+        .Normal => PSS_NORMAL,
+        .DeadOrGm => PSS_DEAD_OR_GM,
+        .OnSeaHorse => PSS_ON_SEA_HORSE,
+        .Flying => PSS_FLYING,
+    }
+}
+
+pub fn PathStepState.from_code(code: u8) -> Option<PathStepState> {
+    match code {
+        PSS_NORMAL => .Some(.Normal),
+        PSS_DEAD_OR_GM => .Some(.DeadOrGm),
+        PSS_ON_SEA_HORSE => .Some(.OnSeaHorse),
+        PSS_FLYING => .Some(.Flying),
+        _ => .None,
+    }
+}
+
+/// One entry of C#'s `PathObject` list for a tile.
+@derive(Copy, Eq)
+pub struct PathObject {
+    pub flags: u64
+    pub z: i32
+    pub average_z: i32
+    pub height: i32
+    pub is_land: bool
+    pub is_stretched: bool
+    pub y_top: i32
+    pub y_right: i32
+    pub y_bottom: i32
+    pub y_left: i32
+}
+
+pub fn PathObject.new(flags: u64, z: i32, average_z: i32, height: i32) -> PathObject {
+    PathObject {
+        flags,
+        z,
+        average_z,
+        height,
+        is_land: false,
+        is_stretched: false,
+        y_top: 0,
+        y_right: 0,
+        y_bottom: 0,
+        y_left: 0,
+    }
+}
+
+pub fn PathObject.land(
+    flags: u64,
+    min_z: i32,
+    average_z: i32,
+    is_stretched: bool,
+    y_top: i32,
+    y_right: i32,
+    y_bottom: i32,
+    y_left: i32,
+) -> PathObject {
+    PathObject {
+        flags,
+        z: min_z,
+        average_z,
+        height: average_z - min_z,
+        is_land: true,
+        is_stretched,
+        y_top,
+        y_right,
+        y_bottom,
+        y_left,
+    }
+}
+
+priv fn PathObject.get_direction_z(o: PathObject, direction: i32) -> i32 {
+    if direction == 1 {
+        o.y_right >> 2
+    } else if direction == 2 {
+        o.y_bottom >> 2
+    } else if direction == 3 {
+        o.y_left >> 2
+    } else {
+        o.z
+    }
+}
+
+/// Mirrors `Land.CalculateCurrentAverageZ` using the saved Y offsets.
+pub fn PathObject.calculate_current_average_z(o: PathObject, direction: i32) -> i32 {
+    let result = o.get_direction_z(((direction >> 1) + 1) & 3)
+    if (direction & 1) != 0 {
+        result
+    } else {
+        (result + o.get_direction_z(direction >> 1)) >> 1
+    }
+}
+
+/// Mirrors the land branch of `Pathfinder.CreateItemList` (returns 0 when excluded).
+pub fn path_land_flags(
+    graphic: u16,
+    is_wet: bool,
+    is_impassable: bool,
+    is_no_diagonal: bool,
+    step_state: PathStepState,
+) -> u64 {
+    if !((graphic < 0x01AE && graphic != 2) || (graphic > 0x01B5 && graphic != 0x01DB)) {
+        return 0
+    }
+    let flags: u64 = POF_IMPASSABLE_OR_SURFACE
+    if step_state == .OnSeaHorse {
+        if is_wet {
+            return POF_IMPASSABLE_OR_SURFACE | POF_SURFACE | POF_BRIDGE
+        }
+        return flags
+    }
+    let mut_flags = flags
+    if !is_impassable {
+        mut_flags = POF_IMPASSABLE_OR_SURFACE | POF_SURFACE | POF_BRIDGE
+    }
+    if step_state == .Flying && is_no_diagonal {
+        mut_flags = mut_flags | POF_NO_DIAGONAL
+    }
+    mut_flags
+}
+
+/// Mirrors the item dropFlags branch of `Pathfinder.CreateItemList`.
+pub fn path_static_drop_flags(
+    graphic: u16,
+    is_door: bool,
+    weight: u8,
+    is_locked: bool,
+    is_gm: bool,
+    step_state: PathStepState,
+    smooth_doors: bool,
+) -> bool {
+    if step_state == .DeadOrGm && (is_door || weight <= 0x5A || (is_gm && !is_locked)) {
+        return true
+    }
+    if smooth_doors && is_door {
+        return true
+    }
+    (graphic >= 0x3946 && graphic <= 0x3964) || graphic == 0x0082
+}
+
+/// Mirrors the static/item flags branch after `DropFlags` has been resolved.
+pub fn path_static_flags(
+    data: TileDataInfo,
+    graphic: u16,
+    step_state: PathStepState,
+    drop_flags: bool,
+) -> u64 {
+    if step_state == .OnSeaHorse {
+        if data.is_wet {
+            return POF_SURFACE | POF_BRIDGE
+        }
+        return 0
+    }
+    let mut_flags: u64 = 0
+    if data.is_impassable || data.is_surface {
+        mut_flags = POF_IMPASSABLE_OR_SURFACE
+    }
+    if !data.is_impassable {
+        if data.is_surface {
+            mut_flags = mut_flags | POF_SURFACE
+        }
+        if data.is_bridge {
+            mut_flags = mut_flags | POF_BRIDGE
+        }
+    }
+    let mut_drop = drop_flags
+    if step_state == .DeadOrGm {
+        if graphic <= 0x0846 {
+            if graphic == 0x0846
+                || graphic == 0x0692
+                || (graphic > 0x06F4 && graphic <= 0x06F6)
+            {
+                mut_drop = true
+            }
+        } else if graphic == 0x0873 {
+            mut_drop = true
+        }
+    }
+    if mut_drop {
+        mut_flags = mut_flags & 0xFFFF_FFFEu64
+    }
+    if step_state == .Flying && data.is_no_diagonal {
+        mut_flags = mut_flags | POF_NO_DIAGONAL
+    }
+    mut_flags
+}
+
+/// Mirrors the non-mobile object construction in `CreateItemList`.
+pub fn path_static_object(
+    data: TileDataInfo,
+    graphic: u16,
+    z: i32,
+    step_state: PathStepState,
+    drop_flags: bool,
+) -> Option<PathObject> {
+    let flags = path_static_flags(data, graphic, step_state, drop_flags)
+    if flags == 0 {
+        return .None
+    }
+    let height = data.height
+    let mut_average = height
+    if data.is_bridge {
+        mut_average /= 2
+    }
+    .Some(PathObject.new(flags, z, mut_average + z, height))
+}
+
+/// Mirrors the mobile `PathObject` entry (`DEFAULT_CHARACTER_HEIGHT` tall).
+pub fn path_mobile_object(z: i32) -> PathObject {
+    PathObject.new(
+        POF_IMPASSABLE_OR_SURFACE,
+        z,
+        z + DEFAULT_CHARACTER_HEIGHT,
+        DEFAULT_CHARACTER_HEIGHT,
+    )
+}
+
+/// Mirrors `ignoreGameCharacters` + the mobile branch of `CreateItemList`.
+pub fn path_mobile_blocks(
+    step_state: PathStepState,
+    ignore_stamina_check: bool,
+    is_gm: bool,
+    player_ignore_characters: bool,
+    stamina: u16,
+    stamina_max: u16,
+    map_index: i32,
+    mobile_is_dead: bool,
+    mobile_ignore_characters: bool,
+) -> bool {
+    let _ = is_gm
+    let ignore_game_characters = ignore_stamina_check
+        || step_state == .DeadOrGm
+        || player_ignore_characters
+        || !(stamina < stamina_max && map_index == 0)
+    !ignore_game_characters && !mobile_is_dead && !mobile_ignore_characters
+}
 
 @derive(Copy, Eq)
 pub struct PathCell {
@@ -33,6 +290,12 @@ pub struct PathGrid {
     pub width: i32
     pub height: i32
     cells: Vec<PathCell>
+    objects: Map<u64, Vec<PathObject>>
+    terrain: bool
+    step_state: PathStepState
+    custom_house_active: bool
+    custom_house_bounds: Option<HouseRect>
+    player_z: i32
 }
 
 /// Creates a grid with every cell walkable and Z = 0.
@@ -44,7 +307,17 @@ pub fn PathGrid.new(width: i32, height: i32) -> PathGrid {
             cells.push(PathCell { walkable: true, z: 0 })
         }
     }
-    PathGrid { width, height, cells }
+    PathGrid {
+        width,
+        height,
+        cells,
+        objects: Map.new(),
+        terrain: false,
+        step_state: .Normal,
+        custom_house_active: false,
+        custom_house_bounds: .None,
+        player_z: 0,
+    }
 }
 
 pub fn PathGrid.len(g: PathGrid) -> u64 {
@@ -110,6 +383,233 @@ pub fn PathGrid.set_z(mut g: PathGrid, x: i32, y: i32, z: i32) {
         let items = g.cells.view_of_mut()
         let old_walkable = items[idx].walkable
         items[idx] = PathCell { walkable: old_walkable, z }
+    }
+}
+
+pub fn PathGrid.is_terrain(g: PathGrid) -> bool {
+    g.terrain
+}
+
+pub fn PathGrid.enable_terrain(mut g: PathGrid, enabled: bool) {
+    g.terrain = enabled
+}
+
+pub fn PathGrid.set_step_state(mut g: PathGrid, state: PathStepState) {
+    g.step_state = state
+}
+
+pub fn PathGrid.step_state(g: PathGrid) -> PathStepState {
+    g.step_state
+}
+
+pub fn PathGrid.set_custom_house(
+    mut g: PathGrid,
+    active: bool,
+    bounds: Option<HouseRect>,
+    player_z: i32,
+) {
+    g.custom_house_active = active
+    g.custom_house_bounds = bounds
+    g.player_z = player_z
+}
+
+pub fn PathGrid.add_object(mut g: PathGrid, x: i32, y: i32, obj: PathObject) {
+    if g.grid_index(x, y) is .Some(idx) {
+        let list = if g.objects.get_cloned(idx) is .Some(existing) {
+            existing
+        } else {
+            let fresh: Vec<PathObject> = Vec.new()
+            fresh
+        }
+        list.push(obj)
+        let _ = g.objects.insert(idx, move list)
+        g.terrain = true
+    }
+}
+
+pub fn PathGrid.set_objects(mut g: PathGrid, x: i32, y: i32, move objs: Vec<PathObject>) {
+    if g.grid_index(x, y) is .Some(idx) {
+        let _ = g.objects.insert(idx, move objs)
+        g.terrain = true
+    }
+}
+
+pub fn PathGrid.clear_objects(mut g: PathGrid, x: i32, y: i32) {
+    if g.grid_index(x, y) is .Some(idx) {
+        let _ = g.objects.remove(idx)
+    }
+}
+
+pub fn PathGrid.objects_at(g: PathGrid, x: i32, y: i32) -> Vec<PathObject> {
+    if g.grid_index(x, y) is .Some(idx) {
+        if g.objects.get_cloned(idx) is .Some(list) {
+            return list
+        }
+    }
+    let empty: Vec<PathObject> = Vec.new()
+    empty
+}
+
+pub fn PathGrid.object_count(g: PathGrid, x: i32, y: i32) -> u64 {
+    if g.grid_index(x, y) is .Some(idx) {
+        if g.objects.get_cloned(idx) is .Some(list) {
+            return list.len()
+        }
+    }
+    0
+}
+
+priv fn PathGrid.path_objects_at(g: PathGrid, x: i32, y: i32) -> Option<Vec<PathObject>> {
+    let .Some(idx) = g.grid_index(x, y) else {
+        return .None
+    }
+    let .Some(list) = g.objects.get_cloned(idx) else {
+        return .None
+    }
+    let out: Vec<PathObject> = Vec.with_capacity(list.len())
+    for obj in list {
+        if g.custom_house_active && obj.z < g.player_z {
+            continue
+        }
+        out.push(obj)
+    }
+    if out.len() == 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Mirrors `Pathfinder.CalculateMinMaxZ`. Returns `(minZ, maxZ)` after the +2.
+pub fn PathGrid.calculate_min_max_z(
+    g: PathGrid,
+    new_x: i32,
+    new_y: i32,
+    current_z: i32,
+    new_direction: u8,
+) -> (i32, i32) {
+    let mut_min_z: i32 = -128
+    let mut_max_z: i32 = current_z
+    let dir = new_direction & 7
+    let back = dir ^ 4
+    let (bx, by) = get_new_xy(back, new_x, new_y)
+    let .Some(list) = g.path_objects_at(bx, by) else {
+        return (mut_min_z, mut_max_z)
+    }
+    for obj in list {
+        let average_z = obj.average_z
+        if average_z <= current_z && obj.is_land && obj.is_stretched {
+            let avg_z = obj.calculate_current_average_z(dir.to_i32())
+            if mut_min_z < avg_z {
+                mut_min_z = avg_z
+            }
+            if mut_max_z < avg_z {
+                mut_max_z = avg_z
+            }
+        } else {
+            if (obj.flags & POF_IMPASSABLE_OR_SURFACE) != 0
+                && average_z <= current_z
+                && mut_min_z < average_z
+            {
+                mut_min_z = average_z
+            }
+            if (obj.flags & POF_BRIDGE) != 0 && current_z == average_z {
+                let z = obj.z
+                let height = z + obj.height
+                if mut_max_z < height {
+                    mut_max_z = height
+                }
+                if mut_min_z > z {
+                    mut_min_z = z
+                }
+            }
+        }
+    }
+    (mut_min_z, mut_max_z + 2)
+}
+
+/// Mirrors `Pathfinder.CalculateNewZ` using the grid's objects and step state.
+pub fn PathGrid.calculate_new_z(
+    g: PathGrid,
+    x: i32,
+    y: i32,
+    z_in: i32,
+    direction: u8,
+) -> Option<i32> {
+    let state = g.step_state
+    let mm = g.calculate_min_max_z(x, y, z_in, direction)
+    let mut_min_z = mm.0
+    let mut_max_z = mm.1
+    if g.custom_house_bounds is .Some(rect) {
+        if !rect.contains(x, y) {
+            return .None
+        }
+    }
+    let .Some(raw_list) = g.path_objects_at(x, y) else {
+        return .None
+    }
+    let list = raw_list.clone()
+    list.sort_by { a, b => if a.z != b.z { a.z.cmp(b.z) } else { a.height.cmp(b.height) } }
+    list.push(PathObject.new(POF_IMPASSABLE_OR_SURFACE, 128, 128, 128))
+
+    let mut_result_z: i32 = -128
+    let mut_z = z_in
+    if mut_z < mut_min_z {
+        mut_z = mut_min_z
+    }
+    let mut_current_temp_obj_z: i32 = 1000000
+    let mut_current_z: i32 = -128
+    let i: u64 = 0
+    while i < list.len() {
+        let obj = list[i]
+        if (obj.flags & POF_NO_DIAGONAL) != 0 && state == .Flying {
+            let obj_average_z = obj.average_z
+            let delta = (obj_average_z - mut_z).abs()
+            if delta <= 25 {
+                mut_result_z = if obj_average_z != -128 { obj_average_z } else { mut_current_z }
+                break
+            }
+        }
+        if (obj.flags & POF_IMPASSABLE_OR_SURFACE) != 0 {
+            let obj_z = obj.z
+            if obj_z - mut_min_z >= DEFAULT_BLOCK_HEIGHT {
+                let j = i.to_i64() - 1
+                let mut_j = j
+                while mut_j >= 0 {
+                    let temp = list[mut_j.to_u64()]
+                    if (temp.flags & (POF_SURFACE | POF_BRIDGE)) != 0 {
+                        let temp_avg = temp.average_z
+                        let surface_ok = (temp.flags & POF_SURFACE) != 0
+                        let bridge_ok =
+                            (temp.flags & POF_BRIDGE) != 0 && temp.z <= mut_max_z
+                        if temp_avg >= mut_current_z
+                            && obj_z - temp_avg >= DEFAULT_BLOCK_HEIGHT
+                            && ((temp_avg <= mut_max_z && surface_ok) || bridge_ok)
+                        {
+                            let delta = (mut_z - temp_avg).abs()
+                            if delta < mut_current_temp_obj_z {
+                                mut_current_temp_obj_z = delta
+                                mut_result_z = temp_avg
+                            }
+                        }
+                    }
+                    mut_j -= 1
+                }
+            }
+            let average_z = obj.average_z
+            if mut_min_z < average_z {
+                mut_min_z = average_z
+            }
+            if mut_current_z < average_z {
+                mut_current_z = average_z
+            }
+        }
+        i += 1
+    }
+    let _ = mut_z
+    if mut_result_z != -128 {
+        .Some(mut_result_z)
+    } else {
+        .None
     }
 }
 
@@ -182,8 +682,8 @@ pub fn direction_between(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> Opti
     }
 }
 
-/// Mirrors the destination test of `CanWalk`: diagonals require both adjacent cardinals
-/// to be walkable so paths cannot cut corners.
+/// Mirrors the destination test of `CanWalk` for flat grids: diagonals require both
+/// adjacent cardinals to be walkable so paths cannot cut corners.
 pub fn can_step(grid: PathGrid, x: i32, y: i32, direction: u8) -> bool {
     let d = direction & 7
     let (nx, ny) = get_new_xy(d, x, y)
@@ -198,6 +698,72 @@ pub fn can_step(grid: PathGrid, x: i32, y: i32, direction: u8) -> bool {
         }
     }
     true
+}
+
+/// Mirrors `Pathfinder.CanWalk`: returns the resulting `(x, y, z, direction)` or
+/// `.None`. On terrain grids diagonals use `CalculateNewZ` on the destination and
+/// both adjacent cardinals; a blocked diagonal may fall back to a cardinal direction
+/// (which A* ignores by requiring `direction == actual_direction`).
+pub fn can_walk(
+    grid: PathGrid,
+    x: i32,
+    y: i32,
+    z: i32,
+    direction: u8,
+) -> Option<(i32, i32, i32, u8)> {
+    let d = direction & 7
+    if !grid.terrain {
+        if !can_step(grid, x, y, d) {
+            return .None
+        }
+        let (nx, ny) = get_new_xy(d, x, y)
+        let nz = if grid.cell(nx, ny) is .Some(cell) { cell.z } else { z }
+        return .Some((nx, ny, nz, d))
+    }
+    let (nx, ny) = get_new_xy(d, x, y)
+    let .Some(new_z) = grid.calculate_new_z(nx, ny, z, d) else {
+        return .None
+    }
+    let mut_x = nx
+    let mut_y = ny
+    let mut_z = new_z
+    let mut_dir = d
+    let mut_passed = true
+    if is_diagonal(d) {
+        if mut_passed {
+            let i: i32 = 0
+            let offs = [1i32, -1i32]
+            while i < 2 && mut_passed {
+                let test_dir = ((d.to_i32() + offs[i.to_u64()]) & 7).to_u8()
+                let (tx, ty) = get_new_xy(test_dir, x, y)
+                if grid.calculate_new_z(tx, ty, z, test_dir) is .None {
+                    mut_passed = false
+                }
+                i += 1
+            }
+        }
+        if !mut_passed {
+            let i: i32 = 0
+            let offs = [1i32, -1i32]
+            while i < 2 && !mut_passed {
+                let test_dir = ((d.to_i32() + offs[i.to_u64()]) & 7).to_u8()
+                let (tx, ty) = get_new_xy(test_dir, x, y)
+                if grid.calculate_new_z(tx, ty, z, test_dir) is .Some(test_z) {
+                    mut_x = tx
+                    mut_y = ty
+                    mut_z = test_z
+                    mut_dir = test_dir
+                    mut_passed = true
+                }
+                i += 1
+            }
+        }
+    }
+    if mut_passed {
+        .Some((mut_x, mut_y, mut_z, mut_dir))
+    } else {
+        .None
+    }
 }
 
 @derive(Copy, Eq)
@@ -282,13 +848,12 @@ pub fn find_path_limited(
         let cur = nodes[current]
         for i in 0..8 {
             let direction = i.to_u8()
-            if !can_step(grid, cur.x, cur.y, direction) {
+            let .Some(walked) = can_walk(grid, cur.x, cur.y, cur.z, direction) else {
                 continue
             }
-            let (nx, ny) = get_new_xy(direction, cur.x, cur.y)
-            let nz = match grid.cell(nx, ny) {
-                .Some(c) => c.z,
-                .None => continue,
+            let (nx, ny, nz, actual_dir) = walked
+            if actual_dir != direction {
+                continue
             }
             let cost = step_cost(direction)
             let new_start = cur.dist_start + cost
@@ -312,14 +877,16 @@ pub fn find_path_limited(
             if existing_open is .Some(idx0) {
                 let idx = idx0
                 if nodes[idx].dist_start > new_start {
+                    // Mirrors C# `AddNodeToList` updating an existing open node.
+                    let updated_start = new_start + cost
                     nodes[idx] = PathNode {
                         closed: false,
                         x: nx,
                         y: ny,
                         z: nz,
                         direction,
-                        cost: nodes[idx].dist_goal + new_start,
-                        dist_start: new_start,
+                        cost: nodes[idx].dist_goal + updated_start,
+                        dist_start: updated_start,
                         dist_goal: nodes[idx].dist_goal,
                         parent: .Some(current),
                     }
