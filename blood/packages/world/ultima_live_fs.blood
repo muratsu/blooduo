@@ -163,6 +163,72 @@ priv fn ulfs_write_if_missing_from_source(
     false
 }
 
+/// Converts a UOP map archive (`mapNLegacyMUL.uop`) into the linear
+/// `mapN.mul` layout the shard files use. Mirrors the UOP branch commented out in
+/// `ULMapLoader.CheckForShardMapFile`: entries are resolved through the
+/// `build/mapNlegacymul/{0:D8}.dat` pattern and concatenated in index order.
+pub fn convert_uop_map_to_mul(
+    source_dir: str,
+    map_id: u8,
+    dest_path: str,
+) -> bool needs { std.sys.Fs } {
+    let name = "map${map_id}LegacyMUL.uop"
+    let .Some(from) = ulfs_source_path(source_dir, name) else { return false }
+    let raw: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(from)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(data) = raw else { return false }
+    let pattern = "build/map${map_id}legacymul/{0:D8}.dat"
+    let entries: Option<Vec<classicuo.io.UOFileIndex>> = try {
+        .Some(classicuo.io.fill_entries(data.view_of(), pattern, false)?)
+    } catch {
+        classicuo.io.UopError.BadMagic => .None,
+        classicuo.io.UopError.Truncated => .None,
+        classicuo.io.UopError.BadBlock => .None,
+        classicuo.io.UopError.BadOffset => .None,
+        classicuo.io.UopError.DuplicateHash => .None,
+    }
+    let .Some(list) = entries else { return false }
+    let out: Vec<u8> = Vec.new()
+    let wrote_any = false
+    for entry in list {
+        if !entry.is_valid() {
+            // Pattern entries are contiguous; one invalid tail past a valid entry
+            // marks the end of the archived map chunks.
+            if wrote_any {
+                break
+            }
+            continue
+        }
+        if !(entry.compression_flag is .None) {
+            return false
+        }
+        let offset = entry.offset
+        let length = entry.length.to_i64()
+        if offset < 0 || length <= 0 || offset + length > data.len().to_i64() {
+            return false
+        }
+        let start = offset.to_u64()
+        let end = (offset + length).to_u64()
+        for i in start..end {
+            out.push(data[i])
+        }
+        wrote_any = true
+    }
+    if !wrote_any {
+        return false
+    }
+    let ok = try {
+        std.sys.Fs.write(dest_path, out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
 /// Mirrors `ULMapLoader.CheckForShardMapFile`: creates a blank persistent map when the
 /// source UO map is absent, otherwise copies `mapN.mul`/`staidxN.mul`/`staticsN.mul` from
 /// `source_dir`. Missing source statics/staidx fall back to empty/blank files so a shard
@@ -183,6 +249,8 @@ pub fn check_for_shard_map_file(
             if !ulfs_copy_file(from, map_path) {
                 return false
             }
+        } else if convert_uop_map_to_mul(source_dir, map_id, map_path) {
+            // Converted `mapNLegacyMUL.uop` into the linear shard map file.
         } else {
             return create_blank_shard_map_files(shard_dir, map_id, width_blocks, height_blocks)
         }
