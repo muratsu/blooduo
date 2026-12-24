@@ -751,6 +751,186 @@ priv fn ses_plugin_player_position(mut s: Session) {
     }
 }
 
+/// Mirrors `BaseGameObject.Distance` for the entity behind a gump serial.
+/// Returns 65535 when there is no player, and INT_MAX when the entity or its
+/// root container is missing, matching `CloseRangedGumps`.
+priv fn ses_entity_distance_to_player(
+    world: classicuo.world.WorldState,
+    serial: u64,
+) -> i32 {
+    if world.player_serial is .None {
+        return 65535
+    }
+    if world.player() is .None {
+        return 65535
+    }
+    let player = world.player() ?? classicuo.world.WorldMobile.new(0)
+    let px = player.x.to_i32()
+    let py = player.y.to_i32()
+
+    match world.get_entity_kind(serial) {
+        .None => 2_147_483_647,
+        .Some(.Mobile) => {
+            let mob = world.get_mobile(serial) ?? classicuo.world.WorldMobile.new(serial)
+            classicuo.utility.distance(px, py, mob.x.to_i32(), mob.y.to_i32())
+        },
+        .Some(.Item) => {
+            if world.get_item(serial) is .None {
+                return 2_147_483_647
+            }
+            let cur = world.get_item(serial) ?? classicuo.world.WorldItem.new(serial)
+            let guard: u64 = 0
+            while classicuo.game.is_item(cur.container) && guard < 64 {
+                let parent = world.get_item(cur.container.to_u64())
+                if parent is .None {
+                    return 2_147_483_647
+                }
+                cur = parent ?? classicuo.world.WorldItem.new(0)
+                guard += 1
+            }
+            if classicuo.game.is_mobile(cur.container) {
+                let top = world.get_mobile(cur.container.to_u64())
+                if top is .None {
+                    return 2_147_483_647
+                }
+                let mob = top ?? classicuo.world.WorldMobile.new(0)
+                return classicuo.utility.distance(
+                    px,
+                    py,
+                    mob.x.to_i32(),
+                    mob.y.to_i32(),
+                )
+            }
+            classicuo.utility.distance(px, py, cur.x.to_i32(), cur.y.to_i32())
+        },
+    }
+}
+
+/// Port of `PlayerMobile.CloseBank`: clears and closes the open bank item
+/// equipped on the player's Bank layer.
+priv fn ses_close_bank(mut s: Session) {
+    let player_serial = s.state.world.player_serial
+    if player_serial is .None {
+        return
+    }
+    let ps = player_serial ?? 0
+    let ps32 = ps.to_u32()
+    let keys = s.state.world.items.keys_view().to_vec()
+    let bank_serial: Option<u64> = .None
+    for serial in keys {
+        if bank_serial is .Some(_) {
+            break
+        }
+        if s.state.world.get_item(serial) is .Some(item) {
+            if item.container == ps32 && item.layer is .Bank && !item.is_destroyed {
+                bank_serial = .Some(serial)
+            }
+        }
+    }
+    let .Some(bank64) = bank_serial else { return }
+    let bank = s.state.world.get_item(bank64) ?? classicuo.world.WorldItem.new(bank64)
+    let extra = s.state.item_extra(bank64.to_u32())
+    let opened = extra.opened
+        || s.p5.opened_items.contains(bank64)
+        || s.ctx2.opened_items.contains(bank64)
+    if !opened {
+        return
+    }
+    let children = bank.children.clone()
+    for child in children {
+        let _ = s.state.world.remove_item(child, true)
+        s.state.item_extras.remove(child.to_u32())
+        let _ = s.p5.item_extras.remove(child)
+    }
+    ses2_remove_gump_by_serial(mut s, bank64.to_u32(), .Container)
+    let new_extra = s.state.item_extra(bank64.to_u32())
+    new_extra.opened = false
+    s.state.set_item_extra(bank64.to_u32(), new_extra)
+    let _ = s.p5.opened_items.remove(bank64)
+    let _ = s.ctx2.opened_items.remove(bank64)
+    let _ = s.state.world.set_item_root_container(bank64, 0)
+}
+
+/// Port of `PlayerMobile.CloseRangedGumps`: closes paperdolls/maps/spellbooks
+/// whose entity vanished, trading/shop gumps beyond view range and container
+/// gumps beyond the on-ground opening range.
+priv fn ses_close_ranged_gumps(mut s: Session) {
+    let world = s.state.world.clone()
+    let count = s.p5.ui.controls.len()
+    for i in 0..count {
+        if i >= s.p5.ui.controls.len() || s.p5.ui.controls[i].is_disposed {
+            continue
+        }
+        if s.p5.ui.controls[i].kind != .Gump {
+            continue
+        }
+        let kind = s.p5.ui.controls[i].gump_type
+        if kind == .PaperDoll {
+            let entity_serial = s.p5.ui.controls[i].server_serial.to_u64()
+            if world.get_entity_kind(entity_serial) is .None {
+                ui10_remember_gump_position(mut s, i)
+                let x = s.p5.ui.controls[i].x
+                let y = s.p5.ui.controls[i].y
+                let _ = s.ctx2.ui.saved_positions.insert(
+                    entity_serial,
+                    classicuo.packets.PacketPosition { x, y },
+                )
+                s.p5.ui.dispose(i)
+                let _ = s.paperdoll_states.remove(i)
+                s.events.push(SessionEvent.GumpDisposed { gump: i })
+            }
+        } else if kind == .Container {
+            let container_serial: u32 = if s.container_states.get_cloned(i) is .Some(cg) {
+                cg.serial
+            } else {
+                s.p5.ui.controls[i].server_serial
+            }
+            let dist = ses_entity_distance_to_player(world, container_serial.to_u64())
+            if dist > classicuo.game.MAX_CONTAINER_OPENED_ON_GROUND_RANGE {
+                s.p5.ui.dispose(i)
+                let _ = s.container_states.remove(i)
+                s.events.push(SessionEvent.GumpDisposed { gump: i })
+            }
+        } else if s.trading_states.contains(i) {
+            let local = s.p5.ui.controls[i].local_serial
+            let dist = ses_entity_distance_to_player(world, local.to_u64())
+            if dist > classicuo.game.MIN_VIEW_RANGE {
+                let _ = ses_trading_dispose(mut s, local, true, true)
+            }
+        } else if s.shop_states.get_cloned(i) is .Some(shop) {
+            let dist = ses_entity_distance_to_player(world, shop.serial.to_u64())
+            if dist > classicuo.game.MIN_VIEW_RANGE {
+                let vendor = shop.serial
+                s.p5.ui.dispose(i)
+                ses_shop_cleanup_disposed(mut s, i, vendor)
+                s.events.push(SessionEvent.GumpDisposed { gump: i })
+            }
+        }
+    }
+
+    let spellbook_keys = s.spellbook_states.keys_view().to_vec()
+    for gid in spellbook_keys {
+        if s.spellbook_states.get_cloned(gid) is .Some(book) {
+            if world.get_entity_kind(book.local_serial.to_u64()) is .None {
+                let _ = ses_spellbook_dispose(mut s, book.local_serial)
+            }
+        }
+    }
+
+    let map_keys = s.map_gump_states.keys_view().to_vec()
+    for serial in map_keys {
+        if world.get_entity_kind(serial) is .None {
+            if s.map_gump_states.get_cloned(serial) is .Some(st) {
+                if st.id < s.p5.ui.controls.len() && !s.p5.ui.controls[st.id].is_disposed {
+                    s.p5.ui.dispose(st.id)
+                }
+                let _ = s.map_gump_states.remove(serial)
+                s.events.push(SessionEvent.GumpDisposed { gump: st.id })
+            }
+        }
+    }
+}
+
 priv fn ses_apply_packet5_actions(
     mut s: Session,
     move actions: Vec<classicuo.packets.PacketAction5>,
@@ -805,7 +985,8 @@ priv fn ses_apply_packet5_actions(
                 ses_apply_packet_action(mut s, updated_actions)
             },
             .CloseBank { serial } => {
-                ses2_remove_gump_by_serial(mut s, serial.to_u32(), .Container)
+                let _ = serial
+                ses_close_bank(mut s)
             },
             .SingleClick { serial } => {
                 let events = classicuo.world.single_click(mut s.state.world, serial)
@@ -910,18 +1091,30 @@ priv fn ses_apply_packet5_actions(
                 let _ = serial
                 s.walk_sequence = 0
                 s.state.walker.reset()
-                if s.state.world.player_serial is .Some(ps) {
-                    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
-                        p.x = x.to_u16()
-                        p.y = y.to_u16()
-                        p.z = z
-                        let _ = s.state.world.mobiles.insert(ps, p)
+                // C# `Walker.DenyWalk(seq, -1, -1, -1)` only resets walker state;
+                // coordinates/range are applied only when x != -1.
+                if x != -1 {
+                    s.state.world.range_x = x
+                    s.state.world.range_y = y
+                    if s.state.world.player_serial is .Some(ps) {
+                        if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+                            p.x = x.to_u16()
+                            p.y = y.to_u16()
+                            p.z = z
+                            let _ = s.state.world.mobiles.insert(ps, p)
+                        }
                     }
+                    s.events.push(SessionEvent.PlayerEnteredWorld {
+                        serial: s.state.world.player_serial ?? 0,
+                        x: x.to_u16(),
+                        y: y.to_u16(),
+                        z,
+                    })
                 }
                 s.events.push(SessionEvent.WalkDenied {
                     sequence,
-                    x: x.to_u16(),
-                    y: y.to_u16(),
+                    x: x.to_i16().to_u16(),
+                    y: y.to_i16().to_u16(),
                     z,
                 })
                 ses_plugin_player_position(mut s)
@@ -948,7 +1141,7 @@ priv fn ses_apply_packet5_actions(
                 }
             },
             .CloseRangedGumps => {
-                ses2_dispose_gumps_of_type(mut s, .Container)
+                ses_close_ranged_gumps(mut s)
             },
             .UpdateAbilities { serial } => {
                 ses_state_emit_player_abilities(mut s, serial)
@@ -1841,10 +2034,8 @@ priv fn ses_apply_packet1_actions(
                 s.events.push(SessionEvent.Log { message: "party_heal_target" })
             },
             .ClientTalk { kind } => {
+                // C# `ClientTalk` switches on the kind and has no side effects.
                 let _ = kind
-                let len = s.net.packet_length(0x03).to_i64()
-                let bytes = classicuo.network.build_ack_talk(len)
-                ses_queue_packet(mut s, 0x03, bytes)
             },
             .AddDamage { serial, damage } => {
                 // Packet 0x0B already records the damage in `PacketState.world_text`.
@@ -2028,32 +2219,64 @@ priv fn ses_apply_packet1_actions(
     }
 }
 
-priv fn ses_dispose_gump_by_server(mut s: Session, serial: u32) -> bool {
+/// Port of the `0xBF` subcommand 4 "close generic gump" path. With a non-zero
+/// button every matching server gump replies with `0xB1` (like
+/// `Gump.OnButtonClick`) before disposal; button 0 only remembers/removes its
+/// saved position. All matching server gumps are disposed, as in C#.
+priv fn ses_close_generic_gump(mut s: Session, serial: u32, button: i32) -> bool {
     if s.spellbook_gump_id(serial) is .Some(_) {
         if ses_spellbook_dispose(mut s, serial) {
             return true
         }
     }
-    for i in 0..s.p5.ui.controls.len() {
-        if s.p5.ui.controls[i].kind == .Gump
-            && !s.p5.ui.controls[i].is_disposed
-            && s.p5.ui.controls[i].server_serial == serial
-        {
-            if s.p5.ui.controls[i].gump_type == .SpellBook {
-                let _ = ses_spellbook_dispose(mut s, s.p5.ui.controls[i].local_serial)
-                return true
-            }
-            s.p5.ui.dispose(i)
-            let _ = s.paperdoll_states.remove(i)
-            let _ = s.container_states.remove(i)
-            let _ = s.split_menu_states.remove(i)
-            let _ = s.question_states.remove(i)
-            let _ = s.shop_states.remove(i)
-            s.events.push(SessionEvent.GumpDisposed { gump: i })
-            return true
+    let mut_found = false
+    let count = s.p5.ui.controls.len()
+    for i in 0..count {
+        if i >= s.p5.ui.controls.len() || s.p5.ui.controls[i].is_disposed {
+            continue
         }
+        if s.p5.ui.controls[i].kind != .Gump
+            || s.p5.ui.controls[i].server_serial != serial
+            || !s.p5.ui.controls[i].is_from_server
+        {
+            continue
+        }
+        if s.p5.ui.controls[i].gump_type == .SpellBook {
+            let _ = ses_spellbook_dispose(mut s, s.p5.ui.controls[i].local_serial)
+            mut_found = true
+            continue
+        }
+        if button != 0 {
+            if ui10_build_gump_reply(s, i, button) is .Some(reply) {
+                ui10_remember_gump_position(mut s, i)
+                ui10_send_reply(
+                    mut s,
+                    i,
+                    reply.local_serial,
+                    reply.server_serial,
+                    reply.button_id,
+                    reply.switches.view_of(),
+                    reply.entries.view_of(),
+                )
+            } else if ui10_make_reply_data(s, i) is .Some(d) && d.length > 65535 {
+                s.events.push(SessionEvent.Log {
+                    message: "Response too long. Shorten the text before submitting.",
+                })
+            }
+        } else {
+            ui10_remember_gump_position(mut s, i)
+        }
+        s.p5.ui.dispose(i)
+        let _ = s.paperdoll_states.remove(i)
+        let _ = s.container_states.remove(i)
+        let _ = s.split_menu_states.remove(i)
+        let _ = s.question_states.remove(i)
+        let _ = s.shop_states.remove(i)
+        let _ = s.p5.gump_kinds.remove(i)
+        s.events.push(SessionEvent.GumpDisposed { gump: i })
+        mut_found = true
     }
-    false
+    mut_found
 }
 
 priv fn ses_confirm_walk(mut s: Session, sequence: u8) {

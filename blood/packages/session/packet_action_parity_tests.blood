@@ -1,0 +1,316 @@
+// Deterministic tests for packet-action wiring parity gaps: UpdatePlayer's
+// CloseBank/CloseRangedGumps, generic gump close button/position semantics and
+// ClientTalk side effects.
+
+namespace classicuo.session
+
+priv fn pap_find_gump_by_server(s: Session, serial: u32) -> u64 {
+    for i in 0..s.p5.ui.controls.len() {
+        if s.p5.ui.controls[i].kind == .Gump
+            && !s.p5.ui.controls[i].is_disposed
+            && s.p5.ui.controls[i].server_serial == serial
+        {
+            return i
+        }
+    }
+    0
+}
+
+priv fn pap_update_player(mut s: Session, serial: u32, x: u16, y: u16) {
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(serial)
+    body.push_u16_be(0x0190)
+    body.push_byte(0)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_u16_be(x)
+    body.push_u16_be(y)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    assert ses_inject(mut s, 0x20, body) == 1
+}
+
+priv fn pap_open_container(mut s: Session, serial: u32, graphic: u16) {
+    let body: Vec<u8> = Vec.new()
+    body.push_u32_be(serial)
+    body.push_u16_be(graphic)
+    assert ses_inject(mut s, 0x24, body) == 1
+}
+
+priv fn pap_add_item(
+    mut s: Session,
+    serial: u32,
+    graphic: u16,
+    x: u16,
+    y: u16,
+    container: u32,
+    layer: classicuo.game.Layer,
+) {
+    let item = classicuo.world.WorldItem.new(serial.to_u64())
+    item.graphic = graphic
+    item.x = x
+    item.y = y
+    item.layer = layer
+    item.container = container
+    let _ = s.state.world.add_item(move item)
+    if container != 0 {
+        let _ = s.state.world.attach_item_to_container(serial.to_u64(), container.to_u64())
+    }
+}
+
+priv fn pap_add_mobile(mut s: Session, serial: u32, x: u16, y: u16) {
+    let mob = classicuo.world.WorldMobile.new(serial.to_u64())
+    mob.graphic = 0x0190
+    mob.x = x
+    mob.y = y
+    let _ = s.state.world.add_mobile(move mob)
+}
+
+test "packet_action CloseBank clears contents closes gump and resets opened" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    let bank_serial: u32 = 0x4000_0100
+    let child_serial: u32 = 0x4000_0101
+    let nested_serial: u32 = 0x4000_0102
+    pap_add_item(mut s, bank_serial, 0x0049, 0, 0, 0x1122_3344, .Bank)
+    pap_add_item(mut s, child_serial, 0x0EED, 0, 0, bank_serial, .Invalid)
+    pap_add_item(mut s, nested_serial, 0x0EED, 0, 0, child_serial, .Invalid)
+
+    pap_open_container(mut s, bank_serial, 0x0049)
+    let gid = pap_find_gump_by_server(s, bank_serial)
+    assert gid != 0u64
+    assert s.state.item_extra(bank_serial).opened
+    let _ = s.drain_events()
+
+    // 0x20 UpdatePlayer invokes PlayerMobile.CloseBank via CloseBank action.
+    pap_update_player(mut s, 0x1122_3344, 1000, 1000)
+    assert s.p5.ui.controls[gid].is_disposed
+    assert s.state.world.get_item(child_serial.to_u64()) is .None
+    assert s.state.world.get_item(nested_serial.to_u64()) is .None
+    assert s.state.world.get_item(bank_serial.to_u64()) is .Some(_)
+    assert !s.state.item_extra(bank_serial).opened
+    assert !s.p5.opened_items.contains(bank_serial.to_u64())
+    let saw_disposed = false
+    for ev in s.drain_events() {
+        if ev is .GumpDisposed { gump } {
+            if gump == gid {
+                saw_disposed = true
+            }
+        }
+    }
+    assert saw_disposed
+
+    // Closed bank on next UpdatePlayer is left alone.
+    pap_update_player(mut s, 0x1122_3344, 1000, 1000)
+    assert s.state.world.get_item(bank_serial.to_u64()) is .Some(_)
+}
+
+test "packet_action CloseRangedGumps honors missing entity and range rules" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // PaperDoll: missing entity closes; far existing entity stays.
+    let far_mobile: u32 = 0x1122_3350
+    pap_add_mobile(mut s, far_mobile, 1010, 1000)
+    let pd_far = ses_paperdoll_open_gump(mut s, far_mobile.to_u64(), true, 10, 10)
+    let pd_missing = ses_paperdoll_open_gump(mut s, 0x1122_3351u64, true, 10, 10)
+    assert pd_far != 0u64 && pd_missing != 0u64
+
+    // Containers: distance <= 3 stays, > 3 closes.
+    let near_container: u32 = 0x4000_0200
+    let far_container: u32 = 0x4000_0201
+    pap_add_item(mut s, near_container, 0x0049, 1003, 1000, 0, .Invalid)
+    pap_add_item(mut s, far_container, 0x0049, 1004, 1000, 0, .Invalid)
+    pap_open_container(mut s, near_container, 0x0049)
+    pap_open_container(mut s, far_container, 0x0049)
+    let near_cg = pap_find_gump_by_server(s, near_container)
+    let far_cg = pap_find_gump_by_server(s, far_container)
+    assert near_cg != 0u64 && far_cg != 0u64
+    assert near_cg != far_cg
+    let near_state_serial: u32 = if s.container_states.get_cloned(near_cg) is .Some(cg) {
+        cg.serial
+    } else {
+        0u32
+    }
+    assert near_state_serial == near_container
+
+    // Trading/Shop: distance > MIN_VIEW_RANGE closes.
+    let near_vendor: u32 = 0x1122_3352
+    let far_vendor: u32 = 0x1122_3353
+    pap_add_mobile(mut s, near_vendor, 1005, 1000)
+    pap_add_mobile(mut s, far_vendor, 1006, 1000)
+    let trade_near = ses_trading_open(mut s, near_vendor, "Near", near_vendor, 0)
+    let trade_far = ses_trading_open(mut s, far_vendor, "Far", far_vendor, 0)
+    let shop_near = ses_shop_open_gump(mut s, near_vendor, true, 0, 0, 0)
+    let shop_far = ses_shop_open_gump(mut s, far_vendor, true, 0, 0, 0)
+    assert trade_near != 0u64 && trade_far != 0u64
+    assert shop_near != 0u64 && shop_far != 0u64
+
+    // Spellbooks: missing item closes; far existing item stays.
+    let far_book: u32 = 0x4000_0210
+    let missing_book: u32 = 0x4000_0211
+    pap_add_item(mut s, far_book, 0x0EFA, 1010, 1000, 0, .Invalid)
+    pap_add_item(mut s, missing_book, 0x0EFA, 1010, 1000, 0, .Invalid)
+    let sb_far = ses_spellbook_open_gump(mut s, far_book, 10, 10)
+    let sb_missing = ses_spellbook_open_gump(mut s, missing_book, 10, 10)
+    assert sb_far != 0u64 && sb_missing != 0u64
+
+    // MapGumps: missing serial closes; far existing item stays.
+    let far_map: u32 = 0x4000_0220
+    let missing_map: u32 = 0x4000_0221
+    pap_add_item(mut s, far_map, 0x14EC, 1010, 1000, 0, .Invalid)
+    pap_add_item(mut s, missing_map, 0x14EC, 1010, 1000, 0, .Invalid)
+    let map_far_gid = ses_map_gump_open(
+        mut s,
+        far_map.to_u64(),
+        0x14EC,
+        100,
+        100,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    let map_missing_gid = ses_map_gump_open(
+        mut s,
+        missing_map.to_u64(),
+        0x14EC,
+        100,
+        100,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    // Remove the missing entities behind the session's back to mimic deletion.
+    let _ = s.state.world.items.remove(missing_book.to_u64())
+    let _ = s.state.world.items.remove(missing_map.to_u64())
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    assert (s.state.world.player() ?? classicuo.world.WorldMobile.new(0)).x == 1000
+    assert ses_entity_distance_to_player(s.state.world, near_container.to_u64()) == 3
+    assert ses_entity_distance_to_player(s.state.world, far_container.to_u64()) == 4
+
+    pap_update_player(mut s, 0x1122_3344, 1000, 1000)
+    assert s.state.world.range_x == 1000 && s.state.world.range_y == 1000
+    assert (s.state.world.player() ?? classicuo.world.WorldMobile.new(0)).x == 1000
+    assert ses_entity_distance_to_player(s.state.world, near_container.to_u64()) == 3
+    assert s.container_states.contains(near_cg)
+
+    assert !s.p5.ui.controls[pd_far].is_disposed
+    assert s.p5.ui.controls[pd_missing].is_disposed
+    assert !s.p5.ui.controls[near_cg].is_disposed
+    assert s.p5.ui.controls[far_cg].is_disposed
+    assert s.trading_states.contains(trade_near)
+    assert !s.trading_states.contains(trade_far)
+    assert s.p5.ui.controls[trade_far].is_disposed
+    assert s.shop_states.contains(shop_near)
+    assert !s.shop_states.contains(shop_far)
+    assert s.p5.ui.controls[shop_far].is_disposed
+    assert !s.p5.ui.controls[sb_far].is_disposed
+    assert s.spellbook_gump_id(missing_book) is .None
+    assert s.p5.ui.controls[sb_missing].is_disposed
+    assert s.map_gump_state(far_map.to_u64()) is .Some(_)
+    assert s.map_gump_state(missing_map.to_u64()) is .None
+    assert !s.p5.ui.controls[map_far_gid].is_disposed
+    assert s.p5.ui.controls[map_missing_gid].is_disposed
+    assert map_far_gid != 0u64 && map_missing_gid != 0u64
+    let _ = s.drain_outgoing()
+}
+
+test "packet_action CloseGenericGump button reply position and multiple matches" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // Helpers to build a server gump with a local serial and server serial.
+    let g1 = s.p5.ui.new_gump(s.p5.ui.root, 40, 50, 120, 80, .None, 0x55, 0x66)
+    s.p5.ui.controls[g1].is_from_server = true
+    s.p5.ui.controls[g1].can_move = true
+    let g2 = s.p5.ui.new_gump(s.p5.ui.root, 45, 55, 120, 80, .None, 0x57, 0x66)
+    s.p5.ui.controls[g2].is_from_server = true
+    s.p5.ui.controls[g2].can_move = true
+    let local = s.p5.ui.new_gump(s.p5.ui.root, 10, 10, 100, 60, .None, 0x59, 0x66)
+    s.p5.ui.controls[local].is_from_server = false
+    let _ = s.drain_events()
+
+    // button == 0: no reply, saved position, disposes all matching server gumps.
+    let close0: Vec<u8> = Vec.new()
+    close0.push_u16_be(4)
+    close0.push_u32_be(0x66)
+    close0.push_u32_be(0)
+    assert ses_inject(mut s, 0xBF, close0) == 1
+    let out0 = s.drain_outgoing()
+    assert ses_find_outgoing(out0, 0xB1) is .None
+    assert s.p5.ui.controls[g1].is_disposed
+    assert s.p5.ui.controls[g2].is_disposed
+    assert !s.p5.ui.controls[local].is_disposed
+    if s.p5.gump_positions.get_cloned(0x66) is .Some(pos) {
+        assert pos.x == 45 && pos.y == 55
+    } else {
+        assert false
+    }
+    let events0 = s.drain_events()
+    let disposed: u64 = 0
+    for ev in events0 {
+        if ev is .GumpDisposed { .. } {
+            disposed += 1
+        }
+    }
+    assert disposed >= 2
+
+    // button != 0: Gump.OnButtonClick sends 0xB1, saves position and disposes.
+    let g3 = s.p5.ui.new_gump(s.p5.ui.root, 77, 88, 120, 80, .None, 0x61, 0x62)
+    s.p5.ui.controls[g3].is_from_server = true
+    s.p5.ui.controls[g3].can_move = true
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    let close7: Vec<u8> = Vec.new()
+    close7.push_u16_be(4)
+    close7.push_u32_be(0x62)
+    close7.push_u32_be(7)
+    assert ses_inject(mut s, 0xBF, close7) == 1
+    let out7 = s.drain_outgoing()
+    if ses_find_outgoing(out7, 0xB1) is .Some(reply) {
+        let reader = classicuo.io.StackDataReader.new(reply.bytes.view_of())
+        assert reader.read_u8() == 0xB1
+        let _len = reader.read_u16_be()
+        assert reader.read_u32_be() == 0x61
+        assert reader.read_u32_be() == 0x62
+        assert reader.read_u32_be() == 7
+    } else {
+        assert false
+    }
+    assert s.p5.ui.controls[g3].is_disposed
+    if s.p5.gump_positions.get_cloned(0x62) is .Some(pos) {
+        assert pos.x == 77 && pos.y == 88
+    } else {
+        assert false
+    }
+    let _ = s.drain_events()
+}
+
+test "packet_action ClientTalk has no ack talk side effect" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let body: Vec<u8> = Vec.new()
+    body.push_byte(0x78)
+    assert ses_inject(mut s, 0x03, body) == 1
+    assert s.drain_outgoing().len() == 0
+}
