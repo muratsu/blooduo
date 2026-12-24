@@ -1,0 +1,893 @@
+// Session lifecycle wiring for ported ClassicUO game managers: health lines, aura,
+// animated statics, seasons, stitchin definitions, smooth boat movement, corpses and
+// world-map entities. These helpers adapt manager state to world/UI packets, the
+// deterministic tick and render-facing snapshots.
+
+namespace classicuo.session
+
+@derive(Copy, Eq)
+pub struct SessionRenderOffset {
+    pub x: i8
+    pub y: i8
+    pub z: i8
+}
+
+@derive(Copy, Eq)
+pub struct SessionHealthLine {
+    pub serial: u64
+    pub hits_percentage: u8
+    pub per: i32
+    pub x: i32
+    pub y: i32
+    pub fill_hue: u16
+    pub passive: bool
+    pub selected: bool
+    pub new_target_system: bool
+    pub hits_texture_visible: bool
+    pub gump_hue: u32
+    pub top_gump: u32
+    pub bottom_gump: u32
+}
+
+@derive(Copy, Eq)
+pub struct SessionAuraRender {
+    pub serial: u64
+    pub x: i32
+    pub y: i32
+    pub hue: u16
+    pub radius: i32
+    pub rect_a: classicuo.game.AuraDrawRect
+    pub rect_b: classicuo.game.AuraDrawRect
+}
+
+// ── Shared screen coordinate helpers ────────────────────────────────────────
+
+priv fn mgr_abs(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn mgr_screen_anchor(s: Session, x: i32, y: i32, z: i32) -> (i32, i32) {
+    let w = s.p5.ui.client_width
+    let h = s.p5.ui.client_height
+    let px: i32 = 0
+    let py: i32 = 0
+    let pz: i32 = 0
+    if s.state.world.player() is .Some(p) {
+        px = p.x.to_i32()
+        py = p.y.to_i32()
+        pz = p.z.to_i32()
+    } else if s.state.world.player_serial is .None {
+        px = s.state.world.range_x
+        py = s.state.world.range_y
+    }
+    let rx = w / 2 + ((x - px) - (y - py)) * 22
+    let ry = h / 2 + ((x - px) + (y - py)) * 22 - (z - pz) * 4
+    (rx, ry)
+}
+
+priv fn mgr_notoriety_hue(p: classicuo.configuration.Profile, flag: classicuo.game.NotorietyFlag) -> u16 {
+    match flag {
+        .Innocent => p.innocent_hue,
+        .Ally => p.friend_hue,
+        .Criminal => p.criminal_hue,
+        .Gray => p.can_attack_hue,
+        .Enemy => p.enemy_hue,
+        .Murderer => p.murderer_hue,
+        .Invulnerable => 0x0034,
+        .Unknown => 0,
+    }
+}
+
+// ── HealthLinesManager ──────────────────────────────────────────────────────
+
+priv fn mgr_mobile_targeted(target: classicuo.game.TargetState, serial: u64) -> bool {
+    target.last_target_info.serial == serial
+        || target.last_attack == serial
+        || target.selected_target == serial
+        || target.new_target_system_serial == serial
+}
+
+priv fn mgr_mobile_poisoned(s: Session, m: classicuo.world.WorldMobile) -> bool {
+    m.is_poisoned
+        || (m.flags & classicuo.game.FLAG_POISONED) != 0
+        || s.state.mobile_sa_poisoned(m.serial.to_u32())
+}
+
+/// Mirrors `HealthLinesManager.Draw` selection/filter/geometry into render data.
+pub fn Session.render_health_lines(s: Session) -> Vec<SessionHealthLine> {
+    let out = Vec.new<SessionHealthLine>()
+    let p = s.profile
+    if p.mobile_hp_type < 0 {
+        return out
+    }
+    let target = s.state.world.target
+    let player_serial = s.state.world.player_serial ?? 0u64
+    let cw = s.p5.ui.client_width
+    let ch = s.p5.ui.client_height
+    let keys = s.state.world.mobiles.keys_view().to_vec()
+    for key in keys {
+        let .Some(m) = s.state.world.mobiles.get_cloned(key) else { continue }
+        if m.is_destroyed {
+            continue
+        }
+        let target_match = mgr_mobile_targeted(target, m.serial)
+        let new_target = p.use_new_target_system && target.new_target_system_serial == m.serial
+        let force_draw = target_match
+        let is_player = m.serial == player_serial
+        let hits = m.hits.to_i32()
+        let hits_max = m.hits_max.to_i32()
+        let pct = if hits_max > 0 {
+            classicuo.game.health_bar_percentage(hits, hits_max)
+        } else {
+            m.hits_percentage
+        }
+        let poisoned = mgr_mobile_poisoned(s, m)
+        let yellow = (m.flags & classicuo.game.FLAG_YELLOW_BAR) != 0
+        let c = classicuo.game.HealthLineConfig {
+            enabled: p.show_mobiles_hp,
+            mode: p.mobile_hp_type.to_i32(),
+            show_when: p.mobile_hp_show_when.to_i32(),
+            use_new_target_system: p.use_new_target_system,
+            is_dead: m.is_dead,
+            is_poisoned: poisoned,
+            is_yellow_hits: yellow,
+            notoriety: m.notoriety,
+        }
+        let e = classicuo.game.HealthLineEntity {
+            hits_percentage: pct,
+            hits,
+            hits_max,
+            is_player,
+            is_targeted: target_match,
+            new_target_system_serial_match: new_target,
+        }
+        let flags = classicuo.game.HealthVisibilityFlags {
+            new_target_system: new_target,
+            force_draw,
+        }
+        if !classicuo.game.health_line_visible(c, e, flags) {
+            continue
+        }
+        let (ax, ay) = mgr_screen_anchor(s, m.x.to_i32(), m.y.to_i32(), m.z.to_i32())
+        let (wx, wy) = classicuo.game.health_bar_world_offset(ax, ay, 0.0f32, 0.0f32, 0.0f32)
+        let bx = wx - classicuo.game.HEALTH_BAR_WIDTH_HALF
+        let by = wy - classicuo.game.HEALTH_BAR_HEIGHT_HALF
+        if !classicuo.game.health_bar_in_camera(bx, by, cw, ch) {
+            continue
+        }
+        let status = if poisoned {
+            classicuo.game.HealthBarStatus.Poisoned
+        } else if yellow {
+            classicuo.game.HealthBarStatus.YellowHits
+        } else {
+            classicuo.game.HealthBarStatus.Normal
+        }
+        let art_w: i32 = if s.art_size(m.graphic, false) is .Some(size) {
+            size.0
+        } else {
+            0
+        }
+        let gumps = classicuo.game.health_target_gumps(art_w)
+        out.push(SessionHealthLine {
+            serial: m.serial,
+            hits_percentage: pct,
+            per: classicuo.game.health_bar_per(pct),
+            x: bx,
+            y: by,
+            fill_hue: classicuo.game.health_bar_fill_hue(status),
+            passive: classicuo.game.health_line_passive(c, e, flags),
+            selected: classicuo.game.health_line_is_selected(e),
+            new_target_system: new_target,
+            hits_texture_visible: classicuo.game.health_hits_texture_visible(c, e, flags),
+            gump_hue: classicuo.game.health_gump_hue(m.notoriety),
+            top_gump: gumps.0,
+            bottom_gump: gumps.1,
+        })
+    }
+    out
+}
+
+// ── AuraManager ─────────────────────────────────────────────────────────────
+
+priv fn ses_aura_input(s: Session) -> classicuo.game.AuraInput {
+    let war = if s.state.world.player() is .Some(p) {
+        p.in_war_mode
+    } else {
+        false
+    }
+    classicuo.game.AuraInput {
+        player_in_war_mode: war,
+        ctrl: s.overhead_ctrl,
+        shift: s.overhead_shift,
+    }
+}
+
+priv fn ses_aura_sync(mut s: Session) {
+    let profile_type = s.profile.aura_under_feet_type.to_i32()
+    if profile_type != s.aura_state.under_feet_type {
+        s.aura_state = classicuo.game.AuraState.with_saved(
+            profile_type,
+            s.aura_state.saved_type(),
+        )
+    }
+}
+
+/// Mirrors `AuraManager.IsEnabled`.
+pub fn Session.aura_enabled(mut s: Session) -> bool {
+    ses_aura_sync(mut s)
+    s.aura_state.is_enabled(ses_aura_input(s))
+}
+
+/// Mirrors `AuraManager.ToggleVisibility`, writing the profile-backed mode back.
+pub fn Session.toggle_aura(mut s: Session) -> bool {
+    ses_aura_sync(mut s)
+    let input = ses_aura_input(s)
+    s.aura_state.toggle_visibility(input)
+    s.profile.aura_under_feet_type = s.aura_state.under_feet_type.to_i64()
+    s.p5.profile = s.profile.clone()
+    s.ctx2.profile = s.profile.clone()
+    s.state.context.profile = s.profile.clone()
+    s.aura_state.is_enabled(input)
+}
+
+pub fn Session.aura_state(s: Session) -> classicuo.game.AuraState {
+    classicuo.game.AuraState.with_saved(
+        s.profile.aura_under_feet_type.to_i32(),
+        s.aura_state.saved_type(),
+    )
+}
+
+/// Mirrors `MobileView.Draw`'s per-mobile `AuraManager.Draw` call.
+pub fn Session.render_auras(mut s: Session) -> Vec<SessionAuraRender> {
+    ses_aura_sync(mut s)
+    let out = Vec.new<SessionAuraRender>()
+    if !s.aura_state.is_enabled(ses_aura_input(s)) {
+        return out
+    }
+    let p = s.profile
+    let keys = s.state.world.mobiles.keys_view().to_vec()
+    for key in keys {
+        let .Some(m) = s.state.world.mobiles.get_cloned(key) else { continue }
+        if m.is_destroyed {
+            continue
+        }
+        let (ax, ay) = mgr_screen_anchor(s, m.x.to_i32(), m.y.to_i32(), m.z.to_i32())
+        let x = ax + 22
+        let y = ay + 19
+        let hue = if p.party_aura && s.state.world.party_members.contains(m.serial) {
+            p.party_aura_hue
+        } else {
+            mgr_notoriety_hue(p, m.notoriety)
+        }
+        let rects = classicuo.game.aura_draw_rects(
+            classicuo.game.AURA_RADIUS,
+            x,
+            y,
+        )
+        out.push(SessionAuraRender {
+            serial: m.serial,
+            x,
+            y,
+            hue,
+            radius: classicuo.game.AURA_RADIUS,
+            rect_a: rects.0,
+            rect_b: rects.1,
+        })
+    }
+    out
+}
+
+// ── SeasonManager / SeasonTable ─────────────────────────────────────────────
+
+pub fn Session.season_table(s: Session) -> classicuo.game.SeasonTable {
+    s.seasons.clone()
+}
+
+pub fn Session.render_season_table(s: Session) -> classicuo.game.SeasonTable {
+    s.seasons.clone()
+}
+
+pub fn Session.set_season_table(mut s: Session, table: classicuo.game.SeasonTable) {
+    s.seasons = table.clone()
+}
+
+pub fn Session.load_seasons_text(mut s: Session, text: str) {
+    s.seasons = classicuo.game.parse_seasons_text(text)
+}
+
+pub fn Session.load_seasons_file(mut s: Session, path: str) -> bool needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        if std.sys.Fs.exists(path)? {
+            .Some(std.sys.Fs.read_text(path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if text is .Some(content) {
+        s.seasons = classicuo.game.parse_seasons_text(content)
+        return true
+    }
+    false
+}
+
+priv fn ses_season_checks(
+    s: Session,
+    graphic: u16,
+    alternate: u16,
+) -> classicuo.game.SeasonGraphicChecks {
+    let seasonal = s.render_seasonal_graphics()
+    if s.dataset is .Some(ds) {
+        let tiles = ds.static_count()
+        let alt_in_tiles = alternate.to_u64() < tiles
+        let same_impassable = if alt_in_tiles
+            && ds.static_tile(graphic.to_u64()) is .Some(t0)
+            && ds.static_tile(alternate.to_u64()) is .Some(t1)
+        {
+            t0.is_impassable() == t1.is_impassable()
+        } else {
+            false
+        }
+        let alt_has_art = !ds.art_static(alternate.to_u64()).is_empty()
+        return classicuo.game.SeasonGraphicChecks {
+            seasonal_graphics: seasonal,
+            alternate_in_tiles: alt_in_tiles,
+            same_impassable,
+            alternate_has_art: alt_has_art,
+        }
+    }
+    classicuo.game.SeasonGraphicChecks {
+        seasonal_graphics: seasonal,
+        alternate_in_tiles: true,
+        same_impassable: true,
+        alternate_has_art: true,
+    }
+}
+
+/// Mirrors `SeasonManager.GetSeasonGraphic` using the session table/dataset.
+pub fn Session.render_season_graphic(s: Session, graphic: u16) -> u16 {
+    let season = s.state.world.season
+    let normal = classicuo.game.season_default_graphic(s.seasons, season, graphic)
+    let alternate = classicuo.game.season_variant(season, graphic, normal)
+    let checks = ses_season_checks(s, graphic, alternate)
+    classicuo.game.season_graphic(s.seasons, season, graphic, checks)
+}
+
+/// Mirrors `SeasonManager.GetLandSeasonGraphic` using the session table.
+pub fn Session.render_land_season_graphic(s: Session, graphic: u16) -> u16 {
+    classicuo.game.season_land_graphic(s.seasons, s.state.world.season, graphic)
+}
+
+// ── Stitchin ────────────────────────────────────────────────────────────────
+
+pub fn Session.load_stitchin_def(mut s: Session, text: str) -> u64 {
+    s.stitchin_commands = classicuo.game.parse_stitchin_def(text)
+    s.stitchin_commands.len()
+}
+
+pub fn Session.load_stitchin_file(mut s: Session, path: str) -> bool needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        if std.sys.Fs.exists(path)? {
+            .Some(std.sys.Fs.read_text(path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if text is .Some(content) {
+        s.stitchin_commands = classicuo.game.parse_stitchin_def(content)
+        return true
+    }
+    false
+}
+
+pub fn Session.stitchin_commands(s: Session) -> [classicuo.game.StitchinCommand] {
+    s.stitchin_commands.view_of()
+}
+
+pub fn Session.clear_stitchin(mut s: Session) {
+    s.stitchin_commands.clear()
+}
+
+// ── AnimatedStaticsManager ──────────────────────────────────────────────────
+
+priv fn ses_anim_frame_from_asset(
+    frame: classicuo.assets.AnimDataFrame,
+) -> classicuo.game.AnimatedStaticFrame {
+    let out = classicuo.game.AnimatedStaticFrame.empty()
+    out.frame_data = frame.frame_data()
+    out.unknown = frame.unknown()
+    out.frame_count = frame.frame_count()
+    out.frame_interval = frame.frame_interval()
+    out.frame_start = frame.frame_start()
+    out
+}
+
+priv fn ses_anim_read_frame(s: Session, graphic: u16) -> classicuo.game.AnimatedStaticFrame {
+    if s.dataset is .Some(ds) {
+        return ses_anim_frame_from_asset(ds.anim_data_frame(graphic))
+    }
+    classicuo.game.AnimatedStaticFrame.empty()
+}
+
+/// Mirrors `AnimatedStaticsManager.Initialize` against the loaded dataset.
+pub fn Session.initialize_animated_statics(mut s: Session) {
+    ses_init_animated_statics(mut s)
+}
+
+priv fn ses_init_animated_statics(mut s: Session) {
+    s.animated_statics = classicuo.game.AnimatedStaticsManager.new()
+    s.anim_offsets = Vec.filled<i8>(0x4000u64, 0)
+    s.animated_statics_ready = false
+    if s.dataset is .Some(ds) {
+        let count = ds.static_count()
+        let data_len = ds.anim_data_len()
+        let flags = Vec.new<bool>()
+        for i in 0..count {
+            let animated = if ds.static_tile(i) is .Some(tile) {
+                tile.is_animated()
+            } else {
+                false
+            }
+            flags.push(animated)
+        }
+        s.animated_statics = classicuo.game.AnimatedStaticsManager.build(
+            count,
+            data_len,
+            flags.view_of(),
+        )
+        s.anim_offsets = Vec.filled<i8>(0x4000u64 + count, 0)
+        s.animated_statics_ready = true
+    }
+}
+
+priv fn ses_update_animated_statics(mut s: Session) {
+    if !s.animated_statics_ready {
+        if s.dataset is .Some(_) {
+            ses_init_animated_statics(mut s)
+        } else {
+            return
+        }
+    }
+    if s.animated_statics.len() == 0 {
+        return
+    }
+    let now = if s.now_ms < 0 { 0u64 } else { s.now_ms.to_u64() }
+    let frames = Vec.new<classicuo.game.AnimatedStaticFrame>()
+    let infos = s.animated_statics.infos_view()
+    for i in 0..infos.len() {
+        frames.push(ses_anim_read_frame(s, infos[i].index))
+    }
+    let offsets = std.mem.take(mut s.anim_offsets)
+    s.animated_statics.process_frames(
+        now,
+        s.profile.fields_type,
+        frames.view_of(),
+        mut offsets.view_of_mut(),
+    )
+    s.anim_offsets = offsets
+}
+
+pub fn Session.animated_static_count(s: Session) -> u64 {
+    s.animated_statics.len()
+}
+
+pub fn Session.animated_static_infos(s: Session) -> [classicuo.game.StaticAnimationInfo] {
+    s.animated_statics.infos_view()
+}
+
+pub fn Session.animated_static_process_time(s: Session) -> u64 {
+    s.animated_statics.process_time()
+}
+
+pub fn Session.animated_static_offset(s: Session, graphic: u16) -> i8 {
+    let index = graphic.to_u64() + 0x4000u64
+    if index < s.anim_offsets.len() {
+        return s.anim_offsets[index]
+    }
+    0
+}
+
+// ── BoatMovingManager ───────────────────────────────────────────────────────
+
+pub fn Session.boat_moving(s: Session) -> classicuo.game.BoatMovingManager {
+    s.state_actions.boat_manager.clone()
+}
+
+pub fn Session.boat_step_count(s: Session, serial: u32) -> u64 {
+    s.state_actions.boat_manager.step_count(serial)
+}
+
+pub fn Session.boat_total_steps(s: Session) -> u64 {
+    s.state_actions.boat_manager.total_steps()
+}
+
+pub fn Session.render_offset(s: Session, serial: u64) -> SessionRenderOffset {
+    if s.render_offsets.get_cloned(serial) is .Some(off) {
+        return off
+    }
+    SessionRenderOffset { x: 0, y: 0, z: 0 }
+}
+
+priv fn ses_set_render_offset(mut s: Session, serial: u64, x: i8, y: i8, z: i8) {
+    if x == 0 && y == 0 && z == 0 {
+        let _ = s.render_offsets.remove(serial)
+    } else {
+        let _ = s.render_offsets.insert(serial, SessionRenderOffset { x, y, z })
+    }
+}
+
+pub fn ses_boat_add_step(
+    mut s: Session,
+    serial: u32,
+    speed: u8,
+    moving_dir: classicuo.game.Direction,
+    facing_dir: classicuo.game.Direction,
+    x: u16,
+    y: u16,
+    z: i8,
+) -> bool {
+    let .Some(item) = s.state.world.items.get_cloned(serial.to_u64()) else { return false }
+    if item.is_destroyed {
+        return false
+    }
+    let now = if s.now_ms < 0 { 0u64 } else { s.now_ms.to_u64() }
+    if s.state_actions.boat_manager.step_count(serial) == 0 {
+        let _ = s.boat_last_step.insert(serial, now)
+    }
+    s.state_actions.boat_manager.add_step(
+        serial,
+        speed,
+        moving_dir,
+        facing_dir,
+        x,
+        y,
+        z,
+        now,
+        true,
+    )
+    true
+}
+
+pub fn ses_boat_push_item(
+    mut s: Session,
+    serial: u32,
+    entity_serial: u32,
+    x: i32,
+    y: i32,
+    z: i8,
+) {
+    if s.state.world.get_entity_kind(entity_serial.to_u64()) is .None {
+        return
+    }
+    s.state_actions.boat_manager.push_item_to_list(serial, entity_serial, x, y, z.to_i32())
+}
+
+/// Mirrors `BoatMovingManager.ClearSteps` including entity offset resets.
+pub fn ses_boat_clear_steps(mut s: Session, serial: u32) -> bool {
+    let inside = s.state_actions.boat_manager.items_view(serial) ?? Vec.new<classicuo.game.BoatItemInside>()
+    let cleared = s.state_actions.boat_manager.clear_steps(serial)
+    if cleared {
+        ses_set_render_offset(mut s, serial.to_u64(), 0, 0, 0)
+        for it in inside {
+            ses_set_render_offset(mut s, it.serial.to_u64(), 0, 0, 0)
+        }
+        let _ = s.boat_last_step.remove(serial)
+        s.events.push(SessionEvent.Log { message: "boat_steps_cleared" })
+    }
+    cleared
+}
+
+pub fn Session.clear_boat_steps(mut s: Session, serial: u32) -> bool {
+    ses_boat_clear_steps(mut s, serial)
+}
+
+priv fn ses_boat_drop(mut s: Session, serial: u32) {
+    let inside = s.state_actions.boat_manager.items_view(serial) ?? Vec.new<classicuo.game.BoatItemInside>()
+    s.state_actions.boat_manager.remove_boat(serial)
+    let _ = s.boat_last_step.remove(serial)
+    ses_set_render_offset(mut s, serial.to_u64(), 0, 0, 0)
+    for it in inside {
+        ses_set_render_offset(mut s, it.serial.to_u64(), 0, 0, 0)
+    }
+}
+
+priv fn ses_boat_write_entity(mut s: Session, ent: classicuo.game.BoatEntityState) {
+    let key = ent.serial.to_u64()
+    if s.state.world.items.get_cloned(key) is .Some(it) {
+        it.x = ent.x.to_u16()
+        it.y = ent.y.to_u16()
+        it.z = ent.z.to_i8()
+        let _ = s.state.world.items.insert(key, it)
+    } else if s.state.world.mobiles.get_cloned(key) is .Some(m) {
+        m.x = ent.x.to_u16()
+        m.y = ent.y.to_u16()
+        m.z = ent.z.to_i8()
+        let _ = s.state.world.mobiles.insert(key, m)
+    }
+    ses_set_render_offset(mut s, key, ent.offset_x, ent.offset_y, ent.offset_z)
+}
+
+pub fn ses_boat_update_for_state(mut s: Session) {
+    ses_boat_update(mut s)
+}
+
+priv fn ses_boat_update(mut s: Session) {
+    let now = if s.now_ms < 0 { 0u64 } else { s.now_ms.to_u64() }
+    let serials = s.state_actions.boat_manager.serials_view()
+    for serial in serials {
+        let .Some(item) = s.state.world.items.get_cloned(serial.to_u64()) else {
+            ses_boat_drop(mut s, serial)
+            continue
+        }
+        if item.is_destroyed {
+            ses_boat_drop(mut s, serial)
+            continue
+        }
+        if s.state_actions.boat_manager.step_count(serial) == 0 {
+            continue
+        }
+        let boat = classicuo.game.BoatEntityState.new(
+            serial,
+            item.x.to_i32(),
+            item.y.to_i32(),
+            item.z.to_i32(),
+        )
+        boat.last_step_time = s.boat_last_step.get_cloned(serial) ?? 0
+        let entities = Vec.new<classicuo.game.BoatEntityState>()
+        if s.state_actions.boat_manager.items_view(serial) is .Some(inside) {
+            for it in inside {
+                let ekey = it.serial.to_u64()
+                if s.state.world.items.get_cloned(ekey) is .Some(ei) {
+                    if !ei.is_destroyed {
+                        entities.push(classicuo.game.BoatEntityState.new(
+                            it.serial,
+                            ei.x.to_i32(),
+                            ei.y.to_i32(),
+                            ei.z.to_i32(),
+                        ))
+                    }
+                } else if s.state.world.mobiles.get_cloned(ekey) is .Some(em) {
+                    if !em.is_destroyed {
+                        entities.push(classicuo.game.BoatEntityState.new(
+                            it.serial,
+                            em.x.to_i32(),
+                            em.y.to_i32(),
+                            em.z.to_i32(),
+                        ))
+                    }
+                }
+            }
+        }
+        let _removed = s.state_actions.boat_manager.step_boat(
+            serial,
+            mut boat,
+            mut entities,
+            now,
+            false,
+        )
+        let _ = s.boat_last_step.insert(serial, boat.last_step_time)
+        ses_boat_write_entity(mut s, boat)
+        for ent in entities {
+            ses_boat_write_entity(mut s, ent)
+        }
+    }
+}
+
+pub fn ses_boat_clear_all(mut s: Session) {
+    let serials = s.state_actions.boat_manager.serials_view()
+    for serial in serials {
+        let inside = s.state_actions.boat_manager.items_view(serial) ?? Vec.new<classicuo.game.BoatItemInside>()
+        ses_set_render_offset(mut s, serial.to_u64(), 0, 0, 0)
+        for it in inside {
+            ses_set_render_offset(mut s, it.serial.to_u64(), 0, 0, 0)
+        }
+    }
+    s.state_actions.boat_manager.clear_all()
+    s.boat_last_step.clear()
+}
+
+/// Sends the 0xBF 0x33 multi-boat move request and stamps the manager timestamp.
+pub fn Session.boat_move_request(
+    mut s: Session,
+    direction: classicuo.game.Direction,
+    speed: u8,
+) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let .Some(player) = s.state.world.player() else { return false }
+    let len = s.net.packet_length(0xBF)
+    let bytes = classicuo.network.build_multi_boat_move_request(
+        len,
+        player.serial.to_u32(),
+        classicuo.game.Direction.code(direction),
+        speed,
+    )
+    ses_queue_packet(mut s, 0xBF, bytes)
+    let now = if s.now_ms < 0 { 0u64 } else { s.now_ms.to_u64() }
+    s.state_actions.boat_manager.move_request(now)
+    true
+}
+
+// ── CorpseManager ───────────────────────────────────────────────────────────
+
+pub fn Session.corpse_count(s: Session) -> u64 {
+    s.state.corpses.len()
+}
+
+pub fn Session.corpse_exists(s: Session, object_serial: u32) -> bool {
+    s.state.corpses.exists(0, object_serial)
+}
+
+pub fn Session.corpse_object_serial(s: Session, object_serial: u32) -> Option<u32> {
+    let high = object_serial | 0x8000_0000u32
+    if s.state.corpses.get_corpse_object(high) is .Some(c) {
+        return .Some(c)
+    }
+    s.state.corpses.get_corpse_object(object_serial)
+}
+
+pub fn ses_corpse_exists_for_serial(s: Session, serial: u32) -> bool {
+    if ses_corpse_exists_for_serial_manager(s, serial) {
+        return true
+    }
+    let key = (serial | 0x8000_0000u32).to_u64()
+    if s.state.world.get_item(key) is .Some(it) {
+        if it.is_corpse() && !it.is_destroyed {
+            return true
+        }
+    }
+    if s.state.world.get_item(serial.to_u64()) is .Some(it) {
+        if it.is_corpse() && !it.is_destroyed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_corpse_exists_for_serial_manager(s: Session, serial: u32) -> bool {
+    s.state.corpses.exists(0, serial | 0x8000_0000u32)
+        || s.state.corpses.exists(0, serial)
+}
+
+/// Mirrors the serial move in `DisplayDeath`: moves the mobile entry to the high-bit
+/// serial and reparents its owned items when the session world holds the mobile.
+pub fn ses_corpse_mobile_serial_changed(
+    mut s: Session,
+    old_serial: u32,
+    new_serial: u32,
+    item_serials: Vec<u32>,
+) {
+    let old_key = old_serial.to_u64()
+    let new_key = new_serial.to_u64()
+    if s.state.world.mobiles.get_cloned(old_key) is .Some(m) {
+        let _ = s.state.world.mobiles.remove(old_key)
+        m.serial = new_key
+        let _ = s.state.world.mobiles.insert(new_key, m)
+        for serial in item_serials {
+            if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
+                it.container = new_serial
+                let _ = s.state.world.items.insert(serial.to_u64(), it)
+            }
+        }
+    } else {
+        for serial in item_serials {
+            let _ = s.state.world.remove_item(serial.to_u64(), false)
+        }
+    }
+}
+
+/// Removes corpse tracking for a mobile serial and clears any layer owner updates.
+pub fn ses_corpse_remove_object(mut s: Session, object_serial: u32) -> u64 {
+    let before = s.state.corpses.len()
+    let _ = s.state.corpses.remove(0, object_serial)
+    before - s.state.corpses.len()
+}
+
+/// Removes corpse entries for a corpse item serial and applies layer restoration to
+/// the item.
+pub fn ses_corpse_remove_item(mut s: Session, corpse_serial: u32) -> u64 {
+    let before = s.state.corpses.len()
+    let updates = s.state.corpses.remove(corpse_serial, 0)
+    for up in updates {
+        if s.state.world.items.get_cloned(up.serial.to_u64()) is .Some(it) {
+            let code = up.layer_code & 0x7F
+            if classicuo.game.Layer.from_code(code) is .Some(layer) {
+                it.layer = layer
+            }
+            let _ = s.state.world.items.insert(up.serial.to_u64(), it)
+        }
+    }
+    before - s.state.corpses.len()
+}
+
+pub fn Session.remove_corpse_for_object(mut s: Session, object_serial: u32) -> u64 {
+    ses_corpse_remove_object(mut s, object_serial)
+}
+
+pub fn Session.remove_corpse_for_item(mut s: Session, corpse_serial: u32) -> u64 {
+    ses_corpse_remove_item(mut s, corpse_serial)
+}
+
+pub fn ses_corpse_resolve_world_text(mut s: Session) {
+    let world = s.state.world.clone()
+    let corpse_mgr = s.state.corpses.clone()
+    s.state.world_text.resolve_overheads(
+        { serial =>
+            world.get_entity_kind(serial.to_u64()) is .Some(_)
+        },
+        { serial =>
+            if corpse_mgr.exists(0, serial) {
+                corpse_mgr.get_corpse_object(serial)
+            } else {
+                .None
+            }
+        },
+    )
+}
+
+// ── WorldMapEntityManager ───────────────────────────────────────────────────
+
+pub fn ses_wmap_request_info(mut s: Session, force: bool) -> bool {
+    let enabled = ses_wmap_enabled(s)
+    let options = classicuo.game.WorldMapRequestOptions {
+        in_game: s.phase == .InGame,
+        enabled,
+        force,
+    }
+    let now = if s.now_ms < 0 { 0u64 } else { s.now_ms.to_u64() }
+    if !s.ctx2.wmap.request_party_guild_info(now, options) {
+        return false
+    }
+    let len = s.net.packet_length(0xF0)
+    let guild = classicuo.network.build_query_guild_position(len)
+    ses_queue_packet(mut s, 0xF0, guild)
+    if s.ctx3.party.leader != 0 {
+        let mut_party_out_of_range = false
+        for i in 0..10u64 {
+            if s.ctx3.party.member_serial(i) is .Some(ms) {
+                let missing = s.state.world.mobiles.get_cloned(ms.to_u64()) is .None
+                let far = if s.state.world.mobiles.get_cloned(ms.to_u64()) is .Some(m) {
+                    m.distance > s.state.world.view_range.to_i32()
+                } else {
+                    true
+                }
+                if missing || far {
+                    mut_party_out_of_range = true
+                }
+            }
+        }
+        if mut_party_out_of_range {
+            let party = classicuo.network.build_query_party_position(len)
+            ses_queue_packet(mut s, 0xF0, party)
+        }
+    }
+    true
+}
+
+pub fn ses_wmap_tick(mut s: Session) {
+    let _ = ses_wmap_request_info(mut s, false)
+    let now = if s.now_ms < 0 { 0u64 } else { s.now_ms.to_u64() }
+    let _ = s.ctx2.wmap.remove_unupdated(now)
+}
+
+pub fn ses_managers_on_clear_world(mut s: Session) {
+    s.state.corpses.clear()
+    s.ctx2.wmap.clear()
+    ses_boat_clear_all(mut s)
+    s.render_offsets.clear()
+}
+
+// ── Session tick hook ───────────────────────────────────────────────────────
+
+pub fn ses_update_game_managers(mut s: Session) {
+    ses_update_animated_statics(mut s)
+    ses_boat_update(mut s)
+    ses_wmap_tick(mut s)
+    ses_corpse_resolve_world_text(mut s)
+}
