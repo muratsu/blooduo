@@ -1,0 +1,582 @@
+// Tests for remaining packet/world action wiring: draw position, lighting,
+// max-draw-Z, abilities/speed mode, animation table, plugin sync packets,
+// ClassicUO commands, player walk, walk-to auto-pathing, boat steps, saved
+// profile gump restoration and war music.
+
+namespace classicuo.session
+
+priv fn sa_ext_body(cmd: u16, tail: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_be(cmd)
+    for b in tail {
+        body.push(b)
+    }
+    body
+}
+
+priv fn sa_has_event_light(events: [SessionEvent], personal: i32, overall: i32, real_personal: i32, real_overall: i32) -> bool {
+    for ev in events {
+        if ev is .Light { personal: p, overall: o, real_personal: rp, real_overall: ro } {
+            if p == personal && o == overall && rp == real_personal && ro == real_overall {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sa_has_event_ability(events: [SessionEvent], serial: u64, index: u16, active: bool) -> bool {
+    for ev in events {
+        if ev is .Ability { serial: s, index: i, active: a } {
+            if s == serial && i == index && a == active {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sa_set_player_pos(mut s: Session, x: u16, y: u16, z: i8) {
+    let .Some(ps) = s.state.world.player_serial else { return }
+    if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+        p.x = x
+        p.y = y
+        p.z = z
+        let _ = s.state.world.mobiles.insert(ps, p)
+    }
+    s.state.world.range_x = x.to_i32()
+    s.state.world.range_y = y.to_i32()
+}
+
+test "state_actions draw position lights max draw z and abilities speed animation table" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // 0x20 UpdatePlayer sets GameScene.UpdateDrawPosition and moves the player.
+    let upd: Vec<u8> = []
+    upd.push_u32_be(0x1122_3344)
+    upd.push_u16_be(0x0190)
+    upd.push_byte(0)
+    upd.push_u16_be(0x0123)
+    upd.push_byte(0)
+    upd.push_u16_be(1005)
+    upd.push_u16_be(1006)
+    upd.push_u16_be(0)
+    upd.push_byte(2)
+    upd.push_byte(7)
+    assert ses_inject(mut s, 0x20, upd) == 1
+    assert s.game.update_draw_position
+    if s.state.world.player() is .Some(p) {
+        assert p.x == 1005 && p.y == 1006 && p.z == 7
+        assert p.direction is .East && p.graphic == 0x0190
+    } else {
+        assert false
+    }
+    let ev_upd = s.drain_events()
+    let has_weather = false
+    let has_log = false
+    for ev in ev_upd {
+        if ev is .Weather { .. } {
+            has_weather = true
+        }
+        if ev is .Log { message } {
+            if message == "update_draw_position" {
+                has_log = true
+            }
+        }
+    }
+    assert has_weather && !has_log
+
+    // Personal light 0x4E clamps to 0x1E and updates IsometricLight + event.
+    let personal: Vec<u8> = []
+    personal.push_u32_be(0x1122_3344)
+    personal.push_byte(50)
+    assert ses_inject(mut s, 0x4E, personal) == 1
+    assert s.ctx2.light.real_personal() == 30 && s.ctx2.light.personal() == 30
+    assert s.state.context.light_overall == 9
+    let ev_light = s.drain_events()
+    assert sa_has_event_light(ev_light, 30, 9, 30, 9)
+
+    // Overall light 0x4F updates overall and the render light state.
+    assert ses_inject(mut s, 0x4F, [8]) == 1
+    assert s.ctx2.light.real_overall() == 8 && s.ctx2.light.overall() == 8
+    let ev_light2 = s.drain_events()
+    assert sa_has_event_light(ev_light2, 30, 8, 30, 8)
+    assert !s.render_light_state().use_lights
+
+    // Personal 5 < overall 10 => UseLights, isometric level = max(5, 32-10)/32.
+    assert ses_inject(mut s, 0x4E, [0x11, 0x22, 0x33, 0x44, 5]) == 1
+    assert s.ctx2.light.real_personal() == 5 && s.ctx2.light.personal() == 5
+    assert ses_inject(mut s, 0x4F, [10]) == 1
+    let rl = s.render_light_state()
+    assert rl.use_lights && !rl.use_alt_lights
+    assert (rl.ambient - 0.6875f32).abs() < 0.0001f32
+
+    // Custom light profile leaves Personal/Overall untouched and only updates Real*.
+    s.profile.use_custom_light_level = true
+    s.profile.light_level = 12
+    s.profile.light_level_type = 0
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0x4F, [9]) == 1
+    assert s.ctx2.light.real_overall() == 9 && s.ctx2.light.overall() == 10
+    assert s.state.context.light_overall == 10
+    let ev_light3 = s.drain_events()
+    assert sa_has_event_light(ev_light3, 5, 10, 5, 9)
+
+    // SceneUpdateMaxDrawZ recomputes game.draw with force and updates profile roofs.
+    s.profile.use_custom_light_level = false
+    s.profile.draw_roofs = false
+    assert s.game.draw.no_draw_roofs == false
+    assert ses_state_update_max_draw_z(mut s)
+    assert s.game.draw.old_player_x == 1005 && s.game.draw.old_player_y == 1006
+    assert s.game.draw.old_player_z == 7 && s.game.draw.no_draw_roofs
+    let ev_mz = s.drain_events()
+    let saw_mz = false
+    for ev in ev_mz {
+        if ev is .MaxDrawZUpdated { no_draw_roofs, .. } {
+            saw_mz = no_draw_roofs
+        }
+    }
+    assert saw_mz
+
+    // MaskPlayerAbilities (0xBF 0x21) clears active bits on both abilities.
+    if s.state.world.player() is .Some(p) {
+        p.abilities_primary = 0x85
+        p.abilities_secondary = 0x83
+        let _ = s.state.world.mobiles.insert(p.serial, p)
+    }
+    assert ses_inject(mut s, 0xBF, sa_ext_body(0x21, [])) == 1
+    if s.state.world.player() is .Some(p) {
+        assert p.abilities_primary == 0x05 && p.abilities_secondary == 0x03
+    } else {
+        assert false
+    }
+    let ev_ab = s.drain_events()
+    assert sa_has_event_ability(ev_ab, 0x1122_3344, 5, false)
+    assert sa_has_event_ability(ev_ab, 0x1122_3344, 3, false)
+
+    // SetPlayerSpeedMode (0xBF 0x26): invalid -> Normal, valid -> CantRun.
+    assert ses_inject(mut s, 0xBF, sa_ext_body(0x26, [7])) == 1
+    if s.state.world.player() is .Some(p) {
+        assert p.speed_mode is classicuo.game.CharacterSpeedType.Normal
+    } else {
+        assert false
+    }
+    assert ses_inject(mut s, 0xBF, sa_ext_body(0x26, [2])) == 1
+    if s.state.world.player() is .Some(p) {
+        assert p.speed_mode is classicuo.game.CharacterSpeedType.CantRun
+    } else {
+        assert false
+    }
+    assert ses_player_mobile_state(s).base.speed_mode is classicuo.game.CharacterSpeedType.CantRun
+    let ev_speed = s.drain_events()
+    let saw_speed = false
+    for ev in ev_speed {
+        if ev is .PlayerSpeedMode { mode } {
+            if mode is classicuo.game.CharacterSpeedType.CantRun {
+                saw_speed = true
+            }
+        }
+    }
+    assert saw_speed
+
+    // EnableLockedFeatures (0xB9) updates animation table flags and emits event.
+    let lock_flags: u32 = classicuo.game.LOCKED_FEATURE_UOR
+        | classicuo.game.LOCKED_FEATURE_LBR
+        | classicuo.game.LOCKED_FEATURE_AOS
+        | classicuo.game.LOCKED_FEATURE_SE
+        | classicuo.game.LOCKED_FEATURE_ML
+    let locked: Vec<u8> = []
+    locked.push_u32_be(lock_flags)
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0xB9, locked) == 1
+    assert s.animation_table_flags() == 0x0F
+    let ev_anim = s.drain_events()
+    let saw_anim = false
+    for ev in ev_anim {
+        if ev is .AnimationTableUpdated { flags } {
+            saw_anim = flags == 0x0F
+        }
+    }
+    assert saw_anim
+
+    // ClassicUO command (0xBF 0xBEEF) stores the command and emits an event.
+    let _ = s.drain_events()
+    assert ses_inject(mut s, 0xBF, sa_ext_body(0xBEEF, [0x12, 0x34])) == 1
+    assert s.classicuo_command() is .Some(0x1234)
+    let ev_cmd = s.drain_events()
+    let saw_cmd = false
+    for ev in ev_cmd {
+        if ev is .ClassicUoCommand { command } {
+            saw_cmd = command == 0x1234
+        }
+    }
+    assert saw_cmd
+}
+
+test "state_actions player walk updates walker mobile animation and run restrictions" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // 0x97 MovePlayer East running -> WalkRequested + local step/animation state.
+    assert ses_inject(mut s, 0x97, [0x82]) == 1
+    let out1 = s.drain_outgoing()
+    if ses_find_outgoing(out1, 0x02) is .Some(pkt) {
+        assert pkt.bytes.len() == 7 && pkt.bytes[1] == 0x82 && pkt.bytes[2] == 0
+    } else {
+        assert false
+    }
+    assert s.snapshot().walker_steps == 1 && s.snapshot().walk_sequence == 1
+    if s.state.world.player() is .Some(p) {
+        assert p.direction is .East
+    } else {
+        assert false
+    }
+    let ev1 = s.drain_events()
+    let saw_walk = false
+    let saw_anim = false
+    for ev in ev1 {
+        if ev is .WalkRequested { direction, run, sequence, .. } {
+            if direction is .East && run && sequence == 0 {
+                saw_walk = true
+            }
+        }
+        if ev is .Animation { serial, action, .. } {
+            if serial == 0x1122_3344 && action == 0xFF {
+                saw_anim = true
+            }
+        }
+    }
+    assert saw_walk
+    assert saw_anim
+    if s.mobile_state(0x1122_3344) is .Some(st) {
+        assert st.animation_group() == 0xFF
+        assert st.base.last_step_time == 0
+        assert st.steps.len() == 1
+        assert st.steps[0].x == 1001 && st.steps[0].y == 1000 && st.steps[0].run
+        assert st.base.direction is .East
+    } else {
+        assert false
+    }
+
+    // Immediate second Walk is blocked by walker.LastStepRequestTime/C# timing.
+    assert ses_inject(mut s, 0x97, [0x02]) == 1
+    let out_blocked = s.drain_outgoing()
+    assert ses_find_outgoing(out_blocked, 0x02) is .None
+    assert s.snapshot().walker_steps == 1
+
+    // After advancing time, a second step is accepted and queued after the first.
+    let _ = s.tick(100.0f32)
+    assert ses_inject(mut s, 0x97, [0x02]) == 1
+    let out2 = s.drain_outgoing()
+    if ses_find_outgoing(out2, 0x02) is .Some(pkt2) {
+        assert pkt2.bytes[1] == 0x02 && pkt2.bytes[2] == 1
+    } else {
+        assert false
+    }
+    assert s.snapshot().walker_steps == 2
+    if s.mobile_state(0x1122_3344) is .Some(st2) {
+        assert st2.steps.len() == 2
+        assert st2.steps[1].x == 1002 && st2.steps[1].y == 1000
+    } else {
+        assert false
+    }
+
+    // WalkingFailed blocks the server-requested walk entirely.
+    let _ = s.tick(500.0f32)
+    let _ = s.drain_outgoing()
+    s.state.walker.walking_failed = true
+    assert ses_inject(mut s, 0x97, [0x02]) == 1
+    assert ses_find_outgoing(s.drain_outgoing(), 0x02) is .None
+    s.state.walker.walking_failed = false
+
+    // Paralyzed player blocks walking on modern clients.
+    let _ = s.tick(500.0f32)
+    if s.state.world.player() is .Some(p) {
+        p.flags = p.flags | classicuo.game.FLAG_FROZEN
+        let _ = s.state.world.mobiles.insert(p.serial, p)
+    }
+    assert ses_inject(mut s, 0x97, [0x02]) == 1
+    assert ses_find_outgoing(s.drain_outgoing(), 0x02) is .None
+    if s.state.world.player() is .Some(p) {
+        p.flags = p.flags & (0xFFu8 ^ classicuo.game.FLAG_FROZEN)
+        let _ = s.state.world.mobiles.insert(p.serial, p)
+    }
+    let _ = s.tick(500.0f32)
+
+    // CantRun speed mode forces the run flag off even when 0x97 asks to run.
+    assert ses_inject(mut s, 0xBF, sa_ext_body(0x26, [2])) == 1
+    let _ = s.drain_outgoing()
+    let _ = s.tick(500.0f32)
+    assert ses_inject(mut s, 0x97, [0x82]) == 1
+    let out_speed = s.drain_outgoing()
+    if ses_find_outgoing(out_speed, 0x02) is .Some(pkt3) {
+        assert pkt3.bytes[1] == 0x02
+    } else {
+        assert false
+    }
+}
+
+test "state_actions walk_to auto path direct grid and stop" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    // 0x38 Pathfinding -> direct 2-step path, immediately starts first step.
+    let path_pkt: Vec<u8> = []
+    path_pkt.push_u16_be(1002)
+    path_pkt.push_u16_be(1000)
+    path_pkt.push_u16_be(0)
+    assert ses_inject(mut s, 0x38, path_pkt) == 1
+    assert s.auto_walking()
+    assert s.state_actions.auto_walk.steps.len() == 2
+    assert s.state_actions.auto_walk.point_index == 1
+    assert s.snapshot().walker_steps == 1
+    assert ses_find_outgoing(s.drain_outgoing(), 0x02) is .Some(_)
+    let ev_start = s.drain_events()
+    let saw_auto = false
+    for ev in ev_start {
+        if ev is .AutoWalk { active, x, y, z } {
+            if active && x == 1002 && y == 1000 && z == 0 {
+                saw_auto = true
+            }
+        }
+    }
+    assert saw_auto
+
+    // Tick advances time; next auto-walk step sends a second 0x02.
+    let _ = s.tick(100.0f32)
+    assert s.state_actions.auto_walk.point_index == 2
+    assert ses_find_outgoing(s.drain_outgoing(), 0x02) is .Some(_)
+    // Next tick after the walk request time reaches end of path and stops.
+    let _ = s.tick(500.0f32)
+    assert !s.auto_walking()
+    assert ses_find_outgoing(s.drain_outgoing(), 0x02) is .None
+    let ev_end = s.drain_events()
+    let saw_stop = false
+    for ev in ev_end {
+        if ev is .AutoWalk { active, .. } {
+            if !active {
+                saw_stop = true
+            }
+        }
+    }
+    assert saw_stop
+
+    // Manual stop cancels an active path.
+    let s2 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s2, 0x1122_3344)
+    sa_set_player_pos(mut s2, 1, 1, 0)
+    let grid = classicuo.game.PathGrid.new(6, 6)
+    grid.set_blocked(2, 1)
+    s2.set_pathfinding_grid(grid)
+    let _ = s2.drain_outgoing()
+    let _ = s2.drain_events()
+    let blocked_pkt: Vec<u8> = []
+    blocked_pkt.push_u16_be(3)
+    blocked_pkt.push_u16_be(1)
+    blocked_pkt.push_u16_be(0)
+    assert ses_inject(mut s2, 0x38, blocked_pkt) == 1
+    assert s2.auto_walking()
+    let steps = s2.state_actions.auto_walk.steps.clone()
+    assert steps.len() > 2
+    assert steps[steps.len() - 1].x == 3 && steps[steps.len() - 1].y == 1
+    // Verify path goes around the blocked (2,1) cell.
+    for step in steps {
+        assert !(step.x == 2 && step.y == 1)
+    }
+    s2.stop_auto_walk()
+    assert !s2.auto_walking()
+
+    // Goal blocked with distance 0 => pathfinder widens goal distance to 1.
+    let s3 = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s3, 0x1122_3344)
+    sa_set_player_pos(mut s3, 1, 1, 0)
+    let grid2 = classicuo.game.PathGrid.new(6, 6)
+    grid2.set_blocked(3, 1)
+    s3.set_pathfinding_grid(grid2)
+    let _ = s3.drain_outgoing()
+    let _ = s3.drain_events()
+    let blocked_goal: Vec<u8> = []
+    blocked_goal.push_u16_be(3)
+    blocked_goal.push_u16_be(1)
+    blocked_goal.push_u16_be(0)
+    assert ses_inject(mut s3, 0x38, blocked_goal) == 1
+    let steps3 = s3.state_actions.auto_walk.steps.clone()
+    if steps3.len() > 0 {
+        let last = steps3[steps3.len() - 1]
+        assert classicuo.game.grid_distance(last.x, last.y, 3, 1) == 1
+    } else {
+        assert false
+    }
+}
+
+test "state_actions boat queue updates and clears on action" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let boat = classicuo.world.WorldItem.new(0x4000_0040)
+    boat.x = 1000
+    boat.y = 1000
+    boat.z = 0
+    boat.graphic = 0x3E96
+    let _ = s.state.world.add_item(move boat)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    // Smooth boat packet 0xF6 -> BoatAddStep action queues the step instead of
+    // moving the item immediately.
+    s.profile.use_smooth_boat_movement = true
+    let boat_pkt: Vec<u8> = []
+    boat_pkt.push_u32_be(0x4000_0040)
+    boat_pkt.push_byte(0x04)
+    boat_pkt.push_byte(2)
+    boat_pkt.push_byte(2)
+    boat_pkt.push_u16_be(1001)
+    boat_pkt.push_u16_be(1000)
+    boat_pkt.push_u16_be(0)
+    boat_pkt.push_u16_be(0)
+    assert ses_inject(mut s, 0xF6, boat_pkt) == 1
+    assert s.state_actions.boat_manager.step_count(0x4000_0040) == 1
+    if s.state.world.get_item(0x4000_0040) is .Some(it) {
+        assert it.x == 1000 && it.y == 1000
+    } else {
+        assert false
+    }
+    // Tick completes the queued step and moves the boat item.
+    let _ = s.tick(300.0f32)
+    if s.state.world.get_item(0x4000_0040) is .Some(it2) {
+        assert it2.x == 1001 && it2.y == 1000
+    } else {
+        assert false
+    }
+    assert s.state_actions.boat_manager.step_count(0x4000_0040) == 0
+
+    // Clearing steps on an active queue removes queued steps and emits event.
+    let _ = s.tick(100.0f32)
+    ses_state_boat_add_step(mut s, 0x4000_0040, 0x04, .East, .East, 1002, 1000, 0)
+    assert s.state_actions.boat_manager.step_count(0x4000_0040) == 1
+    let _ = s.drain_events()
+    let had = ses_state_boat_clear_steps(mut s, 0x4000_0040)
+    assert had && s.state_actions.boat_manager.step_count(0x4000_0040) == 0
+    let ev = s.drain_events()
+    let saw = false
+    for e in ev {
+        if e is .BoatStepsCleared { serial, had_steps } {
+            if serial == 0x4000_0040 && had_steps {
+                saw = true
+            }
+        }
+    }
+    assert saw
+}
+
+test "state_actions plugin sync packets profile gumps and war music" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    let xml = "<gumps>\n<gump type=\"1\" x=\"40\" y=\"50\" serial=\"0\"/>\n<gump type=\"8\" x=\"20\" y=\"30\" serial=\"0\"/>\n</gumps>"
+    s.set_profile_gumps_xml(xml)
+    assert ses_stage_login(mut s, 0x1122_3344)
+
+    // LoginComplete sends both plugin sync packets to the plugin pipeline, not the socket.
+    if s.plugin_packet(.AllSkills) is .Some(skills) {
+        assert skills.len() > 8
+        assert skills[0] == 0xBF
+        assert ((skills[1].to_u32() << 8) | skills[2].to_u32()) == skills.len().to_u32()
+        assert skills[3] == 0xBE && skills[4] == 0xEF && skills[5] == 0x01
+        assert ((skills[6].to_u32() << 8) | skills[7].to_u32()) == 58
+    } else {
+        assert false
+    }
+    if s.plugin_packet(.AllSpells) is .Some(spells) {
+        assert spells.len() > 8
+        assert spells[0] == 0xBF
+        assert ((spells[1].to_u32() << 8) | spells[2].to_u32()) == spells.len().to_u32()
+        assert spells[3] == 0xBE && spells[4] == 0xEF && spells[5] == 0x00
+        // First category count is magery's 64 spells.
+        assert ((spells[6].to_u32() << 8) | spells[7].to_u32()) == 64
+    } else {
+        assert false
+    }
+    assert s.state_actions.plugin_syncs >= 2
+    assert ses_find_outgoing(s.drain_outgoing(), 0xBF) is .None
+
+    // RestoreProfileGumps (from LoginComplete) restored the saved Buff and MiniMap.
+    assert s.state_actions.profile_gumps_restored >= 2
+    if ses_buff_gump_id(s) is .Some(buff_id) {
+        assert s.p5.ui.controls[buff_id].x == 40 && s.p5.ui.controls[buff_id].y == 50
+    } else {
+        assert false
+    }
+    if s.minimap_state is .Some(mm) {
+        assert s.p5.ui.controls[mm.id].x == 20 && s.p5.ui.controls[mm.id].y == 30
+    } else {
+        assert false
+    }
+
+    // Save captures open saveable gumps; restore through XML reopens a closed MiniMap.
+    let saved = s.save_profile_gumps_xml()
+    assert saved.contains("<gump type=\"8\"")
+    s.minimap_close()
+    assert s.minimap_state is .None
+    let restored = s.restore_profile_gumps_xml(saved)
+    assert restored >= 2
+    assert s.minimap_state is .Some(_)
+
+    // StopWarMusic restores the stored normal music index via PlayMusic.
+    let settings = classicuo.game.AudioSettings.default()
+    let _ = s.audio.play_music(settings, 12, classicuo.game.AudioMusicPlayOptions { mode: .Normal, music_exists: true })
+    let _ = s.audio.play_music(settings, 7, classicuo.game.AudioMusicPlayOptions { mode: .WarMode, music_exists: true })
+    assert s.audio.current_music[0] == -1 && s.audio.current_music[1] == 7
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    assert s.request_action(.ChangeWarMode { war: false })
+    assert s.audio.current_music[0] == 12 && s.audio.current_music[1] == -1
+    assert s.audio.get_current_music() == 12
+    let ev_music = s.drain_events()
+    let saw_music = false
+    for ev in ev_music {
+        if ev is .Music { index, .. } {
+            if index == 12 {
+                saw_music = true
+            }
+        }
+    }
+    assert saw_music
+}
+
+
+test "state_actions animation table reloads dataset body conversion" {
+    provide { std.sys.MemFs } {
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.version = classicuo.utility.CV_6000
+        opts.maps_layouts = "64,32"
+        opts.add_preload("anim2.mul", [0])
+        opts.add_preload("anim2.idx", [0])
+        opts.add_preload("Bodyconv.def", std.bytes.of_str("192 10 11 12 13\n"))
+        let set = classicuo.asset_set.UODataSet.load(opts)
+        let s = Session.new(classicuo.configuration.Settings.new())
+        s.set_dataset(move set)
+        if s.dataset is .Some(ds) {
+            assert ds.body_conv_count() == 1
+        } else {
+            assert false
+        }
+        ses_state_update_animation_table(mut s, 0u32)
+        if s.dataset is .Some(ds2) {
+            assert ds2.body_conv_count() == 0
+        } else {
+            assert false
+        }
+        ses_state_update_animation_table(mut s, classicuo.assets.BODY_CONV_FLAG_ANIM1)
+        if s.dataset is .Some(ds3) {
+            assert ds3.body_conv_count() == 1
+        } else {
+            assert false
+        }
+        assert s.animation_table_flags() == classicuo.assets.BODY_CONV_FLAG_ANIM1
+    }
+}

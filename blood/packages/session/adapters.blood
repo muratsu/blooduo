@@ -22,6 +22,7 @@ priv fn ses_sync_all(mut s: Session) {
     s.state.context.camera_height = s.p5.ui.client_height.to_u32()
     s.state.context.ticks = s.now_ms
     s.state.context.now = s.now_ms.to_u64()
+    s.state.context.light_overall = s.ctx2.light.overall()
     s.ctx2.profile = s.profile.clone()
     s.ctx2.version = s.version
     s.ctx2.language = language.clone()
@@ -870,7 +871,7 @@ priv fn ses_apply_packet5_actions(
                 })
             },
             .SetUpdateDrawPosition { value } => {
-                s.game.update_draw_position = value
+                ses_state_set_update_draw_position(mut s, value)
             },
             .SetWalkerResendPacketResync { serial, value } => {
                 let _ = serial
@@ -885,14 +886,7 @@ priv fn ses_apply_packet5_actions(
                 ses2_dispose_gumps_of_type(mut s, .Container)
             },
             .UpdateAbilities { serial } => {
-                if s.state.world.mobiles.get_view(serial) is .Some(m) {
-                    let active = (m.abilities_primary & 0x80) != 0
-                    s.events.push(SessionEvent.Ability {
-                        serial,
-                        index: (m.abilities_primary & 0x7F),
-                        active,
-                    })
-                }
+                ses_state_emit_player_abilities(mut s, serial)
             },
         }
     }
@@ -1227,13 +1221,25 @@ priv fn ses_apply_packet_action(
             .TryOpenCorpses => {
                 let _ = ses_try_open_corpses(mut s)
             },
-            .BoatAddStep { serial, x, y, z, .. } => {
-                if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
-                    it.x = x
-                    it.y = y
-                    it.z = z
-                    let _ = s.state.world.items.insert(serial.to_u64(), it)
-                }
+            .BoatAddStep {
+                serial,
+                speed,
+                moving_direction,
+                facing_direction,
+                x,
+                y,
+                z,
+            } => {
+                ses_state_boat_add_step(
+                    mut s,
+                    serial,
+                    speed,
+                    moving_direction,
+                    facing_direction,
+                    x,
+                    y,
+                    z,
+                )
             },
             .SetItemTile { serial, x, y, z } => {
                 if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
@@ -1250,14 +1256,8 @@ priv fn ses_apply_packet_action(
                 s.state.world.range_x = x.to_i32()
                 s.state.world.range_y = y.to_i32()
             },
-            .BoatPushItem { serial, entity_serial, x, y, z, .. } => {
-                let _ = serial
-                if s.state.world.items.get_cloned(entity_serial.to_u64()) is .Some(it) {
-                    it.x = x.to_u16()
-                    it.y = y.to_u16()
-                    it.z = z
-                    let _ = s.state.world.items.insert(entity_serial.to_u64(), it)
-                }
+            .BoatPushItem { serial, entity_serial, x, y, z } => {
+                ses_state_boat_push_item(mut s, serial, entity_serial, x, y, z)
             },
             .GenerateFloorPlace => {
                 ses_house_generate_floor_place(mut s)
@@ -1275,12 +1275,12 @@ priv fn ses_apply_packet_action(
                 })
             },
             .SceneUpdateMaxDrawZ { enabled } => {
-                let _ = enabled
-                s.events.push(SessionEvent.Log { message: "scene_max_draw_z" })
+                if enabled {
+                    let _ = ses_state_update_max_draw_z(mut s)
+                }
             },
             .ClearBoatSteps { serial } => {
-                let _ = serial
-                s.events.push(SessionEvent.Log { message: "boat_steps_cleared" })
+                let _ = ses_state_boat_clear_steps(mut s, serial)
             },
         }
     }
@@ -1604,7 +1604,7 @@ priv fn ses_apply_packet1_actions(
                 s.events.push(SessionEvent.Log { message: name })
             },
             .UpdateLight { overall } => {
-                s.state.context.light_overall = overall
+                ses_state_set_overall_light_value(mut s, overall)
             },
             .ChangeSeason { season, music } => {
                 s.state.world.season = season
@@ -1770,6 +1770,7 @@ priv fn ses_apply_packet1_actions(
                     m.graphic = graphic
                     let _ = s.state.world.mobiles.insert(serial.to_u64(), m)
                 }
+                ses_state_mobile_graphic_changed(mut s, serial.to_u64(), graphic)
                 s.events.push(SessionEvent.Animation {
                     serial: serial.to_u64(),
                     graphic,
@@ -1781,11 +1782,11 @@ priv fn ses_apply_packet1_actions(
                 // ClassicUO updates the live voice in place without restarting it.
                 s.events.push(SessionEvent.Log { message: "music_volume_updated" })
             },
-            .SendPluginsAllSkills | .SendPluginsAllSpells => {
-                let len = s.net.packet_length(0xBF)
-                let bytes = classicuo.network.build_client_view_range(len, s.state.world.view_range)
-                let _ = bytes
-                s.events.push(SessionEvent.Log { message: "plugins_sync_requested" })
+            .SendPluginsAllSkills => {
+                ses_state_send_plugins_all_skills(mut s)
+            },
+            .SendPluginsAllSpells => {
+                ses_state_send_plugins_all_spells(mut s)
             },
             .DisableItemHold => {
                 s.state.cursor.item_hold.clear()
@@ -1819,8 +1820,7 @@ priv fn ses_apply_packet1_actions(
             },
             .UpdatePlayerAbilities => {
                 if s.state.world.player_serial is .Some(ps) {
-                    let abilities: u16 = 0
-                    s.events.push(SessionEvent.Ability { serial: ps, index: abilities, active: false })
+                    ses_state_emit_player_abilities(mut s, ps)
                 }
             },
             .CalculateContainerPosition { serial, graphic } => {
@@ -2201,13 +2201,7 @@ priv fn ses_apply_packet2_actions(
                 let _ = ses_grid_loot_refresh(mut s, serial)
             },
             .UpdatePlayerAbilities { serial } => {
-                if s.state.world.mobiles.get_view(serial) is .Some(m) {
-                    s.events.push(SessionEvent.Ability {
-                        serial,
-                        index: (m.abilities_primary & 0x7F),
-                        active: (m.abilities_primary & 0x80) != 0,
-                    })
-                }
+                ses_state_emit_player_abilities(mut s, serial)
             },
             .SetWindowTitle { name } => {
                 s.events.push(SessionEvent.Log { message: name })
@@ -2250,12 +2244,9 @@ priv fn ses_apply_packet2_actions(
                 s.events.push(SessionEvent.UoAssist { signal })
             },
             .PlayerWalk { serial, direction, run } => {
-                if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
-                    m.direction = direction
-                    let _ = s.state.world.mobiles.insert(serial, m)
+                if s.state.world.player_serial == .Some(serial) {
+                    let _ = ses_state_player_walk(mut s, direction, run)
                 }
-                let _ = run
-                s.events.push(SessionEvent.Log { message: "player_walk_animation" })
             },
             .WalkTo { serial, x, y, z, distance } => {
                 if s.state.world.player_serial == .Some(serial) {
@@ -2339,19 +2330,13 @@ priv fn ses_apply_packet2_actions(
                 }
             },
             .SetPersonalLight { real, personal } => {
-                s.state.context.light_overall = real.to_i32()
-                let _ = personal
-                s.events.push(SessionEvent.Log { message: "personal_light" })
+                ses_state_personal_light(mut s, real, personal)
             },
             .SetOverallLight { real, overall } => {
-                let value: u8 = overall ?? real
-                s.state.context.light_overall = value.to_i32()
-                let _ = real
-                s.events.push(SessionEvent.Log { message: "overall_light" })
+                ses_state_overall_light(mut s, real, overall)
             },
             .RestoreProfileGumps => {
-                let _ = ses_misc_dispose_all_profiles(mut s, false)
-                s.events.push(SessionEvent.Log { message: "restore_profile_gumps" })
+                let _ = ses_state_restore_profile_gumps(mut s)
             },
             .MapAddPin { serial, x, y } => {
                 ses_markers_map_add_pin(mut s, serial, x, y)
@@ -2505,7 +2490,29 @@ priv fn ses_apply_packet2_actions(
                     open: true,
                 })
             },
-            .SetAnimation { serial, graphic, action, .. } => {
+            .SetAnimation {
+                serial,
+                graphic,
+                action,
+                animation_id,
+                delay,
+                frame_count,
+                repeat_count,
+                repeat,
+                forward,
+                from_server,
+            } => {
+                ses_state_apply_animation(
+                    mut s,
+                    serial,
+                    animation_id,
+                    delay,
+                    frame_count,
+                    repeat_count.to_u16(),
+                    repeat,
+                    forward,
+                    from_server,
+                )
                 s.events.push(SessionEvent.Animation { serial, graphic, action })
             },
             .SpawnEffect {

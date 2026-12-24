@@ -1,0 +1,1203 @@
+// Remaining packet/world action wiring for `Session`.
+//
+// This module owns small session-side runtime state that the ClassicUO handlers
+// mutate through global singletons: the player pathfinder/auto-walk queue, the
+// boat movement queue, per-mobile animation state, light/anim-table values,
+// plugin sync packet buffers and saved profile gump layout. Adapter branches in
+// `adapters.blood` / `dispatch.blood` delegate here so the shared dispatchers
+// only keep small hooks.
+
+namespace classicuo.session
+
+@derive(Copy, Eq)
+pub enum PluginPacketKind {
+    AllSkills
+    AllSpells
+}
+
+pub struct SessionAutoWalkState {
+    pub active: bool = false
+    pub steps: Vec<classicuo.game.PathStep> = Vec.new()
+    pub point_index: u64 = 0
+    pub run: bool = false
+    pub target_x: i32 = 0
+    pub target_y: i32 = 0
+    pub target_z: i32 = 0
+    pub distance: i32 = 0
+}
+
+pub fn SessionAutoWalkState.new() -> SessionAutoWalkState {
+    SessionAutoWalkState {
+        active: false,
+        steps: Vec.new(),
+        point_index: 0,
+        run: false,
+        target_x: 0,
+        target_y: 0,
+        target_z: 0,
+        distance: 0,
+    }
+}
+
+pub struct SessionStateActions {
+    pub path_grid: Option<classicuo.game.PathGrid>
+    pub auto_walk: SessionAutoWalkState
+    pub boat_manager: classicuo.game.BoatMovingManager
+    pub boats: Map<u32, classicuo.game.BoatEntityState>
+    pub mobile_states: Map<u64, classicuo.game.MobileState>
+    pub animation_table_flags: u32
+    pub plugin_all_skills: Vec<u8>
+    pub plugin_all_spells: Vec<u8>
+    pub plugin_syncs: u64
+    pub classicuo_command: u16
+    pub has_classicuo_command: bool
+    pub saved_profile_gumps_xml: str
+    pub profile_gumps_restored: u64
+}
+
+pub fn SessionStateActions.new() -> SessionStateActions {
+    SessionStateActions {
+        path_grid: .None,
+        auto_walk: SessionAutoWalkState.new(),
+        boat_manager: classicuo.game.BoatMovingManager.new(),
+        boats: Map.new(),
+        mobile_states: Map.new(),
+        animation_table_flags: 0,
+        plugin_all_skills: Vec.new(),
+        plugin_all_spells: Vec.new(),
+        plugin_syncs: 0,
+        classicuo_command: 0,
+        has_classicuo_command: false,
+        saved_profile_gumps_xml: "",
+        profile_gumps_restored: 0,
+    }
+}
+
+// ── Draw position / max draw Z ──────────────────────────────────────────────
+
+pub fn ses_state_set_update_draw_position(mut s: Session, value: bool) {
+    s.game.update_draw_position = value
+}
+
+pub fn ses_state_update_max_draw_z(mut s: Session) -> bool {
+    let px: i32 = s.state.world.range_x
+    let py: i32 = s.state.world.range_y
+    let pz: i32 = 0
+    if s.state.world.player() is .Some(p) {
+        px = p.x.to_i32()
+        py = p.y.to_i32()
+        pz = p.z.to_i32()
+    }
+    let empty: Vec<classicuo.scenes.SceneObject> = Vec.new()
+    let input = classicuo.scenes.MaxDrawZInput {
+        player_x: px,
+        player_y: py,
+        player_z: pz,
+        first_tile: empty.clone(),
+        second_tile: empty.clone(),
+        second_roof_near_z: 127,
+    }
+    let outcome = classicuo.scenes.update_max_draw_z(
+        mut s.game.draw,
+        s.profile.clone(),
+        true,
+        input,
+    )
+    if outcome.updated {
+        s.events.push(SessionEvent.MaxDrawZUpdated {
+            max_z: s.game.draw.max_z,
+            max_ground_z: s.game.draw.max_ground_z,
+            no_draw_roofs: s.game.draw.no_draw_roofs,
+        })
+    }
+    outcome.updated
+}
+
+// ── Lighting ────────────────────────────────────────────────────────────────
+
+priv fn sa_emit_light(mut s: Session) {
+    s.state.context.light_overall = s.ctx2.light.overall()
+    s.events.push(SessionEvent.Light {
+        personal: s.ctx2.light.personal(),
+        overall: s.ctx2.light.overall(),
+        real_personal: s.ctx2.light.real_personal(),
+        real_overall: s.ctx2.light.real_overall(),
+    })
+}
+
+pub fn ses_state_personal_light(mut s: Session, real: u8, personal: Option<u8>) {
+    s.ctx2.light.set_real_personal(real.to_i32())
+    if personal is .Some(v) {
+        s.ctx2.light.set_personal(v.to_i32())
+    }
+    sa_emit_light(mut s)
+}
+
+pub fn ses_state_overall_light(mut s: Session, real: u8, overall: Option<u8>) {
+    s.ctx2.light.set_real_overall(real.to_i32())
+    if overall is .Some(v) {
+        s.ctx2.light.set_overall(v.to_i32())
+    }
+    sa_emit_light(mut s)
+}
+
+pub fn ses_state_set_overall_light_value(mut s: Session, overall: i32) {
+    s.ctx2.light.set_overall(overall)
+    sa_emit_light(mut s)
+}
+
+// ── Mobile animation/action state ───────────────────────────────────────────
+
+priv fn sa_sync_state_from_mobile(
+    s: Session,
+    serial: u64,
+    m: classicuo.world.WorldMobile,
+    mut st: classicuo.game.MobileState,
+) {
+    st.base.serial = serial.to_u32()
+    st.base.base.graphic = m.graphic
+    st.base.base.hue = m.hue
+    st.base.base.x = m.x
+    st.base.base.y = m.y
+    st.base.base.z = m.z
+    st.base.base.is_destroyed = m.is_destroyed
+    st.base.name = m.name.clone()
+    st.base.flags = m.flags
+    st.base.direction = m.direction
+    st.base.hits = m.hits
+    st.base.hits_max = m.hits_max
+    st.is_dead_flag = m.is_dead
+    st.is_renamable = m.is_renamable
+    st.notoriety_flag = m.notoriety
+    st.speed_mode = m.speed_mode
+    if s.state.mobile_extras.get_cloned(serial.to_u32()) is .Some(extra) {
+        st.is_female = extra.is_female
+        st.is_sa_poisoned = extra.is_sa_poisoned
+    }
+    if s.state.world.player_serial == .Some(serial) {
+        st.stamina = s.state.player_stats.stamina
+        st.stamina_max = s.state.player_stats.stamina_max
+        st.mana = s.state.player_stats.mana
+        st.mana_max = s.state.player_stats.mana_max
+        if s.ctx2.mobile_stamina.get_view(serial) is .Some(v) {
+            st.stamina = v.value
+            st.stamina_max = v.max
+        }
+        if s.ctx2.mobile_mana.get_view(serial) is .Some(v) {
+            st.mana = v.value
+            st.mana_max = v.max
+        }
+    }
+}
+
+pub fn ses_state_get_mobile_state(
+    mut s: Session,
+    serial: u64,
+) -> Option<classicuo.game.MobileState> {
+    let .Some(m) = s.state.world.mobiles.get_cloned(serial) else {
+        return .None
+    }
+    let st = if s.state_actions.mobile_states.get_cloned(serial) is .Some(existing) {
+        existing
+    } else {
+        classicuo.game.MobileState.new(serial.to_u32(), s.now_ms, 0)
+    }
+    sa_sync_state_from_mobile(s, serial, m, mut st)
+    let _ = s.state_actions.mobile_states.insert(serial, st.clone())
+    .Some(st)
+}
+
+pub fn Session.mobile_state(s: Session, serial: u64) -> Option<classicuo.game.MobileState> {
+    if s.state_actions.mobile_states.get_cloned(serial) is .Some(st_base) {
+        let st = st_base
+        if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
+            sa_sync_state_from_mobile(s, serial, m, mut st)
+        }
+        return .Some(st)
+    }
+    let .Some(m) = s.state.world.mobiles.get_cloned(serial) else {
+        return .None
+    }
+    let st = classicuo.game.MobileState.new(serial.to_u32(), s.now_ms, 0)
+    sa_sync_state_from_mobile(s, serial, m, mut st)
+    .Some(st)
+}
+
+pub fn ses_state_store_mobile_state(
+    mut s: Session,
+    serial: u64,
+    st: classicuo.game.MobileState,
+) {
+    let _ = s.state_actions.mobile_states.insert(serial, st.clone())
+}
+
+pub fn ses_state_apply_animation(
+    mut s: Session,
+    serial: u64,
+    animation_id: u8,
+    delay: u8,
+    frame_count: u8,
+    repeat_count: u16,
+    repeat: bool,
+    forward: bool,
+    from_server: bool,
+) {
+    let .Some(st_base) = ses_state_get_mobile_state(mut s, serial) else {
+        return
+    }
+    let st = st_base
+    st.set_animation(
+        animation_id,
+        delay,
+        frame_count,
+        repeat_count,
+        classicuo.game.AnimationSetOptions { repeat, forward, from_server },
+        s.now_ms,
+        0,
+    )
+    ses_state_store_mobile_state(mut s, serial, st)
+}
+
+pub fn ses_state_mobile_graphic_changed(mut s: Session, serial: u64, graphic: u16) {
+    let .Some(st_base) = ses_state_get_mobile_state(mut s, serial) else {
+        return
+    }
+    let st = st_base
+    st.base.base.graphic = graphic
+    st.apply_graphic_change(graphic)
+    ses_state_store_mobile_state(mut s, serial, st)
+}
+
+pub fn ses_state_mobile_animation_override(
+    mut s: Session,
+    serial: u64,
+    animation_id: u8,
+    frame_count: u8,
+    execute_animation: bool,
+) {
+    let .Some(st_base) = ses_state_get_mobile_state(mut s, serial) else {
+        return
+    }
+    let st = st_base
+    st.set_animation(
+        animation_id,
+        0,
+        0,
+        0,
+        classicuo.game.AnimationSetOptions {
+            repeat: false,
+            forward: false,
+            from_server: false,
+        },
+        s.now_ms,
+        0,
+    )
+    st.base.anim_index = frame_count
+    st.base.execute_animation = execute_animation
+    ses_state_store_mobile_state(mut s, serial, st)
+}
+
+// ── Player walk / walk-to / auto-walk ───────────────────────────────────────
+
+priv fn sa_direction_delta(dir_code: u8) -> (i32, i32) {
+    let dx: i32 = if dir_code == 1 || dir_code == 2 || dir_code == 3 {
+        1
+    } else if dir_code == 5 || dir_code == 6 || dir_code == 7 {
+        -1
+    } else {
+        0
+    }
+    let dy: i32 = if dir_code == 3 || dir_code == 4 || dir_code == 5 {
+        1
+    } else if dir_code == 7 || dir_code == 0 || dir_code == 1 {
+        -1
+    } else {
+        0
+    }
+    (dx, dy)
+}
+
+priv fn sa_clamp_u16(v: i32) -> u16 {
+    if v < 0 {
+        0
+    } else if v > 65535 {
+        65535
+    } else {
+        v.to_u16()
+    }
+}
+
+/// Mirrors the core of `PlayerMobile.Walk` for a server `MovePlayer` (0x97) or
+/// pathfinder step: guard checks, run-mode restrictions, walker/step queue and
+/// outgoing 0x02 request, plus the mobile animation/action state update.
+pub fn ses_state_player_walk(
+    mut s: Session,
+    direction: classicuo.game.Direction,
+    run_requested: bool,
+) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    let serial = s.state.world.player_serial ?? return false
+    let .Some(player) = s.state.world.mobiles.get_cloned(serial) else {
+        return false
+    }
+    if player.is_destroyed {
+        return false
+    }
+    let now = s.now_ms
+    if s.state.walker.walking_failed
+        || s.state.walker.last_step_request_time > now
+        || s.state.walker.steps_count >= classicuo.game.MAX_STEP_COUNT
+    {
+        return false
+    }
+    if s.version >= classicuo.utility.CV_60142 && (player.flags & classicuo.game.FLAG_FROZEN) != 0 {
+        return false
+    }
+    let dir_code = classicuo.game.Direction.code(direction) & 0x07
+    let .Some(st_base) = ses_state_get_mobile_state(mut s, serial) else {
+        return false
+    }
+    let st = st_base
+    let mut_run = run_requested || s.profile.always_run
+    let stamina_known = st.stamina_max > 0 || s.state.player_stats.stamina_max > 0
+    if st.speed_mode.code() >= classicuo.game.CharacterSpeedType.CantRun.code()
+        || (stamina_known && st.stamina <= 1 && !st.is_dead())
+        || ((player.flags & classicuo.game.FLAG_HIDDEN) != 0 && s.profile.always_run_unless_hidden)
+    {
+        mut_run = false
+    }
+
+    let seq = s.walk_sequence
+    s.walk_sequence = classicuo.game.next_walk_sequence(seq)
+    let fast_walk = s.state.walker.fast_walk_stack.get_value()
+    let len = s.net.packet_length(0x02)
+    let bytes = classicuo.network.build_walk_request(len, dir_code, seq, mut_run, fast_walk)
+    ses_queue_packet(mut s, 0x02, bytes)
+
+    let (dx, dy) = sa_direction_delta(dir_code)
+    let prev_count = s.state.walker.steps_count.to_u64()
+    let base_x = if prev_count > 0 && prev_count <= s.state.walker.step_infos.len() {
+        s.state.walker.step_infos[prev_count - 1].x
+    } else {
+        player.x
+    }
+    let base_y = if prev_count > 0 && prev_count <= s.state.walker.step_infos.len() {
+        s.state.walker.step_infos[prev_count - 1].y
+    } else {
+        player.y
+    }
+    let nx = sa_clamp_u16(base_x.to_i32() + dx)
+    let ny = sa_clamp_u16(base_y.to_i32() + dy)
+
+    if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
+        m.direction = direction
+        let _ = s.state.world.mobiles.insert(serial, m)
+    }
+
+    s.state.walker_player.x = player.x
+    s.state.walker_player.y = player.y
+    s.state.walker_player.z = player.z
+    s.state.walker_player.range_x = s.state.world.range_x
+    s.state.walker_player.range_y = s.state.world.range_y
+    s.state.walker_player.direction = dir_code
+
+    let idx = s.state.walker.steps_count.to_u64()
+    if idx < s.state.walker.step_infos.len() {
+        s.state.walker.step_infos[idx] = classicuo.game.StepInfo {
+            direction: dir_code,
+            old_direction: classicuo.game.Direction.code(player.direction),
+            sequence: seq,
+            accepted: false,
+            running: mut_run,
+            no_rotation: false,
+            timer: now,
+            x: nx,
+            y: ny,
+            z: player.z,
+        }
+        s.state.walker.current_walk_sequence = idx.to_u8()
+        s.state.walker.steps_count += 1
+        s.state.walker.unaccepted_packets_count += 1
+        s.state.walker.walk_sequence = seq
+    }
+
+    // `PlayerMobile.Walk`: on an empty stack reset to idle animation (0xFF) unless
+    // still inside the walking delay, then record the step in Mobile.Steps.
+    let empty = st.steps.is_empty()
+    if empty {
+        if !st.is_walking(now) || st.base.last_step_time == 0 {
+            st.set_animation(
+                0xFF,
+                0,
+                0,
+                0,
+                classicuo.game.AnimationSetOptions {
+                    repeat: false,
+                    forward: false,
+                    from_server: false,
+                },
+                now,
+                0,
+            )
+            s.events.push(SessionEvent.Animation {
+                serial,
+                graphic: player.graphic,
+                action: 0xFF,
+            })
+        }
+        st.base.last_step_time = now.to_u32()
+    }
+    st.base.direction = direction
+    st.is_running = mut_run
+    if st.steps.len() < classicuo.game.MAX_STEP_COUNT.to_u64() {
+        st.steps.push(classicuo.game.MobileStep {
+            x: nx.to_i32(),
+            y: ny.to_i32(),
+            z: player.z,
+            direction: dir_code,
+            run: mut_run,
+        })
+    }
+    ses_state_store_mobile_state(mut s, serial, st)
+
+    let same_dir = (classicuo.game.Direction.code(player.direction) & 0x07) == dir_code
+    let walk_time = if same_dir {
+        classicuo.game.time_to_complete_movement(classicuo.game.MovementMode {
+            run: mut_run,
+            mounted: false,
+        })
+    } else {
+        classicuo.game.turn_delay(false)
+    }
+    s.state.walker.last_step_request_time = now + walk_time.to_i64()
+    s.events.push(SessionEvent.WalkRequested {
+        direction,
+        run: mut_run,
+        sequence: seq,
+        fast_walk,
+    })
+    true
+}
+
+pub fn Session.set_pathfinding_grid(mut s: Session, grid: classicuo.game.PathGrid) {
+    s.state_actions.path_grid = .Some(grid.clone())
+}
+
+pub fn Session.clear_pathfinding_grid(mut s: Session) {
+    s.state_actions.path_grid = .None
+}
+
+pub fn Session.auto_walking(s: Session) -> bool {
+    s.state_actions.auto_walk.active
+}
+
+pub fn Session.stop_auto_walk(mut s: Session) {
+    s.auto_walk_target = .None
+    let was_active = s.state_actions.auto_walk.active
+    s.state_actions.auto_walk.active = false
+    s.state_actions.auto_walk.steps.clear()
+    s.state_actions.auto_walk.point_index = 0
+    s.state_actions.auto_walk.run = false
+    if was_active {
+        s.events.push(SessionEvent.AutoWalk {
+            active: false,
+            x: 0,
+            y: 0,
+            z: 0,
+        })
+    }
+}
+
+priv fn sa_direct_path(
+    start_x: i32,
+    start_y: i32,
+    start_z: i8,
+    goal_x: i32,
+    goal_y: i32,
+    goal_z: i8,
+    distance: i32,
+) -> Vec<classicuo.game.PathStep> {
+    let steps: Vec<classicuo.game.PathStep> = Vec.new()
+    let tolerance = if distance < 0 { 0 } else { distance }
+    if classicuo.game.grid_distance(start_x, start_y, goal_x, goal_y) > classicuo.game.PATHFINDER_MAX_NODES.to_i32() {
+        return steps
+    }
+    let cx = start_x
+    let cy = start_y
+    let count: u64 = 0
+    while classicuo.game.grid_distance(cx, cy, goal_x, goal_y) > tolerance
+        && count < classicuo.game.PATHFINDER_MAX_NODES
+    {
+        let dir_opt = classicuo.game.direction_between(cx, cy, goal_x, goal_y)
+        if dir_opt is .None {
+            break
+        }
+        let dir = dir_opt ?? 0u8
+        let (nx, ny) = classicuo.game.get_new_xy(dir, cx, cy)
+        let remaining = classicuo.game.grid_distance(nx, ny, goal_x, goal_y)
+        let sz = if remaining <= tolerance { goal_z } else { start_z }
+        steps.push(classicuo.game.PathStep {
+            x: nx,
+            y: ny,
+            z: sz.to_i32(),
+            direction: dir,
+            cost: classicuo.game.step_cost(dir),
+            diagonal: classicuo.game.is_diagonal(dir),
+        })
+        cx = nx
+        cy = ny
+        count += 1
+    }
+    steps
+}
+
+pub fn ses_state_walk_to(
+    mut s: Session,
+    serial: u64,
+    x: u16,
+    y: u16,
+    z: u16,
+    distance: i32,
+) -> bool {
+    if s.phase != .InGame {
+        return false
+    }
+    if s.state.world.player_serial != .Some(serial) {
+        return false
+    }
+    let .Some(player) = s.state.world.mobiles.get_cloned(serial) else {
+        return false
+    }
+    if (player.flags & classicuo.game.FLAG_FROZEN) != 0 {
+        return false
+    }
+    let start_x = player.x.to_i32()
+    let start_y = player.y.to_i32()
+    let goal_x = x.to_i32()
+    let goal_y = y.to_i32()
+    let goal_z = z.to_i8()
+    let mut_distance = distance
+    let path: Option<Vec<classicuo.game.PathStep>> = if s.state_actions.path_grid is .Some(grid) {
+        if mut_distance == 0 && !grid.is_walkable(goal_x, goal_y) {
+            mut_distance = 1
+        }
+        classicuo.game.find_path(grid, start_x, start_y, goal_x, goal_y, mut_distance)
+    } else {
+        .Some(sa_direct_path(start_x, start_y, player.z, goal_x, goal_y, goal_z, mut_distance))
+    }
+    let _ = s.stop_auto_walk()
+    let .Some(steps) = path else {
+        return false
+    }
+    if steps.is_empty() {
+        let tolerance = if mut_distance < 0 { 0 } else { mut_distance }
+        return classicuo.game.grid_distance(start_x, start_y, goal_x, goal_y) <= tolerance
+    }
+    let run = classicuo.game.grid_distance(start_x, start_y, goal_x, goal_y) > 14
+    s.state_actions.auto_walk = SessionAutoWalkState {
+        active: true,
+        steps: steps.clone(),
+        point_index: 0,
+        run,
+        target_x: goal_x,
+        target_y: goal_y,
+        target_z: goal_z.to_i32(),
+        distance: mut_distance,
+    }
+    s.events.push(SessionEvent.AutoWalk { active: true, x, y, z: goal_z })
+    ses_state_process_auto_walk(mut s)
+    true
+}
+
+pub fn ses_state_process_auto_walk(mut s: Session) {
+    if !s.state_actions.auto_walk.active || s.phase != .InGame {
+        return
+    }
+    if s.state.world.player() is .Some(p) {
+        let goal_distance = s.state_actions.auto_walk.distance
+        let tolerance = if goal_distance < 0 { 0 } else { goal_distance }
+        if classicuo.game.grid_distance(
+            p.x.to_i32(),
+            p.y.to_i32(),
+            s.state_actions.auto_walk.target_x,
+            s.state_actions.auto_walk.target_y,
+        ) <= tolerance {
+            s.stop_auto_walk()
+            return
+        }
+    }
+    if s.state.walker.steps_count >= classicuo.game.MAX_STEP_COUNT
+        || s.state.walker.last_step_request_time > s.now_ms
+    {
+        return
+    }
+    let point_index = s.state_actions.auto_walk.point_index
+    let step_count = s.state_actions.auto_walk.steps.len()
+    if point_index >= step_count {
+        let _ = s.stop_auto_walk()
+        return
+    }
+    let step = s.state_actions.auto_walk.steps[point_index]
+    let dir_opt = classicuo.game.Direction.from_code(step.direction & 0x07)
+    if dir_opt is .None {
+        let _ = s.stop_auto_walk()
+        return
+    }
+    let dir = dir_opt ?? .North
+    let run = s.state_actions.auto_walk.run
+    if ses_state_player_walk(mut s, dir, run) {
+        s.state_actions.auto_walk.point_index = point_index + 1
+    } else {
+        let _ = s.stop_auto_walk()
+    }
+}
+
+// ── Boat movement queue ─────────────────────────────────────────────────────
+
+priv fn sa_boat_state_for(
+    s: Session,
+    serial: u32,
+    existing: Option<classicuo.game.BoatEntityState>,
+) -> Option<classicuo.game.BoatEntityState> {
+    if existing is .Some(st) {
+        return .Some(st)
+    }
+    if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
+        if !it.is_destroyed {
+            return .Some(classicuo.game.BoatEntityState.new(
+                serial,
+                it.x.to_i32(),
+                it.y.to_i32(),
+                it.z.to_i32(),
+            ))
+        }
+    }
+    .None
+}
+
+pub fn ses_state_boat_add_step(
+    mut s: Session,
+    serial: u32,
+    speed: u8,
+    moving_direction: classicuo.game.Direction,
+    facing_direction: classicuo.game.Direction,
+    x: u16,
+    y: u16,
+    z: i8,
+) {
+    let existing = s.state_actions.boats.get_cloned(serial)
+    let .Some(boat) = sa_boat_state_for(s, serial, existing) else {
+        return
+    }
+    let ok = s.state_actions.boat_manager.add_step(
+        serial,
+        speed,
+        moving_direction,
+        facing_direction,
+        x,
+        y,
+        z,
+        s.now_ms.to_u64(),
+        true,
+    )
+    if ok {
+        let _ = s.state_actions.boats.insert(serial, boat)
+    }
+}
+
+pub fn ses_state_boat_push_item(
+    mut s: Session,
+    serial: u32,
+    entity_serial: u32,
+    x: i32,
+    y: i32,
+    z: i8,
+) {
+    s.state_actions.boat_manager.push_item_to_list(
+        serial,
+        entity_serial,
+        x,
+        y,
+        z.to_i32(),
+    )
+}
+
+pub fn ses_state_boat_clear_steps(mut s: Session, serial: u32) -> bool {
+    let had = s.state_actions.boat_manager.clear_steps(serial)
+    let _ = s.state_actions.boats.remove(serial)
+    s.events.push(SessionEvent.BoatStepsCleared { serial, had_steps: had })
+    had
+}
+
+priv fn sa_boat_apply_entity(mut s: Session, ent: classicuo.game.BoatEntityState) {
+    let key = ent.serial.to_u64()
+    if s.state.world.items.get_cloned(key) is .Some(it) {
+        if !it.is_destroyed {
+            it.x = ent.x.to_u16()
+            it.y = ent.y.to_u16()
+            it.z = ent.z.to_i8()
+            let _ = s.state.world.items.insert(key, it)
+        }
+    } else if s.state.world.mobiles.get_cloned(key) is .Some(m) {
+        m.x = ent.x.to_u16()
+        m.y = ent.y.to_u16()
+        m.z = ent.z.to_i8()
+        let _ = s.state.world.mobiles.insert(key, m)
+    }
+}
+
+pub fn ses_state_update_boats(mut s: Session) {
+    let serials = s.state_actions.boats.keys_view().to_vec()
+    for serial in serials {
+        let .Some(boat_base) = s.state_actions.boats.get_cloned(serial) else {
+            continue
+        }
+        let boat = boat_base
+        let entities: Vec<classicuo.game.BoatEntityState> = Vec.new()
+        if s.state_actions.boat_manager.items_view(serial) is .Some(inside) {
+            for i in 0..inside.len() {
+                let ent_serial = inside[i].serial
+                if s.state.world.items.get_cloned(ent_serial.to_u64()) is .Some(it) {
+                    entities.push(classicuo.game.BoatEntityState.new(
+                        ent_serial,
+                        it.x.to_i32(),
+                        it.y.to_i32(),
+                        it.z.to_i32(),
+                    ))
+                } else if s.state.world.mobiles.get_cloned(ent_serial.to_u64()) is .Some(m) {
+                    entities.push(classicuo.game.BoatEntityState.new(
+                        ent_serial,
+                        m.x.to_i32(),
+                        m.y.to_i32(),
+                        m.z.to_i32(),
+                    ))
+                }
+            }
+        }
+        let tick = s.now_ms.to_u64()
+        let removed = s.state_actions.boat_manager.step_boat(
+            serial,
+            mut boat,
+            mut entities,
+            tick,
+            false,
+        )
+        let _ = s.state_actions.boats.insert(serial, boat)
+        if removed > 0 {
+            sa_boat_apply_entity(mut s, boat)
+            for ent in entities {
+                sa_boat_apply_entity(mut s, ent)
+            }
+        }
+    }
+}
+
+// ── Abilities / speed mode ──────────────────────────────────────────────────
+
+pub fn ses_state_emit_player_abilities(mut s: Session, serial: u64) {
+    let .Some(m) = s.state.world.mobiles.get_cloned(serial) else {
+        return
+    }
+    s.events.push(SessionEvent.Ability {
+        serial,
+        index: m.abilities_primary & 0x7F,
+        active: (m.abilities_primary & 0x80) != 0,
+    })
+    s.events.push(SessionEvent.Ability {
+        serial,
+        index: m.abilities_secondary & 0x7F,
+        active: (m.abilities_secondary & 0x80) != 0,
+    })
+}
+
+pub fn ses_state_mask_player_abilities(mut s: Session, mask: u8, count: u8) {
+    let .Some(ps) = s.state.world.player_serial else {
+        return
+    }
+    let .Some(m) = s.state.world.mobiles.get_cloned(ps) else {
+        return
+    }
+    let clear_mask = (mask.to_u16() | 0x7F) & 0x7F
+    if count >= 1 {
+        m.abilities_primary &= clear_mask
+    }
+    if count >= 2 {
+        m.abilities_secondary &= clear_mask
+    }
+    let _ = s.state.world.mobiles.insert(ps, m)
+    ses_state_emit_player_abilities(mut s, ps)
+}
+
+pub fn ses_state_set_speed_mode(
+    mut s: Session,
+    mode: classicuo.game.CharacterSpeedType,
+) {
+    let .Some(ps) = s.state.world.player_serial else {
+        return
+    }
+    if s.state.world.mobiles.get_cloned(ps) is .Some(m) {
+        m.speed_mode = mode
+        let _ = s.state.world.mobiles.insert(ps, m)
+    }
+    if s.state_actions.mobile_states.get_cloned(ps) is .Some(st) {
+        st.speed_mode = mode
+        let _ = s.state_actions.mobile_states.insert(ps, st)
+    }
+    s.events.push(SessionEvent.PlayerSpeedMode { mode })
+}
+
+// ── Animation table flags ───────────────────────────────────────────────────
+
+pub fn ses_state_update_animation_table(mut s: Session, flags: u32) {
+    s.state_actions.animation_table_flags = flags
+    if s.dataset is .Some(ds) {
+        let updated = ds.clone().with_body_conv_flags(flags)
+        s.dataset = .Some(move updated)
+    }
+    s.events.push(SessionEvent.AnimationTableUpdated { flags })
+}
+
+pub fn Session.animation_table_flags(s: Session) -> u32 {
+    s.state_actions.animation_table_flags
+}
+
+// ── Plugin skill/spell sync packets ─────────────────────────────────────────
+
+priv fn sa_spell_rows(
+    def_of: (i32) -> classicuo.game.SpellDefinition,
+    count: u64,
+) -> Vec<classicuo.network.PluginSpell> {
+    let rows: Vec<classicuo.network.PluginSpell> = Vec.with_capacity(count)
+    for i in 1..=count {
+        let def = def_of(i.to_i32())
+        if def.id == 0 && def.name.is_empty() {
+            continue
+        }
+        let regs: Vec<u8> = Vec.with_capacity(def.regs.len())
+        for r in def.regs {
+            regs.push(classicuo.game.Reagents.code(r))
+        }
+        rows.push(classicuo.network.PluginSpell {
+            id: i.to_u16(),
+            mana_cost: def.mana_cost.to_u16(),
+            min_skill: def.min_skill.to_u16(),
+            target_type: classicuo.game.TargetType.code(def.target_type),
+            name: def.name.clone(),
+            power_words: def.power_words.clone(),
+            regs,
+        })
+    }
+    rows
+}
+
+priv fn sa_build_plugin_skills(s: Session) -> Vec<classicuo.network.PluginSkill> {
+    let rows: Vec<classicuo.network.PluginSkill> = Vec.new()
+    if s.dataset is .Some(ds) {
+        let sorted = ds.sorted_skills()
+        if sorted.len() > 0 {
+            for entry in sorted {
+                rows.push(classicuo.network.PluginSkill {
+                    index: entry.index().to_u16(),
+                    has_action: entry.has_action(),
+                    name: entry.name(),
+                })
+            }
+            return rows
+        }
+    }
+    if s.ctx2.skills.definitions.len() > 0 {
+        let defs = s.ctx2.skills.definitions.clone()
+        let sorted_indices = s.ctx2.skills.sorted_indices.clone()
+        if sorted_indices.len() > 0 {
+            for idx in sorted_indices {
+                if idx < defs.len() {
+                    let d = defs[idx]
+                    rows.push(classicuo.network.PluginSkill {
+                        index: d.index.to_u16(),
+                        has_action: d.have_button,
+                        name: d.name.clone(),
+                    })
+                }
+            }
+        } else {
+            for d in defs {
+                rows.push(classicuo.network.PluginSkill {
+                    index: d.index.to_u16(),
+                    has_action: d.have_button,
+                    name: d.name.clone(),
+                })
+            }
+        }
+        return rows
+    }
+    for i in 0..58u64 {
+        if classicuo.assets.SkillEntry.hardcoded_name(i) is .Some(name) {
+            rows.push(classicuo.network.PluginSkill {
+                index: i.to_u16(),
+                has_action: true,
+                name,
+            })
+        }
+    }
+    rows.sort_by { a, b => a.name.cmp(b.name) }
+    rows
+}
+
+pub fn ses_state_send_plugins_all_skills(mut s: Session) {
+    let rows = sa_build_plugin_skills(s)
+    let len = s.net.packet_length(0xBF)
+    let bytes = classicuo.network.build_to_plugins_all_skills(len, rows.view_of())
+    s.state_actions.plugin_all_skills = bytes.clone()
+    s.state_actions.plugin_syncs += 1
+    s.events.push(SessionEvent.PluginPacket {
+        kind: .AllSkills,
+        bytes: bytes.len(),
+    })
+}
+
+pub fn ses_state_send_plugins_all_spells(mut s: Session) {
+    let magery = sa_spell_rows({ i => classicuo.game.spells_magery_get_spell(i) }, classicuo.game.SPELLS_MAGERY_COUNT)
+    let necromancy = sa_spell_rows({ i => classicuo.game.spells_necromancy_get_spell(i) }, classicuo.game.SPELLS_NECROMANCY_COUNT)
+    let bushido = sa_spell_rows({ i => classicuo.game.spells_bushido_get_spell(i) }, classicuo.game.SPELLS_BUSHIDO_COUNT)
+    let ninjitsu = sa_spell_rows({ i => classicuo.game.spells_ninjitsu_get_spell(i) }, classicuo.game.SPELLS_NINJITSU_COUNT)
+    let chivalry = sa_spell_rows({ i => classicuo.game.spells_chivalry_get_spell(i) }, classicuo.game.SPELLS_CHIVALRY_COUNT)
+    let spellweaving = sa_spell_rows({ i => classicuo.game.spells_spellweaving_get_spell(i) }, classicuo.game.SPELLS_SPELLWEAVING_COUNT)
+    let mastery = sa_spell_rows({ i => classicuo.game.spells_mastery_get_spell(i) }, classicuo.game.SPELLS_MASTERY_COUNT)
+    let len = s.net.packet_length(0xBF)
+    let bytes = classicuo.network.build_to_plugins_all_spells(
+        len,
+        magery.view_of(),
+        necromancy.view_of(),
+        bushido.view_of(),
+        ninjitsu.view_of(),
+        chivalry.view_of(),
+        spellweaving.view_of(),
+        mastery.view_of(),
+    )
+    s.state_actions.plugin_all_spells = bytes.clone()
+    s.state_actions.plugin_syncs += 1
+    s.events.push(SessionEvent.PluginPacket {
+        kind: .AllSpells,
+        bytes: bytes.len(),
+    })
+}
+
+pub fn Session.plugin_packet(s: Session, kind: PluginPacketKind) -> Option<Vec<u8>> {
+    if kind is .AllSkills {
+        if s.state_actions.plugin_all_skills.len() > 0 {
+            return .Some(s.state_actions.plugin_all_skills.clone())
+        }
+        return .None
+    }
+    if s.state_actions.plugin_all_spells.len() > 0 {
+        return .Some(s.state_actions.plugin_all_spells.clone())
+    }
+    .None
+}
+
+// ── ClassicUO commands ──────────────────────────────────────────────────────
+
+pub fn ses_state_classicuo_command(mut s: Session, command: u16) {
+    s.state_actions.classicuo_command = command
+    s.state_actions.has_classicuo_command = true
+    s.events.push(SessionEvent.ClassicUoCommand { command })
+}
+
+pub fn Session.classicuo_command(s: Session) -> Option<u16> {
+    if s.state_actions.has_classicuo_command {
+        return .Some(s.state_actions.classicuo_command)
+    }
+    .None
+}
+
+// ── Saved profile gump layout ───────────────────────────────────────────────
+
+pub fn Session.set_profile_gumps_xml(mut s: Session, xml: str) {
+    s.state_actions.saved_profile_gumps_xml = xml.clone()
+}
+
+pub fn Session.profile_gumps_xml(s: Session) -> str {
+    s.state_actions.saved_profile_gumps_xml.clone()
+}
+
+priv fn sa_xml_attr(tag: str, name: str) -> Option<str> {
+    let needle = "${name}=\""
+    let pos = tag.find(needle) ?? return .None
+    let start = pos + needle.len()
+    if start >= tag.len() {
+        return .None
+    }
+    let rest = tag[start..]
+    let end = rest.find("\"") ?? return .None
+    .Some(rest[0..end].clone())
+}
+
+priv fn sa_xml_i32(tag: str, name: str, fallback: i32) -> i32 {
+    let .Some(text) = sa_xml_attr(tag, name) else { return fallback }
+    let value = std.num.parse_i64(text.trim()) catch {
+        std.Malformed { .. } => return fallback,
+        std.Overflow { .. } => return fallback,
+    }
+    value.to_i32()
+}
+
+pub fn Session.save_profile_gumps_xml(s: Session) -> str {
+    let out = "<gumps>"
+    for i in 0..s.p5.ui.controls.len() {
+        let c = s.p5.ui.controls[i]
+        if c.kind != .Gump || c.is_disposed || c.gump_type == .None {
+            continue
+        }
+        if s.viewport_runtime.anchor_states.get_cloned(i) is .Some(_) {
+            continue
+        }
+        let tcode = vpui_gump_type_code(c.gump_type)
+        out.push("\n<gump type=\"${tcode}\" x=\"${c.x}\" y=\"${c.y}\" serial=\"${c.local_serial}\"/>")
+    }
+    out.push("\n")
+    out.push(s.anchor_save_xml())
+    out.push("</gumps>")
+    out
+}
+
+pub fn Session.restore_profile_gumps_xml(mut s: Session, xml: str) -> u64 {
+    let restored: u64 = 0
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let rel = xml[pos..].find("<gump") ?? break
+        let start = pos + rel
+        let rel_end = xml[start..].find(">") ?? break
+        let end = start + rel_end
+        let tag = xml[start..end + 1u64]
+        pos = end + 1u64
+        let gtype = vpui_gump_type_from_code(sa_xml_i32(tag, "type", 0))
+        if gtype == .None {
+            continue
+        }
+        let gx = sa_xml_i32(tag, "x", 0)
+        let gy = sa_xml_i32(tag, "y", 0)
+        let serial = sa_xml_i32(tag, "serial", 0).to_u32()
+        let mut_counted = false
+        if gtype == .Buff {
+            let id = ses_buff_open_gump(mut s, gx, gy)
+            if id < s.p5.ui.controls.len() {
+                s.p5.ui.controls[id].x = gx
+                s.p5.ui.controls[id].y = gy
+            }
+            mut_counted = true
+        } else if gtype == .CounterBar {
+            let id = ses_counter_bar_open(mut s, gx, gy)
+            if id < s.p5.ui.controls.len() {
+                s.p5.ui.controls[id].x = gx
+                s.p5.ui.controls[id].y = gy
+            }
+            mut_counted = true
+        } else if gtype == .InfoBar {
+            let id = ses_info_bar_open(mut s, gx, gy)
+            if id < s.p5.ui.controls.len() {
+                s.p5.ui.controls[id].x = gx
+                s.p5.ui.controls[id].y = gy
+            }
+            mut_counted = true
+        } else if gtype == .Journal {
+            if s.journal_state is .None {
+                let id = ses_journal_open_gump(mut s)
+                if id < s.p5.ui.controls.len() {
+                    s.p5.ui.controls[id].x = gx
+                    s.p5.ui.controls[id].y = gy
+                }
+            } else if s.journal_state.clone() is .Some(j) {
+                let gid = j.gump
+                if gid < s.p5.ui.controls.len() {
+                    s.p5.ui.controls[gid].x = gx
+                    s.p5.ui.controls[gid].y = gy
+                }
+            }
+            mut_counted = true
+        } else if gtype == .MiniMap {
+            if s.restore_minimap(gx, gy, false) is .Some(_) {
+                mut_counted = true
+            }
+        } else if gtype == .WorldMap {
+            if s.restore_world_map(gx, gy) is .Some(_) {
+                mut_counted = true
+            }
+        } else if gtype == .SkillMenu {
+            let id = ses_skills_open_gump(mut s, gx, gy)
+            if id < s.p5.ui.controls.len() {
+                s.p5.ui.controls[id].x = gx
+                s.p5.ui.controls[id].y = gy
+            }
+            mut_counted = true
+        } else if gtype == .StatusGump {
+            let id = ses_status_open_gump(mut s, gx, gy)
+            if id < s.p5.ui.controls.len() {
+                s.p5.ui.controls[id].x = gx
+                s.p5.ui.controls[id].y = gy
+            }
+            mut_counted = true
+        } else if gtype == .PaperDoll && serial != 0 {
+            if ses_find_gump(s.p5.ui, .PaperDoll, serial) is .None {
+                let id = ses_paperdoll_open_gump(mut s, serial.to_u64(), false, gx, gy)
+                if id != 0u64 {
+                    mut_counted = true
+                }
+            } else if ses_find_gump(s.p5.ui, .PaperDoll, serial) is .Some(id) {
+                s.p5.ui.controls[id].x = gx
+                s.p5.ui.controls[id].y = gy
+                mut_counted = true
+            }
+        } else if gtype == .SpellBook && serial != 0 {
+            if ses_find_gump(s.p5.ui, .SpellBook, serial) is .None {
+                let id = ses_spellbook_open_gump(mut s, serial, gx, gy)
+                if id != 0u64 {
+                    mut_counted = true
+                }
+            } else if ses_find_gump(s.p5.ui, .SpellBook, serial) is .Some(id) {
+                s.p5.ui.controls[id].x = gx
+                s.p5.ui.controls[id].y = gy
+                mut_counted = true
+            }
+        }
+        if mut_counted {
+            restored += 1
+        }
+    }
+    let anchored = s.anchor_restore_xml(xml)
+    restored + anchored
+}
+
+pub fn ses_state_restore_profile_gumps(mut s: Session) -> u64 {
+    let xml = s.state_actions.saved_profile_gumps_xml.clone()
+    let restored = if xml.is_empty() {
+        0u64
+    } else {
+        s.restore_profile_gumps_xml(xml)
+    }
+    s.state_actions.profile_gumps_restored += restored
+    s.events.push(SessionEvent.ProfileGumpsRestored { count: restored })
+    restored
+}
+
+// ── War music ───────────────────────────────────────────────────────────────
+
+pub fn ses_state_stop_war_music(mut s: Session) {
+    let idx = s.audio.stop_war_music()
+    let settings = classicuo.game.AudioSettings.default()
+    let options = classicuo.game.AudioMusicPlayOptions {
+        mode: .Normal,
+        music_exists: true,
+    }
+    let played = s.audio.play_music(settings, idx, options)
+    if played is .None {
+        s.audio.current_music[1] = -1
+    } else {
+        s.audio.current_music[1] = -1
+    }
+    s.events.push(SessionEvent.Music {
+        index: if idx >= 0 { idx.to_u16() } else { 0u16 },
+        looped: false,
+    })
+}
