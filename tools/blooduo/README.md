@@ -160,3 +160,30 @@ and metadata without writing an image. Sampling and hashing still run.
 Use `compare a.png b.png --output delta.png` for a changed-pixel count,
 bounding rectangle and difference image. Selector failures and timeouts
 on the agent interface include a path to local evidence when available.
+
+## Diagnose a missed click
+
+Run `why KEY` or `inspect KEY`. Both accept hidden controls, including by
+ref from `snapshot --full`. A ref such as `@e15-a707cbb7b0` contains the
+element number and a suffix scoped to this session, reset generation and
+screen. Refresh refs after a transition. Re-query dynamic controls after
+replacement within a screen. A ref alone cannot detect every reused slot.
+
+- `layout.ancestry` runs from the root to the control. Each entry has local
+  and screen rectangles in x, y, width, height order, its own offset,
+  page and active page, layer and sibling order. The origin and scale
+  describe how the login canvas fits the viewport. In-game units are pixels.
+- `clip` is the intersection with the viewport and ancestor bounds, expressed
+  as left, top, exclusive right and exclusive bottom. An empty clip is four
+  zeros. `layout.clip_chain` shows which edges changed and who cropped them.
+  A targeted screenshot uses the clipped rectangle.
+- `layout.point` is the viewport point used for normal input, or null.
+  The game samples the center and up to eight other points within the clip.
+  `layout.hit_ref` identifies the winning control at the selected point or
+  the center when all probes missed. A miss does not rule out a reachable
+  pixel between probes. `layout.blockers` identifies modal windows, siblings,
+  other overlaps, inactive pages, disabled ancestors and clipping.
+- `visible` and `enabled` include inherited state. Check `hovered`, `focused`,
+  `selected`, `checked` and editable `value` for interaction results. Login
+  fields omit their values. Use `audit` for empty, transparent or off-screen
+  nodes. The dashboard outlines the clip and marks actionable points in gold.

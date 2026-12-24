@@ -22,16 +22,16 @@ Unchecked items include partial implementations and features still awaiting test
 ## Phase 2 — Semantic accessibility
 
 - [x] 13. Normalize LoginUi, character creation, in-game UI and server gumps into one tree format.
-- [ ] 14. Issue short session-scoped element references such as @e12.
+- [x] 14. Issue short session-scoped element references such as @e12.
 - [ ] 15. Assign stable semantic keys to known controls and scoped identities to dynamic entries.
 - [ ] 16. Map each control kind to a role, including windows, labels, lists, tabs, fields and items.
 - [ ] 17. Name unlabeled graphics using explicit metadata, associated labels or known asset mappings.
-- [ ] 18. Report effective visibility, enablement, focus, hover, selection, checked state and safe values.
-- [ ] 19. Expose local, screen and clipped bounds, scaling and an actionable point.
-- [ ] 20. Preserve parentage, owning gump, pages, layers and stacking order.
+- [x] 18. Report effective visibility, enablement, focus, hover, selection, checked state and safe values.
+- [x] 19. Expose local, screen and clipped bounds, scaling and an actionable point.
+- [x] 20. Preserve parentage, owning gump, pages, layers and stacking order.
 - [x] 21. List supported actions and their parameters per node.
-- [ ] 22. Explain actionability using the same checks as input dispatch.
-- [ ] 23. Identify blockers including modals, overlapping siblings and clipping ancestors.
+- [x] 22. Explain actionability using the same checks as input dispatch.
+- [x] 23. Identify blockers including modals, overlapping siblings and clipping ancestors.
 - [x] 24. Resolve selectors by reference, key, role, name, text, graphic, kind and ancestor.
 - [x] 25. Provide a compact view of actionable nodes with enough context to distinguish them.
 - [x] 26. Offer a full tree including decorative, hidden and inactive-page nodes on request.
@@ -148,15 +148,15 @@ Unchecked items include partial implementations and features still awaiting test
 
 ## Phase 9 — Rendering and layout
 
-- [ ] 119. Explain layout from local coordinates through ancestor transforms to final pixels.
+- [x] 119. Explain layout from local coordinates through ancestor transforms to final pixels.
 - [ ] 120. Trace pointer routing, rejected candidates and the winning target.
 - [ ] 121. Report drawing order and stacking conflicts.
-- [ ] 122. Show the clip chain and where an element was cropped.
+- [x] 122. Show the clip chain and where an element was cropped.
 - [ ] 123. Inspect texture identifiers, dimensions, lookup results and ownership.
 - [ ] 124. Report missing art, gumps, fonts, placeholders and unexpected synthetic fallback.
 - [ ] 125. Inspect hues, alpha and blending inputs.
 - [ ] 126. Identify text overflow, truncation and font measurement mismatches.
-- [ ] 127. Detect empty bounds, zero opacity and off-screen placement.
+- [x] 127. Detect empty bounds, zero opacity and off-screen placement.
 - [ ] 128. Flag visible controls whose advertised interactions cannot reach them.
 - [ ] 129. Trace draw commands back to controls or world objects on demand.
 - [ ] 130. Inspect pixel RGBA and identify contributing draw operations where supported.

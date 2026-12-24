@@ -277,7 +277,12 @@ def pointer(c, op, p):
         n = select(obs, target)
         req.update(target=n["id"], screen=obs["screen"])
         if op != "activate" and not n["actionable"]:
-            raise Error("NOT_ACTIONABLE", target=n["ref"], reason=n["reason"])
+            raise Error(
+                "NOT_ACTIONABLE",
+                target=n["ref"],
+                reason=n["reason"],
+                blockers=layout(obs, n)["blockers"],
+            )
         if op in ("check", "uncheck"):
             if n["role"] not in ("checkbox", "radio"):
                 raise Error("NOT_CHECKABLE")
@@ -320,8 +325,8 @@ def capture(c, p):
         for n in o["nodes"]:
             if not n["actionable"] or n["role"] == "image":
                 continue
-            x, y = n["x"], n["y"]
-            draw.rectangle((x, y, x + n["w"], y + n["h"]), outline="#15e3cb")
+            x, y, right, bottom = n["clip"]
+            draw.rectangle((x, y, right - 1, bottom - 1), outline="#15e3cb")
             draw.text(
                 (x, max(0, y - 12)),
                 f"e{n['id']}",
@@ -334,7 +339,8 @@ def capture(c, p):
     box = p.get("region")
     if "target" in p:
         n = select(o, p["target"])
-        box = [n[k] for k in ("x", "y", "w", "h")]
+        left, top, right, bottom = n["clip"]
+        box = [left, top, right - left, bottom - top]
     if box is not None:
         if (
             not isinstance(box, (tuple, list))
@@ -433,6 +439,123 @@ def batch_steps(p):
     ):
         raise Error("INVALID_BATCH")
     return steps
+
+
+def layout(obs, node):
+    """Explain the native hit-test result without performing another read."""
+    nodes = {n["id"]: n for n in obs["nodes"]}
+    path = [node]
+    while path[-1]["parent"] in nodes:
+        path.append(nodes[path[-1]["parent"]])
+    path.reverse()
+    viewport = [0, 0, obs["width"], obs["height"]]
+    canvas = path[0]
+    login = obs["screen"] != "in-game"
+    scale = [canvas["w"] / 640, canvas["h"] / 480] if login else [1, 1]
+    origin = [canvas["x"], canvas["y"]] if login else [0, 0]
+    chain = []
+    blockers = []
+    rect = [node["x"], node["y"], node["x"] + node["w"], node["y"] + node["h"]]
+
+    def intersect(bounds, owner):
+        nonlocal rect
+        clipped = [
+            max(rect[0], bounds[0]),
+            max(rect[1], bounds[1]),
+            min(rect[2], bounds[2]),
+            min(rect[3], bounds[3]),
+        ]
+        if clipped[0] >= clipped[2] or clipped[1] >= clipped[3]:
+            clipped = [0, 0, 0, 0]
+        if clipped != rect:
+            chain.append({"by": owner, "before": rect, "after": clipped})
+            rect = clipped
+
+    intersect(viewport, "viewport")
+    ancestry = []
+    for index, n in enumerate(path):
+        if index or login:
+            intersect([n["x"], n["y"], n["x"] + n["w"], n["y"] + n["h"]], n["ref"])
+        ancestry.append(
+            {
+                "ref": n["ref"],
+                "key": n["key"],
+                "layer": n["layer"],
+                "order": n["order"],
+                "page": n["page"],
+                "active_page": n["active"],
+                "local": [n["local_x"], n["local_y"], n["local_w"], n["local_h"]],
+                "offset": [n["offset_x"], n["offset_y"]],
+                "screen": [n["x"], n["y"], n["w"], n["h"]],
+            }
+        )
+        for reason, blocked in (
+            ("hidden", not n["own_visible"]),
+            ("disabled", not n["own_enabled"]),
+            ("transparent", n["alpha"] <= 0),
+            (
+                "inactive_page",
+                index > 1 and n["page"] not in (0, path[index - 1]["active"]),
+            ),
+        ):
+            if blocked:
+                blockers.append({"kind": reason, "ref": n["ref"]})
+    if not node["mouse"]:
+        blockers.append({"kind": "no_mouse"})
+    if obs["read_only"]:
+        blockers.append({"kind": "read_only"})
+    if not any(node["clip"]):
+        blockers.append(
+            {"kind": "clipped", "by": chain[-1]["by"] if chain else node["ref"]}
+        )
+    if len(path) > 1 and not path[1]["modal"]:
+        for n in nodes.values():
+            if n["parent"] == canvas["id"] and n["modal"]:
+                blockers.append({"kind": "modal", "ref": n["ref"]})
+    hit = nodes.get(node["hit"])
+    if not node["actionable"] and hit and hit != node:
+        kind = "sibling" if hit["parent"] == node["parent"] else "overlap"
+        blockers.append({"kind": kind, "ref": hit["ref"], "key": hit["key"]})
+    if not node["actionable"] and not blockers:
+        blockers.append({"kind": "no_sample_hit"})
+    return {
+        "origin": origin,
+        "scale": scale,
+        "ancestry": ancestry,
+        "clip_chain": chain,
+        "blockers": blockers,
+        "point": [node["px"], node["py"]] if node["actionable"] else None,
+        "hit_ref": hit["ref"] if hit else None,
+    }
+
+
+def audit(obs):
+    for n in obs["nodes"]:
+        issues = []
+        if n["local_w"] <= 0 or n["local_h"] <= 0:
+            issues.append("empty bounds")
+        if n["alpha"] <= 0:
+            issues.append("transparent")
+        if (
+            n["x"] >= obs["width"]
+            or n["y"] >= obs["height"]
+            or n["x"] + n["w"] <= 0
+            or n["y"] + n["h"] <= 0
+        ):
+            issues.append("off screen")
+        if n["visible"] and n["mouse"]:
+            if not n["name"] or n.get("name_fallback"):
+                issues.append("missing name")
+            if not n["actionable"] and not obs["read_only"]:
+                issues.append(n["reason"])
+        for issue in issues:
+            yield {
+                "ref": n["ref"],
+                "key": n["key"],
+                "name": n["name"],
+                "source": n["source"],
+                "issue": issue,
+            }
 
 
 def execute(c, op, p):
@@ -650,18 +773,7 @@ def execute(c, op, p):
 
         return children(o["player"]["serial"], set()) if o["player"] else []
     if op == "audit":
-        return [
-            {
-                "ref": n["ref"],
-                "name": n["name"],
-                "source": n["source"],
-                "issue": n.get("reason", "missing name"),
-            }
-            for n in o["nodes"]
-            if n["visible"]
-            and n["mouse"]
-            and (not n["name"] or n.get("name_fallback") or not n["actionable"])
-        ]
+        return list(audit(o))
     if op == "diff":
         if "revision" in p:
             return ui_diff(c, o, p["revision"])
@@ -678,7 +790,7 @@ def execute(c, op, p):
         }
     if op == "find":
         return select(o, p["target"], True)
-    node = select(o, p["target"])
+    node = select(o, p["target"], include_hidden=True)
     specs = {
         "fill": {"text": {"type": "string", "required": True, "max_bytes": 4096}},
         "set": {
@@ -693,5 +805,6 @@ def execute(c, op, p):
     }
     return {
         **node,
+        "layout": layout(o, node),
         "parameters": {action: specs.get(action, {}) for action in node["actions"]},
     }

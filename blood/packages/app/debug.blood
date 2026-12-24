@@ -66,6 +66,17 @@ priv struct DebugNode {
     h: i32 = 0
     local_x: i32 = 0
     local_y: i32 = 0
+    local_w: i32 = 0
+    local_h: i32 = 0
+    offset_x: i32 = 0
+    offset_y: i32 = 0
+    layer: str = "default"
+    own_visible: bool = true
+    own_enabled: bool = true
+    clip_left: i32 = 0
+    clip_top: i32 = 0
+    clip_right: i32 = 0
+    clip_bottom: i32 = 0
     page: i32 = 0
     active: i32 = 0
     mouse: bool = false
@@ -163,12 +174,28 @@ priv fn debug_hit(tree: classicuo.ui.Ui, x: i32, y: i32) -> i64 {
     -1
 }
 
+// The input router floors the inverse transform. Use ceiling on both
+// half-open edges so a projected pixel always maps back inside its control.
+priv fn debug_edge(value: i32, extent: u32, canvas: i32) -> i32 {
+    let scaled = value.to_i64() * extent.to_i64()
+    let bias = if scaled > 0 { canvas.to_i64() - 1 } else { 0i64 }
+    ((scaled + bias) / canvas.to_i64()).to_i32()
+}
+
+priv fn debug_fit(rt: App8LiveRuntime, login: bool) -> (i32, i32, u32, u32) {
+    if login { return app11_fit_rect(rt.width, rt.height) }
+    (0, 0, rt.width, rt.height)
+}
+
 priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), login: bool) -> DebugNode {
     let c = tree.controls[id]
     let x = tree.screen_x(id) + c.offset_x
     let y = tree.screen_y(id) + c.offset_y
     let n = DebugNode {
         id, local_x: c.x, local_y: c.y, page: c.page, active: c.active_page,
+        local_w: c.width, local_h: c.height, offset_x: c.offset_x, offset_y: c.offset_y,
+        layer: match c.layer_order { .Under => "under", .Default => "default", .Over => "over" },
+        own_visible: c.is_visible, own_enabled: c.is_enabled,
         mouse: c.accept_mouse_input, editable: c.is_editable || c.accept_keyboard_input,
         focused: c.is_focused || tree.keyboard_focus == .Some(id),
         hovered: tree.mouse_over == .Some(id), checked: c.checkbox.is_checked,
@@ -252,28 +279,58 @@ priv fn debug_node(tree: classicuo.ui.Ui, id: u64, fit: (i32, i32, u32, u32), lo
         }
     }
     let idx = id
+    let left = 0
+    let top = 0
+    let right = if login { 640 } else { fit.2.to_i32() }
+    let bottom = if login { 480 } else { fit.3.to_i32() }
+    // Hit testing translates children by their parent's position, but
+    // applies offsets only to the node's own bounding box.
+    let ax = x - c.offset_x
+    let ay = y - c.offset_y
     for _ in 0..tree.controls.len() {
         let a = tree.controls[idx]
         n.visible = n.visible && a.is_visible && !a.is_disposed && a.alpha > 0.0f32
         n.enabled = n.enabled && a.is_enabled
+        if idx != tree.root {
+            let l = ax + a.offset_x
+            let t = ay + a.offset_y
+            if left < l { left = l }
+            if top < t { top = t }
+            if right > l + a.width { right = l + a.width }
+            if bottom > t + a.height { bottom = t + a.height }
+        }
         if a.parent is .Some(p) {
-            if a.page != 0 && a.page != tree.controls[p].active_page { n.visible = false }
+            if p != tree.root && a.page != 0 && a.page != tree.controls[p].active_page { n.visible = false }
+            ax -= a.x
+            ay -= a.y
             idx = p
         } else { break }
     }
     if login {
-        n.x = fit.0 + x * fit.2.to_i32() / 640
-        n.y = fit.1 + y * fit.3.to_i32() / 480
-        n.w = c.width * fit.2.to_i32() / 640
-        n.h = c.height * fit.3.to_i32() / 480
+        n.x = fit.0 + debug_edge(x, fit.2, 640)
+        n.y = fit.1 + debug_edge(y, fit.3, 480)
+        n.w = fit.0 + debug_edge(x + c.width, fit.2, 640) - n.x
+        n.h = fit.1 + debug_edge(y + c.height, fit.3, 480) - n.y
+        left = fit.0 + debug_edge(left, fit.2, 640)
+        top = fit.1 + debug_edge(top, fit.3, 480)
+        right = fit.0 + debug_edge(right, fit.2, 640)
+        bottom = fit.1 + debug_edge(bottom, fit.3, 480)
     }
-    n.px = n.x + n.w / 2
-    n.py = n.y + n.h / 2
-    if n.visible && n.enabled && n.mouse {
+    if right > left && bottom > top {
+        n.clip_left = left
+        n.clip_top = top
+        n.clip_right = right
+        n.clip_bottom = bottom
+    }
+    let width = n.clip_right - n.clip_left
+    let height = n.clip_bottom - n.clip_top
+    n.px = n.clip_left + width / 2
+    n.py = n.clip_top + height / 2
+    if n.visible && n.enabled && n.mouse && width > 0 && height > 0 {
         for attempt in 0..9 {
             let k = if attempt == 0 { 4u64 } else if attempt == 4 { 0u64 } else { attempt }
-            let px = if k == 4 { n.px } else { n.x + (1 + k.to_i32() % 3 * 2) * n.w / 6 }
-            let py = if k == 4 { n.py } else { n.y + (1 + k.to_i32() / 3 * 2) * n.h / 6 }
+            let px = left + (1 + k.to_i32() % 3 * 2) * width / 6
+            let py = top + (1 + k.to_i32() / 3 * 2) * height / 6
             let tx = if login { (px - fit.0) * 640 / fit.2.to_i32() } else { px }
             let ty = if login { (py - fit.1) * 480 / fit.3.to_i32() } else { py }
             let hit = debug_hit(tree, tx, ty)
@@ -371,7 +428,7 @@ priv fn debug_apply(mut rt: App8LiveRuntime, q: DebugRequest) -> str {
         let tree = debug_tree(rt, screen)
         let id = q.target.to_u64()
         if id >= tree.controls.len() || tree.controls[id].is_disposed { return "STALE_REF" }
-        let n = debug_node(tree, id, app11_fit_rect(rt.width, rt.height), screen != "in-game")
+        let n = debug_node(tree, id, debug_fit(rt, screen != "in-game"), screen != "in-game")
         if !n.visible || !n.enabled { return "NOT_ACTIONABLE" }
         if op == "activate" && screen == "in-game" {
             if rt.session.ui_activate_control(id) { return "" }
@@ -645,7 +702,7 @@ priv fn debug_observe(rt: App8LiveRuntime) -> DebugObservation {
     }
     if q.tree || q.op == "pick" || !q.layer.is_empty() {
         let tree = debug_tree(rt, screen)
-        let fit = app11_fit_rect(rt.width, rt.height)
+        let fit = debug_fit(rt, login)
         if q.op == "pick" {
             let (tx, ty) = if login { app11_login_map_point(rt, q.x, q.y) } else { (q.x, q.y) }
             o.hit = debug_hit(tree, tx, ty)

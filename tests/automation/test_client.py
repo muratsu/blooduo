@@ -13,7 +13,7 @@ from PIL import Image
 
 from client import Client, Error, launch, select
 from commands import compare, execute
-from fixtures import fixture
+from fixtures import LAYOUT, fixture, gump
 from protocol import allowed
 from tape import dispatch
 
@@ -289,6 +289,76 @@ class Playtest(unittest.TestCase):
         page = Path(report(c)["path"]).read_text()
         self.assertIn("data:image/png;base64,", page)
         self.assertNotIn("REPORT_DATA", page)
+
+    def test_one_pixel_target_and_blocker(self):
+        c = self.c
+        fixture(c, "world")
+        # The buttons overlap and only one column is inside the viewport.
+        data = gump(LAYOUT + "button 10 20 0x0FA5 0x0FA6 1 0 8\n", ["", "Hello"], x=629)
+        c.request("feed", packet=list(data))
+        behind = execute(c, "why", {"target": "gump.7.34.button.7"})
+        front = execute(c, "inspect", {"target": "gump.7.34.button.8"})
+        self.assertEqual(behind["layout"]["point"], None)
+        self.assertEqual(behind["layout"]["blockers"][0]["kind"], "sibling")
+        self.assertEqual(behind["layout"]["hit_ref"], front["ref"])
+        self.assertLess(behind["order"], front["order"])
+        self.assertEqual(front["layout"]["clip_chain"][0]["by"], "viewport")
+        self.assertEqual(front["layout"]["ancestry"][-2]["key"], "gump.7.34")
+        self.assertEqual(front["layout"]["ancestry"][-1]["local"][:2], [10, 20])
+        self.assertEqual(front["layout"]["ancestry"][-1]["layer"], "default")
+        self.assertEqual(front["px"], 639)
+        self.assertEqual(front["clip"][2], 640)
+        self.assertEqual(
+            execute(c, "screenshot", {"target": front["ref"]})["size"][0], 1
+        )
+        with self.assertRaisesRegex(Error, "NOT_ACTIONABLE") as blocked:
+            execute(c, "click", {"target": behind["ref"]})
+        self.assertEqual(blocked.exception.data["blockers"][0]["ref"], front["ref"])
+        execute(c, "click", {"target": front["ref"]})
+        c.request("step")
+        self.assertTrue(
+            any(
+                e["kind"] == "gump-reply" and e["value"] == 8
+                for e in execute(c, "events", {})["events"]
+            )
+        )
+
+    def test_fractional_canvas_and_scoped_refs(self):
+        c = self.c
+        c.request("resize", x=853, y=511)
+        self.addCleanup(c.request, "resize", x=640, y=480)
+        submit = execute(c, "inspect", {"target": "login.submit"})
+        self.assertRegex(submit["ref"], r"^@e[0-9]+-[0-9a-f]{10}$")
+        self.assertEqual(submit["layout"]["scale"], [681 / 640, 511 / 480])
+        self.assertEqual(submit["layout"]["origin"], [86, 0])
+        x, y = submit["layout"]["point"]
+        self.assertEqual(
+            execute(c, "pick", {"x": x, "y": y})["ui"]["ref"], submit["ref"]
+        )
+        execute(c, "hover", {"target": submit["ref"]})
+        self.assertTrue(execute(c, "inspect", {"target": submit["ref"]})["hovered"])
+        execute(c, "focus", {"target": "login.username"})
+        self.assertTrue(execute(c, "inspect", {"target": "login.username"})["focused"])
+        other = launch({})["session"]
+        with Client(other) as second:
+            try:
+                with self.assertRaisesRegex(Error, "STALE_REF"):
+                    execute(second, "click", {"target": submit["ref"]})
+            finally:
+                second.request("stop")
+
+    def test_geometry_audit(self):
+        from commands import audit
+
+        node = select(self.c.request(), "login.submit")
+        node.update(alpha=0, x=-600, local_w=0)
+        issues = list(
+            audit({"nodes": [node], "width": 640, "height": 480, "read_only": False})
+        )
+        self.assertEqual(
+            {row["issue"] for row in issues},
+            {"transparent", "empty bounds", "off screen"},
+        )
 
     def test_resize_and_letterbox(self):
         c = self.c

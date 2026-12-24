@@ -212,6 +212,7 @@ NAMES = {
 def enrich(obs, session):
     nodes = {n["id"]: n for n in obs["nodes"]}
     children = {}
+    scope = digest([session, obs["generation"], obs["screen"]])[:10]
     for n in nodes.values():
         children.setdefault(n["parent"], []).append(n["id"])
     for n in reversed(list(nodes.values())):
@@ -247,18 +248,9 @@ def enrich(obs, session):
         else:
             role = ROLES.get(n["kind"], "image")
         ancestor = n
-        clip = [0, 0, obs["width"], obs["height"]]
-        while True:
-            x, y = ancestor["x"], ancestor["y"]
-            clip = [
-                max(clip[0], x),
-                max(clip[1], y),
-                min(clip[2], x + ancestor["w"]),
-                min(clip[3], y + ancestor["h"]),
-            ]
-            if ancestor["kind"] == "Gump" or ancestor["parent"] not in nodes:
-                break
+        while ancestor["kind"] != "Gump" and ancestor["parent"] in nodes:
             ancestor = nodes[ancestor["parent"]]
+        clip = [n.pop("clip_" + edge) for edge in ("left", "top", "right", "bottom")]
         if ancestor["gump_type"] == "PaperDoll":
             if role == "window":
                 key = "paperdoll"
@@ -295,10 +287,16 @@ def enrich(obs, session):
             children.get(n["id"], []), key=lambda i: nodes[i]["order"]
         )
         reached = n["hit"] == n["id"] or (
-            key.startswith("character.")
+            obs["screen"] == "character-selection"
             and nodes.get(n["hit"], {}).get("parent") == n["id"]
         )
-        actionable = n["visible"] and n["enabled"] and n["mouse"] and reached
+        actionable = (
+            n["visible"]
+            and n["enabled"]
+            and n["mouse"]
+            and reached
+            and not obs["read_only"]
+        )
         actions = (
             [
                 "click",
@@ -320,8 +318,6 @@ def enrich(obs, session):
             actions.append("set")
         if actionable and role in ("checkbox", "radio"):
             actions.append("check")
-        if obs["read_only"]:
-            actions = []
         if obs["screen"] == "in-game":
             source = (
                 "packets/server_gump.blood"
@@ -343,7 +339,7 @@ def enrich(obs, session):
             key=key,
             role=role,
             name=name,
-            ref=f"@{session}-{obs['generation']}-{obs['screen']}-e{n['id']}",
+            ref=f"@e{n['id']}-{scope}",
             owner=ancestor["id"],
             clip=clip,
             actionable=actionable,
@@ -358,6 +354,10 @@ def enrich(obs, session):
                 if not n["enabled"]
                 else "no mouse input"
                 if not n["mouse"]
+                else "fully clipped"
+                if clip[2] <= clip[0] or clip[3] <= clip[1]
+                else "read only"
+                if obs["read_only"]
                 else f"blocked or missed, hit {n['hit']}"
             )
     obs["revision"] = digest(obs["nodes"])
@@ -512,12 +512,14 @@ class Client:
                 file.unlink()
 
 
-def select(obs, selector, multiple=False):
+def select(obs, selector, multiple=False, include_hidden=False):
     nodes = {n["id"]: n for n in obs["nodes"]}
 
     def matches_node(node, query):
         if isinstance(query, str):
-            return bool(query) and query in (node["ref"], node["key"], node["name"])
+            if query.startswith("@"):
+                return query == node["ref"]
+            return bool(query) and query in (node["key"], node["name"])
         if not isinstance(query, dict) or not query:
             raise Error("INVALID_SELECTOR")
         for key, value in query.items():
@@ -536,7 +538,11 @@ def select(obs, selector, multiple=False):
                 return False
         return True
 
-    matches = [n for n in nodes.values() if n["visible"] and matches_node(n, selector)]
+    matches = [
+        n
+        for n in nodes.values()
+        if (include_hidden or n["visible"]) and matches_node(n, selector)
+    ]
     if multiple:
         return matches
     if len(matches) != 1:
