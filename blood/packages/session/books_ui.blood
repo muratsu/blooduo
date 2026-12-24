@@ -1,0 +1,1536 @@
+// Session wiring for the ported ModernBookGump and BulletinBoardGump/BulletinBoardItem.
+//
+// Holds the live gump states by UI control id and forwards incoming book/bulletin
+// packets, UI input and tick updates into the ported gump models. Outgoing book
+// and board packets are built with the ported network builders.
+
+namespace classicuo.session
+
+pub struct SessionBooksUi {
+    pub books: Map<u64, classicuo.gumps.ModernBookGump>
+    pub boards: Map<u64, classicuo.gumps.BulletinBoardGumpState>
+    pub items: Map<u64, classicuo.gumps.BulletinBoardItemState>
+}
+
+pub fn SessionBooksUi.new() -> SessionBooksUi {
+    SessionBooksUi {
+        books: Map.new(),
+        boards: Map.new(),
+        items: Map.new(),
+    }
+}
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+priv fn ses_books_queue_packet(mut s: Session, id: u8, bytes: Vec<u8>) {
+    let len = bytes.len()
+    s.outgoing.push(OutgoingPacket { id, bytes: bytes.clone() })
+    s.events.push(SessionEvent.Outgoing { id, bytes: len })
+}
+
+priv fn ses_books_player_name(s: Session) -> str {
+    if s.state.world.player() is .Some(p) {
+        return p.name.clone()
+    }
+    ""
+}
+
+priv fn ses_books_gump_of(s: Session, id: u64) -> Option<u64> {
+    if id >= s.p5.ui.controls.len() {
+        return .None
+    }
+    let cur = id
+    while cur < s.p5.ui.controls.len() {
+        if s.p5.ui.controls[cur].kind == .Gump {
+            return .Some(cur)
+        }
+        let .Some(parent) = s.p5.ui.controls[cur].parent else { return .None }
+        if parent == s.p5.ui.root {
+            return .None
+        }
+        cur = parent
+    }
+    .None
+}
+
+priv fn ses_books_emit_notices(mut s: Session, notices: [str], start: u64) {
+    let i = start
+    while i < notices.len() {
+        ses2_message(mut s, "System", notices[i].clone(), 0, .Regular, 3)
+        i += 1
+    }
+}
+
+// ── ModernBookGump adapter ──────────────────────────────────────────────────
+
+pub fn ses_book_gump_for_serial(s: Session, serial: u64) -> Option<u64> {
+    let keys = s.books_ui.books.keys_view().to_vec()
+    for gid in keys {
+        if s.books_ui.books.get_cloned(gid) is .Some(st) {
+            if st.serial.to_u64() == serial
+                && st.valid
+                && gid < s.p5.ui.controls.len()
+                && !s.p5.ui.controls[gid].is_disposed
+            {
+                return .Some(gid)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ses_book_state(s: Session, serial: u64) -> Option<classicuo.gumps.ModernBookGump> {
+    if ses_book_gump_for_serial(s, serial) is .Some(gid) {
+        return s.books_ui.books.get_cloned(gid)
+    }
+    .None
+}
+
+priv fn ses_book_widths(s: Session, is_new: bool) -> classicuo.textedit.CharWidths {
+    let default: i64 = 6
+    if s.dataset is .Some(ds) {
+        if ds.fonts_loaded() && ds.fonts_view() is .Some(fonts) {
+            let mut_d = 0i64
+            if is_new {
+                mut_d = fonts.get_char_width_unicode(1, 110) // 'n'
+                if mut_d <= 0 {
+                    mut_d = fonts.get_char_width_unicode(1, 32)
+                }
+            } else {
+                mut_d = fonts.get_char_width_ascii(4, 110)
+                if mut_d <= 0 {
+                    mut_d = fonts.get_char_width_ascii(4, 32)
+                }
+            }
+            if mut_d > 0 {
+                default = mut_d
+            }
+            let widths = classicuo.textedit.CharWidths.new(default)
+            let mut_c: i64 = 32
+            while mut_c <= 255 {
+                let w = if is_new {
+                    fonts.get_char_width_unicode(1, mut_c.to_u32())
+                } else {
+                    fonts.get_char_width_ascii(4, mut_c.to_u32())
+                }
+                if w > 0 {
+                    classicuo.textedit.CharWidths.set(mut widths, mut_c.to_u32(), w)
+                }
+                mut_c += 1
+            }
+            return widths
+        }
+    }
+    classicuo.textedit.CharWidths.constant(default)
+}
+
+priv fn ses_book_apply_art(mut s: Session, st: classicuo.gumps.ModernBookGump) {
+    let bg_w: i32 = 0
+    let bg_h: i32 = 0
+    let back_w: i32 = 0
+    let back_h: i32 = 0
+    let fwd_w: i32 = 0
+    let fwd_h: i32 = 0
+    if s.dataset is .Some(ds) {
+        if ds.gump(0x1FE) is .Some(info) && !info.is_empty() {
+            bg_w = info.width().to_i32()
+            bg_h = info.height().to_i32()
+        }
+        if ds.gump(0x1FF) is .Some(info) && !info.is_empty() {
+            back_w = info.width().to_i32()
+            back_h = info.height().to_i32()
+        }
+        if ds.gump(0x200) is .Some(info) && !info.is_empty() {
+            fwd_w = info.width().to_i32()
+            fwd_h = info.height().to_i32()
+        }
+    }
+    if bg_w > 0 && bg_h > 0 {
+        s.p5.ui.controls[st.gump].width = bg_w
+        s.p5.ui.controls[st.gump].height = bg_h
+        let children = s.p5.ui.controls[st.gump].children.clone()
+        for cid in children {
+            if cid < s.p5.ui.controls.len()
+                && s.p5.ui.controls[cid].kind == .GumpPic
+                && s.p5.ui.controls[cid].gump_pic.graphic == 0x1FE
+            {
+                s.p5.ui.controls[cid].width = bg_w
+                s.p5.ui.controls[cid].height = bg_h
+            }
+        }
+        if st.forward_pic < s.p5.ui.controls.len() && bg_w > 34 {
+            s.p5.ui.controls[st.forward_pic].x = bg_w - 34
+        }
+    }
+    if back_w > 0 && back_h > 0 && st.backward_pic < s.p5.ui.controls.len() {
+        s.p5.ui.controls[st.backward_pic].width = back_w
+        s.p5.ui.controls[st.backward_pic].height = back_h
+    }
+    if fwd_w > 0 && fwd_h > 0 && st.forward_pic < s.p5.ui.controls.len() {
+        s.p5.ui.controls[st.forward_pic].width = fwd_w
+        s.p5.ui.controls[st.forward_pic].height = fwd_h
+    }
+}
+
+priv fn ses_book_drain(mut s: Session, mut st: classicuo.gumps.ModernBookGump) {
+    let packets = std.mem.take(mut st.pending_packets)
+    for pkt in move packets {
+        if pkt.len() > 0 {
+            let id = pkt[0]
+            ses_books_queue_packet(mut s, id, pkt)
+        }
+    }
+    let pages = std.mem.take(mut st.pending_page_requests)
+    let serial = st.serial
+    for page in move pages {
+        let len = s.net.packet_length(0x66)
+        let bytes = classicuo.network.build_book_page_data_request(len, serial, page)
+        ses_books_queue_packet(mut s, 0x66, bytes)
+    }
+}
+
+priv fn ses_book_mark_ctx_disposed(mut s: Session, serial: u32) {
+    if s.ctx2.ui.books.get_cloned(serial.to_u64()) is .Some(b) {
+        b.disposed = true
+        let _ = s.ctx2.ui.books.insert(serial.to_u64(), b)
+    }
+}
+
+priv fn ses_book_remove_gump(mut s: Session, gid: u64, notify: bool) {
+    if s.books_ui.books.get_cloned(gid) is .Some(st) {
+        let _ = s.books_ui.books.remove(gid)
+        ses_book_mark_ctx_disposed(mut s, st.serial)
+        if notify {
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+}
+
+pub fn ses_book_open(
+    mut s: Session,
+    serial: u64,
+    page_count: u16,
+    title: str,
+    author: str,
+    editable: bool,
+    old_packet: bool,
+    x: i32,
+    y: i32,
+) -> u64 {
+    // Replace any stale gump for the same book serial without marking the
+    // freshly created packet book state disposed.
+    if ses_book_gump_for_serial(s, serial) is .Some(old) {
+        if s.books_ui.books.get_cloned(old) is .Some(st_base) {
+            let mut_st = st_base
+            classicuo.gumps.modern_book_dispose(mut s.p5.ui, mut mut_st)
+        }
+        let _ = s.books_ui.books.remove(old)
+        s.events.push(SessionEvent.GumpDisposed { gump: old })
+    }
+    let serial32 = serial.to_u32()
+    let is_new = s.version > classicuo.utility.CV_200
+    let widths = ses_book_widths(s, is_new)
+    let flags = classicuo.gumps.ModernBookFlags { editable, old_packet }
+    let st = classicuo.gumps.ModernBookGump.new(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        serial32,
+        page_count.to_i64(),
+        title,
+        author,
+        flags,
+        s.version,
+        widths,
+    )
+    let gid = st.gump
+    s.p5.ui.controls[gid].x = x
+    s.p5.ui.controls[gid].y = y
+    s.p5.ui.controls[gid].can_move = true
+    s.p5.ui.controls[gid].can_close_with_right_click = false
+    s.p5.ui.controls[gid].local_serial = serial32
+    s.p5.ui.controls[gid].server_serial = 0
+    ses_book_apply_art(mut s, st)
+    let _ = s.books_ui.books.insert(gid, st)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .None,
+        local_serial: serial32,
+        server_serial: 0,
+    })
+    gid
+}
+
+pub fn ses_book_refresh_header(
+    mut s: Session,
+    serial: u64,
+    page_count: u16,
+    title: str,
+    author: str,
+    editable: bool,
+    old_packet: bool,
+) {
+    let Some(gid) = ses_book_gump_for_serial(s, serial) else {
+        let _ = ses_book_open(
+            mut s,
+            serial,
+            page_count,
+            title,
+            author,
+            editable,
+            old_packet,
+            100,
+            100,
+        )
+        ses_book_request_visible_pages(mut s, serial)
+        return
+    }
+    if s.books_ui.books.get_cloned(gid) is .Some(st_base) {
+        let mut_st = st_base
+        let before = mut_st.notices.len()
+        let flags = classicuo.gumps.ModernBookFlags { editable, old_packet }
+        classicuo.gumps.modern_book_refresh_header(
+            mut s.p5.ui,
+            mut mut_st,
+            page_count.to_i64(),
+            title,
+            author,
+            flags,
+        )
+        ses_books_emit_notices(mut s, mut_st.notices.view_of(), before)
+        let _ = s.books_ui.books.insert(gid, mut_st)
+    }
+}
+
+pub fn ses_book_focus(mut s: Session, serial: u64) {
+    if ses_book_gump_for_serial(s, serial) is .Some(gid) {
+        classicuo.ui.Ui.gump_set_in_screen(
+            mut s.p5.ui,
+            gid,
+            0,
+            0,
+            s.p5.ui.client_width,
+            s.p5.ui.client_height,
+        )
+        s.p5.ui.bring_on_top(gid)
+    }
+}
+
+pub fn ses_book_receive_page(mut s: Session, serial: u64, page: i64, rows: Vec<str>) {
+    if ses_book_gump_for_serial(s, serial) is .Some(gid) {
+        if s.books_ui.books.get_cloned(gid) is .Some(st_base) {
+            let mut_st = st_base
+            classicuo.gumps.modern_book_receive(mut mut_st, page, rows)
+            let _ = s.books_ui.books.insert(gid, mut_st)
+        }
+    }
+}
+
+pub fn ses_book_refresh_pages(mut s: Session, serial: u64) {
+    if ses_book_gump_for_serial(s, serial) is .Some(gid) {
+        if s.books_ui.books.get_cloned(gid) is .Some(st_base) {
+            let mut_st = st_base
+            let before = mut_st.notices.len()
+            classicuo.gumps.modern_book_refresh_pages(mut s.p5.ui, mut mut_st)
+            ses_books_emit_notices(mut s, mut_st.notices.view_of(), before)
+            let _ = s.books_ui.books.insert(gid, mut_st)
+        }
+    }
+}
+
+pub fn ses_book_request_visible_pages(mut s: Session, serial: u64) {
+    if ses_book_gump_for_serial(s, serial) is .Some(gid) {
+        if s.books_ui.books.get_cloned(gid) is .Some(st_base) {
+            let mut_st = st_base
+            classicuo.gumps.modern_book_request_visible_pages(mut mut_st)
+            ses_book_drain(mut s, mut mut_st)
+            let _ = s.books_ui.books.insert(gid, mut_st)
+        }
+    }
+}
+
+pub fn ses_book_set_active_page(
+    mut s: Session,
+    gid: u64,
+    page: i32,
+    follow_caret: bool,
+) -> bool {
+    if s.books_ui.books.get_cloned(gid) is .None {
+        return false
+    }
+    let .Some(st_base) = s.books_ui.books.get_cloned(gid) else { return false }
+    let mut_st = st_base
+    let before = mut_st.notices.len()
+    classicuo.gumps.modern_book_set_active_page(
+        mut s.p5.ui,
+        mut mut_st,
+        page,
+        follow_caret,
+    )
+    ses_books_emit_notices(mut s, mut_st.notices.view_of(), before)
+    ses_book_drain(mut s, mut mut_st)
+    let _ = s.books_ui.books.insert(gid, mut_st)
+    true
+}
+
+pub fn ses_book_set_page_by_serial(
+    mut s: Session,
+    serial: u64,
+    page: i32,
+    follow_caret: bool,
+) -> bool {
+    if ses_book_gump_for_serial(s, serial) is .Some(gid) {
+        return ses_book_set_active_page(mut s, gid, page, follow_caret)
+    }
+    false
+}
+
+pub fn ses_book_flush(mut s: Session, serial: u64) -> bool {
+    let Some(gid) = ses_book_gump_for_serial(s, serial) else { return false }
+    let .Some(st_base) = s.books_ui.books.get_cloned(gid) else { return false }
+    let mut_st = st_base
+    classicuo.gumps.modern_book_flush(mut s.p5.ui, mut mut_st)
+    ses_book_drain(mut s, mut mut_st)
+    let _ = s.books_ui.books.insert(gid, mut_st)
+    true
+}
+
+pub fn ses_book_header_text_input(
+    mut s: Session,
+    serial: u64,
+    is_title: bool,
+    value: str,
+    now: u64,
+) -> bool {
+    let Some(gid) = ses_book_gump_for_serial(s, serial) else { return false }
+    let .Some(st_base) = s.books_ui.books.get_cloned(gid) else { return false }
+    let mut_st = st_base
+    let before = mut_st.notices.len()
+    classicuo.gumps.modern_book_header_text_input(
+        mut s.p5.ui,
+        mut mut_st,
+        is_title,
+        value,
+        now,
+    )
+    ses_books_emit_notices(mut s, mut_st.notices.view_of(), before)
+    let _ = s.books_ui.books.insert(gid, mut_st)
+    true
+}
+
+pub fn ses_book_editor_text_input(
+    mut s: Session,
+    serial: u64,
+    value: str,
+    now: u64,
+) -> bool {
+    let Some(gid) = ses_book_gump_for_serial(s, serial) else { return false }
+    let .Some(st_base) = s.books_ui.books.get_cloned(gid) else { return false }
+    let mut_st = st_base
+    let before = mut_st.notices.len()
+    classicuo.gumps.modern_book_editor_text_input(
+        mut s.p5.ui,
+        mut mut_st,
+        value,
+        now,
+    )
+    ses_books_emit_notices(mut s, mut_st.notices.view_of(), before)
+    ses_book_drain(mut s, mut mut_st)
+    let _ = s.books_ui.books.insert(gid, mut_st)
+    true
+}
+
+pub fn ses_book_close_by_serial(mut s: Session, serial: u64) -> bool {
+    let Some(gid) = ses_book_gump_for_serial(s, serial) else { return false }
+    ses_book_close_gump(mut s, gid)
+}
+
+pub fn ses_book_close_gump(mut s: Session, gid: u64) -> bool {
+    let .Some(st_base) = s.books_ui.books.get_cloned(gid) else { return false }
+    let mut_st = st_base
+    let before = mut_st.notices.len()
+    let closed = classicuo.gumps.modern_book_close_with_right_click(
+        mut s.p5.ui,
+        mut mut_st,
+    )
+    ses_books_emit_notices(mut s, mut_st.notices.view_of(), before)
+    ses_book_drain(mut s, mut mut_st)
+    if closed {
+        let _ = s.books_ui.books.remove(gid)
+        ses_book_mark_ctx_disposed(mut s, mut_st.serial)
+        s.events.push(SessionEvent.GumpDisposed { gump: gid })
+    } else {
+        let _ = s.books_ui.books.insert(gid, mut_st)
+    }
+    closed
+}
+
+pub fn ses_book_update_gumps(mut s: Session, now: u64) {
+    let keys = s.books_ui.books.keys_view().to_vec()
+    for gid in keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            ses_book_remove_gump(mut s, gid, true)
+            continue
+        }
+        if s.books_ui.books.get_cloned(gid) is .Some(st_base) {
+            let mut_st = st_base
+            let before = mut_st.notices.len()
+            classicuo.gumps.modern_book_update(mut s.p5.ui, mut mut_st, now)
+            ses_books_emit_notices(mut s, mut_st.notices.view_of(), before)
+            ses_book_drain(mut s, mut mut_st)
+            let _ = s.books_ui.books.insert(gid, mut_st)
+        }
+    }
+}
+
+// Book input helpers used by the UI event bridge.
+
+priv fn ses_book_in_header(st: classicuo.gumps.ModernBookGump, lx: i32, ly: i32) -> i32 {
+    if st.active_page != 1 {
+        return 0
+    }
+    if st.title_box < 0u64 {
+        return 0
+    }
+    let t = st.title_box
+    let a = st.author_box
+    // The boxes are direct children of the gump at their control coordinates.
+    if lx >= 40 && lx < 195 && ly >= 60 && ly < 110 {
+        return 1
+    }
+    if lx >= 40 && lx < 195 && ly >= 160 && ly < 185 {
+        return 2
+    }
+    let _ = t
+    let _ = a
+    0
+}
+
+priv fn ses_book_sync_header_box(mut s: Session, mut st: classicuo.gumps.ModernBookGump, is_title: bool) {
+    let tb = if is_title { st.title_edit.clone() } else { st.author_edit.clone() }
+    let text = tb.text()
+    let box = if is_title { st.title_box } else { st.author_box }
+    if box < s.p5.ui.controls.len() {
+        let w = s.p5.ui.controls[box].width
+        let h = s.p5.ui.controls[box].height
+        s.p5.ui.set_label_text(box, text, w, h)
+    }
+    st.header_dirty = st.title_edit.text() != st.title || st.author_edit.text() != st.author
+}
+
+priv fn ses_book_header_key_down(
+    mut s: Session,
+    mut st: classicuo.gumps.ModernBookGump,
+    is_title: bool,
+    key: u32,
+    mods: u32,
+    now: u64,
+) {
+    if ui10_key_to_text_box_key(key) is .Some(tb_key) {
+        let km = classicuo.textedit.KeyModifiers {
+            ctrl: (mods & classicuo.input.MOD_CTRL) != 0,
+            shift: (mods & classicuo.input.MOD_SHIFT) != 0,
+        }
+        let tb = if is_title { st.title_edit.clone() } else { st.author_edit.clone() }
+        let _ = classicuo.textedit.StbTextBox.on_key_down(mut tb, tb_key, km, "")
+        if is_title {
+            st.title_edit = tb
+        } else {
+            st.author_edit = tb
+        }
+        ses_book_sync_header_box(mut s, mut st, is_title)
+        st.edited_at = now
+    }
+}
+
+priv fn ses_book_ui_text_event(
+    mut s: Session,
+    gid: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(st_base) = s.books_ui.books.get_cloned(gid) else { return false }
+    let st = st_base
+    let now = s.now_ms.to_u64()
+    if ev.kind == .FocusEnter || ev.kind == .FocusLost {
+        if ev.target == st.editor {
+            st.editor_has_focus = ev.kind == .FocusEnter
+            if ev.kind == .FocusLost {
+                st.editor_drag = false
+            }
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+        if ev.target == st.title_box || ev.target == st.author_box {
+            return true
+        }
+        return false
+    }
+    if ev.kind == .KeyDown {
+        if ev.target == st.editor {
+            let clip = (st.clipboard ?? "").clone()
+            let before = st.notices.len()
+            classicuo.gumps.modern_book_editor_key_down(
+                mut s.p5.ui,
+                mut st,
+                ev.key,
+                ev.mods,
+                clip,
+                now,
+            )
+            ses_books_emit_notices(mut s, st.notices.view_of(), before)
+            ses_book_drain(mut s, mut st)
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+        if ev.target == st.title_box {
+            ses_book_header_key_down(mut s, mut st, true, ev.key, ev.mods, now)
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+        if ev.target == st.author_box {
+            ses_book_header_key_down(mut s, mut st, false, ev.key, ev.mods, now)
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+        return false
+    }
+    if ev.kind == .TextInput {
+        if ev.code < 0 {
+            return true
+        }
+        let input = ""
+        input.push_scalar(ev.code.to_u32())
+        if ev.target == st.editor {
+            let before = st.notices.len()
+            classicuo.gumps.modern_book_editor_text_input(
+                mut s.p5.ui,
+                mut st,
+                input,
+                now,
+            )
+            ses_books_emit_notices(mut s, st.notices.view_of(), before)
+            ses_book_drain(mut s, mut st)
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+        if ev.target == st.title_box || ev.target == st.author_box {
+            let is_title = ev.target == st.title_box
+            let before = st.notices.len()
+            classicuo.gumps.modern_book_header_text_input(
+                mut s.p5.ui,
+                mut st,
+                is_title,
+                input,
+                now,
+            )
+            ses_books_emit_notices(mut s, st.notices.view_of(), before)
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_book_ui_event(
+    mut s: Session,
+    gid: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if ev.kind == .KeyDown || ev.kind == .TextInput
+        || ev.kind == .FocusEnter || ev.kind == .FocusLost
+    {
+        return ses_book_ui_text_event(mut s, gid, ev)
+    }
+    if ev.kind != .MouseDown && ev.kind != .MouseUp
+        && ev.kind != .MouseDoubleClick && ev.kind != .MouseOver
+    {
+        return false
+    }
+    let .Some(st_base) = s.books_ui.books.get_cloned(gid) else { return false }
+    let st = st_base
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        return false
+    }
+    let gx = s.p5.ui.screen_x(gid)
+    let gy = s.p5.ui.screen_y(gid)
+    let sx = if ev.target < s.p5.ui.controls.len() {
+        s.p5.ui.screen_x(ev.target) + ev.x
+    } else {
+        s.p5.ui.mouse_position.x
+    }
+    let sy = if ev.target < s.p5.ui.controls.len() {
+        s.p5.ui.screen_y(ev.target) + ev.y
+    } else {
+        s.p5.ui.mouse_position.y
+    }
+    let lx = sx - gx
+    let ly = sy - gy
+    let in_forward = st.forward_pic < s.p5.ui.controls.len()
+        && s.p5.ui.controls[st.forward_pic].is_visible
+        && lx >= s.p5.ui.controls[st.forward_pic].x
+        && lx < s.p5.ui.controls[st.forward_pic].x + s.p5.ui.controls[st.forward_pic].width
+        && ly >= s.p5.ui.controls[st.forward_pic].y
+        && ly < s.p5.ui.controls[st.forward_pic].y + s.p5.ui.controls[st.forward_pic].height
+    let in_backward = st.backward_pic < s.p5.ui.controls.len()
+        && s.p5.ui.controls[st.backward_pic].is_visible
+        && lx >= s.p5.ui.controls[st.backward_pic].x
+        && lx < s.p5.ui.controls[st.backward_pic].x + s.p5.ui.controls[st.backward_pic].width
+        && ly >= s.p5.ui.controls[st.backward_pic].y
+        && ly < s.p5.ui.controls[st.backward_pic].y + s.p5.ui.controls[st.backward_pic].height
+    if ev.kind == .MouseDown {
+        if ev.button == .Left {
+            if in_forward || in_backward {
+                return true
+            }
+            let header = ses_book_in_header(st, lx, ly)
+            if header == 1 {
+                s.p5.ui.set_keyboard_focus(st.title_box)
+                let _ = s.books_ui.books.insert(gid, st)
+                return true
+            }
+            if header == 2 {
+                s.p5.ui.set_keyboard_focus(st.author_box)
+                let _ = s.books_ui.books.insert(gid, st)
+                return true
+            }
+            if classicuo.gumps.modern_book_page_hit(st, lx, ly) {
+                let before = st.notices.len()
+                classicuo.gumps.modern_book_editor_mouse_down(
+                    mut s.p5.ui,
+                    mut st,
+                    sx,
+                    sy,
+                    ev.button,
+                )
+                ses_books_emit_notices(mut s, st.notices.view_of(), before)
+            }
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+        return true
+    }
+    if ev.kind == .MouseOver {
+        if st.editor_drag {
+            classicuo.gumps.modern_book_editor_mouse_over(
+                mut s.p5.ui,
+                mut st,
+                sx,
+                sy,
+            )
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+        return false
+    }
+    if ev.kind == .MouseDoubleClick {
+        if ev.button != .Left {
+            return true
+        }
+        if in_forward {
+            let max_page = classicuo.gumps.modern_book_max_page(st)
+            return ses_book_set_active_page(mut s, gid, max_page, false)
+        }
+        if in_backward {
+            return ses_book_set_active_page(mut s, gid, 1, false)
+        }
+        if classicuo.gumps.modern_book_page_hit(st, lx, ly) {
+            let _ = classicuo.gumps.modern_book_editor_double_click(
+                mut s.p5.ui,
+                mut st,
+                sx,
+                sy,
+                ev.button,
+            )
+            let _ = s.books_ui.books.insert(gid, st)
+            return true
+        }
+        return true
+    }
+    // MouseUp
+    if ev.button == .Right {
+        let _ = ses_book_close_gump(mut s, gid)
+        return true
+    }
+    if ev.button != .Left {
+        return true
+    }
+    if in_forward {
+        return ses_book_set_active_page(mut s, gid, st.active_page + 1, false)
+    }
+    if in_backward {
+        return ses_book_set_active_page(mut s, gid, st.active_page - 1, false)
+    }
+    classicuo.gumps.modern_book_editor_mouse_up(mut st)
+    let _ = s.books_ui.books.insert(gid, st)
+    true
+}
+
+// ── BulletinBoardGump / BulletinBoardItem adapter ───────────────────────────
+
+pub fn ses_bulletin_board_gump(s: Session, serial: u32) -> Option<u64> {
+    let keys = s.books_ui.boards.keys_view().to_vec()
+    for gid in keys {
+        if gid < s.p5.ui.controls.len()
+            && s.p5.ui.controls[gid].local_serial == serial
+            && !s.p5.ui.controls[gid].is_disposed
+        {
+            return .Some(gid)
+        }
+    }
+    .None
+}
+
+pub fn ses_bulletin_board_state(
+    s: Session,
+    serial: u32,
+) -> Option<classicuo.gumps.BulletinBoardGumpState> {
+    if ses_bulletin_board_gump(s, serial) is .Some(gid) {
+        return s.books_ui.boards.get_cloned(gid)
+    }
+    .None
+}
+
+pub fn ses_bulletin_item_gump(s: Session, gid: u64) -> Option<u64> {
+    if s.books_ui.items.contains(gid) && gid < s.p5.ui.controls.len() && !s.p5.ui.controls[gid].is_disposed {
+        return .Some(gid)
+    }
+    .None
+}
+
+pub fn ses_bulletin_item_state(
+    s: Session,
+    gid: u64,
+) -> Option<classicuo.gumps.BulletinBoardItemState> {
+    s.books_ui.items.get_cloned(gid)
+}
+
+pub fn ses_bulletin_item_for_msg(
+    s: Session,
+    board_serial: u32,
+    msg_serial: u32,
+) -> Option<u64> {
+    let keys = s.books_ui.items.keys_view().to_vec()
+    for gid in keys {
+        if s.books_ui.items.get_cloned(gid) is .Some(st) {
+            if st.msg_serial == msg_serial
+                && gid < s.p5.ui.controls.len()
+                && s.p5.ui.controls[gid].local_serial == board_serial
+            {
+                return .Some(gid)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ses_bulletin_apply_board_art(mut s: Session, st: classicuo.gumps.BulletinBoardGumpState) {
+    if s.dataset is .Some(ds) {
+        if ds.gump(0x087A) is .Some(info) && !info.is_empty() {
+            let w = info.width().to_i32()
+            let h = info.height().to_i32()
+            if w > 0 && h > 0 {
+                s.p5.ui.controls[st.id].width = w
+                s.p5.ui.controls[st.id].height = h
+                s.p5.ui.controls[st.gump_pic].width = w
+                s.p5.ui.controls[st.gump_pic].height = h
+            }
+        }
+    }
+}
+
+priv fn ses_bulletin_set_opened(mut s: Session, serial: u32, opened: bool) {
+    if opened {
+        let _ = s.ctx2.opened_items.insert(serial.to_u64())
+        let _ = s.p5.opened_items.insert(serial.to_u64())
+    } else {
+        let _ = s.ctx2.opened_items.remove(serial.to_u64())
+        let _ = s.p5.opened_items.remove(serial.to_u64())
+    }
+    if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
+        let extra = s.state.item_extra(serial)
+        extra.opened = opened
+        s.state.set_item_extra(serial, extra)
+        let _ = s.state.world.items.insert(serial.to_u64(), it)
+    }
+}
+
+priv fn ses_bulletin_mark_board_disposed(mut s: Session, serial: u32) {
+    if s.ctx2.ui.bulletin_boards.get_cloned(serial.to_u64()) is .Some(b) {
+        b.disposed = true
+        let _ = s.ctx2.ui.bulletin_boards.insert(serial.to_u64(), b)
+    }
+}
+
+priv fn ses_bulletin_dispose_items_for_board(
+    mut s: Session,
+    board_serial: u32,
+    notify: bool,
+) {
+    let keys = s.books_ui.items.keys_view().to_vec()
+    for gid in keys {
+        if gid < s.p5.ui.controls.len()
+            && s.p5.ui.controls[gid].local_serial == board_serial
+        {
+            let was_open = !s.p5.ui.controls[gid].is_disposed
+            if !s.p5.ui.controls[gid].is_disposed {
+                s.p5.ui.dispose(gid)
+            }
+            let _ = s.books_ui.items.remove(gid)
+            if notify && was_open {
+                s.events.push(SessionEvent.GumpDisposed { gump: gid })
+            }
+        }
+    }
+}
+
+pub fn ses_bulletin_dispose_board(mut s: Session, serial: u64) {
+    let serial32 = serial.to_u32()
+    let keys = s.books_ui.boards.keys_view().to_vec()
+    for gid in keys {
+        if gid < s.p5.ui.controls.len()
+            && s.p5.ui.controls[gid].local_serial == serial32
+        {
+            let was_open = !s.p5.ui.controls[gid].is_disposed
+            if was_open {
+                s.p5.ui.dispose(gid)
+            }
+            let _ = s.books_ui.boards.remove(gid)
+            if was_open {
+                s.events.push(SessionEvent.GumpDisposed { gump: gid })
+            }
+        }
+    }
+    ses_bulletin_dispose_items_for_board(mut s, serial32, true)
+    ses_bulletin_mark_board_disposed(mut s, serial32)
+    ses_bulletin_set_opened(mut s, serial32, false)
+}
+
+pub fn ses_bulletin_open_board(
+    mut s: Session,
+    serial: u64,
+    x: i32,
+    y: i32,
+    name: str,
+) -> u64 {
+    let serial32 = serial.to_u32()
+    // Dispose any stale board gump for the same board.
+    let keys = s.books_ui.boards.keys_view().to_vec()
+    for gid in keys {
+        if gid < s.p5.ui.controls.len()
+            && s.p5.ui.controls[gid].local_serial == serial32
+        {
+            if !s.p5.ui.controls[gid].is_disposed {
+                s.p5.ui.dispose(gid)
+                s.events.push(SessionEvent.GumpDisposed { gump: gid })
+            }
+            let _ = s.books_ui.boards.remove(gid)
+        }
+    }
+    ses_bulletin_dispose_items_for_board(mut s, serial32, true)
+    let st = classicuo.gumps.bulletin_board_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        serial32,
+        x,
+        y,
+        name,
+    )
+    let gid = st.id
+    s.p5.ui.controls[gid].local_serial = serial32
+    s.p5.ui.controls[gid].server_serial = 0
+    s.p5.ui.controls[gid].can_move = true
+    s.p5.ui.controls[gid].can_close_with_right_click = true
+    ses_bulletin_apply_board_art(mut s, st)
+    let _ = s.books_ui.boards.insert(gid, st)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .None,
+        local_serial: serial32,
+        server_serial: 0,
+    })
+    gid
+}
+
+pub fn ses_bulletin_add_object(
+    mut s: Session,
+    board: u64,
+    serial: u32,
+    text: str,
+) {
+    let Some(gid) = ses_bulletin_board_gump(s, board.to_u32()) else { return }
+    if s.books_ui.boards.get_cloned(gid) is .Some(st_base) {
+        let st = st_base
+        let _ = classicuo.gumps.bulletin_board_add_object(
+            mut s.p5.ui,
+            mut st,
+            serial,
+            text,
+            s.version,
+        )
+        let _ = s.books_ui.boards.insert(gid, st)
+    }
+}
+
+priv fn ses_bulletin_item_apply_font_height(
+    mut s: Session,
+    mut st: classicuo.gumps.BulletinBoardItemState,
+) {
+    if s.dataset is .Some(ds) {
+        if ds.fonts_loaded() {
+            let text = st.body_input.text()
+            let h = if st.use_unicode {
+                ds.unicode_text_wrapped_height(1, text, 220)
+            } else {
+                ds.ascii_text_wrapped_height(9, text, 220)
+            }
+            if h > 0 {
+                let height = (h + 5).to_i32()
+                if height < 20 {
+                    height = 20
+                }
+                st.body_height = height
+                if st.body_label < s.p5.ui.controls.len() {
+                    s.p5.ui.controls[st.body_label].height = height
+                    s.p5.ui.controls[st.body_label].label.text = text
+                }
+                if st.databox < s.p5.ui.controls.len() {
+                    s.p5.ui.controls[st.databox].want_update_size = true
+                    classicuo.ui.Ui.data_box_rearrange(mut s.p5.ui, st.databox)
+                }
+            }
+        }
+    }
+}
+
+pub fn ses_bulletin_open_item(
+    mut s: Session,
+    board_serial: u32,
+    msg_serial: u32,
+    poster: str,
+    subject: str,
+    datatime: str,
+    data: str,
+    variant: u8,
+    x: i32,
+    y: i32,
+) -> u64 {
+    let content = classicuo.gumps.BulletinBoardItemContent {
+        poster: poster.clone(),
+        subject: subject.clone(),
+        datatime: datatime.clone(),
+        data: data.clone(),
+    }
+    let st = classicuo.gumps.bulletin_board_item_build(
+        mut s.p5.ui,
+        s.p5.ui.root,
+        board_serial,
+        msg_serial,
+        content,
+        variant,
+        s.version,
+        x,
+        y,
+    )
+    let gid = st.id
+    s.p5.ui.controls[gid].local_serial = board_serial
+    s.p5.ui.controls[gid].server_serial = 0
+    s.p5.ui.controls[gid].can_close_with_right_click = true
+    // The expander uses mouse-drag events; keep a normal click from disposing the gump.
+    if st.expander_button is .Some(expander) && expander < s.p5.ui.controls.len() {
+        s.p5.ui.controls[expander].button.action = .SwitchPage
+        s.p5.ui.controls[expander].button.to_page = 1
+    }
+    if st.subject_label < s.p5.ui.controls.len() {
+        s.p5.ui.controls[st.subject_label].accept_keyboard_input = st.editable
+        s.p5.ui.controls[st.subject_label].is_editable = st.editable
+    }
+    if st.body_label < s.p5.ui.controls.len() {
+        s.p5.ui.controls[st.body_label].accept_keyboard_input = st.editable
+        s.p5.ui.controls[st.body_label].is_editable = st.editable
+    }
+    ses_bulletin_item_apply_font_height(mut s, mut st)
+    let _ = s.books_ui.items.insert(gid, st)
+    s.events.push(SessionEvent.GumpOpened {
+        gump: gid,
+        gump_type: .None,
+        local_serial: board_serial,
+        server_serial: 0,
+    })
+    gid
+}
+
+pub fn ses_bulletin_item_added(
+    mut s: Session,
+    board: u64,
+    serial: u32,
+    poster: str,
+    subject: str,
+    datatime: str,
+    message: str,
+    variant: u8,
+    x: i32,
+    y: i32,
+) -> u64 {
+    // C# only opens the message gump while the owning board gump exists.
+    if ses_bulletin_board_gump(s, board.to_u32()) is .None {
+        return 0
+    }
+    ses_bulletin_open_item(
+        mut s,
+        board.to_u32(),
+        serial,
+        poster,
+        subject,
+        datatime,
+        message,
+        variant,
+        x,
+        y,
+    )
+}
+
+pub fn ses_bulletin_item_set_subject(
+    mut s: Session,
+    gid: u64,
+    value: str,
+) -> bool {
+    let .Some(st_base) = s.books_ui.items.get_cloned(gid) else { return false }
+    let st = st_base
+    classicuo.gumps.bulletin_board_item_set_subject(mut s.p5.ui, mut st, value)
+    let _ = s.books_ui.items.insert(gid, st)
+    true
+}
+
+pub fn ses_bulletin_item_set_body(
+    mut s: Session,
+    gid: u64,
+    value: str,
+) -> bool {
+    let .Some(st_base) = s.books_ui.items.get_cloned(gid) else { return false }
+    let st = st_base
+    classicuo.gumps.bulletin_board_item_set_body(mut s.p5.ui, mut st, value)
+    ses_bulletin_item_apply_font_height(mut s, mut st)
+    let _ = s.books_ui.items.insert(gid, st)
+    true
+}
+
+priv fn ses_bulletin_close_items_for_board(mut s: Session, board_serial: u32) {
+    ses_bulletin_dispose_items_for_board(mut s, board_serial, true)
+}
+
+priv fn ses_bulletin_find_row(
+    s: Session,
+    st: classicuo.gumps.BulletinBoardGumpState,
+    target: u64,
+) -> Option<u64> {
+    let cur = target
+    let steps: i32 = 0
+    while cur < s.p5.ui.controls.len() && steps < 16 {
+        for i in 0..st.objects.len() {
+            if st.objects[i].control_id == cur {
+                return .Some(cur)
+            }
+        }
+        if cur == st.id {
+            break
+        }
+        let .Some(parent) = s.p5.ui.controls[cur].parent else { break }
+        cur = parent
+        steps += 1
+    }
+    .None
+}
+
+priv fn ses_bulletin_hitbox_open(
+    mut s: Session,
+    gid: u64,
+    target: u64,
+) {
+    let .Some(st) = s.books_ui.boards.get_cloned(gid) else { return }
+    let board_serial = s.p5.ui.controls[gid].local_serial
+    let player_name = ses_books_player_name(s)
+    let spec_opt = classicuo.gumps.bulletin_board_on_hitbox_mouse_up(
+        s.p5.ui,
+        st,
+        target,
+        player_name,
+    )
+    if spec_opt is .Some(spec) {
+        ses_bulletin_close_items_for_board(mut s, board_serial)
+        let _ = ses_bulletin_open_item(
+            mut s,
+            board_serial,
+            spec.msg_serial,
+            spec.poster,
+            spec.subject,
+            spec.datatime,
+            spec.data,
+            spec.variant,
+            spec.x,
+            spec.y,
+        )
+    }
+}
+
+pub fn ses_bulletin_handle_double_click(
+    mut s: Session,
+    gid: u64,
+    target: u64,
+    button: classicuo.input.MouseButtonType,
+) -> bool {
+    let .Some(st) = s.books_ui.boards.get_cloned(gid) else { return false }
+    let .Some(row_id) = ses_bulletin_find_row(s, st, target) else { return false }
+    if classicuo.gumps.bulletin_board_object_on_double_click(
+        mut s.p5.ui,
+        st,
+        row_id,
+        button,
+    ) is .Some(pair) {
+        let (board_serial, msg_serial) = pair
+        let len = s.net.packet_length(0x71).to_i64()
+        let bytes = classicuo.network.build_bulletin_board_request_message(
+            len,
+            board_serial,
+            msg_serial,
+        )
+        ses_books_queue_packet(mut s, 0x71, bytes)
+        return true
+    }
+    button == .Left
+}
+
+pub fn ses_bulletin_item_handle_button(
+    mut s: Session,
+    gid: u64,
+    button_id: i32,
+) -> bool {
+    let .Some(st_base) = s.books_ui.items.get_cloned(gid) else { return false }
+    let valid = (button_id == 0 && st_base.post_button is .Some(_))
+        || (button_id == 1 && st_base.remove_button is .Some(_))
+        || (button_id == 2 && st_base.reply_button is .Some(_))
+    if !valid {
+        return false
+    }
+    let st = st_base
+    let board_serial = s.p5.ui.controls[gid].local_serial
+    let player_name = ses_books_player_name(s)
+    let action_opt = classicuo.gumps.bulletin_board_item_on_button_click(
+        mut s.p5.ui,
+        mut st,
+        button_id,
+        player_name,
+    )
+    let _ = s.books_ui.items.remove(gid)
+    if gid < s.p5.ui.controls.len() && s.p5.ui.controls[gid].is_disposed {
+        s.events.push(SessionEvent.GumpDisposed { gump: gid })
+    }
+    if action_opt is .Some(action) {
+        match action {
+            .Post { serial, msg_serial, subject, body } => {
+                let len = s.net.packet_length(0x71)
+                let bytes = classicuo.network.build_bulletin_board_post_message(
+                    len,
+                    serial,
+                    msg_serial,
+                    subject,
+                    body,
+                )
+                ses_books_queue_packet(mut s, 0x71, bytes)
+            },
+            .Remove { serial, msg_serial } => {
+                let len = s.net.packet_length(0x71)
+                let bytes = classicuo.network.build_bulletin_board_remove_message(
+                    len,
+                    serial,
+                    msg_serial,
+                )
+                ses_books_queue_packet(mut s, 0x71, bytes)
+            },
+            .Reply { serial, msg_serial, poster, subject, datatime } => {
+                let _ = serial
+                let _ = ses_bulletin_open_item(
+                    mut s,
+                    board_serial,
+                    msg_serial,
+                    poster,
+                    subject,
+                    datatime,
+                    "",
+                    0,
+                    400,
+                    335,
+                )
+            },
+        }
+    }
+    true
+}
+
+pub fn ses_bulletin_remove_object(mut s: Session, serial: u32) {
+    let item_keys = s.books_ui.items.keys_view().to_vec()
+    for gid in item_keys {
+        if s.books_ui.items.get_cloned(gid) is .Some(st) {
+            if st.msg_serial == serial {
+                let was_open = gid < s.p5.ui.controls.len()
+                    && !s.p5.ui.controls[gid].is_disposed
+                if was_open {
+                    s.p5.ui.dispose(gid)
+                }
+                let _ = s.books_ui.items.remove(gid)
+                if was_open {
+                    s.events.push(SessionEvent.GumpDisposed { gump: gid })
+                }
+            }
+        }
+    }
+    let board_keys = s.books_ui.boards.keys_view().to_vec()
+    for gid in board_keys {
+        if s.books_ui.boards.get_cloned(gid) is .Some(st_base) {
+            let st = st_base
+            let _ = classicuo.gumps.bulletin_board_remove_object(
+                mut s.p5.ui,
+                mut st,
+                serial,
+            )
+            let _ = s.books_ui.boards.insert(gid, st)
+        }
+    }
+}
+
+pub fn ses_bulletin_invalidate(mut s: Session, serial: u64) {
+    let serial32 = serial.to_u32()
+    if ses_bulletin_board_gump(s, serial32) is .Some(gid) {
+        s.p5.ui.controls[gid].invalidate_contents = true
+    }
+    let item_keys = s.books_ui.items.keys_view().to_vec()
+    for gid in item_keys {
+        if gid < s.p5.ui.controls.len() {
+            let matches = s.p5.ui.controls[gid].local_serial == serial32
+                || (s.books_ui.items.get_cloned(gid) is .Some(st) && st.msg_serial == serial32)
+            if matches {
+                s.p5.ui.controls[gid].invalidate_contents = true
+            }
+        }
+    }
+}
+
+priv fn ses_bulletin_item_ui_text_event(
+    mut s: Session,
+    gid: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(st_base) = s.books_ui.items.get_cloned(gid) else { return false }
+    let st = st_base
+    if ev.kind == .FocusEnter || ev.kind == .FocusLost {
+        return ev.target == st.subject_label || ev.target == st.body_label
+    }
+    if ev.target != st.subject_label && ev.target != st.body_label {
+        return false
+    }
+    if !st.editable {
+        return true
+    }
+    let is_subject = ev.target == st.subject_label
+    if ev.kind == .KeyDown {
+        if ui10_key_to_text_box_key(ev.key) is .Some(tb_key) {
+            let km = classicuo.textedit.KeyModifiers {
+                ctrl: (ev.mods & classicuo.input.MOD_CTRL) != 0,
+                shift: (ev.mods & classicuo.input.MOD_SHIFT) != 0,
+            }
+            let tb = if is_subject { st.subject_input.clone() } else { st.body_input.clone() }
+            let _ = classicuo.textedit.StbTextBox.on_key_down(mut tb, tb_key, km, "")
+            if is_subject {
+                st.subject_input = tb
+                let text = st.subject_input.text()
+                if st.subject_label < s.p5.ui.controls.len() {
+                    s.p5.ui.controls[st.subject_label].label.text = text
+                }
+            } else {
+                st.body_input = tb
+                let _ = classicuo.gumps.bulletin_board_item_on_text_changed(
+                    mut s.p5.ui,
+                    mut st,
+                )
+                ses_bulletin_item_apply_font_height(mut s, mut st)
+            }
+            let _ = s.books_ui.items.insert(gid, st)
+        }
+        return true
+    }
+    if ev.kind == .TextInput {
+        if ev.code < 0 {
+            return true
+        }
+        let input = ""
+        input.push_scalar(ev.code.to_u32())
+        let tb = if is_subject { st.subject_input.clone() } else { st.body_input.clone() }
+        let _ = classicuo.textedit.StbTextBox.on_text_input(mut tb, input)
+        if is_subject {
+            st.subject_input = tb
+            let text = st.subject_input.text()
+            if st.subject_label < s.p5.ui.controls.len() {
+                s.p5.ui.controls[st.subject_label].label.text = text
+            }
+        } else {
+            st.body_input = tb
+            let _ = classicuo.gumps.bulletin_board_item_on_text_changed(
+                mut s.p5.ui,
+                mut st,
+            )
+            ses_bulletin_item_apply_font_height(mut s, mut st)
+        }
+        let _ = s.books_ui.items.insert(gid, st)
+        return true
+    }
+    false
+}
+
+priv fn ses_bulletin_item_ui_event(
+    mut s: Session,
+    gid: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if ev.kind == .KeyDown || ev.kind == .TextInput
+        || ev.kind == .FocusEnter || ev.kind == .FocusLost
+    {
+        return ses_bulletin_item_ui_text_event(mut s, gid, ev)
+    }
+    if ev.kind == .ButtonClick {
+        let _ = ses_bulletin_item_handle_button(mut s, gid, ev.code.to_i32())
+        return true
+    }
+    let .Some(st_base) = s.books_ui.items.get_cloned(gid) else { return false }
+    let st = st_base
+    let expander_opt = st.expander_button
+    if ev.kind == .MouseDown {
+        if expander_opt is .Some(expander) && ev.target == expander {
+            let my = s.p5.ui.mouse_position.y
+            let _ = classicuo.gumps.bulletin_board_item_on_expander_down(
+                mut st,
+                ev.button,
+                my,
+            )
+            let _ = s.books_ui.items.insert(gid, st)
+            return true
+        }
+        return false
+    }
+    if ev.kind == .MouseUp {
+        if expander_opt is .Some(expander) && ev.target == expander {
+            classicuo.gumps.bulletin_board_item_on_expander_up(mut st)
+            let _ = s.books_ui.items.insert(gid, st)
+            return true
+        }
+        return false
+    }
+    if ev.kind == .MouseOver {
+        if st.expanding && s.p5.ui.left_pressed {
+            let my = s.p5.ui.mouse_position.y
+            let _ = classicuo.gumps.bulletin_board_item_update(
+                mut s.p5.ui,
+                mut st,
+                true,
+                my,
+            )
+            let _ = s.books_ui.items.insert(gid, st)
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_bulletin_board_ui_event(
+    mut s: Session,
+    gid: u64,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+        return false
+    }
+    if ev.kind == .MouseUp && ev.button == .Left {
+        if s.books_ui.boards.get_cloned(gid) is .Some(st) {
+            if ev.target == st.hitbox {
+                ses_bulletin_hitbox_open(mut s, gid, ev.target)
+                return true
+            }
+        }
+        return false
+    }
+    if ev.kind == .MouseDoubleClick && ev.button == .Left {
+        return ses_bulletin_handle_double_click(mut s, gid, ev.target, ev.button)
+    }
+    false
+}
+
+// Entry point called from ui10_handle_events for every emitted UI event.
+pub fn ses_books_ui_event(
+    mut s: Session,
+    ev: classicuo.ui.UiEvent,
+) -> bool {
+    let .Some(gid) = ses_books_gump_of(s, ev.target) else { return false }
+    if s.books_ui.books.contains(gid) {
+        return ses_book_ui_event(mut s, gid, ev)
+    }
+    if s.books_ui.boards.contains(gid) {
+        return ses_bulletin_board_ui_event(mut s, gid, ev)
+    }
+    if s.books_ui.items.contains(gid) {
+        return ses_bulletin_item_ui_event(mut s, gid, ev)
+    }
+    false
+}
+
+// Disposes states whose UI gumps were closed directly (right click / external dispose).
+pub fn ses_books_ui_cleanup(mut s: Session) {
+    let book_keys = s.books_ui.books.keys_view().to_vec()
+    for gid in book_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            ses_book_remove_gump(mut s, gid, true)
+        }
+    }
+    let item_keys = s.books_ui.items.keys_view().to_vec()
+    for gid in item_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let _ = s.books_ui.items.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+        }
+    }
+    let board_keys = s.books_ui.boards.keys_view().to_vec()
+    for gid in board_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            let serial = if gid < s.p5.ui.controls.len() {
+                s.p5.ui.controls[gid].local_serial
+            } else {
+                0u32
+            }
+            let _ = s.books_ui.boards.remove(gid)
+            s.events.push(SessionEvent.GumpDisposed { gump: gid })
+            ses_bulletin_dispose_items_for_board(mut s, serial, true)
+            ses_bulletin_mark_board_disposed(mut s, serial)
+            ses_bulletin_set_opened(mut s, serial, false)
+        }
+    }
+}
+
+pub fn ses_books_update(mut s: Session, now: u64) {
+    ses_books_ui_cleanup(mut s)
+    ses_book_update_gumps(mut s, now)
+    let item_keys = s.books_ui.items.keys_view().to_vec()
+    for gid in item_keys {
+        if gid >= s.p5.ui.controls.len() || s.p5.ui.controls[gid].is_disposed {
+            continue
+        }
+        if s.books_ui.items.get_cloned(gid) is .Some(st_base) {
+            let st = st_base
+            if st.expanding && s.p5.ui.left_pressed {
+                let my = s.p5.ui.mouse_position.y
+                let _ = classicuo.gumps.bulletin_board_item_update(
+                    mut s.p5.ui,
+                    mut st,
+                    true,
+                    my,
+                )
+                let _ = s.books_ui.items.insert(gid, st)
+            }
+        }
+    }
+}

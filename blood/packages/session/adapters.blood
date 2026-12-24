@@ -769,6 +769,9 @@ priv fn ses_apply_packet5_actions(
                 s.events.push(SessionEvent.GridLootOpened { serial, gump: gid })
             },
             .RequestGumpUpdate { gump_kind, serial } => {
+                if gump_kind == .BulletinBoardGump {
+                    ses_bulletin_invalidate(mut s, serial)
+                }
                 let kind: classicuo.ui.GumpType = match gump_kind {
                     .ContainerGump => .Container,
                     .PaperDollGump => .PaperDoll,
@@ -794,13 +797,13 @@ priv fn ses_apply_packet5_actions(
                 s.events.push(SessionEvent.Log { message: "gump_update_requested" })
             },
             .BulletinBoardSummaryRequest { container, serial } => {
-                let len = s.net.packet_length(0xBF).to_i64()
+                let len = s.net.packet_length(0x71).to_i64()
                 let bytes = classicuo.network.build_bulletin_board_request_message_summary(
                     len,
                     container.to_u32(),
                     serial.to_u32(),
                 )
-                ses_queue_packet(mut s, 0xBF, bytes)
+                ses_queue_packet(mut s, 0x71, bytes)
             },
             .CheckItemControlPosition { container, item_serial } => {
                 if s.state.world.get_item(item_serial) is .Some(it) {
@@ -1589,6 +1592,19 @@ priv fn ses_apply_packet1_actions(
                 }
             },
             .RequestGumpUpdate { kind, serial } => {
+                match kind {
+                    .BulletinBoard => {
+                        if serial is .Some(value) {
+                            ses_bulletin_invalidate(mut s, value.to_u64())
+                        }
+                    },
+                    .BulletinBoardItem => {
+                        if serial is .Some(value) {
+                            ses_bulletin_invalidate(mut s, value.to_u64())
+                        }
+                    },
+                    _ => {},
+                }
                 let ui_kind: classicuo.ui.GumpType = match kind {
                     .PaperDoll => .PaperDoll,
                     .Container => .Container,
@@ -1718,6 +1734,7 @@ priv fn ses_apply_packet1_actions(
                 s.p5.cursor.item_hold.clear()
             },
             .RemoveBulletinObject { serial } => {
+                ses_bulletin_remove_object(mut s, serial)
                 let keys = s.ctx2.ui.bulletin_boards.keys_view().to_vec()
                 for key in keys {
                     if s.ctx2.ui.bulletin_boards.get_cloned(key) is .Some(board) {
@@ -2317,8 +2334,7 @@ priv fn ses_apply_packet2_actions(
                 s.events.push(SessionEvent.Weather { weather_type, count, temperature })
             },
             .BookPageReceived { serial, page, rows } => {
-                let _ = page
-                let _ = rows
+                ses_book_receive_page(mut s, serial, page, rows)
                 let pages: u16 = 0
                 if s.ctx2.ui.books.get_view(serial) is .Some(b) {
                     pages = b.page_count.to_u16()
@@ -2332,6 +2348,7 @@ priv fn ses_apply_packet2_actions(
                 })
             },
             .BookRefreshPages { serial } => {
+                ses_book_refresh_pages(mut s, serial)
                 s.events.push(SessionEvent.Book {
                     serial,
                     page_count: 0,
@@ -2350,8 +2367,6 @@ priv fn ses_apply_packet2_actions(
                 x,
                 y,
             } => {
-                let _ = editable
-                let _ = old_packet
                 let mut_book = classicuo.packets.PacketBookState {
                     serial,
                     page_count: page_count.to_i64(),
@@ -2363,15 +2378,24 @@ priv fn ses_apply_packet2_actions(
                     pages: Map.new(),
                 }
                 let _ = s.ctx2.ui.books.insert(serial, mut_book)
-                let _ = ses2_open_generic_gump(mut s, x, y, 300, 300, serial.to_u32())
+                let _ = ses_book_open(
+                    mut s,
+                    serial,
+                    page_count,
+                    title.clone(),
+                    author.clone(),
+                    editable,
+                    old_packet,
+                    x,
+                    y,
+                )
                 s.events.push(SessionEvent.Book { serial, page_count, title, author, open: true })
             },
             .RequestVisiblePages { serial } => {
-                let len = s.net.packet_length(0x66)
-                let bytes = classicuo.network.build_book_page_data_request(len, serial.to_u32(), 0)
-                ses_queue_packet(mut s, 0x66, bytes)
+                ses_book_request_visible_pages(mut s, serial)
             },
             .FocusBook { serial } => {
+                ses_book_focus(mut s, serial)
                 s.events.push(SessionEvent.Book {
                     serial,
                     page_count: 0,
@@ -2381,14 +2405,23 @@ priv fn ses_apply_packet2_actions(
                 })
             },
             .RefreshBookHeader { serial, page_count, title, author, editable, old_packet } => {
-                let _ = editable
-                let _ = old_packet
                 if s.ctx2.ui.books.get_cloned(serial) is .Some(b) {
                     b.page_count = page_count.to_i64()
                     b.title = title.clone()
                     b.author = author.clone()
+                    b.editable = editable
+                    b.old_packet = old_packet
                     let _ = s.ctx2.ui.books.insert(serial, b)
                 }
+                ses_book_refresh_header(
+                    mut s,
+                    serial,
+                    page_count,
+                    title.clone(),
+                    author.clone(),
+                    editable,
+                    old_packet,
+                )
                 s.events.push(SessionEvent.Book {
                     serial,
                     page_count,
@@ -2451,34 +2484,41 @@ priv fn ses_apply_packet2_actions(
                 s.events.push(SessionEvent.Effect { source, target, graphic })
             },
             .DisposeBulletinBoard { serial } => {
-                if s.ctx2.ui.bulletin_boards.get_cloned(serial) is .Some(b) {
-                    b.disposed = true
-                    let _ = s.ctx2.ui.bulletin_boards.insert(serial, b)
-                }
-                let _ = ses_dispose_gump_by_server(mut s, serial.to_u32())
+                ses_bulletin_dispose_board(mut s, serial)
             },
             .OpenBulletinBoard { serial, x, y, name } => {
-                let board = classicuo.packets.PacketBulletinBoardState {
-                    serial,
-                    name,
-                    x,
-                    y,
-                    objects: Vec.new(),
-                    items: Vec.new(),
-                    disposed: false,
+                if s.ctx2.ui.bulletin_boards.get_cloned(serial) is .None {
+                    let board = classicuo.packets.PacketBulletinBoardState {
+                        serial,
+                        name: name.clone(),
+                        x,
+                        y,
+                        objects: Vec.new(),
+                        items: Vec.new(),
+                        disposed: false,
+                    }
+                    let _ = s.ctx2.ui.bulletin_boards.insert(serial, board)
                 }
-                let _ = s.ctx2.ui.bulletin_boards.insert(serial, board)
-                let _ = ses2_open_generic_gump(mut s, x, y, 400, 400, serial.to_u32())
+                let _ = ses_bulletin_open_board(mut s, serial, x, y, name)
             },
             .BulletinBoardObjectAdded { board, serial, parent_id, text } => {
                 let _ = parent_id
                 if s.ctx2.ui.bulletin_boards.get_cloned(board) is .Some(b) {
-                    b.objects.push(classicuo.packets.PacketBulletinObject {
-                        serial,
-                        text,
-                    })
-                    let _ = s.ctx2.ui.bulletin_boards.insert(board, b)
+                    let exists = false
+                    for obj in b.objects {
+                        if obj.serial == serial {
+                            exists = true
+                        }
+                    }
+                    if !exists {
+                        b.objects.push(classicuo.packets.PacketBulletinObject {
+                            serial,
+                            text: text.clone(),
+                        })
+                        let _ = s.ctx2.ui.bulletin_boards.insert(board, b)
+                    }
                 }
+                ses_bulletin_add_object(mut s, board, serial.to_u32(), text)
             },
             .BulletinBoardItemAdded {
                 board,
@@ -2492,18 +2532,38 @@ priv fn ses_apply_packet2_actions(
                 y,
             } => {
                 if s.ctx2.ui.bulletin_boards.get_cloned(board) is .Some(b) {
-                    b.items.push(classicuo.packets.PacketBulletinItem {
-                        serial,
-                        poster,
-                        subject,
-                        datatime,
-                        message,
-                        variant,
-                        x,
-                        y,
-                    })
-                    let _ = s.ctx2.ui.bulletin_boards.insert(board, b)
+                    let exists = false
+                    for item in b.items {
+                        if item.serial == serial {
+                            exists = true
+                        }
+                    }
+                    if !exists {
+                        b.items.push(classicuo.packets.PacketBulletinItem {
+                            serial,
+                            poster: poster.clone(),
+                            subject: subject.clone(),
+                            datatime: datatime.clone(),
+                            message: message.clone(),
+                            variant,
+                            x,
+                            y,
+                        })
+                        let _ = s.ctx2.ui.bulletin_boards.insert(board, b)
+                    }
                 }
+                let _ = ses_bulletin_item_added(
+                    mut s,
+                    board,
+                    serial.to_u32(),
+                    poster,
+                    subject,
+                    datatime,
+                    message,
+                    variant,
+                    x,
+                    y,
+                )
             },
             .SetItemOpened { serial, opened } => {
                 if opened {

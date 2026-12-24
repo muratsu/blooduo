@@ -1,0 +1,593 @@
+// Session integration tests for the ported ModernBookGump and bulletin board gumps.
+
+namespace classicuo.session
+
+priv fn bookui_pad_ascii(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0
+    for c in text.chars() {
+        if written < width {
+            out.push_byte(c.to_u8())
+            written += 1
+        }
+    }
+    while written < width {
+        out.push(0)
+        written += 1
+    }
+}
+
+priv fn bookui_find_packet(packets: [OutgoingPacket], id: u8) -> Option<OutgoingPacket> {
+    for i in 0..packets.len() {
+        if packets[i].id == id {
+            return .Some(packets[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn bookui_set_player_name(mut s: Session, name: str) {
+    let serial = s.state.world.player_serial ?? 0u64
+    if serial != 0 && s.state.world.mobiles.get_cloned(serial) is .Some(p) {
+        p.name = name.clone()
+        let _ = s.state.world.mobiles.insert(serial, p)
+    }
+}
+
+priv fn bookui_add_world_item(mut s: Session, serial: u64, graphic: u16) {
+    let _ = s.state.world.ensure_item(serial)
+    if s.state.world.items.get_cloned(serial) is .Some(item) {
+        item.graphic = graphic
+        let _ = s.state.world.items.insert(serial, item)
+    }
+}
+
+priv fn bookui_open_book_modern(
+    mut s: Session,
+    serial: u32,
+    editable: bool,
+    pages: u16,
+    title: str,
+    author: str,
+) {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_byte(0)
+    body.push_byte(if editable { 1 } else { 0 })
+    body.push_u16_be(pages)
+    body.push_u16_be(title.len().to_u16())
+    body.push_str(title)
+    body.push_u16_be(author.len().to_u16())
+    body.push_str(author)
+    assert ses_inject(mut s, 0xD4, body) == 1
+}
+
+priv fn bookui_open_book_old(
+    mut s: Session,
+    serial: u32,
+    editable: bool,
+    pages: u16,
+    title: str,
+    author: str,
+) {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_byte(if editable { 1 } else { 0 })
+    body.push_byte(0)
+    body.push_u16_be(pages)
+    bookui_pad_ascii(mut body, title, 60)
+    bookui_pad_ascii(mut body, author, 30)
+    assert ses_inject(mut s, 0x93, body) == 1
+}
+
+priv fn bookui_book_page(
+    mut s: Session,
+    serial: u32,
+    page_index: u16,
+    rows: [str],
+) {
+    let body: Vec<u8> = []
+    body.push_u32_be(serial)
+    body.push_u16_be(1)
+    body.push_u16_be(page_index + 1)
+    body.push_u16_be(rows.len().to_u16())
+    for row in rows {
+        body.push_str(row)
+        body.push_byte(0)
+    }
+    assert ses_inject(mut s, 0x66, body) == 1
+}
+
+priv fn bookui_bulletin_open(
+    mut s: Session,
+    serial: u32,
+    name: str,
+) {
+    let body: Vec<u8> = []
+    body.push_byte(0)
+    body.push_u32_be(serial)
+    bookui_pad_ascii(mut body, name, 22)
+    assert ses_inject(mut s, 0x71, body) == 1
+}
+
+priv fn bookui_bulletin_summary(
+    mut s: Session,
+    board: u32,
+    serial: u32,
+    poster: str,
+    subject: str,
+    datatime: str,
+) {
+    let body: Vec<u8> = []
+    body.push_byte(1)
+    body.push_u32_be(board)
+    body.push_u32_be(serial)
+    body.push_u32_be(0x4000_0051)
+    body.push_byte(poster.len().to_u8())
+    body.push_str(poster)
+    body.push_byte(subject.len().to_u8())
+    body.push_str(subject)
+    body.push_byte(datatime.len().to_u8())
+    body.push_str(datatime)
+    assert ses_inject(mut s, 0x71, body) == 1
+}
+
+priv fn bookui_bulletin_message(
+    mut s: Session,
+    board: u32,
+    serial: u32,
+    poster: str,
+    subject: str,
+    datatime: str,
+    message: str,
+) {
+    let body: Vec<u8> = []
+    body.push_byte(2)
+    body.push_u32_be(board)
+    body.push_u32_be(serial)
+    body.push_byte(poster.len().to_u8())
+    body.push_str(poster)
+    body.push_byte(subject.len().to_u8())
+    body.push_str(subject)
+    body.push_byte(datatime.len().to_u8())
+    body.push_str(datatime)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(1)
+    body.push_byte(message.len().to_u8())
+    body.push_str(message)
+    assert ses_inject(mut s, 0x71, body) == 1
+}
+
+test "session book gump opens pages navigates refreshes and closes" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(1024, 768)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let serial: u32 = 0x4000_0070
+    bookui_open_book_modern(mut s, serial, false, 2, "Title", "Author")
+    assert s.snapshot().book_gumps == 1
+    let .Some(st) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st.serial == serial
+    assert st.title_edit.text() == "Title" && st.author_edit.text() == "Author"
+    assert !st.editable && !st.old_packet
+    assert st.gump < s.p5.ui.controls.len()
+    assert s.p5.ui.controls[st.gump].local_serial == serial
+    assert s.p5.ui.controls[st.gump].server_serial == 0
+    assert s.p5.ui.controls[st.gump].width == 390
+    assert s.p5.ui.controls[st.gump].height == 300
+
+    // Initial read-only open requests only page 1.
+    let open_out = s.drain_outgoing()
+    let .Some(req) = bookui_find_packet(open_out.view_of(), 0x66) else {
+        assert false
+        return
+    }
+    let rr = classicuo.io.StackDataReader.new(req.bytes.view_of())
+    assert rr.read_u8() == 0x66
+    let _ = rr.read_u16_be()
+    assert rr.read_u32_be() == serial
+    assert rr.read_u16_be() == 1
+    assert rr.read_u16_be() == 1
+
+    // Page data fills the ported BookPages document.
+    bookui_book_page(mut s, serial, 0, ["Hello", "World"])
+    let .Some(st2) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st2.pages.known(0)
+    assert st2.pages.original(0).len() == 2
+    assert st2.pages.original(0)[0] == "Hello" && st2.pages.original(0)[1] == "World"
+    assert st2.pages.document.text() == "Hello\nWorld"
+
+    // Clicking the forward arrow advances to page 2 and requests it.
+    let gx = s.p5.ui.controls[st.gump].x
+    let gy = s.p5.ui.controls[st.gump].y
+    s.ui_mouse_down(gx + 370, gy + 16, .Left)
+    s.ui_mouse_up(gx + 370, gy + 16, .Left)
+    let .Some(st3) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st3.active_page == 2
+    assert classicuo.gumps.modern_book_left_page(st3) == 1
+    let nav_out = s.drain_outgoing()
+    let .Some(req2) = bookui_find_packet(nav_out.view_of(), 0x66) else {
+        assert false
+        return
+    }
+    let rr2 = classicuo.io.StackDataReader.new(req2.bytes.view_of())
+    assert rr2.read_u8() == 0x66
+    let _ = rr2.read_u16_be()
+    assert rr2.read_u32_be() == serial
+    assert rr2.read_u16_be() == 1
+    assert rr2.read_u16_be() == 2
+
+    bookui_book_page(mut s, serial, 1, ["Page2"])
+    let .Some(st4) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st4.pages.known(1) && st4.pages.original(1)[0] == "Page2"
+
+    // Double-clicking the backward arrow returns to page 1.
+    s.ui_mouse_double_click(gx + 16, gy + 16, .Left)
+    let .Some(st5) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st5.active_page == 1
+
+    // A structural refresh conflicts and freezes the gump with a notice.
+    let _ = s.drain_events()
+    bookui_open_book_modern(mut s, serial, false, 3, "Other", "Author")
+    let .Some(st6) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st6.conflict
+    assert !classicuo.gumps.modern_book_writable(st6)
+    let events = s.drain_events()
+    let saw_notice = false
+    for ev in events {
+        if ev is .Message { text, .. } {
+            if text.starts_with("Book changed on the server.") {
+                saw_notice = true
+            }
+        }
+    }
+    assert saw_notice
+
+    // Right-click close disposes the gump and book state.
+    let _ = s.drain_events()
+    s.ui_mouse_down(gx + 300, gy + 250, .Right)
+    s.ui_mouse_up(gx + 300, gy + 250, .Right)
+    assert ses_book_state(s, serial.to_u64()).is_none()
+    assert s.snapshot().book_gumps == 0
+    assert s.p5.ui.controls[st.gump].is_disposed
+    let close_events = s.drain_events()
+    let saw_disposed = false
+    for ev in close_events {
+        if ev is .GumpDisposed { gump } && gump == st.gump {
+            saw_disposed = true
+        }
+    }
+    assert saw_disposed
+}
+
+test "session book gump editable legacy writes header pages and closes" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(1024, 768)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let serial: u32 = 0x4000_0071
+    bookui_open_book_old(mut s, serial, true, 2, "Old", "Me")
+    // Writable books do not request pages (0x66 requests are page writes for UOX3).
+    assert bookui_find_packet(s.drain_outgoing().view_of(), 0x66).is_none()
+    let .Some(st) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st.editable && st.old_packet
+
+    // Edit the title through the real UI focus and text input pipeline.
+    assert s.ui_focus_control(st.title_box)
+    assert s.request_action(.Input(.TextInput { code_point: 88 }))
+    let _ = s.tick(16.0f32)
+    let .Some(st2) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st2.title_edit.text() == "OldX"
+    assert s.p5.ui.controls[st2.title_box].label.text == "OldX"
+    assert st2.header_dirty
+
+    // Click into the right-hand page and type a character.
+    let gx = s.p5.ui.controls[st.gump].x
+    let gy = s.p5.ui.controls[st.gump].y
+    s.ui_mouse_down(gx + 233, gy + 36, .Left)
+    s.ui_mouse_up(gx + 233, gy + 36, .Left)
+    assert s.p5.ui.keyboard_focus == .Some(st.editor)
+    assert s.request_action(.Input(.TextInput { code_point: 33 }))
+    let _ = s.tick(16.0f32)
+    let .Some(st3) = ses_book_state(s, serial.to_u64()) else {
+        assert false
+        return
+    }
+    assert st3.pages.dirty
+    assert st3.pages.document.text().starts_with("!")
+
+    // After the 1500ms flush delay the legacy 0x93 header and 0x66 page write go out.
+    let _ = s.tick(1600.0f32)
+    let out = s.drain_outgoing()
+    let .Some(hdr) = bookui_find_packet(out.view_of(), 0x93) else {
+        assert false
+        return
+    }
+    let hr = classicuo.io.StackDataReader.new(hdr.bytes.view_of())
+    assert hr.read_u8() == 0x93
+    let _ = hr.read_u16_be()
+    assert hr.read_u32_be() == serial
+    let _ = hr.read_u8()
+    let _ = hr.read_u8()
+    let _ = hr.read_u16_be()
+    assert hr.read_utf8(60, true) == "OldX"
+    assert hr.read_utf8(30, true) == "Me"
+
+    let .Some(page_pkt) = bookui_find_packet(out.view_of(), 0x66) else {
+        assert false
+        return
+    }
+    let pr = classicuo.io.StackDataReader.new(page_pkt.bytes.view_of())
+    assert pr.read_u8() == 0x66
+    let _ = pr.read_u16_be()
+    assert pr.read_u32_be() == serial
+    assert pr.read_u16_be() == 1
+    assert pr.read_u16_be() == 1
+    let row_count = pr.read_u16_be()
+    assert row_count >= 1
+    assert pr.read_utf8(-1, true) == "!"
+
+    // Close after clean flush disposes and clears state.
+    s.ui_mouse_down(gx + 300, gy + 250, .Right)
+    s.ui_mouse_up(gx + 300, gy + 250, .Right)
+    assert s.snapshot().book_gumps == 0
+    assert ses_book_state(s, serial.to_u64()).is_none()
+}
+
+test "session bulletin board gumps open summaries items actions and cleanup" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    bookui_set_player_name(mut s, "Hero")
+    s.resize(1024, 768)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+
+    let board: u32 = 0x4000_0040
+    bookui_add_world_item(mut s, board.to_u64(), 0x0E75)
+    bookui_bulletin_open(mut s, board, "Board Name")
+    let .Some(st) = ses_bulletin_board_state(s, board) else {
+        assert false
+        return
+    }
+    assert st.id < s.p5.ui.controls.len()
+    assert s.p5.ui.controls[st.id].local_serial == board
+    assert s.p5.ui.controls[st.id].width == 350
+    assert s.p5.ui.controls[st.id].height == 350
+    assert s.p5.ui.controls[st.name_label].label.text == "Board Name"
+
+    // Summary rows appear in the real board DataBox.
+    bookui_bulletin_summary(mut s, board, 0x4000_0050, "Joe", "Subj", "Today")
+    let .Some(st2) = ses_bulletin_board_state(s, board) else {
+        assert false
+        return
+    }
+    assert st2.objects.len() == 1
+    assert st2.objects[0].serial == 0x4000_0050
+    assert s.p5.ui.controls[st2.objects[0].label_id].label.text == "Joe - Subj - Today"
+    let row = st2.objects[0].control_id
+    let _ = s.tick(16.0f32)
+
+    // Double-clicking a row sends a 0x71 request-message packet.
+    let rx = s.p5.ui.screen_x(row) + 5
+    let ry = s.p5.ui.screen_y(row) + 5
+    let _ = s.ui_mouse_double_click(rx, ry, .Left)
+    let req_out = s.drain_outgoing()
+    let .Some(req) = bookui_find_packet(req_out.view_of(), 0x71) else {
+        assert false
+        return
+    }
+    let rr = classicuo.io.StackDataReader.new(req.bytes.view_of())
+    assert rr.read_u8() == 0x71
+    let _ = rr.read_u16_be()
+    assert rr.read_u8() == 0x03
+    assert rr.read_u32_be() == board
+    assert rr.read_u32_be() == 0x4000_0050
+
+    // A message from another player opens a read-only reply gump.
+    bookui_bulletin_message(mut s, board, 0x4000_0060, "Joe", "Subj", "Today", "Hello")
+    let .Some(item_gid) = ses_bulletin_item_for_msg(s, board, 0x4000_0060) else {
+        assert false
+        return
+    }
+    let .Some(item) = ses_bulletin_item_state(s, item_gid) else {
+        assert false
+        return
+    }
+    assert item.variant == 1
+    assert item.msg_serial == 0x4000_0060
+    assert s.p5.ui.controls[item_gid].local_serial == board
+    assert s.p5.ui.controls[item_gid].server_serial == 0
+    assert item.subject_input.text() == "Subj"
+    assert item.body_input.text().starts_with("Hello")
+    assert item.reply_button is .Some(_)
+    assert item.post_button.is_none() && item.remove_button.is_none()
+
+    // Close the message gump with right-click before interacting with the board.
+    s.ui_mouse_down(50, 50, .Right)
+    s.ui_mouse_up(50, 50, .Right)
+    assert s.p5.ui.controls[item_gid].is_disposed
+    assert ses_bulletin_item_for_msg(s, board, 0x4000_0060).is_none()
+
+    // Hitbox opens a fresh writable post gump.
+    let .Some(st3) = ses_bulletin_board_state(s, board) else {
+        assert false
+        return
+    }
+    let hx = s.p5.ui.screen_x(st3.hitbox) + 10
+    let hy = s.p5.ui.screen_y(st3.hitbox) + 10
+    s.ui_mouse_down(hx, hy, .Left)
+    s.ui_mouse_up(hx, hy, .Left)
+    let .Some(post_gid) = ses_bulletin_item_for_msg(s, board, 0) else {
+        assert false
+        return
+    }
+    let .Some(post) = ses_bulletin_item_state(s, post_gid) else {
+        assert false
+        return
+    }
+    assert post.variant == 0 && post.editable
+    assert post.poster == "Hero"
+    assert s.p5.ui.controls[post_gid].x == 400
+    assert s.p5.ui.controls[post_gid].y == 335
+    assert post.post_button is .Some(_)
+
+    // Editing subject/body updates gump labels and heights.
+    assert ses_bulletin_item_set_subject(mut s, post_gid, "Hi")
+    assert ses_bulletin_item_set_body(mut s, post_gid, "A\nB")
+    let .Some(post2) = ses_bulletin_item_state(s, post_gid) else {
+        assert false
+        return
+    }
+    assert post2.body_height == 41
+    assert s.p5.ui.controls[post2.subject_label].label.text == "Hi"
+    assert s.p5.ui.controls[post2.body_label].label.text == "A\nB"
+
+    // Typing through focused subject label appends to the subject.
+    assert s.ui_focus_control(post2.subject_label)
+    assert s.request_action(.Input(.TextInput { code_point: 33 }))
+    let _ = s.tick(16.0f32)
+    let .Some(post3) = ses_bulletin_item_state(s, post_gid) else {
+        assert false
+        return
+    }
+    assert post3.subject_input.text() == "Hi!"
+    assert s.p5.ui.controls[post3.subject_label].label.text == "Hi!"
+
+    // Post button sends 0x71 post and disposes the gump.
+    let _ = s.drain_outgoing()
+    let post_btn = post3.post_button ?? 0
+    assert post_btn != 0
+    assert s.ui_click_control(post_btn)
+    assert s.p5.ui.controls[post_gid].is_disposed
+    assert ses_bulletin_item_state(s, post_gid).is_none()
+    let post_out = s.drain_outgoing()
+    let .Some(post_pkt) = bookui_find_packet(post_out.view_of(), 0x71) else {
+        assert false
+        return
+    }
+    let pr = classicuo.io.StackDataReader.new(post_pkt.bytes.view_of())
+    assert pr.read_u8() == 0x71
+    let _ = pr.read_u16_be()
+    assert pr.read_u8() == 0x05
+    assert pr.read_u32_be() == board
+    assert pr.read_u32_be() == 0
+    let title_len = pr.read_u8().to_i64()
+    assert title_len == 4
+    assert pr.read_utf8(title_len - 1, true) == "Hi!"
+    assert pr.read_u8() == 0
+    assert pr.read_u8() == 2
+    assert pr.read_u8() == 2
+    assert pr.read_utf8(-1, true) == "A"
+    assert pr.read_u8() == 2
+    assert pr.read_utf8(-1, true) == "B"
+
+    // Reply opens a writable RE: post gump.
+    bookui_bulletin_message(mut s, board, 0x4000_0061, "Joe", "Topic", "Now", "Body")
+    let .Some(reply_gid) = ses_bulletin_item_for_msg(s, board, 0x4000_0061) else {
+        assert false
+        return
+    }
+    let .Some(reply) = ses_bulletin_item_state(s, reply_gid) else {
+        assert false
+        return
+    }
+    let reply_btn = reply.reply_button ?? 0
+    assert reply_btn != 0
+    assert s.ui_click_control(reply_btn)
+    assert s.p5.ui.controls[reply_gid].is_disposed
+    let .Some(new_reply_gid) = ses_bulletin_item_for_msg(s, board, 0x4000_0061) else {
+        assert false
+        return
+    }
+    assert new_reply_gid != reply_gid
+    let .Some(new_reply) = ses_bulletin_item_state(s, new_reply_gid) else {
+        assert false
+        return
+    }
+    assert new_reply.variant == 0 && new_reply.editable
+    assert new_reply.subject_input.text() == "RE: Topic"
+    assert new_reply.poster == "Hero"
+    assert new_reply.datatime == "Now"
+    assert new_reply.body_input.text() == ""
+
+    // A player-owned message opens the remove variant and sends 0x71 remove.
+    bookui_bulletin_message(mut s, board, 0x4000_0062, "Hero", "Delete", "Then", "Text")
+    let .Some(remove_gid) = ses_bulletin_item_for_msg(s, board, 0x4000_0062) else {
+        assert false
+        return
+    }
+    let .Some(remove_st) = ses_bulletin_item_state(s, remove_gid) else {
+        assert false
+        return
+    }
+    assert remove_st.variant == 2
+    let remove_btn = remove_st.remove_button ?? 0
+    let _ = s.drain_outgoing()
+    assert s.ui_click_control(remove_btn)
+    assert s.p5.ui.controls[remove_gid].is_disposed
+    let remove_out = s.drain_outgoing()
+    let .Some(remove_pkt) = bookui_find_packet(remove_out.view_of(), 0x71) else {
+        assert false
+        return
+    }
+    let rr2 = classicuo.io.StackDataReader.new(remove_pkt.bytes.view_of())
+    assert rr2.read_u8() == 0x71
+    let _ = rr2.read_u16_be()
+    assert rr2.read_u8() == 0x06
+    assert rr2.read_u32_be() == board
+    assert rr2.read_u32_be() == 0x4000_0062
+
+    // Right-click closes the remaining reply item, then the board, cleaning all state.
+    s.ui_mouse_down(410, 345, .Right)
+    s.ui_mouse_up(410, 345, .Right)
+    assert s.p5.ui.controls[new_reply_gid].is_disposed
+    assert ses_bulletin_item_state(s, new_reply_gid).is_none()
+
+    let bx = s.p5.ui.screen_x(st.id) + 10
+    let by = s.p5.ui.screen_y(st.id) + 10
+    let _ = s.drain_events()
+    s.ui_mouse_down(bx, by, .Right)
+    s.ui_mouse_up(bx, by, .Right)
+    assert ses_bulletin_board_state(s, board).is_none()
+    assert s.p5.ui.controls[st.id].is_disposed
+    assert s.snapshot().gumps == 0
+    let events = s.drain_events()
+    let saw_board_disposed = false
+    for ev in events {
+        if ev is .GumpDisposed { gump } && gump == st.id {
+            saw_board_disposed = true
+        }
+    }
+    assert saw_board_disposed
+}
