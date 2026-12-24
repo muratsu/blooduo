@@ -1,0 +1,244 @@
+// Terrain-aware auto-walk/follow pathfinding and fallback routing tests.
+
+namespace classicuo.session
+
+priv fn path_test_move_player(mut s: Session, x: u16, y: u16) {
+    if s.state.world.player_serial is .Some(ps) {
+        if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
+            p.x = x
+            p.y = y
+            p.z = 0
+            p.distance = 0
+            let _ = s.state.world.mobiles.insert(ps, p)
+        }
+    }
+    s.state.world.range_x = x.to_i32()
+    s.state.world.range_y = y.to_i32()
+}
+
+priv fn path_test_find_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for i in 0..packets.len() {
+        if packets[i].id == id {
+            return .Some(packets[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn path_test_grid_walkable_steps(
+    grid: classicuo.game.PathGrid,
+    ox: i32,
+    oy: i32,
+    steps: Vec<classicuo.game.PathStep>,
+) -> bool {
+    for step in steps {
+        if !grid.is_walkable(step.x - ox, step.y - oy) {
+            return false
+        }
+    }
+    true
+}
+
+test "auto_walk_explicit_grid_routes_around_wall_and_cancels" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    path_test_move_player(mut s, 1, 2)
+
+    let grid = classicuo.game.PathGrid.new(7, 5)
+    grid.set_blocked(3, 0)
+    grid.set_blocked(3, 1)
+    grid.set_blocked(3, 2)
+    s.set_path_grid(grid)
+    assert s.has_terrain_pathfinding()
+
+    assert s.set_auto_walk(5, 2, 0, 0)
+    assert s.auto_walk_target() is .Some(_)
+    assert s.auto_walk_terrain()
+    let path = s.auto_walk_path()
+    assert path.len() > 2
+    assert path_test_grid_walkable_steps(grid, 0, 0, path)
+    assert path[path.len() - 1].x == 5 && path[path.len() - 1].y == 2
+    for step in path {
+        assert !(step.x == 3 && step.y <= 2)
+    }
+    assert s.snapshot().auto_walk_active
+    assert s.snapshot().auto_walk_terrain
+    assert s.snapshot().auto_walk_path_steps == path.len()
+
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if path_test_find_outgoing(out, 0x02) is .Some(walk) {
+        assert (walk.bytes[1] & 0x07) == path[0].direction
+    } else {
+        assert false
+    }
+    assert s.auto_walk_terrain()
+
+    // Explicit cancel drops both the target and the cached route.
+    s.cancel_auto_walk()
+    assert s.auto_walk_target().is_none()
+    assert s.auto_walk_path().len() == 0
+    assert s.snapshot().auto_walk_path_steps == 0
+
+    // Manual movement cancels auto-walk routing.
+    assert s.set_auto_walk(5, 2, 0, 0)
+    assert s.request_action(.Walk { direction: .North, run: false })
+    assert s.auto_walk_target().is_none()
+
+    // Without terrain data the session falls back to straight-line stepping.
+    s.clear_path_grid()
+    let _ = s.drain_outgoing()
+    assert !s.has_terrain_pathfinding()
+    assert s.set_auto_walk(5, 2, 0, 0)
+    assert !s.auto_walk_terrain()
+    assert s.auto_walk_path().len() == 0
+    let _ = s.tick(600.0f32)
+    let out2 = s.drain_outgoing()
+    assert path_test_find_outgoing(out2, 0x02) is .Some(_)
+
+    // Right-click and Escape cancel an active auto-walk target.
+    let _ = s.drain_outgoing()
+    s.ui_mouse_down(500, 500, .Right)
+    s.ui_mouse_up(500, 500, .Right)
+    assert s.auto_walk_target().is_none()
+    assert s.set_auto_walk(5, 2, 0, 0)
+    assert s.request_action(.Input(.KeyDown { key: classicuo.input.KEY_ESCAPE, mods: 0 }))
+    let _ = s.tick(16.0f32)
+    assert s.auto_walk_target().is_none()
+}
+
+test "auto_walk_grid_rejects_unreachable_and_replans_after_deny" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    path_test_move_player(mut s, 1, 1)
+
+    let walled = classicuo.game.PathGrid.new(5, 3)
+    walled.set_blocked(2, 0)
+    walled.set_blocked(2, 1)
+    walled.set_blocked(2, 2)
+    s.set_path_grid(walled)
+    assert !s.set_auto_walk(4, 1, 0, 0)
+    assert s.auto_walk_target().is_none()
+    assert s.auto_walk_path().len() == 0
+
+    let open = classicuo.game.PathGrid.new(8, 5)
+    s.set_path_grid(open)
+    assert s.set_auto_walk(5, 1, 0, 0)
+    assert s.auto_walk_path().len() == 4
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if path_test_find_outgoing(out, 0x02) is .Some(walk) {
+        assert (walk.bytes[1] & 0x07) == 2
+    } else {
+        assert false
+    }
+
+    // DenyWalk relocates the player; the next tick recalculates from the new tile.
+    let deny: Vec<u8> = []
+    deny.push_byte(0)
+    deny.push_u16_be(1)
+    deny.push_u16_be(3)
+    deny.push_byte(2)
+    deny.push_byte(0)
+    assert ses_inject(mut s, 0x21, deny) == 1
+    assert s.snapshot().player_x == 1 && s.snapshot().player_y == 3
+    let _ = s.drain_outgoing()
+    let _ = s.tick(16.0f32)
+    let path = s.auto_walk_path()
+    assert path.len() > 0
+    assert (path[0].x - 1).abs() <= 1 && (path[0].y - 3).abs() <= 1
+    assert s.auto_walk_target() is .Some(_)
+    assert path_test_find_outgoing(s.drain_outgoing(), 0x02) is .Some(_)
+}
+
+test "follow_stepping_uses_terrain_grid_and_blocks_auto_walk" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    path_test_move_player(mut s, 1, 2)
+
+    let grid = classicuo.game.PathGrid.new(7, 5)
+    grid.set_blocked(3, 0)
+    grid.set_blocked(3, 1)
+    grid.set_blocked(3, 2)
+    s.set_path_grid(grid)
+    let follower = classicuo.world.WorldMobile.new(0x0000_0022)
+    follower.x = 5
+    follower.y = 2
+    follower.graphic = 0x0190
+    follower.distance = 4
+    let _ = s.state.world.add_mobile(follower)
+    s.game.start_following(0x0000_0022)
+    let _ = s.tick(16.0f32)
+    let out = s.drain_outgoing()
+    if path_test_find_outgoing(out, 0x02) is .Some(walk) {
+        // Routing around the wall must never step straight into column x = 3.
+        assert (walk.bytes[1] & 0x07) != 2
+    } else {
+        assert false
+    }
+}
+
+priv fn path_test_old_tiledata() -> Vec<u8> {
+    let data = Vec.zeroed_u8(512u64 * classicuo.assets.OLD_LAND_GROUP_SIZE)
+    data.put_u32_le(4 + 1u64 * 26u64, classicuo.assets.TILE_FLAG_IMPASSABLE.to_u32())
+    data
+}
+
+priv fn path_test_map_with_wall() -> Vec<u8> {
+    let map = Vec.zeroed_u8(32u64 * classicuo.assets.MAP_BLOCK_SIZE)
+    // 64x32 layout => 8x4 blocks, block index = block_x * 4 + block_y.
+    for y in 1..=4u64 {
+        let bx = 3u64 >> 3
+        let by = y >> 3
+        let block = bx * 4u64 + by
+        let cell = (y & 7u64) * 8u64 + (3u64 & 7u64)
+        let addr = block * classicuo.assets.MAP_BLOCK_SIZE + 4u64 + cell * 3u64
+        map.put_u16_le(addr, 1)
+    }
+    map
+}
+
+test "auto_walk_dataset_grid_uses_terrain_flags_and_statics" {
+    provide { std.sys.MemFs } {
+        let opts = classicuo.asset_set.AssetSetOptions.new()
+        opts.version = classicuo.utility.CV_6000
+        opts.maps_layouts = "64,32"
+        opts.add_preload("tiledata.mul", path_test_old_tiledata())
+        let map = path_test_map_with_wall()
+        opts.add_preload("map0.mul", map)
+        opts.add_preload("staidx0.mul", Vec.zeroed_u8(32u64 * classicuo.assets.STAIDX_BLOCK_SIZE))
+        let empty_statics: Vec<u8> = []
+        opts.add_preload("statics0.mul", empty_statics)
+        let set = classicuo.asset_set.UODataSet.load(opts)
+        assert set.maps_loaded() && set.tiledata_loaded()
+
+        let s = Session.new(classicuo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let _ = s.drain_outgoing()
+        let _ = s.drain_events()
+        s.set_dataset(set)
+        path_test_move_player(mut s, 1, 2)
+        assert s.has_terrain_pathfinding()
+        assert s.set_auto_walk(5, 2, 0, 0)
+        assert s.auto_walk_terrain()
+        let path = s.auto_walk_path()
+        assert path.len() > 2
+        assert path[path.len() - 1].x == 5 && path[path.len() - 1].y == 2
+        for step in path {
+            assert !(step.x == 3 && step.y >= 1 && step.y <= 4)
+        }
+        let _ = s.tick(16.0f32)
+        let out = s.drain_outgoing()
+        if path_test_find_outgoing(out, 0x02) is .Some(walk) {
+            assert (walk.bytes[1] & 0x07) == path[0].direction
+        } else {
+            assert false
+        }
+    }
+}

@@ -1,0 +1,180 @@
+// Session wiring for ClassicUO.Game.Managers.CommandManager and client chat commands.
+//
+// `SystemChatControl` turns "-name args" input into a `.Command` outgoing event; the
+// session splits the text like C# `StringSplitOptions.RemoveEmptyEntries` (keeping
+// the command name as `args[0]`), runs registered built-ins/custom handlers and
+// applies their effects to the target manager, journal and debug flag.
+
+namespace classicuo.session
+
+pub fn ses_new_command_manager() -> classicuo.game.CommandManager {
+    let m = classicuo.game.CommandManager.new()
+    m.initialize()
+    m
+}
+
+pub fn Session.command_manager(s: Session) -> classicuo.game.CommandManager {
+    s.command_manager.clone()
+}
+
+pub fn Session.register_command(
+    mut s: Session,
+    name: str,
+    handler: classicuo.game.CommandHandler,
+) -> bool {
+    s.command_manager.register(name, handler)
+}
+
+pub fn Session.unregister_command(mut s: Session, name: str) -> bool {
+    s.command_manager.unregister(name)
+}
+
+pub fn Session.command_count(s: Session) -> u64 {
+    s.command_manager.command_count()
+}
+
+pub fn Session.debug_enabled(s: Session) -> bool {
+    s.debug_enabled
+}
+
+pub fn Session.set_debug_enabled(mut s: Session, enabled: bool) {
+    s.debug_enabled = enabled
+}
+
+pub fn Session.last_classicuo_command(s: Session) -> u16 {
+    s.last_classicuo_command
+}
+
+pub fn ses_command_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in text.split(" ") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed.clone())
+        }
+    }
+    out
+}
+
+priv fn ses_command_cancel_target(mut s: Session) {
+    let t = s.state.world.target
+    if t.is_targeting || t.targeting_type == .Cancel {
+        let len = s.net.packet_length(0x6C).to_i64()
+        let bytes = classicuo.network.build_target_cancel(
+            len,
+            classicuo.game.TargetType.code(t.targeting_type),
+            t.target_cursor_id,
+            classicuo.game.CursorTarget.code(t.targeting_state).to_u8(),
+        )
+        ses_queue_packet(mut s, 0x6C, bytes)
+    }
+    let _ = s.state.world.target.cancel_target()
+    s.target = s.state.world.target
+}
+
+priv fn ses_command_set_target(
+    mut s: Session,
+    kind: classicuo.game.CommandTargetKind,
+    cancelled_previous: bool,
+) {
+    if cancelled_previous {
+        ses_command_cancel_target(mut s)
+    }
+    let state = match kind {
+        .ClientSide => classicuo.game.CursorTarget.SetTargetClientSide,
+        .Hue => classicuo.game.CursorTarget.HueCommandTarget,
+    }
+    let cancel = s.state.world.target.set_targeting(
+        state,
+        classicuo.game.TARGET_CURSOR_TYPE_TARGET,
+        .Neutral,
+    )
+    if cancel is .Some(c) {
+        let len = s.net.packet_length(0x6C).to_i64()
+        let bytes = classicuo.network.build_target_cancel(
+            len,
+            classicuo.game.TargetType.code(c.target_type),
+            c.cursor_id,
+            classicuo.game.CursorTarget.code(c.state).to_u8(),
+        )
+        ses_queue_packet(mut s, 0x6C, bytes)
+    }
+    s.target = s.state.world.target
+    s.events.push(SessionEvent.TargetCursor {
+        state,
+        cursor_id: classicuo.game.TARGET_CURSOR_TYPE_TARGET,
+        target_type: .Neutral,
+    })
+}
+
+priv fn ses_command_datetime(mut s: Session) {
+    let message = "Current DateTime.Now is ${s.now_ms}"
+    ses2_message(mut s, "System", message, 946, .Regular, 3)
+}
+
+priv fn ses_command_apply_effect(
+    mut s: Session,
+    command: classicuo.game.BuiltinCommand,
+    effect: classicuo.game.CommandEffect,
+) {
+    match effect {
+        .None => {},
+        .SetTarget { kind, cancelled_previous } => {
+            ses_command_set_target(mut s, kind, cancelled_previous)
+        },
+        .PrintDateTime => {
+            ses_command_datetime(mut s)
+        },
+        .DebugToggled { enabled } => {
+            s.debug_enabled = enabled
+            s.events.push(SessionEvent.Log {
+                message: if enabled { "debug_enabled" } else { "debug_disabled" },
+            })
+        },
+    }
+    let _ = command
+}
+
+/// Executes an already-tokenized command (args keeps the command name at index 0
+/// like C# `CommandManager.Execute(tt[0], tt)`). Returns true when a handler ran.
+pub fn Session.execute_command(mut s: Session, name: str, args: [str]) -> bool {
+    let invocation = match s.command_manager.execute(name, args) {
+        .Some(inv) => inv,
+        .None => {
+            let key = name.lower()
+            s.events.push(SessionEvent.Log {
+                message: "command_not_found:${key}",
+            })
+            return false
+        },
+    }
+    match invocation.handler {
+        .Builtin(command) => {
+            let runtime = classicuo.game.CommandRuntime {
+                is_targeting: s.state.world.target.is_targeting,
+                has_player: s.state.world.player().is_some(),
+                debug: s.debug_enabled,
+            }
+            let effect = s.command_manager.run_builtin(command, mut runtime)
+            ses_command_apply_effect(mut s, command, effect)
+            true
+        },
+        .Custom(token) => {
+            s.events.push(SessionEvent.Log {
+                message: "custom_command:${token}",
+            })
+            true
+        },
+    }
+}
+
+/// Parses and runs a client command line (the text from a `.Command` chat event).
+pub fn Session.execute_command_text(mut s: Session, text: str) -> bool {
+    let tokens = ses_command_tokens(text)
+    if tokens.len() == 0 {
+        return false
+    }
+    let name = tokens[0].clone()
+    let args = tokens.view_of()
+    s.execute_command(name, args)
+}

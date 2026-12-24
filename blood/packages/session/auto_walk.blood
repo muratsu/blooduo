@@ -1,9 +1,10 @@
 // Tick-driven auto-walk and follow stepping for `Session`.
 //
-// The full map-aware pathfinder lives in `classicuo.game.pathfinder`; the headless
-// session has no loaded map grid, so auto-walk and follow issue one timed cardinal
-// step toward the target using the existing walker request path. This mirrors the
-// C# `Pathfinder.ProcessAutoWalk` / `GameScene.Update` follow branches closely
+// Auto-walk uses the pure `classicuo.game.pathfinder` A* search when terrain data
+// is available, either from an explicit `PathGrid` (`set_path_grid`) or from the
+// loaded `UODataSet` map/tiledata. Without terrain data it falls back to the timed
+// straight-line stepping used by the previous headless session. Both modes mirror
+// the C# `Pathfinder.ProcessAutoWalk` / `GameScene.Update` follow branches closely
 // enough to keep movement timing, max queued steps, stop conditions and outgoing
 // 0x02 packets deterministic.
 
@@ -17,26 +18,193 @@ pub struct SessionAutoWalkTarget {
     pub distance: i32
 }
 
+priv enum SesPathPlan {
+    NoTerrain
+    Planned
+    Impossible
+}
+
+pub fn Session.set_path_grid(mut s: Session, grid: classicuo.game.PathGrid) {
+    s.set_path_grid_at(grid, 0, 0)
+}
+
+/// Installs a terrain grid whose `(0, 0)` cell maps to world `(origin_x, origin_y)`.
+pub fn Session.set_path_grid_at(
+    mut s: Session,
+    grid: classicuo.game.PathGrid,
+    origin_x: i32,
+    origin_y: i32,
+) {
+    s.path_grid = .Some(grid.clone())
+    s.path_grid_origin_x = origin_x
+    s.path_grid_origin_y = origin_y
+    s.auto_walk_path = Vec.new()
+    s.auto_walk_path_index = 0
+    s.auto_walk_terrain = false
+}
+
+pub fn Session.clear_path_grid(mut s: Session) {
+    s.path_grid = .None
+    s.path_grid_origin_x = 0
+    s.path_grid_origin_y = 0
+    s.auto_walk_path = Vec.new()
+    s.auto_walk_path_index = 0
+    s.auto_walk_terrain = false
+}
+
+pub fn Session.has_terrain_pathfinding(s: Session) -> bool {
+    if s.path_grid is .Some(_) {
+        return true
+    }
+    if s.dataset is .Some(ds) {
+        return ds.maps_loaded() && ds.tiledata_loaded() && (s.state.world.map_index ?? 0) >= 0
+    }
+    false
+}
+
+pub fn Session.auto_walk_path(s: Session) -> Vec<classicuo.game.PathStep> {
+    s.auto_walk_path.clone()
+}
+
+pub fn Session.auto_walk_terrain(s: Session) -> bool {
+    s.auto_walk_terrain
+}
+
+pub fn ses_auto_walk_remaining(s: Session) -> u64 {
+    if s.auto_walk_path_index >= s.auto_walk_path.len() {
+        return 0
+    }
+    s.auto_walk_path.len() - s.auto_walk_path_index
+}
+
 pub fn Session.set_auto_walk(mut s: Session, x: u16, y: u16, z: i8, distance: i32) -> bool {
     if s.phase != .InGame || s.state.world.player() is .None {
         return false
     }
-    let .Some(ps) = s.state.world.player_serial else { return false }
-    let ok = ses_state_walk_to(mut s, ps, x, y, z.to_u16(), distance)
-    if ok {
-        s.auto_walk_target = .Some(SessionAutoWalkTarget {
-            x,
-            y,
-            z,
-            distance: if distance < 0 { 0 } else { distance },
-        })
-        s.events.push(SessionEvent.Log { message: "walk_to_requested" })
+    let target = SessionAutoWalkTarget {
+        x,
+        y,
+        z,
+        distance: if distance < 0 { 0 } else { distance },
     }
-    ok
+    s.auto_walk_target = .Some(target)
+    s.auto_walk_path = Vec.new()
+    s.auto_walk_path_index = 0
+    s.auto_walk_terrain = false
+    s.state_actions.auto_walk = SessionAutoWalkState.new()
+    match ses_plan_auto_walk_path(mut s, target) {
+        .Impossible => {
+            s.auto_walk_target = .None
+            ses_auto_walk_sync_state(mut s)
+            return false
+        },
+        _ => {},
+    }
+    ses_auto_walk_sync_state(mut s)
+    s.events.push(SessionEvent.Log { message: "walk_to_requested" })
+    true
 }
 
 pub fn Session.cancel_auto_walk(mut s: Session) {
-    s.stop_auto_walk()
+    let was_active = s.auto_walk_target is .Some(_)
+    s.auto_walk_target = .None
+    s.auto_walk_path = Vec.new()
+    s.auto_walk_path_index = 0
+    s.auto_walk_terrain = false
+    ses_auto_walk_sync_state(mut s)
+    if was_active {
+        s.events.push(SessionEvent.AutoWalk {
+            active: false,
+            x: 0,
+            y: 0,
+            z: 0,
+        })
+    }
+}
+
+priv fn ses_direct_walk_steps(
+    s: Session,
+    start_x: i32,
+    start_y: i32,
+    target: SessionAutoWalkTarget,
+) -> Vec<classicuo.game.PathStep> {
+    let steps: Vec<classicuo.game.PathStep> = Vec.new()
+    let goal_x = target.x.to_i32()
+    let goal_y = target.y.to_i32()
+    let tolerance = if target.distance < 0 { 0 } else { target.distance }
+    let cx = start_x
+    let cy = start_y
+    let count: u64 = 0
+    while classicuo.game.grid_distance(cx, cy, goal_x, goal_y) > tolerance
+        && count < classicuo.game.PATHFINDER_MAX_NODES
+    {
+        let dir_opt = classicuo.game.direction_between(cx, cy, goal_x, goal_y)
+        if dir_opt is .None {
+            break
+        }
+        let dir = dir_opt ?? 0u8
+        let (nx, ny) = classicuo.game.get_new_xy(dir, cx, cy)
+        let _ = s
+        steps.push(classicuo.game.PathStep {
+            x: nx,
+            y: ny,
+            z: target.z.to_i32(),
+            direction: dir,
+            cost: classicuo.game.step_cost(dir),
+            diagonal: classicuo.game.is_diagonal(dir),
+        })
+        cx = nx
+        cy = ny
+        count += 1
+    }
+    steps
+}
+
+priv fn ses_auto_walk_sync_state(mut s: Session) {
+    if s.auto_walk_target is .Some(target) {
+        let tx = target.x.to_i32()
+        let ty = target.y.to_i32()
+        let existing_matches = s.state_actions.auto_walk.active
+            && s.state_actions.auto_walk.target_x == tx
+            && s.state_actions.auto_walk.target_y == ty
+            && s.state_actions.auto_walk.steps.len() > 0
+        let mut_steps: Vec<classicuo.game.PathStep> = Vec.new()
+        let mut_index: u64 = 0
+        if s.auto_walk_path.len() > 0 {
+            mut_steps = s.auto_walk_path.clone()
+            mut_index = s.auto_walk_path_index
+        } else if existing_matches {
+            mut_steps = s.state_actions.auto_walk.steps.clone()
+            mut_index = s.state_actions.auto_walk.point_index
+        } else if s.state.world.player() is .Some(player) {
+            mut_steps = ses_direct_walk_steps(
+                s,
+                player.x.to_i32(),
+                player.y.to_i32(),
+                target,
+            )
+            mut_index = 0
+        }
+        let run = mut_index < mut_steps.len()
+        s.state_actions.auto_walk = SessionAutoWalkState {
+            active: true,
+            steps: mut_steps,
+            point_index: mut_index,
+            run,
+            target_x: tx,
+            target_y: ty,
+            target_z: target.z.to_i32(),
+            distance: target.distance,
+        }
+    } else {
+        s.state_actions.auto_walk.active = false
+        s.state_actions.auto_walk.steps.clear()
+        s.state_actions.auto_walk.point_index = 0
+    }
+}
+
+pub fn ses_auto_walk_sync_state_public(mut s: Session) {
+    ses_auto_walk_sync_state(mut s)
 }
 
 pub fn Session.auto_walk_target(s: Session) -> Option<SessionAutoWalkTarget> {
@@ -46,6 +214,11 @@ pub fn Session.auto_walk_target(s: Session) -> Option<SessionAutoWalkTarget> {
 priv fn ses_walk_ready(s: Session) -> bool {
     s.state.walker.steps_count < classicuo.game.MAX_STEP_COUNT
         && s.state.walker.last_step_request_time <= s.now_ms
+}
+
+priv fn ses_should_run(s: Session, player: classicuo.world.WorldMobile) -> bool {
+    let hidden = (player.flags & classicuo.game.FLAG_HIDDEN) != 0
+    s.profile.always_run && !(s.profile.always_run_unless_hidden && hidden)
 }
 
 priv fn ses_step_toward(
@@ -67,9 +240,230 @@ priv fn ses_step_toward(
         return false
     }
     let direction = classicuo.game.Direction.from_code(dir_code) ?? .North
-    let hidden = (player.flags & classicuo.game.FLAG_HIDDEN) != 0
-    let run = s.profile.always_run
-        && !(s.profile.always_run_unless_hidden && hidden)
+    let run = ses_should_run(s, player)
+    ses_request_walk(mut s, direction, run)
+}
+
+/// Builds a bounded local grid around the start/target from loaded map/tiledata.
+/// Returns `.None` when the route exceeds the supported local terrain window.
+priv fn ses_build_dataset_grid(
+    ds: classicuo.asset_set.UODataSet,
+    map: u64,
+    ox: i32,
+    oy: i32,
+    width: i32,
+    height: i32,
+) -> classicuo.game.PathGrid {
+    let grid = classicuo.game.PathGrid.new(width, height)
+    for iy in 0..height.to_u64() {
+        let wy = oy + iy.to_i32()
+        for ix in 0..width.to_u64() {
+            let wx = ox + ix.to_i32()
+            let cell_opt = ds.map_cell_at(map, wx.to_i64(), wy.to_i64())
+            let walkable = false
+            let z: i32 = 0
+            if cell_opt is .Some(cell) {
+                z = cell.z().to_i32()
+                if ds.land_tile(cell.tile_id().to_u64()) is .Some(land) {
+                    walkable = !land.is_impassable()
+                }
+                if walkable {
+                    let statics = ds.map_statics_at(
+                        map,
+                        (wx >> 3).to_i64(),
+                        (wy >> 3).to_i64(),
+                    )
+                    let local_x = wx & 7
+                    let local_y = wy & 7
+                    for st in statics {
+                        if st.x().to_i32() == local_x && st.y().to_i32() == local_y {
+                            if ds.static_tile(st.color().to_u64()) is .Some(tile) {
+                                if tile.is_impassable() && !tile.is_door() {
+                                    walkable = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            grid.set_walkable(ix.to_i32(), iy.to_i32(), walkable)
+            grid.set_z(ix.to_i32(), iy.to_i32(), z)
+        }
+    }
+    grid
+}
+
+priv fn ses_terrain_grid_for(
+    s: Session,
+    px: i32,
+    py: i32,
+    tx: i32,
+    ty: i32,
+) -> Option<(classicuo.game.PathGrid, i32, i32)> {
+    if s.path_grid.clone() is .Some(grid) {
+        return .Some((grid, s.path_grid_origin_x, s.path_grid_origin_y))
+    }
+    if s.dataset is .Some(ds) {
+        if !ds.maps_loaded() || !ds.tiledata_loaded() {
+            return .None
+        }
+        let map_index = s.state.world.map_index ?? 0
+        if map_index < 0 {
+            return .None
+        }
+        let margin: i32 = 8
+        let mut_min_x = px
+        if tx < mut_min_x { mut_min_x = tx }
+        mut_min_x -= margin
+        if mut_min_x < 0 { mut_min_x = 0 }
+        let mut_min_y = py
+        if ty < mut_min_y { mut_min_y = ty }
+        mut_min_y -= margin
+        if mut_min_y < 0 { mut_min_y = 0 }
+        let mut_max_x = px
+        if tx > mut_max_x { mut_max_x = tx }
+        mut_max_x += margin
+        let mut_max_y = py
+        if ty > mut_max_y { mut_max_y = ty }
+        mut_max_y += margin
+        let width = mut_max_x - mut_min_x + 1
+        let height = mut_max_y - mut_min_y + 1
+        if width <= 0 || height <= 0 || width > 512 || height > 512 {
+            return .None
+        }
+        let grid = ses_build_dataset_grid(
+            ds,
+            map_index.to_u64(),
+            mut_min_x,
+            mut_min_y,
+            width,
+            height,
+        )
+        return .Some((grid, mut_min_x, mut_min_y))
+    }
+    .None
+}
+
+priv fn ses_translate_steps(
+    steps: Vec<classicuo.game.PathStep>,
+    ox: i32,
+    oy: i32,
+) -> Vec<classicuo.game.PathStep> {
+    let out: Vec<classicuo.game.PathStep> = Vec.with_capacity(steps.len())
+    for step in steps {
+        out.push(classicuo.game.PathStep {
+            x: step.x + ox,
+            y: step.y + oy,
+            z: step.z,
+            direction: step.direction,
+            cost: step.cost,
+            diagonal: step.diagonal,
+        })
+    }
+    out
+}
+
+priv fn ses_plan_auto_walk_path(
+    mut s: Session,
+    target: SessionAutoWalkTarget,
+) -> SesPathPlan {
+    let .Some(player) = s.state.world.player() else { return .Impossible }
+    let px = player.x.to_i32()
+    let py = player.y.to_i32()
+    let tx = target.x.to_i32()
+    let ty = target.y.to_i32()
+    let terrain = ses_terrain_grid_for(s, px, py, tx, ty)
+    let .Some(plan) = terrain else { return .NoTerrain }
+    let grid = plan.0
+    let ox = plan.1
+    let oy = plan.2
+    let found = classicuo.game.find_path(
+        grid,
+        px - ox,
+        py - oy,
+        tx - ox,
+        ty - oy,
+        target.distance,
+    )
+    match found {
+        .Some(steps) => {
+            s.auto_walk_path = ses_translate_steps(steps, ox, oy)
+            s.auto_walk_path_index = 0
+            s.auto_walk_terrain = true
+            .Planned
+        },
+        .None => .Impossible,
+    }
+}
+
+priv fn ses_auto_walk_path_valid(
+    s: Session,
+    player: classicuo.world.WorldMobile,
+    target: SessionAutoWalkTarget,
+) -> bool {
+    let px = player.x.to_i32()
+    let py = player.y.to_i32()
+    let tx = target.x.to_i32()
+    let ty = target.y.to_i32()
+    if s.auto_walk_path_index >= s.auto_walk_path.len() {
+        return classicuo.utility.distance(px, py, tx, ty) <= target.distance
+    }
+    let step = s.auto_walk_path[s.auto_walk_path_index]
+    if (step.x - px).abs() > 1 || (step.y - py).abs() > 1 {
+        return false
+    }
+    let .Some(dir_code) = classicuo.game.direction_between(px, py, step.x, step.y) else {
+        return false
+    }
+    dir_code == step.direction
+}
+
+priv fn ses_follow_step_toward(
+    mut s: Session,
+    target_x: i32,
+    target_y: i32,
+    stop_distance: i32,
+) -> bool {
+    if !ses_walk_ready(s) {
+        return false
+    }
+    let .Some(player) = s.state.world.player() else { return false }
+    let px = player.x.to_i32()
+    let py = player.y.to_i32()
+    if classicuo.utility.distance(px, py, target_x, target_y) <= stop_distance {
+        return false
+    }
+    let terrain = ses_terrain_grid_for(s, px, py, target_x, target_y)
+    if terrain is .Some(plan) {
+        let grid = plan.0
+        let ox = plan.1
+        let oy = plan.2
+        let found = classicuo.game.find_path(
+            grid,
+            px - ox,
+            py - oy,
+            target_x - ox,
+            target_y - oy,
+            if stop_distance < 0 { 0 } else { stop_distance },
+        )
+        if found is .Some(steps) {
+            if steps.len() == 0 {
+                return false
+            }
+            let first = steps[0]
+            let direction = classicuo.game.Direction.from_code(first.direction) ?? .North
+            let dist = classicuo.utility.distance(px, py, target_x, target_y)
+            let run = ses_should_run(s, player) || dist > 14
+            return ses_request_walk(mut s, direction, run)
+        }
+        return false
+    }
+    let .Some(dir_code) = classicuo.game.direction_between(px, py, target_x, target_y) else {
+        return false
+    }
+    let direction = classicuo.game.Direction.from_code(dir_code) ?? .North
+    let run = ses_should_run(s, player)
     ses_request_walk(mut s, direction, run)
 }
 
@@ -120,7 +514,7 @@ pub fn ses_process_following(mut s: Session) -> bool {
         return true
     }
     if update.walk_to is .Some(point) {
-        if ses_step_toward(mut s, point.x, point.y, 3) {
+        if ses_follow_step_toward(mut s, point.x, point.y, 3) {
             return true
         }
     }
@@ -137,25 +531,87 @@ pub fn ses_process_auto_walk(mut s: Session) -> bool {
     let target_opt = s.auto_walk_target
     let .Some(target) = target_opt else { return false }
     if s.state.world.player() is .None {
-        s.stop_auto_walk()
+        s.cancel_auto_walk()
         return false
     }
-    if !s.auto_walking() {
-        s.auto_walk_target = .None
+    if !ses_walk_ready(s) {
         return false
     }
-    if s.state.world.player() is .Some(player) {
-        if classicuo.game.grid_distance(
-            player.x.to_i32(),
-            player.y.to_i32(),
-            target.x.to_i32(),
-            target.y.to_i32(),
-        ) <= target.distance {
-            s.stop_auto_walk()
-            return false
+    let .Some(player) = s.state.world.player() else { return false }
+    let px = player.x.to_i32()
+    let py = player.y.to_i32()
+    let tx = target.x.to_i32()
+    let ty = target.y.to_i32()
+    let dist = classicuo.utility.distance(px, py, tx, ty)
+    if dist <= target.distance {
+        s.cancel_auto_walk()
+        return false
+    }
+
+    if s.has_terrain_pathfinding() {
+        if !s.auto_walk_terrain || !ses_auto_walk_path_valid(s, player, target) {
+            match ses_plan_auto_walk_path(mut s, target) {
+                .Impossible => {
+                    s.cancel_auto_walk()
+                    return false
+                },
+                .NoTerrain => {
+                    s.auto_walk_terrain = false
+                    s.auto_walk_path = Vec.new()
+                    s.auto_walk_path_index = 0
+                },
+                .Planned => {},
+            }
+        }
+        if s.auto_walk_terrain {
+            if s.auto_walk_path_index >= s.auto_walk_path.len() {
+                match ses_plan_auto_walk_path(mut s, target) {
+                    .Impossible => {
+                        s.cancel_auto_walk()
+                        return false
+                    },
+                    .NoTerrain => {
+                        s.auto_walk_terrain = false
+                    },
+                    .Planned => {},
+                }
+            }
+            if s.auto_walk_terrain {
+                if s.auto_walk_path_index >= s.auto_walk_path.len() {
+                    s.cancel_auto_walk()
+                    return false
+                }
+                let step = s.auto_walk_path[s.auto_walk_path_index]
+                let direction = classicuo.game.Direction.from_code(step.direction) ?? .North
+                let run = ses_should_run(s, player) || dist > 14
+                if ses_request_walk(mut s, direction, run) {
+                    s.auto_walk_path_index += 1
+                    ses_auto_walk_sync_state(mut s)
+                    return true
+                }
+                s.cancel_auto_walk()
+                return false
+            }
         }
     }
-    true
+
+    if !s.auto_walk_terrain
+        && s.state_actions.auto_walk.steps.len() > 0
+        && s.state_actions.auto_walk.point_index >= s.state_actions.auto_walk.steps.len()
+    {
+        s.cancel_auto_walk()
+        return false
+    }
+    let stepped = ses_step_toward(mut s, tx, ty, target.distance)
+    if stepped {
+        if s.state_actions.auto_walk.steps.len() > 0 {
+            s.state_actions.auto_walk.point_index += 1
+        }
+        ses_auto_walk_sync_state(mut s)
+        return true
+    }
+    ses_auto_walk_sync_state(mut s)
+    false
 }
 
 /// True while the game scene follow mode is active.

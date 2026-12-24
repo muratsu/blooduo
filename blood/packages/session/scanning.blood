@@ -1,0 +1,238 @@
+// Session wiring for World.FindNearest/FindNext, macro target scanning and the
+// CommandManager hue target cursor.
+
+namespace classicuo.session
+
+pub fn Session.scan_target(
+    mut s: Session,
+    mode: classicuo.game.ScanModeObject,
+    scan_type: classicuo.game.ScanTypeObject,
+) -> u64 {
+    let serial: u64 = match mode {
+        .Nearest => s.state.world.find_nearest(scan_type),
+        .Next => s.state.world.find_next(
+            scan_type,
+            s.state.world.target.selected_target,
+            false,
+        ),
+        .Previous => s.state.world.find_next(
+            scan_type,
+            s.state.world.target.selected_target,
+            true,
+        ),
+    }
+    let _ = ses_scan_set_last_target(mut s, serial)
+    serial
+}
+
+pub fn Session.scan_macro_action(
+    mut s: Session,
+    code: classicuo.game.MacroType,
+    sub: classicuo.game.MacroSubType,
+) -> u64 {
+    if classicuo.game.scan_mode_for_macro(code) is .Some(mode) {
+        if classicuo.game.scan_type_for_subtype(sub) is .Some(scan_type) {
+            return s.scan_target(mode, scan_type)
+        }
+    }
+    0
+}
+
+priv fn ses_scan_notoriety_hues(s: Session) -> classicuo.game.NotorietyHues {
+    classicuo.game.NotorietyHues {
+        innocent: s.profile.innocent_hue,
+        ally: s.profile.friend_hue,
+        criminal: s.profile.criminal_hue,
+        gray: s.profile.can_attack_hue,
+        enemy: s.profile.enemy_hue,
+        murderer: s.profile.murderer_hue,
+    }
+}
+
+priv fn ses_scan_set_last_target(mut s: Session, serial: u64) -> bool {
+    if classicuo.game.is_valid(serial.to_u32()) {
+        let player_serial: u64 = s.state.world.player_serial ?? 0
+        if classicuo.game.is_mobile(serial.to_u32()) {
+            if s.state.world.mobiles.get_cloned(serial) is .Some(mobile) {
+                let text = "Target: ${mobile.name}"
+                let hue = classicuo.game.notoriety_hue(
+                    mobile.notoriety,
+                    ses_scan_notoriety_hues(s),
+                )
+                let events = classicuo.world.message_overhead_hue(
+                    s.state.world,
+                    text,
+                    hue,
+                    player_serial,
+                )
+                ses_apply_game_events(mut s, events)
+                let t = s.state.world.target
+                t.new_target_system_serial = serial
+                t.selected_target = serial
+                t.last_target_info.set_entity(serial)
+                s.state.world.target = t
+                s.target = t
+                return true
+            }
+        } else if s.state.world.items.get_cloned(serial) is .Some(item) {
+            let item_name = s.state.world.entity_name(serial)
+                ?? s.tile_name(item.graphic)
+                ?? "item"
+            let text = "Target: ${item_name}"
+            let events = classicuo.world.message_overhead_hue(
+                s.state.world,
+                text,
+                992,
+                player_serial,
+            )
+            ses_apply_game_events(mut s, events)
+            let t = s.state.world.target
+            t.selected_target = serial
+            t.last_target_info.set_entity(serial)
+            s.state.world.target = t
+            s.target = t
+            return true
+        }
+    }
+    ses2_message(
+        mut s,
+        "System",
+        classicuo.resources.GENERAL_ENTITY_NOT_FOUND,
+        946,
+        .Regular,
+        3,
+    )
+    false
+}
+
+pub fn Session.run_scan_target_action(
+    mut s: Session,
+    code: classicuo.game.MacroType,
+) -> bool {
+    match code {
+        .SelectNext | .SelectPrevious | .SelectNearest => false,
+        .TargetNext => {
+            let sel = s.state.world.find_next(
+                .Mobiles,
+                s.state.world.target.last_target_info.serial,
+                false,
+            )
+            if classicuo.game.is_valid(sel.to_u32()) {
+                let t = s.state.world.target
+                t.last_target_info.set_entity(sel)
+                t.last_attack = sel
+                s.state.world.target = t
+                s.target = t
+                true
+            } else {
+                false
+            }
+        },
+        .AttackSelectedTarget => {
+            let serial = s.state.world.target.selected_target
+            if classicuo.game.is_mobile(serial.to_u32()) {
+                s.request_action(.Attack { serial })
+            } else {
+                false
+            }
+        },
+        .UseSelectedTarget => {
+            let serial = s.state.world.target.selected_target
+            if classicuo.game.is_valid(serial.to_u32()) {
+                s.request_action(.DoubleClick { serial })
+            } else {
+                false
+            }
+        },
+        .CurrentTarget => {
+            let serial = s.state.world.target.selected_target
+            let t = s.state.world.target
+            if serial != 0 && t.is_targeting {
+                s.request_action(.TargetObject {
+                    serial,
+                    cursor_id: t.target_cursor_id,
+                    target_type: t.targeting_type,
+                })
+            } else {
+                false
+            }
+        },
+        .LastTarget => {
+            let t = s.state.world.target
+            if !t.is_targeting {
+                return false
+            }
+            if t.targeting_state != .Object && !t.last_target_info.is_entity() {
+                if s.state.world.target.target_last() is .Some(bytes) {
+                    let id: u8 = if bytes.len() > 0 { bytes[0] } else { 0x6C }
+                    ses_queue_packet(mut s, id, bytes)
+                    s.target = s.state.world.target
+                    return true
+                }
+                return false
+            }
+            if t.last_target_info.is_entity() {
+                let serial = t.last_target_info.serial
+                return s.request_action(.TargetObject {
+                    serial,
+                    cursor_id: t.target_cursor_id,
+                    target_type: t.targeting_type,
+                })
+            }
+            let last = t.last_target_info
+            s.request_action(.TargetPosition {
+                x: last.x,
+                y: last.y,
+                z: last.z,
+                graphic: last.graphic,
+                cursor_id: t.target_cursor_id,
+                target_type: t.targeting_type,
+            })
+        },
+        _ => false,
+    }
+}
+
+/// Applies `CommandManager.OnHueTarget` (target packet is sent by the target
+/// request path; this prints the graphic/hue and resets the click timer).
+pub fn ses_command_hue_apply(mut s: Session, serial: u64) {
+    let entity: Option<classicuo.game.HueTargetEntity> = .None
+    if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
+        entity = .Some(classicuo.game.HueTargetEntity {
+            serial: serial.to_u32(),
+            graphic: m.graphic,
+            hue: m.hue,
+        })
+    } else if s.state.world.items.get_cloned(serial) is .Some(it) {
+        entity = .Some(classicuo.game.HueTargetEntity {
+            serial: serial.to_u32(),
+            graphic: it.graphic,
+            hue: it.hue,
+        })
+    }
+    let result = classicuo.game.CommandManager.on_hue_target(entity)
+    if result.reset_click_time {
+        s.last_left_click_ms = 0
+    }
+    if result.print_graphic is .Some(g) && result.print_hue is .Some(h) {
+        let text = "Item ID: ${g}\nHue: ${h}"
+        ses2_message(mut s, "System", text, 946, .Regular, 3)
+        s.events.push(SessionEvent.Log {
+            message: "hue_target:${serial}",
+        })
+    }
+}
+
+/// Session equivalent of `NameOverheadGump`'s HueCommandTarget click path.
+pub fn Session.command_on_hue_target(mut s: Session, serial: u64) {
+    let t = s.state.world.target
+    if t.is_targeting && t.targeting_state is .HueCommandTarget {
+        let _ = s.request_action(.TargetObject {
+            serial,
+            cursor_id: t.target_cursor_id,
+            target_type: t.targeting_type,
+        })
+    } else {
+        ses_command_hue_apply(mut s, serial)
+    }
+}

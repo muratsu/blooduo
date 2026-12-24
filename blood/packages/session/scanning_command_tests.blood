@@ -1,0 +1,289 @@
+// Target scanning, cursor/HueCommandTarget handling and CommandManager chat command tests.
+
+namespace classicuo.session
+
+priv fn scan_test_add_mobile(
+    mut s: Session,
+    serial: u64,
+    x: u16,
+    y: u16,
+    name: str,
+    notoriety: classicuo.game.NotorietyFlag,
+    renamable: bool,
+) {
+    let mob = classicuo.world.WorldMobile.new(serial)
+    mob.x = x
+    mob.y = y
+    mob.graphic = 0x0190
+    mob.hue = 0x0123
+    mob.name = name.clone()
+    mob.notoriety = notoriety
+    mob.is_renamable = renamable
+    mob.distance = classicuo.utility.distance(1000, 1000, x.to_i32(), y.to_i32())
+    let _ = s.state.world.add_mobile(mob)
+}
+
+priv fn scan_test_add_item(mut s: Session, serial: u64, x: u16, y: u16, graphic: u16, hue: u16) {
+    let item = classicuo.world.WorldItem.new(serial)
+    item.x = x
+    item.y = y
+    item.graphic = graphic
+    item.hue = hue
+    item.amount = 1
+    item.distance = classicuo.utility.distance(1000, 1000, x.to_i32(), y.to_i32())
+    let _ = s.state.world.add_item(move item)
+}
+
+priv fn scan_test_find_outgoing(packets: Vec<OutgoingPacket>, id: u8) -> Option<OutgoingPacket> {
+    for i in 0..packets.len() {
+        if packets[i].id == id {
+            return .Some(packets[i].clone())
+        }
+    }
+    .None
+}
+
+test "scan_mode_types_select_nearest_next_previous_and_macro" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+
+    scan_test_add_mobile(mut s, 0x0000_0010, 1002, 1000, "Bandit", .Enemy, false)
+    scan_test_add_mobile(mut s, 0x0000_0011, 1004, 1000, "Orc", .Murderer, false)
+    scan_test_add_mobile(mut s, 0x0000_0012, 1003, 1000, "Pet", .Innocent, true)
+    scan_test_add_item(mut s, 0x4000_0001, 1001, 1000, 0x0F5E, 0x0044)
+
+    assert s.scan_target(.Nearest, .Hostile) == 0x0000_0010
+    assert s.state.world.target.selected_target == 0x0000_0010
+    assert s.state.world.target.new_target_system_serial == 0x0000_0010
+    assert s.state.world.target.last_target_info.serial == 0x0000_0010
+    let snap = s.snapshot()
+    assert snap.selected_target == 0x0000_0010
+    assert snap.new_target_system_serial == 0x0000_0010
+    assert snap.last_target_serial == 0x0000_0010
+    let events = s.drain_events()
+    let saw_target = false
+    for ev in events {
+        if ev is .Message { text, hue, .. } {
+            if text == "Target: Bandit" {
+                assert hue == classicuo.configuration.Profile.new().enemy_hue
+                saw_target = true
+            }
+        }
+    }
+    assert saw_target
+
+    // Next/Previous cycle using selected target as the cursor.
+    assert s.scan_target(.Next, .Hostile) == 0x0000_0011
+    assert s.scan_target(.Previous, .Hostile) == 0x0000_0010
+    assert s.scan_target(.Nearest, .Followers) == 0x0000_0012
+    assert s.scan_target(.Nearest, .Objects) == 0x4000_0001
+    assert s.state.world.target.selected_target == 0x4000_0001
+    // Item selection does not update the new target system serial.
+    assert s.state.world.target.new_target_system_serial == 0x0000_0012
+    assert s.state.world.target.last_target_info.serial == 0x4000_0001
+
+    // No party members => 0 and the "Entity not found." system message.
+    let _ = s.drain_events()
+    assert s.scan_target(.Nearest, .Party) == 0
+    assert s.state.world.target.selected_target == 0x4000_0001
+    let events2 = s.drain_events()
+    let saw_missing = false
+    for ev in events2 {
+        if ev is .Message { text, .. } {
+            if text == "Entity not found." {
+                saw_missing = true
+            }
+        }
+    }
+    assert saw_missing
+
+    // Macro SelectNext Hostile uses the same scan path.
+    let _ = s.drain_events()
+    s.state.world.target.selected_target = 0
+    s.add_macro(classicuo.game.create_fast_macro("ScanHostile", .SelectNext, .Hostile))
+    assert s.run_macro("ScanHostile")
+    assert s.state.world.target.selected_target == 0x0000_0010
+
+    // TargetNext advances LastTargetInfo and LastAttack across mobiles.
+    s.state.world.target.last_target_info.serial = 0
+    assert s.run_scan_target_action(.TargetNext)
+    assert s.state.world.target.last_target_info.serial != 0
+    assert s.state.world.target.last_attack == s.state.world.target.last_target_info.serial
+
+    // CurrentTarget sends the selected mobile through the active target cursor.
+    s.state.world.target.is_targeting = true
+    s.state.world.target.targeting_state = .Object
+    s.state.world.target.targeting_type = .Neutral
+    s.state.world.target.target_cursor_id = 0x55
+    s.state.world.target.selected_target = 0x0000_0011
+    let _ = s.drain_outgoing()
+    assert s.run_scan_target_action(.CurrentTarget)
+    assert scan_test_find_outgoing(s.drain_outgoing(), 0x6C) is .Some(_)
+    assert !s.state.world.target.is_targeting
+
+    // LastTarget resolves an entity LastTargetInfo through the active cursor.
+    s.state.world.target.is_targeting = true
+    s.state.world.target.targeting_state = .Object
+    s.state.world.target.targeting_type = .Neutral
+    s.state.world.target.target_cursor_id = 0x66
+    s.state.world.target.last_target_info.set_entity(0x0000_0010)
+    let _ = s.drain_outgoing()
+    assert s.run_scan_target_action(.LastTarget)
+    assert scan_test_find_outgoing(s.drain_outgoing(), 0x6C) is .Some(_)
+    assert !s.state.world.target.is_targeting
+}
+
+test "command_manager_chat_builtins_classicuo_packet_and_hue_target" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    scan_test_add_mobile(mut s, 0x0000_0010, 1002, 1000, "Bandit", .Enemy, false)
+    scan_test_add_item(mut s, 0x4000_0001, 1001, 1000, 0x0F5E, 0x0044)
+    assert s.command_count() == 4
+    assert s.snapshot().command_count == 4
+
+    // "-info" switches to client-side target and emits a TargetCursor event.
+    s.ensure_system_chat()
+    s.set_system_chat_mode(classicuo.gumps.ChatMode.ClientCommand)
+    let _ = s.drain_events()
+    s.system_chat_submit("info")
+    assert s.state.world.target.is_targeting
+    assert s.state.world.target.targeting_state is .SetTargetClientSide
+    assert s.state.world.target.target_cursor_id == classicuo.game.TARGET_CURSOR_TYPE_TARGET
+    assert s.snapshot().targeting
+    let events = s.drain_events()
+    let saw_cursor = false
+    for ev in events {
+        if ev is .TargetCursor { state, cursor_id, target_type } {
+            if state is .SetTargetClientSide
+                && cursor_id == classicuo.game.TARGET_CURSOR_TYPE_TARGET
+                && target_type is .Neutral
+            {
+                saw_cursor = true
+            }
+        }
+    }
+    assert saw_cursor
+
+    // Targeting a mobile with info opens the inspector without a 0x6C reply.
+    let _ = s.drain_outgoing()
+    assert s.request_action(.TargetObject {
+        serial: 0x0000_0010,
+        cursor_id: classicuo.game.TARGET_CURSOR_TYPE_TARGET,
+        target_type: .Neutral,
+    })
+    assert scan_test_find_outgoing(s.drain_outgoing(), 0x6C) is .None
+    assert s.inspector_gump(0x0000_0010) is .Some(_)
+    assert !s.state.world.target.is_targeting
+
+    // "-hue" cancels the active target first (0x6C cancel) then sets hue cursor.
+    s.set_system_chat_mode(classicuo.gumps.ChatMode.ClientCommand)
+    s.system_chat_submit("info")
+    let _ = s.drain_outgoing()
+    s.set_system_chat_mode(classicuo.gumps.ChatMode.ClientCommand)
+    s.system_chat_submit("hue")
+    assert s.state.world.target.targeting_state is .HueCommandTarget
+    let cancel_packets = s.drain_outgoing()
+    if scan_test_find_outgoing(cancel_packets, 0x6C) is .Some(cancel) {
+        let r = classicuo.io.StackDataReader.new(cancel.bytes.view_of())
+        assert r.read_u8() == 0x6C
+        assert r.read_u8() == 0x00
+    } else {
+        assert false
+    }
+
+    // HueTarget on an item sends the target packet and prints Item ID/Hue.
+    s.last_left_click_ms = 99
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    assert s.request_action(.TargetObject {
+        serial: 0x4000_0001,
+        cursor_id: classicuo.game.TARGET_CURSOR_TYPE_TARGET,
+        target_type: .Neutral,
+    })
+    assert scan_test_find_outgoing(s.drain_outgoing(), 0x6C) is .Some(_)
+    assert s.last_left_click_ms == 0
+    assert !s.state.world.target.is_targeting
+    let hue_events = s.drain_events()
+    let saw_item_print = false
+    for ev in hue_events {
+        if ev is .Message { text, .. } {
+            if text == "Item ID: 3934\nHue: 68" {
+                saw_item_print = true
+            }
+        }
+    }
+    assert saw_item_print
+
+    // "-datetime" prints a deterministic timestamp message.
+    let _ = s.drain_events()
+    s.set_system_chat_mode(classicuo.gumps.ChatMode.ClientCommand)
+    s.system_chat_submit("datetime")
+    let dt_events = s.drain_events()
+    let saw_dt = false
+    for ev in dt_events {
+        if ev is .Message { text, .. } {
+            if text.starts_with("Current DateTime.Now is ") {
+                saw_dt = true
+            }
+        }
+    }
+    assert saw_dt
+
+    // "-debug" toggles the session debug flag.
+    assert s.execute_command_text("debug")
+    assert s.debug_enabled()
+    assert s.snapshot().debug_enabled
+    assert s.execute_command_text("DEBUG")
+    assert !s.debug_enabled()
+
+    // Unknown and custom commands report deterministic log events.
+    let _ = s.drain_events()
+    assert !s.execute_command_text("missing arg")
+    let miss_events = s.drain_events()
+    let saw_missing = false
+    for ev in miss_events {
+        if ev is .Log { message } {
+            if message == "command_not_found:missing" {
+                saw_missing = true
+            }
+        }
+    }
+    assert saw_missing
+
+    assert s.register_command("Custom", .Custom(77))
+    let _ = s.drain_events()
+    assert s.execute_command_text("custom a b")
+    let custom_events = s.drain_events()
+    let saw_custom = false
+    for ev in custom_events {
+        if ev is .Log { message } {
+            if message == "custom_command:77" {
+                saw_custom = true
+            }
+        }
+    }
+    assert saw_custom
+
+    // 0xBF/0xBEEF ClassicUO command packet is decoded and reported.
+    let _ = s.drain_events()
+    let body: Vec<u8> = []
+    body.push_u16_be(0xBEEF)
+    body.push_u16_be(0x1234)
+    assert ses_inject(mut s, 0xBF, body) == 1
+    assert s.last_classicuo_command() == 0x1234
+    assert s.snapshot().last_classicuo_command == 0x1234
+    let classic_events = s.drain_events()
+    let saw_classic = false
+    for ev in classic_events {
+        if ev is .ClassicUoCommand { command } {
+            if command == 0x1234 {
+                saw_classic = true
+            }
+        }
+    }
+    assert saw_classic
+}
