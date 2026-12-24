@@ -163,6 +163,27 @@ class Playtest(unittest.TestCase):
                 screen="login",
             )
 
+    def test_condition_failure_diagnostics(self):
+        c = self.c
+        with self.assertRaisesRegex(Error, "ASSERTION") as missing:
+            execute(c, "expect", {"target": "login.submt"})
+        self.assertIn("login.submit", missing.exception.data["last"]["similar_keys"])
+        with self.assertRaisesRegex(Error, "TIMEOUT") as timeout:
+            execute(
+                c,
+                "wait",
+                {
+                    "target": "login.password",
+                    "is": {"value": "secret-sentinel"},
+                    "timeout": 0,
+                },
+            )
+        self.assertNotIn("secret-sentinel", json.dumps(timeout.exception.data))
+        with self.assertRaisesRegex(Error, "ASSERTION") as event:
+            execute(c, "expect", {"event": "missing"})
+        self.assertEqual(event.exception.data["expected"]["event"], "missing")
+        self.assertIn("recent_events", event.exception.data["last"])
+
     def test_focus_type_and_clear(self):
         c = self.c
         password = {"target": "login.password"}
@@ -677,6 +698,24 @@ class Playtest(unittest.TestCase):
         with self.assertRaisesRegex(Error, "NOT_ACTIONABLE") as blocked:
             execute(c, "click", {"target": behind["ref"]})
         self.assertEqual(blocked.exception.data["blockers"][0]["ref"], front["ref"])
+        with self.assertRaisesRegex(Error, "TIMEOUT") as timeout:
+            execute(
+                c,
+                "wait",
+                {
+                    "target": behind["ref"],
+                    "presence": "actionable",
+                    "timeout": 0,
+                    "path": "player.x",
+                    "equals": 1001,
+                },
+            )
+        info = timeout.exception.data
+        self.assertEqual(info["expected"]["equals"], 1001)
+        self.assertEqual(info["last"]["value"], 1000)
+        self.assertEqual(
+            info["last"]["candidates"][0]["blockers"][0]["ref"], front["ref"]
+        )
         execute(c, "click", {"target": front["ref"]})
         c.request("step")
         self.assertTrue(

@@ -286,6 +286,79 @@ def match(obs, params):
     return False
 
 
+def condition_failure(obs, params, consecutive, settle):
+    """Explain the last sample without issuing another input or observation."""
+    expected = {
+        k: params[k]
+        for k in (
+            "screen",
+            "path",
+            "equals",
+            "event",
+            "since",
+            "target",
+            "is",
+            "presence",
+            "gone",
+        )
+        if k in params
+    }
+    expected["stable_ticks"] = params.get("stable_ticks", 1)
+    last = {**small(obs), "stable_ticks": consecutive}
+    if settle:
+        expected["unchanged_revision"] = True
+        last["revision"] = obs["revision"]
+    if "event" in params:
+        last["cursor"] = obs["event_count"]
+        last["recent_events"] = [row["kind"] for row in obs["events"][-8:]]
+    if "target" in params:
+        nodes = select(obs, params["target"], True, include_hidden=True)
+        if not params.get("gone"):
+            expected.setdefault("presence", "visible")
+        last["matches"] = len(nodes)
+        last["candidates"] = [
+            {**node, "blockers": layout(obs, node)["blockers"]} for node in nodes[:4]
+        ]
+        last["presence"] = (
+            "absent"
+            if not nodes
+            else "visible"
+            if any(n["visible"] for n in nodes)
+            else "hidden"
+        )
+        if not nodes and isinstance(params["target"], str):
+            import difflib
+
+            last["similar_keys"] = difflib.get_close_matches(
+                params["target"], [n["key"] for n in obs["nodes"] if n["key"]]
+            )
+    if "path" in params:
+        try:
+            last["value"] = property_at(obs, params["path"])
+        except Error:
+            last["unavailable"] = True
+    # Expected login text is caller-supplied and may contain credentials.
+    if (
+        obs["screen"] == "login"
+        or params.get("screen") == "login"
+        or any(
+            n["key"] in ("login.username", "login.password")
+            for n in last.get("candidates", [])
+        )
+    ):
+        for field in ("is", "target"):
+            if isinstance(expected.get(field), dict):
+                expected[field] = {
+                    k: ("[redacted]" if k in ("value", "text", "name") else v)
+                    for k, v in expected[field].items()
+                }
+        if "equals" in expected and not isinstance(
+            expected["equals"], (bool, int, float, type(None))
+        ):
+            expected["equals"] = "[redacted]"
+    return {"expected": expected, "last": last}
+
+
 def wait(c, params, once=False, settle=False):
     if not settle:
         validate_condition(params)
@@ -314,26 +387,10 @@ def wait(c, params, once=False, settle=False):
         last_tick = obs["tick"]
         previous = obs["revision"]
         if once or time.monotonic() >= until or index == 5999:
-            last = {**small(obs), "stable_ticks": consecutive}
-            if "target" in params:
-                nodes = select(obs, params["target"], True, include_hidden=True)
-                last["candidates"] = nodes[:4]
-                last["presence"] = (
-                    "absent"
-                    if not nodes
-                    else "visible"
-                    if any(n["visible"] for n in nodes)
-                    else "hidden"
-                )
-            if "path" in params:
-                try:
-                    last["value"] = property_at(obs, params["path"])
-                except Error:
-                    last["unavailable"] = True
             raise Error(
                 "ASSERTION" if once else "STEP_LIMIT" if index == 5999 else "TIMEOUT",
-                last=last,
                 attempts=index + 1,
+                **condition_failure(obs, params, consecutive, settle),
             )
 
 

@@ -156,7 +156,8 @@ def launch(options):
         binary = build(blood, log)
         process = subprocess.Popen(
             [binary, *args],
-            cwd=ROOT / "blood",
+            # Settings and relative profile files belong to this session.
+            cwd=private(directory / "runtime"),
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,

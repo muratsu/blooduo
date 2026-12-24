@@ -3,8 +3,9 @@
 import time
 from pathlib import Path
 
-from client import Client, Error, atomic, digest, launch, load
-from commands import COMMANDS, failure_evidence, compare, execute, validate_comparison
+from client import Client, Error, atomic, digest, launch
+from commands import failure_evidence, compare, execute
+from scenario_validation import read_scenario
 
 
 def fingerprint(o):
@@ -105,54 +106,7 @@ def replay_step(client, version, index, previous, step, params):
 
 
 def run(file, **overrides):
-    spec = load(file)
-    if (
-        not isinstance(spec, dict)
-        or spec.get("version") != 1
-        or spec.get("fingerprint_version", 1) not in (1, 2)
-        or not isinstance(spec.get("steps"), list)
-        or len(spec["steps"]) > 1000
-    ):
-        raise Error("INVALID_SCENARIO")
-    for index, step in enumerate(spec["steps"]):
-        if (
-            not isinstance(step, dict)
-            or step.get("method") not in COMMANDS
-            or not isinstance(step.get("params", {}), dict)
-        ):
-            raise Error("INVALID_STEP", index=index)
-        if step["method"] in (
-            "credentials",
-            "stop",
-            "batch",
-            "resume",
-        ) or "output" in step.get("params", {}):
-            raise Error("UNSUPPORTED_SCENARIO_STEP", index=index)
-        if "baseline" in step and step["method"] not in ("screenshot", "observe"):
-            raise Error("EXPECTED_SCREENSHOT", index=index)
-        if {
-            "masks",
-            "threshold",
-            "allow_pixels",
-        } & step.keys() and "baseline" not in step:
-            raise Error("MISSING_BASELINE", index=index)
-        if "baseline" in step:
-            if (
-                not isinstance(step["baseline"], str)
-                or not step["baseline"]
-                or step.get("params", {}).get("raw")
-                or "if_changed" in step.get("params", {})
-            ):
-                raise Error("INVALID_BASELINE", index=index)
-            try:
-                validate_comparison(
-                    step.get("masks", []),
-                    step.get("threshold", 0),
-                    step.get("allow_pixels", 0),
-                )
-            except Error as exc:
-                exc.data["index"] = index
-                raise
+    spec = read_scenario(file)
     options = {k: spec[k] for k in ("width", "height", "data_dir") if k in spec}
     info = launch({**options, **overrides})
     with Client(info["session"]) as c:

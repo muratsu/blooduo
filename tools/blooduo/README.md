@@ -114,6 +114,44 @@ logs and game state as private. Input can transiently contain plaintext.
 Use `--read-only` with a bounded timeout for inspection, since it also
 blocks the remote stop command.
 
+## Validate a scenario before launch
+
+```sh
+tools/blooduo/blooduo validate tests/automation/container.json
+```
+
+`validate` reads the scenario without building or launching a client.
+`test`, `replay` and each suite worker apply the same checks before starting
+the scenario. A version 1 file contains up to 1,000 steps. For example,
+
+```json
+{
+  "version": 1,
+  "fixture": "gump",
+  "steps": [
+    {"method": "wait", "params": {"target": "gump.7.34.checkbox.21", "presence": "actionable"}},
+    {"method": "uncheck", "params": {"target": "gump.7.34.checkbox.21"}},
+    {"method": "expect", "params": {"target": "gump.7.34.checkbox.21", "is": {"checked": false}}}
+  ]
+}
+```
+
+Validation checks JSON syntax, duplicate fields, versions, fixtures,
+parameter names and types, input limits, wait conditions, and baseline
+file existence. A step error includes the zero-based `index` and, when
+applicable, the offending `field`. Control existence, reachability and
+actual screenshot dimensions require a running client.
+
+For a failed `wait` or `expect`, compare `expected` with `last`. The last
+sample includes the requested state value or an unavailable flag, up to
+four matching controls with blockers, and recent event kinds for event
+conditions. A missing string target can include similar keys. Login text
+expectations are masked in diagnostics.
+
+Each launched client uses its own `runtime/` working directory inside
+the session directory. Relative settings and profile writes stay there.
+Pass `--data-dir` to point the client at installed assets.
+
 ## Regression checks
 
 ```sh

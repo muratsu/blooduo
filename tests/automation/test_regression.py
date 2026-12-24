@@ -5,14 +5,16 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools/blooduo"
 sys.path.insert(0, str(TOOLS))
 from client import Error
-from commands import compare
+from commands import COMMANDS, compare
 from scenario import run
+from scenario_validation import RULES, read_scenario
 
 
 class Regression(unittest.TestCase):
@@ -24,6 +26,61 @@ class Regression(unittest.TestCase):
         self.actual = self.root / "actual.png"
         self.diff = self.root / "diff.png"
         self.spec = self.root / "scenario.json"
+
+    def test_all_commands_have_scenario_policy(self):
+        self.assertEqual(
+            set(COMMANDS) - RULES.keys(), {"credentials", "stop", "resume", "batch"}
+        )
+        self.assertTrue(RULES.keys() <= set(COMMANDS))
+        for file in Path(__file__).parent.glob("*.json"):
+            self.assertTrue(read_scenario(file)["steps"])
+
+    @patch("scenario.launch")
+    def test_late_validation_error_never_launches(self, launch):
+        invalid = [
+            {"method": "click", "params": {"targte": "login.submit"}},
+            {"method": "move", "params": {"target": "window", "to": [1, True]}},
+            {"method": "step", "params": {"count": 6001}},
+            {"method": "step", "params": {"count": True}},
+            {"method": "wait", "params": {"target": "login.submit", "timeout": -1}},
+            {"method": "expect", "params": {"path": "player.x"}},
+            {"method": "scroll", "params": {"target": "list", "button": "left"}},
+            {"method": "fill", "params": {"target": "field", "text": "é" * 2050}},
+            {"method": "credentials"},
+            {"method": "screenshot", "params": {"output": "ignored.png"}},
+            {"method": "screenshot", "baseline": "missing.png"},
+            {"method": "press", "params": {"key": "typo+X"}},
+            {"method": "world", "params": {"limit": 513}},
+            {
+                "method": "hover",
+                "params": {"target": {"ancestor": {"ancestor": "window"}}},
+            },
+        ]
+        for step in invalid:
+            with self.subTest(method=step["method"]):
+                self.spec.write_text(
+                    json.dumps({"version": 1, "steps": [{"method": "step"}, step]})
+                )
+                with self.assertRaises(Error) as err:
+                    run(self.spec)
+                self.assertEqual(err.exception.data["index"], 1)
+        launch.assert_not_called()
+
+    @patch("scenario.launch")
+    def test_invalid_file_diagnostics(self, launch):
+        for raw, code in [
+            ('{"version":1,"steps":[}', "INVALID_JSON"),
+            ('{"version":1,"steps":[],"steps":[]}', "DUPLICATE_FIELD"),
+            ('{"version":1,"steps":[],"width":1e999}', "INVALID_NUMBER"),
+            ('{"version":true,"steps":[]}', "INVALID_FIELD"),
+            ('{"version":2,"steps":[]}', "INVALID_FIELD"),
+            ('{"version":1,"steps":[],"fixture":"bad"}', "INVALID_FIELD"),
+            ('{"version":1,"steps":[],"extra":true}', "UNKNOWN_FIELD"),
+        ]:
+            self.spec.write_text(raw)
+            with self.assertRaisesRegex(Error, code):
+                run(self.spec)
+        launch.assert_not_called()
 
     def test_rgba_threshold_masks_and_budget(self):
         image = Image.new("RGBA", (4, 2))
@@ -66,7 +123,10 @@ class Regression(unittest.TestCase):
             )
             return run(self.spec)
 
-        self.assertTrue(play()["steps"][0]["passed"])
+        passed = play()
+        self.assertTrue(passed["steps"][0]["passed"])
+        settings = Path(passed["directory"]) / "runtime" / "settings.json"
+        self.assertTrue(settings.is_file())
         step["allow_pixels"] = 0
         with self.assertRaisesRegex(Error, "SCENARIO_FAILED") as caught:
             play()

@@ -5,6 +5,18 @@ import struct
 from client import Error, select
 
 
+FIXTURES = (
+    "login",
+    "servers",
+    "characters",
+    "creation",
+    "world",
+    "gump",
+    "paperdoll",
+    "container",
+)
+
+
 def variable(opcode, data):
     return bytes([opcode]) + struct.pack(">H", len(data) + 3) + data
 
@@ -70,15 +82,7 @@ def fixture(client, name):
         raise Error("NEED_FRESH_CLIENT")
     if name == "login":
         return obs
-    if name not in (
-        "servers",
-        "characters",
-        "creation",
-        "world",
-        "gump",
-        "paperdoll",
-        "container",
-    ):
+    if name not in FIXTURES:
         raise Error("UNKNOWN_FIXTURE")
 
     def act(op, key, text=""):

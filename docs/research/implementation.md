@@ -124,11 +124,11 @@ Unchecked items include partial implementations and features still awaiting test
 - [x] 98. Assert text, focus, role, state, geometry and accessibility.
 - [x] 99. Assert session, world, player and inventory conditions.
 - [x] 100. Compare screenshots to approved baselines with masks and thresholds.
-- [ ] 101. Parse and validate versioned, declarative scenario files before running them.
+- [x] 101. Parse and validate versioned, declarative scenario files before running them.
 - [x] 102. Provide login, character selection, in-game and server-gump fixtures.
 - [x] 103. Run filtered suites with independent setup and cleanup.
 - [x] 104. Capture a synchronized image, tree, state and recent diagnostics on failure.
-- [ ] 105. Explain timeouts with expected and last observed values, candidates and blockers.
+- [x] 105. Explain timeouts with expected and last observed values, candidates and blockers.
 - [x] 106. Emit machine-readable results, artifact paths, durations and meaningful exit codes.
 
 ## Phase 8 — Reproduction

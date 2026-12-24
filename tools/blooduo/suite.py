@@ -7,8 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
 
-from client import HOME, ROOT, Error, atomic, load, private
+from client import HOME, ROOT, Error, atomic, private
 from scenario import run
+from scenario_validation import read_scenario
 
 
 def files(path):
@@ -26,13 +27,17 @@ def selected(paths, changed):
             packages.add(path.relative_to(ROOT / "blood/packages").parts[0])
         except ValueError:
             return paths
-    return [
-        path
-        for path in paths
-        if path in changed
-        or not load(path).get("packages")
-        or packages.intersection(load(path)["packages"])
-    ] or paths
+    plans = []
+    for path in paths:
+        try:
+            affected = read_scenario(path).get("packages")
+        except Error:
+            # Keep invalid files in the watch report until they are repaired.
+            plans.append(path)
+            continue
+        if path in changed or not affected or packages.intersection(affected):
+            plans.append(path)
+    return plans or paths
 
 
 def suite(path, jobs=1, watch=False):
