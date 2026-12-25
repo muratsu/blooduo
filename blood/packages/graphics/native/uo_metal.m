@@ -21,6 +21,7 @@
 #define UO_METAL_HAS_SIGNPOSTS 0
 #endif
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,6 +79,47 @@ static NSWindow *uo_metal_find_window(void) {
     for (NSWindow *cand in wins) {
         if ([cand isKindOfClass:[NSPanel class]] || !cand.contentView) continue;
         return cand;
+    }
+    return nil;
+}
+
+// Supplemental native pointer events for right/other mouse buttons. The pinned
+// `pkg/ui` AppKit host only translates left-button events into HostEvents and
+// forwards right/other events to NSApp; this guarded adapter observes those
+// dispatched events and queues button identity + logical point coordinates for
+// `UiWindowBackend.poll_events` to merge into the backend-neutral stream.
+#define UO_POINTER_QUEUE_CAP 128u
+typedef struct UoNativePointerEvent {
+    uint32_t kind;   // 1 down, 2 up, 3 drag/move
+    uint32_t button; // 1 right, 2 middle, 3 XButton1, 4 XButton2
+    int32_t x16;
+    int32_t y16;
+    uint32_t mods;
+} UoNativePointerEvent;
+
+static pthread_mutex_t uo_pointer_mu = PTHREAD_MUTEX_INITIALIZER;
+static UoNativePointerEvent uo_pointer_queue[UO_POINTER_QUEUE_CAP];
+static uint32_t uo_pointer_head = 0u;
+static uint32_t uo_pointer_tail = 0u;
+static id uo_pointer_monitor = nil;
+static bool uo_pointer_monitor_tried = false;
+
+static uint32_t uo_native_translate_mods(NSEventModifierFlags flags) {
+    uint32_t m = 0u;
+    if (flags & NSEventModifierFlagCommand) m |= 1u;
+    if (flags & NSEventModifierFlagShift)   m |= 2u;
+    if (flags & NSEventModifierFlagOption)  m |= 4u;
+    if (flags & NSEventModifierFlagControl) m |= 8u;
+    return m;
+}
+
+static NSView *uo_find_ui_metal_view(NSView *view) {
+    if (!view) return nil;
+    if ([NSStringFromClass(view.class) isEqualToString:@"UiMetalView"]) return view;
+    NSArray<NSView *> *subs = view.subviews;
+    for (NSUInteger i = 0u; i < subs.count; i++) {
+        NSView *found = uo_find_ui_metal_view(subs[i]);
+        if (found) return found;
     }
     return nil;
 }
@@ -226,6 +268,88 @@ int64_t uo_metal_window_set_fullscreen(uint64_t host, uint64_t fullscreen) {
         [win toggleFullScreen:nil];
         return 1;
     }
+}
+
+static void uo_pointer_queue_push(uint32_t kind, uint32_t button, int32_t x16, int32_t y16, uint32_t mods) {
+    pthread_mutex_lock(&uo_pointer_mu);
+    uint32_t next = (uo_pointer_tail + 1u) % UO_POINTER_QUEUE_CAP;
+    if (next != uo_pointer_head) {
+        uo_pointer_queue[uo_pointer_tail] = (UoNativePointerEvent){
+            .kind = kind, .button = button, .x16 = x16, .y16 = y16, .mods = mods,
+        };
+        uo_pointer_tail = next;
+    }
+    pthread_mutex_unlock(&uo_pointer_mu);
+}
+
+static void uo_native_pointer_observe(NSEvent *e, uint32_t kind, uint32_t button) {
+    if (!e || !e.window) return;
+    NSWindow *win = e.window;
+    NSView *root = win.contentView;
+    if (!root) return;
+    NSView *metal = uo_find_ui_metal_view(root);
+    if (!metal) return;
+    NSPoint win_pt = e.locationInWindow;
+    NSPoint root_pt = [root convertPoint:win_pt fromView:nil];
+    NSView *hit = [root hitTest:root_pt];
+    if (hit != nil && hit != metal && ![hit isDescendantOf:metal]) return;
+    NSPoint pt = [metal convertPoint:win_pt fromView:nil];
+    int32_t x16 = (int32_t)lround((double)pt.x * 16.0);
+    int32_t y16 = (int32_t)lround((double)pt.y * 16.0);
+    uo_pointer_queue_push(kind, button, x16, y16, uo_native_translate_mods(e.modifierFlags));
+}
+
+static void uo_pointer_monitor_install(void) {
+    if (uo_pointer_monitor_tried || ![NSThread isMainThread]) return;
+    uo_pointer_monitor_tried = true;
+    NSEventMask mask = NSEventMaskRightMouseDown | NSEventMaskRightMouseUp
+        | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDown
+        | NSEventMaskOtherMouseUp | NSEventMaskOtherMouseDragged;
+    @autoreleasepool {
+        id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *e) {
+            NSEventType t = e.type;
+            if (t == NSEventTypeRightMouseDown) {
+                uo_native_pointer_observe(e, 1u, 1u);
+            } else if (t == NSEventTypeRightMouseUp) {
+                uo_native_pointer_observe(e, 2u, 1u);
+            } else if (t == NSEventTypeRightMouseDragged) {
+                uo_native_pointer_observe(e, 3u, 1u);
+            } else if (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp
+                || t == NSEventTypeOtherMouseDragged) {
+                NSInteger raw = e.buttonNumber;
+                uint32_t button = raw == 2 ? 2u : (raw == 3 ? 3u : (raw >= 4 ? 4u : 0u));
+                if (button != 0u) {
+                    uint32_t kind = t == NSEventTypeOtherMouseDown ? 1u
+                        : (t == NSEventTypeOtherMouseUp ? 2u : 3u);
+                    uo_native_pointer_observe(e, kind, button);
+                }
+            }
+            return e;
+        }];
+        uo_pointer_monitor = monitor ? [monitor retain] : nil;
+    }
+}
+
+uint64_t uo_metal_pointer_event_pop(uint32_t *out) {
+    if (!out) return 0u;
+    uo_pointer_monitor_install();
+    UoNativePointerEvent ev;
+    uint64_t ok = 0u;
+    pthread_mutex_lock(&uo_pointer_mu);
+    if (uo_pointer_head != uo_pointer_tail) {
+        ev = uo_pointer_queue[uo_pointer_head];
+        uo_pointer_head = (uo_pointer_head + 1u) % UO_POINTER_QUEUE_CAP;
+        ok = 1u;
+    }
+    pthread_mutex_unlock(&uo_pointer_mu);
+    if (ok) {
+        out[0] = ev.kind;
+        out[1] = ev.button;
+        out[2] = (uint32_t)ev.x16;
+        out[3] = (uint32_t)ev.y16;
+        out[4] = ev.mods;
+    }
+    return ok;
 }
 
 // The game host is a single AppKit window. Keep cursor updates off the GPU

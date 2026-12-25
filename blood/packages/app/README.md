@@ -228,7 +228,8 @@ flow, and audio event delivery.
 server-selection, character-selection and three-page character-creation screens share one
 `classicuo.ui.Ui` tree, synced every frame from `Session.login_info()`, `servers()`,
 `characters()`/`character_names()`, `cities()`, features and popup messages. Window mouse
-move/down/up/double-click/wheel/key/text events are hit-tested by `LoginUi` handlers and
+move/down/up/double-click/wheel/key/text events (including right, middle, Ctrl-click
+secondary and X1/X2 buttons mapped through `classicuo.input.MouseButtonType`) are hit-tested by `LoginUi` handlers and
 drained `LoginUiAction`s are applied through `LoginUi.apply_action`/`Session.request_action`
 (Connect, SelectServer, SelectCharacter, DeleteCharacter, StartCharacterCreation,
 CreateCharacter, Back, Quit, popup dismissal, settings/audio hooks). Resizes update both the

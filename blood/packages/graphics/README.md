@@ -11,10 +11,14 @@ concrete backends and a real-window adapter:
   hue/lighting modes (exact when a 512x1024 hue LUT is uploaded).
 - **`UiWindowBackend`** — `pkg/ui` native window adapter: uploads a `SoftwareFrame` as
   an RGBA image, presents it through a one-node `ui.Scene`, and normalizes
-  `ui.engine.HostEvent`s into `WindowEvent`s. Requires `ui.WindowHost` (FFI).
-  `WindowEffect` covers native borderless (`SetBorderless`), zoom/maximize/restore
-  (`Maximize`/`Restore`), explicit fullscreen (`SetFullscreen`) and the existing
-  logical-size/min-size/position/visibility/fullscreen-toggle operations.
+  `ui.engine.HostEvent`s into `WindowEvent`s. Right/middle/extra buttons are decoded
+  from host button bits (Ctrl+left maps to a secondary click on macOS), and a small
+  guarded AppKit local-monitor adapter in `native/uo_metal.m` supplements right/other
+  mouse down/up/drag events that pinned `pkg/ui` forwards to `NSApp`. Requires
+  `ui.WindowHost` and `NativeMetal` (FFI). `WindowEffect` covers native borderless
+  (`SetBorderless`), zoom/maximize/restore (`Maximize`/`Restore`), explicit fullscreen
+  (`SetFullscreen`) and the existing logical-size/min-size/position/visibility/fullscreen-toggle
+  operations.
 - **`HeadlessWindow`** — in-memory `WindowBackend` for event-loop/present tests in CI.
 
 ### Native macOS window state shim

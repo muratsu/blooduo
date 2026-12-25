@@ -834,6 +834,27 @@ pub fn UiWindowBackend.restore_focus(mut s: UiWindowBackend) -> bool needs { ui.
     true
 }
 
+/// Pure pointer-button decoder for `ui.engine.EV_DOWN` / `EV_UP` mods: button
+/// bits 16..17 select right/middle; Ctrl+left becomes a secondary click on macOS.
+pub fn host_pointer_button(mods: u32) -> PointerButton {
+    let raw = (mods >> ui.engine.BUTTON_SHIFT) & 3u32
+    if raw == 1u32 {
+        return .Right
+    }
+    if raw == 2u32 {
+        return .Middle
+    }
+    if raw == 3u32 {
+        return .Left
+    }
+    // Host modifier bit 3 is Ctrl on macOS.
+    if (mods & 8u32) != 0u32 {
+        .Right
+    } else {
+        .Left
+    }
+}
+
 /// Pure `ui.engine.HostEvent` -> `WindowEvent` mapping shared by real-window polling
 /// and deterministic tests. Returns `.None` for host event kinds the game ignores.
 pub fn host_event_to_window_event(ev: ui.engine.HostEvent) -> Option<WindowEvent> {
@@ -851,9 +872,9 @@ pub fn host_event_to_window_event(ev: ui.engine.HostEvent) -> Option<WindowEvent
     } else if kind == ui.engine.EV_MOVE {
         .Some(.Move { x, y })
     } else if kind == ui.engine.EV_DOWN {
-        .Some(.ButtonDown { button: button_of(mods), x, y })
+        .Some(.ButtonDown { button: host_pointer_button(mods), x, y })
     } else if kind == ui.engine.EV_UP {
-        .Some(.ButtonUp { button: button_of(mods), x, y })
+        .Some(.ButtonUp { button: host_pointer_button(mods), x, y })
     } else if kind == ui.engine.EV_SCROLL {
         .Some(.Wheel { dx: x, dy: y })
     } else if kind == ui.engine.EV_KEY {
@@ -877,6 +898,11 @@ pub fn host_event_to_window_event(ev: ui.engine.HostEvent) -> Option<WindowEvent
     } else {
         .None
     }
+}
+
+/// Compatibility alias for the pure host-event mapping.
+pub fn host_event_window_event(ev: ui.engine.HostEvent) -> Option<WindowEvent> {
+    host_event_to_window_event(ev)
 }
 
 /// Drains pending host events, mapping the `ui.engine.EV_*` wire kinds into
@@ -907,6 +933,7 @@ pub fn UiWindowBackend.poll_events(
     for i in 0..n {
         map_host_event(mut s, evs[i], mut out)
     }
+    drain_native_pointer_events(mut out)
     n
 }
 
@@ -921,7 +948,7 @@ pub fn UiWindowBackend.poll_events_live(
     mut s: UiWindowBackend,
     wait_ms: u64,
     mut out: Vec<WindowEvent>,
-) -> u64 needs { ui.WindowHost } {
+) -> u64 needs { ui.WindowHost, NativeMetal } {
     if !s.open || !s.sh.is_open() {
         return 0
     }
@@ -935,9 +962,20 @@ pub fn UiWindowBackend.poll_events_live(
         mut s.scene,
         ui.OutlineText {},
     )
+    if s.probe_native_state() is .Some(state) {
+        let changed = match s.native_state {
+            .Some(prev) => prev != state,
+            .None => true,
+        }
+        if changed {
+            s.native_state = .Some(state)
+            out.push(state.to_event())
+        }
+    }
     for i in 0..n {
         map_host_event(mut s, evs[i], mut out)
     }
+    drain_native_pointer_events(mut out)
     let vp = ui.Scene.vp(s.scene)
     if ui_live_resize_from_scene(prev_scene_w, prev_scene_h, vp.w, vp.h) is .Some(next) {
         s.scene_width = next.0
@@ -975,6 +1013,37 @@ priv fn button_of(mods: u32) -> PointerButton {
         1u32 => .Right
         2u32 => .Middle
         _ => .Left,
+    }
+}
+
+priv fn native_pointer_button(button: u32) -> PointerButton {
+    match button {
+        1u32 => .Right,
+        2u32 => .Middle,
+        3u32 => .XButton1,
+        4u32 => .XButton2,
+        _ => .Left,
+    }
+}
+
+priv fn drain_native_pointer_events(mut out: Vec<WindowEvent>) needs { NativeMetal } {
+    let buf: Vec<u32> = Vec.filled(8, 0u32)
+    loop {
+        let n = NativeMetal.uo_metal_pointer_event_pop(mut buf.slice_mut(0, 5))
+        if n == 0u64 {
+            break
+        }
+        let kind = buf[0]
+        let button = native_pointer_button(buf[1])
+        let x = buf[2].to_i32().to_f32() / 16.0f32
+        let y = buf[3].to_i32().to_f32() / 16.0f32
+        if kind == 1u32 {
+            out.push(.ButtonDown { button, x, y })
+        } else if kind == 2u32 {
+            out.push(.ButtonUp { button, x, y })
+        } else if kind == 3u32 {
+            out.push(.Move { x, y })
+        }
     }
 }
 
