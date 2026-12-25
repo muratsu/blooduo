@@ -24,12 +24,7 @@ either upstream changes in `anomalyco/blood` or an adapter in `blood/packages/gr
 | M6 | Display-synchronized pacing and live resize | P0 | ProMotion/refresh changes unused; resize can stutter or flash | `app/live.blood`, `app/timing_tests.blood`, `pkg/ui` display link |
 | M7 | Trackpad scroll precision and momentum | P1 | Inertial scrolling floods controls; no horizontal scroll or delta normalization | `graphics/ui_window.blood`, `app/live.blood`, `session/flows.blood` |
 | M8 | App bundle, paths and lifecycle | P1 | CLI-only launch; settings land in the current working directory | `app/live.blood`, `app/bootstrap.blood`, `configuration/profile_manager.blood` |
-| M9 | First-run setup and UO data directory | P1 | No native way to choose or change the UO install path | `app/main.blood`, `app/live.blood` |
 | M10 | CoreAudio device and route handling | P1 | Bluetooth/48 kHz devices and sleep/wake can fail silently | `audio_engine/native/aud_coreaudio.c`, `app/audio.blood` |
-| M11 | Native menus, context menus and editing services | P1 | Menu shortcuts/actions and right-click editing services are incomplete | `pkg/ui` menus, `app/live.blood`, `session/clipboard_ui.blood` |
-| M12 | Screenshots and capture locations | P1 | Captures follow the working directory and omit cursor/drag state | `app/live.blood`, `graphics/README.md`, `implementation.md` |
-| M13 | VoiceOver / accessibility export | P2 | Accessibility tree is not published to the host | `pkg/ui` a11y bridge |
-| M14 | Automated Mac verification | P2 | Native behaviour is checked manually only | `tests/automation/native_smoke.py`, `docs/research/macos-performance.md` |
 
 ## P0 — Core Mac usability
 
@@ -215,24 +210,6 @@ with its own icon and UO data setup.
   consistently.
 - Sign and notarize for Gatekeeper, and document first-launch expectations.
 
-### M9. First-run setup and UO data directory
-
-**Current.** When no UO installation is configured, the client logs `data directory not found`
-or `UO data directory ... is required` and exits. There is no native folder picker, welcome
-screen or Options control for `ultimaonlinedirectory`. ClassicUO's launcher prompts for the UO
-install path on first run.
-
-**Parity target.** A new Mac user can point the client at their UO installation without editing
-JSON or remembering a CLI flag.
-
-**Work.**
-
-- Add a first-run or missing-data screen/native `NSOpenPanel` flow and an Options entry to
-  change the UO data directory.
-- Validate the selected directory using the existing asset inspection path and persist the
-  result in settings.
-- Show actionable errors in-window instead of console-only failures when validation fails.
-
 ### M10. CoreAudio device and route handling
 
 **Current.** `audio_engine/native/aud_coreaudio.c` opens an `AudioQueue` on the default output
@@ -251,73 +228,3 @@ devices, hot-plugging and sleep/wake, and failures are visible to the user.
 - Handle sleep/wake and audio interruptions without counting recovery as sustained underruns.
 - Surface audio backend/device fallback in logs, perf output and ideally the options UI.
 - Test with Bluetooth, 48 kHz output, hot-plug and a long idle session.
-
-### M11. Native menus, context menus and editing services
-
-**Current.** `pkg/ui` installs generic App/Edit/View/Window menus, but the game view does not
-implement the responder actions (`cut:`, `copy:`, `paste:`, `selectAll:`, `undo:`, `redo:`) the
-Edit items target. Blooduo handles Cmd shortcuts through its own key routing and its session
-clipboard, which covers chat/login/server-gump `StbTextBox` cases, but standard menu actions
-and right-click context menus are not consistently backed across books, inspector, macro and
-label editors. Clipboard read/write is also implemented separately in `uo_metal.m` and the
-`pkg/ui` host clipboard API.
-
-**Parity target.** Standard Mac text-editing affordances work wherever text is editable, and
-the menu bar exposes game-relevant commands (Options, Screenshot, Full Screen state, About)
-with the app named BloodUO.
-
-**Work.**
-
-- Back the Edit menu and right-click context menus with real text-editing actions for all
-  editable controls, or explicitly limit and document which editors support them.
-- Audit clipboard handling (copy/cut/paste/select-all/undo/redo, password-field restrictions,
-  multi-line normalization) across every text surface.
-- Unify clipboard access on one host API and add BloodUO-specific menu items and app naming.
-
-### M12. Screenshots and capture locations
-
-**Current.** PrintScreen writes under `./Data/Client/Screenshots`, which shares the cwd problem
-in M8. The implementation checklist still has open items for capturing the game cursor,
-drag/targeting indicators and masking sensitive regions before export (`implementation.md`
-items 59 and 66). Captures are also logical-resolution on Retina until M4 is fixed.
-
-**Parity target.** Screenshots land in the standard user data folder, match what is on screen
-(including cursor/indicators where enabled), and never leak password or credential pixels
-through automation exports.
-
-**Work.**
-
-- Move screenshot output under the resolved application data directory and make the path
-  configurable.
-- Add cursor/drag/targeting capture options and document their defaults.
-- Finish the redaction/masking checklist before enabling automated capture export of login
-  states.
-
-## P2 — Quality and verification
-
-### M13. VoiceOver and accessibility export
-
-**Current.** `pkg/ui` exposes `Window.push_a11y` / `Window.flush_a11y`, but blooduo never
-publishes its normalized UI tree to the native accessibility bridge, so VoiceOver sees an
-opaque game window.
-
-**Work.** If Mac accessibility is a goal, project the existing automation tree (roles, names,
-bounds, actions) into `pkg/ui` accessibility nodes and add a VoiceOver smoke script. This is a
-stretch goal relative to ClassicUO parity.
-
-### M14. Automated Mac verification
-
-**Current.** `tests/automation/native_smoke.py` is a manual script requiring Python 3.11+ and
-Pillow (the development machine in this audit only had Python 3.9). The macOS performance
-document states that hardware-dependent scenarios (long Metal/Retina/ProMotion/sleep sessions)
-are defined but not run on a baseline Mac, and there is no macOS native CI job for blooduo.
-
-**Work.**
-
-- Add a macOS runner job or documented local command that runs `blood check`/`blood test` and
-  the native window smoke tests.
-- Script the scenarios defined in [macos-performance.md](macos-performance.md): resize,
-  fullscreen, 1×/2× display move, 60/120 Hz pacing, minimize/resume, audio route change and
-  quit-while-in-game persistence.
-- Record a manual pre-release checklist for physical pointer, trackpad, keyboard-layout and
-  VoiceOver checks that automation cannot cover.
