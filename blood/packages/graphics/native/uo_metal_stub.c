@@ -10,6 +10,17 @@ uint64_t uo_metal_cursor_select(uint16_t graphic, float scale) { (void)graphic; 
 void uo_metal_cursor_load(uint16_t graphic, uint32_t w, uint32_t h, const uint32_t *pixels, size_t len) {
     (void)graphic; (void)w; (void)h; (void)pixels; (void)len;
 }
+int64_t uo_metal_window_state(uint64_t host, int64_t *out, size_t out_len) {
+    (void)host; (void)out; (void)out_len; return 0;
+}
+int64_t uo_metal_window_set_borderless(uint64_t host, uint64_t borderless) {
+    (void)host; (void)borderless; return 0;
+}
+int64_t uo_metal_window_maximize(uint64_t host) { (void)host; return 0; }
+int64_t uo_metal_window_restore(uint64_t host) { (void)host; return 0; }
+int64_t uo_metal_window_set_fullscreen(uint64_t host, uint64_t fullscreen) {
+    (void)host; (void)fullscreen; return 0;
+}
 uint64_t uo_metal_available(void) { return 0u; }
 uint64_t uo_metal_create(uint32_t width, uint32_t height) { (void)width; (void)height; return 0u; }
 void uo_metal_destroy(uint64_t handle) { (void)handle; }

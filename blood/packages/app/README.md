@@ -281,6 +281,34 @@ pacing on a baseline Mac. Hardware-only checks (resize/fullscreen/Retina/ProMoti
 actual display-link cadence) still require a manual/windowed run; deterministic tests cover
 tick estimation, missed-tick math, no-display fallback, resize-forced redraws and mode selection.
 
+### Window options and native window state (`window_wiring.blood`)
+
+`AppWindowRuntime` translates controller/scene/option window changes into
+`classicuo.graphics.WindowEffect` logs and flushes them to `UiWindowBackend`.
+Borderless toggles now queue the native `SetBorderless` effect alongside the
+ClassicUO display-size/usable-position fallback; maximize/restore queue native
+`Maximize`/`Restore` (plus the logical-size fallback kept for headless hosts); fullscreen
+uses explicit `SetFullscreen` state; login/game load plans include restore/maximize/
+borderless effects. On macOS the effects drive `NSWindow` through the graphics
+`uo_metal_window_*` shim (full-size content view with hidden traffic lights/shadow for
+borderless, native `zoom:` for maximize/restore, `toggleFullScreen:` for fullscreen);
+other platforms reject the native chrome/zoom ops into `WindowEffectLog.rejected` and use
+`ui.WindowHost` operations.
+
+Native `WindowState` events emitted from `UiWindowBackend.poll_events` (and border probing
+during display-environment sync) are reconciled into `GameController`, session runtime
+(`set_window_maximized`, `sync_window_fullscreen`), profile/Options draft
+(`sync_window_borderless_state`) and live UI/surfaces, so titlebar zoom, green-button/
+Ctrl+Cmd+F fullscreen, user resize and move stay in sync without feedback toggles.
+`WindowHostGeometry.with_native_state` populates `borders_retrieved` and border insets
+from native frame-vs-content rects (scaled to physical pixels by backing scale) instead of
+assuming zero borders. Quitting while in-game persists logical window size, position,
+borderless/maximized/fullscreen settings (`is_win_fullscreen` is a BloodUO settings
+extension; ClassicUO treats fullscreen as transient) in `app8_live_finish` before
+`save_all_profile_state`. Fullscreen isn't auto-restored on startup. Hardware/AppKit
+verification is still required on a desktop Mac session; unit tests cover planning,
+state reconciliation, border scaling and exit persistence.
+
 ## Tests
 
 `blood test packages/app` covers CLI/config/asset inspection/self-check, real preloaded

@@ -213,6 +213,7 @@ pub struct UiWindowBackend {
     priv upload: UiImageUploadTracker
     priv display_tick: UiDisplayTickState
     priv live_resize_presents: u64
+    priv native_state: Option<WindowNativeState>
 }
 
 /// Opens a native dark standard `ui.Window` and prepares a one-image scene of the
@@ -237,6 +238,7 @@ pub fn UiWindowBackend.open(desc: WindowDesc) -> UiWindowBackend needs { ui.Wind
         upload: UiImageUploadTracker.new(),
         display_tick: UiDisplayTickState.new(),
         live_resize_presents: 0u64,
+        native_state: Option<WindowNativeState>.None,
     }
 }
 
@@ -695,6 +697,100 @@ pub fn UiWindowBackend.toggle_fullscreen(mut s: UiWindowBackend) -> bool needs {
     ui.WindowHost.toggle_fullscreen(s.sh.host_handle()) == 1u64
 }
 
+/// Queries native NSWindow state (borderless/zoom/fullscreen/frame/content/borders)
+/// through the guarded macOS shim. Returns `.None` on headless, non-Apple, or when no
+/// AppKit window is available.
+pub fn UiWindowBackend.probe_native_state(
+    s: UiWindowBackend,
+) -> Option<WindowNativeState> needs { ui.WindowHost, NativeMetal } {
+    if !s.open || !s.sh.is_open() {
+        return .None
+    }
+    let slots: Vec<i64> = Vec.filled(16, 0i64)
+    let n = NativeMetal.uo_metal_window_state(s.sh.host_handle(), mut slots.slice_mut(0, 16))
+    if n < 14 || slots[0] == 0i64 {
+        return .None
+    }
+    .Some(WindowNativeState {
+        valid: true,
+        borderless: slots[1] != 0i64,
+        maximized: slots[2] != 0i64,
+        fullscreen: slots[3] != 0i64,
+        frame_x: slots[4].to_i32(),
+        frame_y: slots[5].to_i32(),
+        frame_width: slots[6].to_i32(),
+        frame_height: slots[7].to_i32(),
+        content_width: slots[8].to_i32(),
+        content_height: slots[9].to_i32(),
+        border_top: slots[10].to_i32(),
+        border_left: slots[11].to_i32(),
+        border_right: slots[12].to_i32(),
+        border_bottom: slots[13].to_i32(),
+    })
+}
+
+/// Applies native borderless chrome (full-size content view with hidden traffic
+/// lights/shadow; false/headless hosts reject).
+pub fn UiWindowBackend.set_borderless(
+    mut s: UiWindowBackend,
+    borderless: bool,
+) -> bool needs { ui.WindowHost, NativeMetal } {
+    if !s.open || !s.sh.is_open() {
+        return false
+    }
+    let flag = if borderless { 1u64 } else { 0u64 }
+    let ok = NativeMetal.uo_metal_window_set_borderless(s.sh.host_handle(), flag) != 0
+    if ok {
+        s.native_state = Option<WindowNativeState>.None
+    }
+    ok
+}
+
+/// Native OS maximize/zoom (`NSWindow zoom:`). Returns false on unsupported hosts.
+pub fn UiWindowBackend.maximize(
+    mut s: UiWindowBackend,
+) -> bool needs { ui.WindowHost, NativeMetal } {
+    if !s.open || !s.sh.is_open() {
+        return false
+    }
+    let ok = NativeMetal.uo_metal_window_maximize(s.sh.host_handle()) != 0
+    if ok {
+        s.native_state = Option<WindowNativeState>.None
+    }
+    ok
+}
+
+/// Native OS restore from zoom. Returns false on unsupported hosts.
+pub fn UiWindowBackend.restore(
+    mut s: UiWindowBackend,
+) -> bool needs { ui.WindowHost, NativeMetal } {
+    if !s.open || !s.sh.is_open() {
+        return false
+    }
+    let ok = NativeMetal.uo_metal_window_restore(s.sh.host_handle()) != 0
+    if ok {
+        s.native_state = Option<WindowNativeState>.None
+    }
+    ok
+}
+
+/// Sets native fullscreen to the requested state (`NSWindow toggleFullScreen:` only
+/// when the state differs). Returns false on unsupported hosts.
+pub fn UiWindowBackend.set_fullscreen(
+    mut s: UiWindowBackend,
+    fullscreen: bool,
+) -> bool needs { ui.WindowHost, NativeMetal } {
+    if !s.open || !s.sh.is_open() {
+        return false
+    }
+    let flag = if fullscreen { 1u64 } else { 0u64 }
+    let ok = NativeMetal.uo_metal_window_set_fullscreen(s.sh.host_handle(), flag) != 0
+    if ok {
+        s.native_state = Option<WindowNativeState>.None
+    }
+    ok
+}
+
 /// Moves the native window's screen origin when the host advertises
 /// `CAP_PANEL_ORIGIN`; false on unsupported hosts.
 pub fn UiWindowBackend.set_position(mut s: UiWindowBackend, x: i32, y: i32) -> bool needs { ui.WindowHost } {
@@ -709,9 +805,13 @@ pub fn UiWindowBackend.set_position(mut s: UiWindowBackend, x: i32, y: i32) -> b
 pub fn UiWindowBackend.apply_effect(
     mut s: UiWindowBackend,
     effect: WindowEffect,
-) -> bool needs { ui.WindowHost } {
+) -> bool needs { ui.WindowHost, NativeMetal } {
     match effect {
         .ToggleFullscreen => s.toggle_fullscreen(),
+        .SetFullscreen { fullscreen } => s.set_fullscreen(fullscreen),
+        .SetBorderless { borderless } => s.set_borderless(borderless),
+        .Maximize => s.maximize(),
+        .Restore => s.restore(),
         .SetLogicalSize { width, height } => s.set_logical_size(width, height),
         .SetMinSize { width, height } => s.set_min_size(width.to_f32(), height.to_f32()),
         .SetPosition { x, y } => s.set_position(x, y),
@@ -780,17 +880,30 @@ pub fn host_event_to_window_event(ev: ui.engine.HostEvent) -> Option<WindowEvent
 }
 
 /// Drains pending host events, mapping the `ui.engine.EV_*` wire kinds into
-/// backend-neutral `WindowEvent`s and appending them to `out`.
+/// backend-neutral `WindowEvent`s and appending them to `out`. Native NSWindow
+/// state changes (titlebar zoom, fullscreen, user resize/move) are polled through
+/// `probe_native_state` and emitted as a `WindowState` event before host events
+/// when they differ from the last observed snapshot.
 pub fn UiWindowBackend.poll_events(
     mut s: UiWindowBackend,
     wait_ms: u64,
     mut out: Vec<WindowEvent>,
-) -> u64 needs { ui.WindowHost } {
+) -> u64 needs { ui.WindowHost, NativeMetal } {
     if !s.open || !s.sh.is_open() {
         return 0
     }
     let evs: Vec<ui.engine.HostEvent> = Vec.filled(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let n = ui.Window.poll(s.sh, wait_ms, mut evs.slice_mut(0, 32))
+    if s.probe_native_state() is .Some(state) {
+        let changed = match s.native_state {
+            .Some(prev) => prev != state,
+            .None => true,
+        }
+        if changed {
+            s.native_state = .Some(state)
+            out.push(state.to_event())
+        }
+    }
     for i in 0..n {
         map_host_event(mut s, evs[i], mut out)
     }

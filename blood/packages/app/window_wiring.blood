@@ -4,10 +4,15 @@
 // Boundary notes:
 // - `WindowHost` supports fullscreen toggle, logical/min content size, visibility,
 //   display metrics and (capability-gated) panel origin movement.
-// - Borderless chrome and OS maximize/restore are not exposed by `WindowHost`. Those
-//   actions are always applied to the `GameController` model and approximated with
-//   the available logical-size/display-bounds + `set_panel_origin` effects; the
-//   backend records unsupported calls in `WindowEffectLog.rejected`.
+// - Native borderless chrome and OS maximize/restore are supplied by the guarded
+//   macOS adapter (`uo_metal_window_*` in `packages/graphics/native/uo_metal.m`)
+//   through `UiWindowBackend` effects/state queries. The controller model still
+//   queues compatible logical-size/position effects so deterministic/headless
+//   hosts keep the legacy planning shape; unsupported native ops are recorded in
+//   `WindowEffectLog.rejected`.
+// - Native NSWindow changes (titlebar zoom, fullscreen enter/exit, user
+//   resize/move) are observed through `WindowState` events and reconciled back
+//   into `GameController`, session runtime and option state.
 // - OptionsGump game-window size/position/full-size effects are viewport-gump state
 //   (`WorldViewportGump`) in C#, not OS window changes; they stay on the session
 //   viewport path and are intentionally not forwarded here.
@@ -116,10 +121,53 @@ pub fn WindowHostGeometry.from_display(
     }
 }
 
+/// Replaces the estimated border sizes with native frame-vs-content borders from
+/// `WindowNativeState` and marks `borders_retrieved`. Native border insets are in
+/// logical screen points, while `WindowBorderSizes`/display bounds are physical
+/// pixels, so they are scaled by the backing scale.
+pub fn WindowHostGeometry.with_native_state(
+    mut g: WindowHostGeometry,
+    state: classicuo.graphics.WindowNativeState,
+) -> WindowHostGeometry {
+    if !state.valid {
+        return g
+    }
+    let backing = if g.window_display_scale > 0.0f32 { g.window_display_scale } else { 1.0f32 }
+    g.borders = classicuo.client.WindowBorderSizes {
+        top: app_window_round_i32(state.border_top.to_f32() * backing),
+        left: app_window_round_i32(state.border_left.to_f32() * backing),
+        right: app_window_round_i32(state.border_right.to_f32() * backing),
+        bottom: app_window_round_i32(state.border_bottom.to_f32() * backing),
+    }
+    g.borders_retrieved = true
+    g
+}
+
+pub fn app_window_physical_dim(logical: i32, dpi_scale: f32) -> i32 {
+    let scale = if dpi_scale > 0.0f32 { dpi_scale } else { 1.0f32 }
+    let v = app_window_round_i32(logical.to_f32() * scale)
+    if v < 1 { 1 } else { v }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowStateSync {
+    pub valid: bool
+    pub borderless_changed: bool
+    pub maximized_changed: bool
+    pub fullscreen_changed: bool
+    pub size_changed: bool
+    pub position_changed: bool
+    pub width: u32
+    pub height: u32
+    pub x: i32
+    pub y: i32
+}
+
 pub struct AppWindowRuntime {
     pub log: classicuo.graphics.WindowEffectLog
     pub geometry: WindowHostGeometry
     pub last_scene: Option<classicuo.scenes.SceneType>
+    pub native_state: Option<classicuo.graphics.WindowNativeState>
 }
 
 pub fn AppWindowRuntime.new(width: i32, height: i32) -> AppWindowRuntime {
@@ -127,6 +175,7 @@ pub fn AppWindowRuntime.new(width: i32, height: i32) -> AppWindowRuntime {
         log: classicuo.graphics.WindowEffectLog.new(),
         geometry: WindowHostGeometry.default(width, height),
         last_scene: .None,
+        native_state: .None,
     }
 }
 
@@ -143,7 +192,7 @@ pub fn AppWindowRuntime.note_pending_applied(mut r: AppWindowRuntime) {
 pub fn AppWindowRuntime.apply_backend(
     mut r: AppWindowRuntime,
     mut win: classicuo.graphics.UiWindowBackend,
-) -> Option<(u32, u32)> needs { ui.WindowHost } {
+) -> Option<(u32, u32)> needs { ui.WindowHost, classicuo.graphics.NativeMetal } {
     let pending = std.mem.take(mut r.log.pending)
     let applied_logical: Option<(u32, u32)> = .None
     for effect in pending {
@@ -159,6 +208,72 @@ pub fn AppWindowRuntime.apply_backend(
     applied_logical
 }
 
+/// Reconciles an observed native NSWindow state snapshot into `GameController`
+/// and the geometry borders. Returns which fields changed so the host can mirror
+/// them into session/option state.
+pub fn AppWindowRuntime.sync_native_state(
+    mut r: AppWindowRuntime,
+    mut controller: classicuo.client.GameController,
+    state: classicuo.graphics.WindowNativeState,
+) -> WindowStateSync {
+    let none = WindowStateSync {
+        valid: false,
+        borderless_changed: false,
+        maximized_changed: false,
+        fullscreen_changed: false,
+        size_changed: false,
+        position_changed: false,
+        width: 0u32,
+        height: 0u32,
+        x: 0,
+        y: 0,
+    }
+    if !state.valid {
+        return none
+    }
+    r.native_state = .Some(state)
+    r.geometry = r.geometry.with_native_state(state)
+    let logical_w = if state.content_width > 0 { state.content_width } else { controller.window_width }
+    let logical_h = if state.content_height > 0 { state.content_height } else { controller.window_height }
+    let physical_w = app_window_physical_dim(logical_w, r.geometry.dpi_scale)
+    let physical_h = app_window_physical_dim(logical_h, r.geometry.dpi_scale)
+    let borderless_changed = controller.window_borderless != state.borderless
+    if borderless_changed {
+        controller.window_borderless = state.borderless
+    }
+    let maximized_changed = controller.window_maximized != state.maximized
+    if maximized_changed {
+        controller.window_maximized = state.maximized
+    }
+    let fullscreen_changed = controller.window_fullscreen != state.fullscreen
+    if fullscreen_changed {
+        let _ = controller.set_fullscreen(state.fullscreen)
+    }
+    let size_changed = controller.window_width != physical_w || controller.window_height != physical_h
+    if size_changed {
+        controller.set_window_size(physical_w, physical_h)
+    }
+    let x = state.frame_x
+    let y = state.frame_y
+    let position_changed = controller.window_x != x || controller.window_y != y
+    if position_changed {
+        controller.window_x = x
+        controller.window_y = y
+    }
+    WindowStateSync {
+        valid: true,
+        borderless_changed,
+        maximized_changed,
+        fullscreen_changed,
+        size_changed,
+        position_changed,
+        width: if logical_w < 1 { 1u32 } else { logical_w.to_u32() },
+        height: if logical_h < 1 { 1u32 } else { logical_h.to_u32() },
+        x,
+        y,
+    }
+}
+
 pub fn AppWindowRuntime.apply_game_load_plan(
     mut r: AppWindowRuntime,
     mut controller: classicuo.client.GameController,
@@ -172,6 +287,7 @@ pub fn AppWindowRuntime.apply_game_load_plan(
     match plan.mode {
         .None => {},
         .Borderless => {
+            r.push_effect(.SetBorderless { borderless: true })
             let change = controller.set_window_borderless(
                 true,
                 r.geometry.borders,
@@ -206,10 +322,12 @@ pub fn AppWindowRuntime.apply_game_load_plan(
                 x: app_window_logical_coord(usable.x, r.geometry.dpi_scale),
                 y: app_window_logical_coord(usable.y, r.geometry.dpi_scale),
             })
+            r.push_effect(.Maximize)
         },
         .SetSize => {
             if controller.window_maximized {
                 controller.restore_window()
+                r.push_effect(.Restore)
             }
             controller.set_window_size(plan.size.x, plan.size.y)
             if plan.logical_size is .Some(logical) {
@@ -238,6 +356,7 @@ pub fn AppWindowRuntime.apply_login_load_plan(
     r.push_effect(.SetMinSize { width: min_w, height: min_h })
     if plan.restore_maximized {
         controller.restore_window()
+        r.push_effect(.Restore)
     }
     controller.set_window_size(plan.size.x, plan.size.y)
     let lw = if plan.logical_size.x < 1 { 1u32 } else { plan.logical_size.x.to_u32() }
@@ -263,6 +382,7 @@ pub fn AppWindowRuntime.apply_borderless(
     if !change.changed {
         return
     }
+    r.push_effect(.SetBorderless { borderless })
     r.push_effect(.SetLogicalSize {
         width: app_window_logical_dim(change.size.x, r.geometry.dpi_scale),
         height: app_window_logical_dim(change.size.y, r.geometry.dpi_scale),
@@ -295,7 +415,7 @@ pub fn AppWindowRuntime.apply_fullscreen(
         return
     }
     let _ = controller.set_fullscreen(fullscreen)
-    r.push_effect(.ToggleFullscreen)
+    r.push_effect(.SetFullscreen { fullscreen })
 }
 
 pub fn AppWindowRuntime.apply_maximize(
@@ -312,6 +432,7 @@ pub fn AppWindowRuntime.apply_maximize(
         x: app_window_logical_coord(usable.x, r.geometry.dpi_scale),
         y: app_window_logical_coord(usable.y, r.geometry.dpi_scale),
     })
+    r.push_effect(.Maximize)
 }
 
 pub fn AppWindowRuntime.apply_restore(
@@ -320,6 +441,7 @@ pub fn AppWindowRuntime.apply_restore(
     settings: classicuo.configuration.Settings,
 ) {
     controller.restore_window()
+    r.push_effect(.Restore)
     let logical = match settings.window_size {
         .Some(size) => size,
         .None => classicuo.configuration.Point.new(640, 480),

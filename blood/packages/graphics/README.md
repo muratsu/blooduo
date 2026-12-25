@@ -12,7 +12,38 @@ concrete backends and a real-window adapter:
 - **`UiWindowBackend`** — `pkg/ui` native window adapter: uploads a `SoftwareFrame` as
   an RGBA image, presents it through a one-node `ui.Scene`, and normalizes
   `ui.engine.HostEvent`s into `WindowEvent`s. Requires `ui.WindowHost` (FFI).
+  `WindowEffect` covers native borderless (`SetBorderless`), zoom/maximize/restore
+  (`Maximize`/`Restore`), explicit fullscreen (`SetFullscreen`) and the existing
+  logical-size/min-size/position/visibility/fullscreen-toggle operations.
 - **`HeadlessWindow`** — in-memory `WindowBackend` for event-loop/present tests in CI.
+
+### Native macOS window state shim
+
+`pkg/ui` intentionally exposes no borderless/maximize host ops, so `native/uo_metal.m`
+adds a guarded AppKit adapter (`uo_metal_window_*`, declared on `NativeMetal`; non-Apple
+builds use deterministic stubs in `native/uo_metal_stub.c`):
+
+- Locates the active standard `NSWindow` via `NSApp` (main/key window, then visible
+  standard windows; `NSPanel`/headless hosts are ignored). Every entry point is
+  main-thread guarded and returns `0`/`None` when no AppKit window exists.
+- `uo_metal_window_set_borderless` implements ClassicUO borderless through the AppKit
+  full-size content view: it reduces the style mask to Titled + Resizable +
+  FullSizeContentView, hides the traffic-light buttons, disables the shadow/titlebar
+  separator and keeps Titled so the plain `NSWindow` can still become key/second.
+  `uo_metal_window_maximize`/`restore` drive native `NSWindow zoom:`; fullscreen uses
+  `toggleFullScreen:`; `uo_metal_window_state` returns borderless/zoomed/fullscreen
+  flags, frame rect, content rect and frame-minus-content border insets in logical
+  points.
+- `UiWindowBackend.probe_native_state` snapshots that state. `poll_events` compares it
+  with the previous snapshot and emits `WindowEvent.WindowState { .. }` before mapped
+  host events when native zoom/fullscreen/resize/move changed outside the effect
+  path. `WindowNativeState.to_event` projects the snapshot; state is logical, while
+  border/display geometry is scaled by the backing scale by the app layer.
+
+Limitations: borderless chrome and native zoom are macOS-only; Linux/Windows stubs
+reject those effects (`WindowEffectLog.rejected`) while fullscreen/logical size still
+go through `ui.WindowHost`. Hardware/desktop verification of AppKit chrome/zoom is
+required on a real Mac session; unit tests cover the pure planning/state/effect seams.
 
 On macOS, **`MetalBackend`** (`metal_backend.blood` + `native/uo_metal.m`) is a real
 native GPU backend over the same `Command` stream. Vertex data is written into a
@@ -36,7 +67,9 @@ the seam where a future Metal/Vulkan/D3D12/WebGPU driver plugs in.
 | `headless.blood` | `AuditBackend` (`CommandSink`) + `AuditSummary` + ordered `CommandKind` history. |
 | `software.blood` | `SoftwareBackend` (`CommandSink`), rasterizer, hue/lighting shader emulation, optional hue LUT, `SoftwareStats`. |
 | `window.blood` | `WindowBackend` trait + `HeadlessWindow` double. |
-| `ui_window.blood` | `UiWindowBackend` over `pkg/ui` (`ui.Window` + `ui.Scene` + `ui.ImageId`). |
+| `ui_window.blood` | `UiWindowBackend` over `pkg/ui` (`ui.Window` + `ui.Scene` + `ui.ImageId`), native state probing and `WindowEffect` application. |
+| `window_effects.blood` | `WindowEffect`, `WindowEffectLog`, `WindowDisplayInfo` and `WindowNativeState`/event projection. |
+| `native/uo_metal.m` / `native/uo_metal_stub.c` | Metal backend plus guarded macOS `NSWindow` state/borderless/zoom/fullscreen shim and non-Apple stubs. |
 | `png.blood` | Minimal deterministic PNG encoder (stored deflate, filter 0, RGBA8) for `SoftwareFrame`. |
 | `smoke.blood` | Runnable headless smoke app (`blood run classicuo.graphics.main`): sprite batch + triangle + render-target composite -> `classicuo_graphics_smoke.png`. |
 | `window_smoke.blood` | Real-window smoke (`classicuo.graphics.smoke_window.main`) over `UiWindowBackend`. |

@@ -1354,8 +1354,8 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             let _ = rt.session.window_client_size_changed(
                 w.to_i32(),
                 h.to_i32(),
-                true,
-                false,
+                rt.controller.allow_user_resizing,
+                rt.controller.window_maximized,
             )
             rt.events_applied += 1
         }
@@ -1906,8 +1906,8 @@ priv fn app8_live_apply_logical_size(mut rt: App8LiveRuntime, width: u32, height
         let _ = rt.session.window_client_size_changed(
             w.to_i32(),
             h.to_i32(),
-            true,
-            false,
+            rt.controller.allow_user_resizing,
+            rt.controller.window_maximized,
         )
     }
 }
@@ -1923,6 +1923,83 @@ priv fn app8_live_sync_backend_size(
     if bw != rt.width || bh != rt.height {
         app8_live_apply_logical_size(mut rt, bw, bh)
     }
+}
+
+/// Reconciles a native NSWindow state snapshot (observed zoom/fullscreen/move/
+/// resize or post-effect) into the controller, session runtime and option/profile
+/// state, and mirrors the logical content size into the live UI/surfaces.
+priv fn app8_live_apply_native_window_state(
+    mut rt: App8LiveRuntime,
+    state: classicuo.graphics.WindowNativeState,
+) {
+    if !state.valid {
+        return
+    }
+    let sync = rt.window_runtime.sync_native_state(mut rt.controller, state)
+    if sync.maximized_changed || rt.session.window_maximized() != state.maximized {
+        rt.session.set_window_maximized(state.maximized)
+    }
+    if sync.fullscreen_changed || rt.session.window_fullscreen() != state.fullscreen {
+        rt.session.sync_window_fullscreen(state.fullscreen)
+    }
+    if sync.borderless_changed || rt.session.profile_snapshot().window_borderless != state.borderless {
+        rt.session.sync_window_borderless_state(state.borderless)
+    }
+    if sync.valid && sync.width > 0u32 && sync.height > 0u32 {
+        app8_live_apply_logical_size(mut rt, sync.width, sync.height)
+    }
+}
+
+/// Handles the native `WindowState` event in the window event loop, querying the
+/// authoritative shim snapshot so frame/content borders are refreshed too. Returns
+/// true when the event was consumed (reconcile events are not input/plugin events).
+priv fn app8_live_handle_window_state_event(
+    mut rt: App8LiveRuntime,
+    raw: classicuo.graphics.WindowEvent,
+    win: classicuo.graphics.UiWindowBackend,
+) -> bool needs { ui.WindowHost, classicuo.graphics.NativeMetal } {
+    if raw is .WindowState { .. } {
+        if win.probe_native_state() is .Some(state) {
+            app8_live_apply_native_window_state(mut rt, state)
+        }
+        return true
+    }
+    false
+}
+
+/// Persists logical size, frame position, borderless/maximized/fullscreen state
+/// before the exit-time `save_all_profile_state` when quitting while in-game.
+priv fn app8_live_persist_window_state(mut rt: App8LiveRuntime) {
+    let snap = rt.session.snapshot()
+    let in_game = snap.in_game || snap.phase == .InGame
+        || rt.window_runtime.last_scene == .Some(.Game)
+    if !in_game {
+        return
+    }
+    let (uw, uh) = rt.session.ui_viewport()
+    let lw = if rt.width > 0u32 { rt.width.to_i32() } else { uw }
+    let lh = if rt.height > 0u32 { rt.height.to_i32() } else { uh }
+    let position: Option<classicuo.configuration.Point> = .None
+    if rt.window_runtime.native_state is .Some(state) {
+        if state.valid {
+            let px = if state.frame_x < 0 { 0 } else { state.frame_x }
+            let py = if state.frame_y < 0 { 0 } else { state.frame_y }
+            position = .Some(classicuo.configuration.Point.new(px, py))
+        }
+    }
+    if position is .None {
+        let px = if rt.controller.window_x < 0 { 0 } else { rt.controller.window_x }
+        let py = if rt.controller.window_y < 0 { 0 } else { rt.controller.window_y }
+        position = .Some(classicuo.configuration.Point.new(px, py))
+    }
+    let _ = rt.session.persist_window_state_on_exit(
+        lw,
+        lh,
+        position,
+        rt.controller.window_borderless,
+        rt.controller.window_maximized,
+        rt.controller.window_fullscreen,
+    )
 }
 
 /// One window frame through the native Metal path. All visible layers (world,
@@ -2438,6 +2515,7 @@ priv fn app8_live_shutdown(mut rt: App8LiveRuntime)
 
 priv fn app8_live_finish(mut rt: App8LiveRuntime) -> App8FinishResult
     needs { std.sys.Net, std.sys.Fs, classicuo.audio_engine.NativeCoreAudio } {
+    app8_live_persist_window_state(mut rt)
     let _ = rt.session.save_all_profile_state(rt.settings_file.clone())
     let result = App8FinishResult { recorded: false, png_bytes: 0, write_error: "" }
     let record_opt = rt.record_path.clone()
@@ -3461,7 +3539,7 @@ priv fn app8_live_run_headless(
 priv fn app8_live_sync_window_environment(
     mut rt: App8LiveRuntime,
     mut win: classicuo.graphics.UiWindowBackend,
-) needs { ui.WindowHost } {
+) needs { ui.WindowHost, classicuo.graphics.NativeMetal } {
     if win.window_display() is .Some(info) {
         let screen = rt.controller.screen_scale
         let borders = rt.window_runtime.geometry.borders
@@ -3472,7 +3550,12 @@ priv fn app8_live_sync_window_environment(
             borders,
             borders_retrieved,
         )
-        let next_backing = geom.window_display_scale
+        let next_geom = if win.probe_native_state() is .Some(state) {
+            geom.with_native_state(state)
+        } else {
+            geom
+        }
+        let next_backing = next_geom.window_display_scale
         let scale_changed = next_backing != rt.backing_scale
         rt.backing_scale = next_backing
         if scale_changed {
@@ -3480,17 +3563,17 @@ priv fn app8_live_sync_window_environment(
         }
         let px = win.pixel_size()
         if px.0 != 0u32 && px.1 != 0u32 {
-            geom.surface_width = px.0
-            geom.surface_height = px.1
+            next_geom.surface_width = px.0
+            next_geom.surface_height = px.1
         } else {
             let (sw, sh) = app8_live_surface_pixels(rt)
-            geom.surface_width = sw
-            geom.surface_height = sh
+            next_geom.surface_width = sw
+            next_geom.surface_height = sh
         }
-        rt.window_runtime.geometry = geom
-        rt.session.set_window_display_environment(geom.dpi_scale, .Some(geom.display_usable))
-        rt.session.set_viewport_dpi_scale(geom.dpi_scale)
-        let _ = app_window_sync_display_scale(mut rt.controller, geom)
+        rt.window_runtime.geometry = next_geom
+        rt.session.set_window_display_environment(next_geom.dpi_scale, .Some(next_geom.display_usable))
+        rt.session.set_viewport_dpi_scale(next_geom.dpi_scale)
+        let _ = app_window_sync_display_scale(mut rt.controller, next_geom)
         if scale_changed {
             // Backing scale changed (window moved 1x <-> 2x): force Metal
             // targets, external slot bindings, overlay caches and glyph/text
@@ -3528,7 +3611,7 @@ priv fn app8_live_sync_window_title(
 priv fn app8_live_sync_window(
     mut rt: App8LiveRuntime,
     mut win: classicuo.graphics.UiWindowBackend,
-) needs { ui.WindowHost, std.sys.Clock } {
+) needs { ui.WindowHost, classicuo.graphics.NativeMetal, std.sys.Clock } {
     rt.perf_now_ns = std.sys.Clock.now()
     rt.perf_window_active = true
     app8_live_sync_window_environment(mut rt, mut win)
@@ -3676,6 +3759,9 @@ priv fn app8_live_run_window(
         }
         for raw in events {
             polled_events += 1
+            if app8_live_handle_window_state_event(mut rt, raw, win) {
+                continue
+            }
             if raw is .Reopen {
                 let _ = win.restore_focus()
             }

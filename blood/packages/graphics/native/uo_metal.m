@@ -48,6 +48,186 @@ void uo_metal_clipboard_write(const uint8_t *bytes, size_t length) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Native NSWindow state/effects for the app window runtime (uo_metal_window_*).
+//
+// pkg/ui keeps its host handle opaque, so the adapter locates the single
+// standard NSWindow owned by the app through NSApp (main/key window first, then
+// visible standard windows). Every entry point is main-thread guarded and
+// returns 0/None safely when no AppKit window exists (headless/stub hosts).
+//
+// Borderless uses the existing AppKit full-size content view (already enabled
+// by pkg/ui) plus hidden traffic-light buttons, no shadow and a reduced style
+// mask; Titled is retained because plain NSWindow borderless masks cannot
+// become key windows and would break keyboard input.
+// ---------------------------------------------------------------------------
+
+static NSWindow *uo_metal_find_window(void) {
+    if (![NSThread isMainThread]) return nil;
+    NSApplication *app = NSApp;
+    if (!app) return nil;
+    NSWindow *main = app.mainWindow;
+    if (main && ![main isKindOfClass:[NSPanel class]] && main.contentView) return main;
+    NSWindow *key = app.keyWindow;
+    if (key && ![key isKindOfClass:[NSPanel class]] && key.contentView) return key;
+    NSArray<NSWindow *> *wins = app.windows;
+    for (NSWindow *cand in wins) {
+        if ([cand isKindOfClass:[NSPanel class]] || !cand.contentView) continue;
+        if (cand.isVisible) return cand;
+    }
+    for (NSWindow *cand in wins) {
+        if ([cand isKindOfClass:[NSPanel class]] || !cand.contentView) continue;
+        return cand;
+    }
+    return nil;
+}
+
+static bool uo_metal_window_is_borderless(NSWindow *win) {
+    if (!win) return false;
+    NSWindowStyleMask mask = win.styleMask;
+    if ((mask & NSWindowStyleMaskTitled) == 0) return true;
+    return (mask & NSWindowStyleMaskClosable) == 0;
+}
+
+static void uo_metal_window_set_chrome_visible(NSWindow *win, BOOL visible) {
+    if (!win) return;
+    NSButton *close_b = [win standardWindowButton:NSWindowCloseButton];
+    NSButton *mini_b = [win standardWindowButton:NSWindowMiniaturizeButton];
+    NSButton *zoom_b = [win standardWindowButton:NSWindowZoomButton];
+    if (close_b) close_b.hidden = !visible;
+    if (mini_b) mini_b.hidden = !visible;
+    if (zoom_b) zoom_b.hidden = !visible;
+}
+
+int64_t uo_metal_window_state(uint64_t host, int64_t *out, size_t out_len) {
+    (void)host;
+    if (!out || out_len < 14 || ![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSWindow *win = uo_metal_find_window();
+        if (!win) return 0;
+        NSWindowStyleMask mask = win.styleMask;
+        bool fullscreen = (mask & NSWindowStyleMaskFullScreen) != 0;
+        bool borderless = uo_metal_window_is_borderless(win);
+        bool maximized = [win isZoomed] ? true : false;
+        NSRect frame = win.frame;
+        NSRect content = [win contentRectForFrameRect:frame];
+        if (content.size.width <= 0.0 || content.size.height <= 0.0) {
+            NSView *cv = win.contentView;
+            if (cv) {
+                content = NSMakeRect(frame.origin.x, frame.origin.y,
+                    cv.bounds.size.width, cv.bounds.size.height);
+            } else {
+                content = frame;
+            }
+        }
+        double left = content.origin.x - frame.origin.x;
+        double bottom = content.origin.y - frame.origin.y;
+        double right = (frame.origin.x + frame.size.width) - (content.origin.x + content.size.width);
+        double top = (frame.origin.y + frame.size.height) - (content.origin.y + content.size.height);
+        if (left < 0.0) left = 0.0;
+        if (bottom < 0.0) bottom = 0.0;
+        if (right < 0.0) right = 0.0;
+        if (top < 0.0) top = 0.0;
+        out[0] = 1;
+        out[1] = borderless ? 1 : 0;
+        out[2] = maximized ? 1 : 0;
+        out[3] = fullscreen ? 1 : 0;
+        out[4] = (int64_t)llround((double)frame.origin.x);
+        out[5] = (int64_t)llround((double)frame.origin.y);
+        out[6] = (int64_t)llround((double)frame.size.width);
+        out[7] = (int64_t)llround((double)frame.size.height);
+        out[8] = (int64_t)llround((double)content.size.width);
+        out[9] = (int64_t)llround((double)content.size.height);
+        out[10] = (int64_t)llround(top);
+        out[11] = (int64_t)llround(left);
+        out[12] = (int64_t)llround(right);
+        out[13] = (int64_t)llround(bottom);
+        return 14;
+    }
+}
+
+int64_t uo_metal_window_set_borderless(uint64_t host, uint64_t borderless) {
+    (void)host;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSWindow *win = uo_metal_find_window();
+        if (!win) return 0;
+        bool want = borderless != 0u;
+        bool current = uo_metal_window_is_borderless(win);
+        if (current == want) return 1;
+        if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0;
+        NSRect old_frame = win.frame;
+        NSRect old_content = [win contentRectForFrameRect:old_frame];
+        NSSize content_size = old_content.size;
+        if (content_size.width <= 0.0 || content_size.height <= 0.0) content_size = old_frame.size;
+        CGFloat top_y = old_frame.origin.y + old_frame.size.height;
+        NSWindowStyleMask desired = want
+            ? (NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
+            : (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+               NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView);
+        [CATransaction setDisableActions:YES];
+        [win setStyleMask:desired];
+        win.titlebarAppearsTransparent = YES;
+        win.titleVisibility = NSWindowTitleHidden;
+        win.hasShadow = !want;
+        if (@available(macOS 11.0, *)) {
+            win.titlebarSeparatorStyle = want
+                ? NSTitlebarSeparatorStyleNone
+                : NSTitlebarSeparatorStyleAutomatic;
+        }
+        win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+        uo_metal_window_set_chrome_visible(win, want ? NO : YES);
+        if (win.contentView) {
+            win.contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        }
+        [win setContentSize:content_size];
+        NSRect next_frame = win.frame;
+        CGFloat new_top = next_frame.origin.y + next_frame.size.height;
+        if (fabs((double)(new_top - top_y)) > 0.5) {
+            next_frame.origin.y = top_y - next_frame.size.height;
+            [win setFrameOrigin:next_frame.origin];
+        }
+        return 1;
+    }
+}
+
+int64_t uo_metal_window_maximize(uint64_t host) {
+    (void)host;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSWindow *win = uo_metal_find_window();
+        if (!win) return 0;
+        if (![win isZoomed]) [win zoom:nil];
+        return 1;
+    }
+}
+
+int64_t uo_metal_window_restore(uint64_t host) {
+    (void)host;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSWindow *win = uo_metal_find_window();
+        if (!win) return 0;
+        if ([win isZoomed]) [win zoom:nil];
+        return 1;
+    }
+}
+
+int64_t uo_metal_window_set_fullscreen(uint64_t host, uint64_t fullscreen) {
+    (void)host;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSWindow *win = uo_metal_find_window();
+        if (!win) return 0;
+        bool want = fullscreen != 0u;
+        bool current = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        if (current == want) return 1;
+        win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+        [win toggleFullScreen:nil];
+        return 1;
+    }
+}
+
 // The game host is a single AppKit window. Keep cursor updates off the GPU
 // path and let AppKit handle backing-scale changes and pointer motion.
 static NSCursor *uo_cursors[32];
