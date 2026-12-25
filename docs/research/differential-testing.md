@@ -15,6 +15,8 @@ Regression on any prepared Mac
     validated capture --> offline BloodUO --> report.html + report.json
 ```
 
+See the [implementation plan](differential-testing-plan.md) for priorities and acceptance criteria. The [scenario catalog](differential-scenarios.md) describes each proposed recording, its server setup and the evidence to compare.
+
 ## Use the configured Mac
 
 Run commands from the BloodUO repository root. In a new shell, set the asset directory if it differs from the default.
