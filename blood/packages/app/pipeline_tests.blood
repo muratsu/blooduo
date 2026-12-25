@@ -119,10 +119,36 @@ test "window events map to classicuo input events and pipeline state" {
     })
     assert x2 == App5InputEvent.MouseUp { x: 11, y: 12, button: .XButton2 }
 
-    let wheel = app5_map_window_event(classicuo.graphics.WindowEvent.Wheel { dx: 0.0f32, dy: -1.5f32 })
-    assert wheel == App5InputEvent.MouseWheel { dx: 0, dy: -1, up: false }
-    let wheel_up = app5_map_window_event(classicuo.graphics.WindowEvent.Wheel { dx: 2.0f32, dy: 1.5f32 })
-    assert wheel_up == App5InputEvent.MouseWheel { dx: 2, dy: 1, up: true }
+    let wheel = app5_map_window_event(classicuo.graphics.WindowEvent.Wheel {
+        dx: 0.0f32,
+        dy: -1.5f32,
+    })
+    assert wheel == App5InputEvent.MouseWheel {
+        dx: 0,
+        dy: -1,
+        up: false,
+        scroll_dx: 0.0f32,
+        scroll_dy: -1.5f32,
+    }
+    let wheel_up = app5_map_window_event(classicuo.graphics.WindowEvent.Wheel {
+        dx: 2.0f32,
+        dy: 1.5f32,
+        precise: true,
+        phase: .Changed,
+        momentum_phase: .Ended,
+        mods: 8u32,
+    })
+    assert wheel_up == App5InputEvent.MouseWheel {
+        dx: 2,
+        dy: 1,
+        up: true,
+        mods: classicuo.input.MOD_LCTRL,
+        precise: true,
+        phase: .Changed,
+        momentum_phase: .Ended,
+        scroll_dx: 2.0f32,
+        scroll_dy: 1.5f32,
+    }
 
     let key = app5_map_window_event(classicuo.graphics.WindowEvent.KeyDown { key: 97u32, mods: 2u32 })
     assert key == App5InputEvent.KeyDown { key: classicuo.input.KEY_A, mods: classicuo.input.MOD_LSHIFT }
@@ -166,6 +192,8 @@ test "window events map to classicuo input events and pipeline state" {
         dy: 1,
         up: true,
         mods: classicuo.input.MOD_LCTRL,
+        scroll_dx: 0.0f32,
+        scroll_dy: 1.0f32,
     }
     assert app5_map_window_event(classicuo.graphics.WindowEvent.Resize { width: 400u32, height: 300u32 })
         == App5InputEvent.Resize { width: 400u32, height: 300u32 }
@@ -233,6 +261,61 @@ test "pipeline resize focus and key routing update controller and screenshot sta
     app5_pipeline_apply_event(mut pipeline, App5InputEvent.Text { scalar: 65u32 })
     assert pipeline.events == 7u64
     app5_pipeline_shutdown(mut pipeline)
+}
+
+test "scroll accumulator normalizes precise trackpad deltas and throttles momentum" {
+    let st = app5_scroll_state_new()
+    // Discrete wheel events always emit one detent and reset fractional residue.
+    let d1 = app5_scroll_state_push(mut st, 0.0f32, 40.0f32, false, .None, .None)
+    assert d1.vertical == 1 && d1.horizontal == 0
+    let d2 = app5_scroll_state_push(mut st, 0.0f32, -40.0f32, false, .None, .None)
+    assert d2.vertical == -1
+
+    // Precise deltas accumulate: 8+8+8 = 24pt -> one step, remainder carried.
+    let p1 = app5_scroll_state_push(mut st, 0.0f32, 8.0f32, true, .Changed, .None)
+    assert p1.vertical == 0
+    let p2 = app5_scroll_state_push(mut st, 0.0f32, 8.0f32, true, .Changed, .None)
+    assert p2.vertical == 0
+    let p3 = app5_scroll_state_push(mut st, 0.0f32, 8.0f32, true, .Changed, .None)
+    assert p3.vertical == 1
+    let p4 = app5_scroll_state_push(mut st, 0.0f32, 8.0f32, true, .Changed, .None)
+    assert p4.vertical == 0
+    let p5 = app5_scroll_state_push(mut st, 0.0f32, 16.0f32, true, .Changed, .None)
+    assert p5.vertical == 1
+
+    // Horizontal deltas accumulate independently and huge precise bursts are capped.
+    let h1 = app5_scroll_state_push(mut st, 48.0f32, 0.0f32, true, .Changed, .None)
+    assert h1.horizontal == 2 && h1.vertical == 0
+    let burst = app5_scroll_state_push(mut st, 0.0f32, 24.0f32 * 10.0f32, true, .Changed, .None)
+    assert burst.vertical == APP5_SCROLL_MAX_STEPS_PER_EVENT
+
+    // Gesture start/end resets leftover residue.
+    let rem = app5_scroll_state_new()
+    let _ = app5_scroll_state_push(mut rem, 0.0f32, 20.0f32, true, .Changed, .None)
+    let began = app5_scroll_state_push(mut rem, 0.0f32, 4.0f32, true, .Began, .None)
+    assert began.vertical == 0
+    let end = app5_scroll_state_push(mut rem, 0.0f32, 0.0f32, true, .Ended, .None)
+    assert end.vertical == 0
+    let after_end = app5_scroll_state_push(mut rem, 0.0f32, 20.0f32, true, .Changed, .None)
+    assert after_end.vertical == 0
+
+    // Momentum uses a larger threshold and emits at most one step per event.
+    let m = app5_scroll_state_new()
+    let mb = app5_scroll_state_push(mut m, 0.0f32, 80.0f32, true, .None, .Began)
+    assert mb.vertical == 1
+    let mc1 = app5_scroll_state_push(mut m, 0.0f32, 10.0f32, true, .None, .Changed)
+    assert mc1.vertical == 0
+    let mc2 = app5_scroll_state_push(mut m, 0.0f32, 40.0f32, true, .None, .Changed)
+    assert mc2.vertical == 1
+    let mhuge = app5_scroll_state_push(mut m, 0.0f32, 300.0f32, true, .None, .Changed)
+    assert mhuge.vertical == 1
+    let me = app5_scroll_state_push(mut m, 0.0f32, 0.0f32, true, .None, .Ended)
+    assert me.vertical == 0
+    let mrestart = app5_scroll_state_push(mut m, 0.0f32, 30.0f32, true, .None, .Changed)
+    assert mrestart.vertical == 0
+    // A new direct-touch gesture resets momentum state and residue.
+    let direct = app5_scroll_state_push(mut m, 0.0f32, 24.0f32, true, .Began, .None)
+    assert direct.vertical == 1
 }
 
 test "pipeline applies modifier-only changes before click wheel and clears them on focus loss" {

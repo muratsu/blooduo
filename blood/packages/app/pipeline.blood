@@ -18,6 +18,136 @@ priv const APP5_GUMP_H: i32 = 84
 
 priv const APP5_EXTRA_MOBILE: u64 = 0x0000_0002
 
+priv const APP5_SCROLL_PRECISE_STEP: f32 = 24.0f32
+priv const APP5_SCROLL_MOMENTUM_STEP: f32 = 64.0f32
+priv const APP5_SCROLL_MAX_STEPS_PER_EVENT: i32 = 4
+
+@derive(Copy, Eq)
+priv struct App5ScrollOutput {
+    horizontal: i32 = 0
+    vertical: i32 = 0
+}
+
+priv struct App5ScrollState {
+    rem_x: f32
+    rem_y: f32
+    momentum: bool
+}
+
+priv fn app5_scroll_state_new() -> App5ScrollState {
+    App5ScrollState { rem_x: 0.0f32, rem_y: 0.0f32, momentum: false }
+}
+
+priv fn app5_scroll_state_reset(mut st: App5ScrollState) {
+    st.rem_x = 0.0f32
+    st.rem_y = 0.0f32
+    st.momentum = false
+}
+
+priv fn app5_scroll_emit(mut rem: f32, delta: f32, threshold: f32, cap: i32) -> i32 {
+    rem += delta
+    let steps: i32 = 0
+    let used: i32 = 0
+    while used < cap {
+        if rem >= threshold {
+            rem -= threshold
+            steps += 1
+            used += 1
+        } else if rem <= -threshold {
+            rem += threshold
+            steps -= 1
+            used += 1
+        } else {
+            break
+        }
+    }
+    steps
+}
+
+/// Pure scroll normalizer: discrete wheel events emit one detent; precise trackpad
+/// deltas accumulate into 24pt steps; momentum is throttled to one 64pt step per
+/// event and reset at gesture boundaries so inertial scrolling cannot flood UI controls.
+priv fn app5_scroll_state_push(
+    mut st: App5ScrollState,
+    dx: f32,
+    dy: f32,
+    precise: bool,
+    phase: classicuo.graphics.WheelPhase,
+    momentum_phase: classicuo.graphics.WheelPhase,
+) -> App5ScrollOutput {
+    let out = App5ScrollOutput {}
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        app5_scroll_state_reset(mut st)
+        return out
+    }
+    let discrete = !precise && (phase is .None) && (momentum_phase is .None)
+    if discrete {
+        app5_scroll_state_reset(mut st)
+        if dy > 0.0f32 { out.vertical = 1 } else if dy < 0.0f32 { out.vertical = -1 }
+        if dx > 0.0f32 { out.horizontal = 1 } else if dx < 0.0f32 { out.horizontal = -1 }
+        return out
+    }
+    let momentum = !(momentum_phase is .None)
+    if !momentum && (phase is .Began || phase is .MayBegin) {
+        app5_scroll_state_reset(mut st)
+    }
+    if momentum {
+        if !st.momentum || momentum_phase is .Began {
+            st.rem_x = 0.0f32
+            st.rem_y = 0.0f32
+            st.momentum = true
+        }
+        if momentum_phase is .Ended || momentum_phase is .Cancelled || momentum_phase is .Stationary {
+            app5_scroll_state_reset(mut st)
+            return out
+        }
+    }
+    let threshold = if momentum { APP5_SCROLL_MOMENTUM_STEP } else { APP5_SCROLL_PRECISE_STEP }
+    let cap = if momentum { 1i32 } else { APP5_SCROLL_MAX_STEPS_PER_EVENT }
+    let rem_y = st.rem_y
+    let ys = app5_scroll_emit(mut rem_y, dy, threshold, cap)
+    st.rem_y = rem_y
+    let rem_x = st.rem_x
+    let xs = app5_scroll_emit(mut rem_x, dx, threshold, cap)
+    st.rem_x = rem_x
+    out.vertical = ys
+    out.horizontal = xs
+    if !momentum && (phase is .Ended || phase is .Cancelled) {
+        st.rem_x = 0.0f32
+        st.rem_y = 0.0f32
+    }
+    out
+}
+
+priv fn app5_scroll_event_steps(
+    mut st: App5ScrollState,
+    dx: i32,
+    dy: i32,
+    up: bool,
+    precise: bool,
+    phase: classicuo.graphics.WheelPhase,
+    momentum_phase: classicuo.graphics.WheelPhase,
+    scroll_dx: f32,
+    scroll_dy: f32,
+) -> App5ScrollOutput {
+    let has_raw = scroll_dx != 0.0f32
+        || scroll_dy != 0.0f32
+        || precise
+        || !(phase is .None)
+        || !(momentum_phase is .None)
+    let ux = if has_raw { scroll_dx } else { dx.to_f32() }
+    let uy = if has_raw {
+        scroll_dy
+    } else if dy != 0 {
+        dy.to_f32()
+    } else if up {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+    app5_scroll_state_push(mut st, ux, uy, precise, phase, momentum_phase)
+}
+
 @derive(Copy, Eq)
 priv enum App5InputEvent {
     None
@@ -28,7 +158,17 @@ priv enum App5InputEvent {
     MouseMove { x: i32, y: i32 }
     MouseDown { x: i32, y: i32, button: classicuo.input.MouseButtonType, mods: u32 = 0 }
     MouseUp { x: i32, y: i32, button: classicuo.input.MouseButtonType, mods: u32 = 0 }
-    MouseWheel { dx: i32, dy: i32, up: bool, mods: u32 = 0 }
+    MouseWheel {
+        dx: i32,
+        dy: i32,
+        up: bool,
+        mods: u32 = 0,
+        precise: bool = false,
+        phase: classicuo.graphics.WheelPhase = .None,
+        momentum_phase: classicuo.graphics.WheelPhase = .None,
+        scroll_dx: f32 = 0.0f32,
+        scroll_dy: f32 = 0.0f32,
+    }
     Mods { mods: u32 }
     KeyDown { key: u32, mods: u32 }
     KeyRepeat { key: u32, mods: u32 }
@@ -91,6 +231,7 @@ priv struct App5Pipeline {
     controller: classicuo.client.GameController
     keyboard: classicuo.input.KeyboardState
     mouse: classicuo.input.MouseState
+    scroll: App5ScrollState
     profile: classicuo.configuration.Profile
     settings: classicuo.configuration.Settings
     window_runtime: AppWindowRuntime
@@ -213,11 +354,16 @@ priv fn app5_map_window_event(ev: classicuo.graphics.WindowEvent) -> App5InputEv
             button: app5_map_pointer_button(button),
             mods: app5_mods_to_input(mods),
         },
-        .Wheel { dx, dy, mods } => App5InputEvent.MouseWheel {
+        .Wheel { dx, dy, precise, phase, momentum_phase, mods } => App5InputEvent.MouseWheel {
             dx: dx.to_i32(),
             dy: dy.to_i32(),
             up: dy > 0.0f32,
             mods: app5_mods_to_input(mods),
+            precise,
+            phase,
+            momentum_phase,
+            scroll_dx: dx,
+            scroll_dy: dy,
         },
         .Mods { mods } => App5InputEvent.Mods { mods: app5_mods_to_input(mods) },
         .KeyDown { key, mods } => App5InputEvent.KeyDown {
@@ -352,6 +498,7 @@ priv fn app5_pipeline_new(
         controller,
         keyboard: classicuo.input.KeyboardState.new(),
         mouse: classicuo.input.MouseState.new(),
+        scroll: app5_scroll_state_new(),
         profile: profile.clone(),
         settings: settings.clone(),
         window_runtime: AppWindowRuntime.new(APP5_FRAME_WIDTH.to_i32(), APP5_FRAME_HEIGHT.to_i32()),
@@ -388,7 +535,12 @@ priv fn app5_input_sdl_code(ev: App5InputEvent) -> i64 {
         .MouseMove { x, y } => 0x300i64 + (x.to_i64() << 16) + (y.to_i64() & 0xFFFFi64),
         .MouseDown { x, y, button, mods } => 0x400i64 + button.code().to_i64() * 65536i64 + x.to_i64() + mods.to_i64(),
         .MouseUp { x, y, button, mods } => 0x500i64 + button.code().to_i64() * 65536i64 + x.to_i64() + mods.to_i64(),
-        .MouseWheel { dy, up, mods, .. } => 0x600i64 + (if up { 1i64 } else { 0i64 }) + dy.to_i64() + mods.to_i64(),
+        .MouseWheel { dy, up, mods, precise, phase, momentum_phase, .. } => {
+            0x600i64 + (if up { 1i64 } else { 0i64 }) + dy.to_i64() + mods.to_i64()
+                + (if precise { 1i64 } else { 0i64 })
+                + phase.raw().to_i64() * 8i64
+                + momentum_phase.raw().to_i64() * 64i64
+        },
         .Mods { mods } => 0x680i64 + mods.to_i64(),
         .KeyDown { key, mods } => 0x700i64 + key.to_i64() * 65536i64 + mods.to_i64(),
         .KeyRepeat { key, mods } => 0x780i64 + key.to_i64() * 65536i64 + mods.to_i64(),
@@ -475,6 +627,7 @@ priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
             } else {
                 p.plugins.on_focus_lost()
                 p.keyboard = classicuo.input.KeyboardState.new()
+                app5_scroll_state_reset(mut p.scroll)
                 p.ui.alt_down = false
                 p.ui.shift_down = false
                 p.ui.ctrl_down = false
@@ -513,16 +666,28 @@ priv fn app5_pipeline_apply_event(mut p: App5Pipeline, ev: App5InputEvent) {
             p.events += 1
             p.mouse_events += 1
         }
-        .MouseWheel { dx: _, dy: _, up, mods } => {
+        .MouseWheel { dx, dy, up, mods, precise, phase, momentum_phase, scroll_dx, scroll_dy } => {
             app5_set_pipeline_modifiers(mut p, mods)
-            let wheel = if up {
-                classicuo.input.MouseEventType.WheelScrollUp
-            } else {
-                classicuo.input.MouseEventType.WheelScrollDown
+            let steps = app5_scroll_event_steps(
+                mut p.scroll,
+                dx, dy, up, precise, phase, momentum_phase, scroll_dx, scroll_dy,
+            )
+            if steps.vertical != 0 {
+                let up_step = steps.vertical > 0
+                let count = std.i32.abs(steps.vertical)
+                p.plugins.process_mouse(0, steps.vertical)
+                let i: i32 = 0
+                while i < count {
+                    let wheel = if up_step {
+                        classicuo.input.MouseEventType.WheelScrollUp
+                    } else {
+                        classicuo.input.MouseEventType.WheelScrollDown
+                    }
+                    classicuo.ui.Ui.mouse_wheel(mut p.ui, p.mouse.position.x, p.mouse.position.y, wheel)
+                    let _ = classicuo.scenes.Scene.on_mouse_wheel(p.main_scene.scene, up_step)
+                    i += 1
+                }
             }
-            p.plugins.process_mouse(0, if up { 1 } else { -1 })
-            classicuo.ui.Ui.mouse_wheel(mut p.ui, p.mouse.position.x, p.mouse.position.y, wheel)
-            let _ = classicuo.scenes.Scene.on_mouse_wheel(p.main_scene.scene, up)
             p.events += 1
             p.mouse_events += 1
         }

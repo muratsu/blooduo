@@ -17,8 +17,10 @@ concrete backends and a real-window adapter:
   mouse down/up/drag events that pinned `pkg/ui` forwards to `NSApp`. `HostEvent`
   modifier-only changes (`EV_MODS`) map to `WindowEvent.Mods`; pointer/wheel events
   carry modifier bits, key/text auto-repeat is preserved separately (`KeyRepeat` /
-  `Text.repeat`), and `EV_KEY_UP` no longer drops modifiers. Requires
-  `ui.WindowHost` and `NativeMetal` (FFI). `WindowEffect` covers native borderless
+  `Text.repeat`), and `EV_KEY_UP` no longer drops modifiers. `EV_SCROLL` decodes
+  precision, direct-touch phase and momentum phase into `WindowEvent.Wheel {
+  dx, dy, precise, phase, momentum_phase, mods }`. Requires `ui.WindowHost` and
+  `NativeMetal` (FFI). `WindowEffect` covers native borderless
   (`SetBorderless`), zoom/maximize/restore (`Maximize`/`Restore`), explicit fullscreen
   (`SetFullscreen`) and the existing logical-size/min-size/position/visibility/fullscreen-toggle
   operations.
