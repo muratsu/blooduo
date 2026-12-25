@@ -62,6 +62,7 @@ priv fn ses_minimap_render_pixels(
     player_x: u16,
     player_y: u16,
     map_index: i32,
+    frame_graphic: u16,
 ) -> Option<Vec<u32>> {
     let .Some(ds) = s.dataset else { return .None }
     if !ds.maps_loaded() {
@@ -69,10 +70,43 @@ priv fn ses_minimap_render_pixels(
     }
     let total = (width * height).to_u64()
     let pixels = Vec.with_capacity(total)
-    for _ in 0..total {
-        pixels.push(0xFF08_0808u32)
+    let frame_opt: Option<classicuo.assets.GumpInfo> = if ds.gumps_loaded() {
+        ds.gump(frame_graphic.to_u64())
+    } else {
+        .None
     }
+    if frame_opt is .Some(frame_info) {
+        if !frame_info.is_empty()
+            && frame_info.width().to_i32() == width
+            && frame_info.height().to_i32() == height
+        {
+            for p in frame_info.pixels() {
+                pixels.push(p)
+            }
+        } else {
+            for _ in 0..total {
+                pixels.push(0xFF08_0808u32)
+            }
+        }
+    } else {
+        for _ in 0..total {
+            pixels.push(0xFF08_0808u32)
+        }
+    }
+    ses_minimap_paint_pixels(s, pixels, width, height, player_x, player_y, map_index, ds)
+}
 
+priv fn ses_minimap_paint_pixels(
+    s: Session,
+    pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+    player_x: u16,
+    player_y: u16,
+    map_index: i32,
+    ds: classicuo.asset_set.UODataSet,
+) -> Option<Vec<u32>> {
+    let out = pixels.clone()
     let map_u = map_index.to_u64()
     let (map_w, map_h) = ses_map_size_for(s, map_index)
     let bw = (map_w + 7) / 8
@@ -206,14 +240,14 @@ priv fn ses_minimap_render_pixels(
                             let gy = mx + my
                             if gx >= 0 && gx < width && gy >= 0 && gy < height {
                                 let pos = (gy * width + gx).to_u64()
-                                if pixels[pos] == 0xFF08_0808u32 {
-                                    pixels[pos] = packed
+                                if out[pos] == 0xFF08_0808u32 {
+                                    out[pos] = packed
                                 }
                             }
                             if gx >= 0 && gx < width && gy + 1 >= 0 && gy + 1 < height {
                                 let pos2 = ((gy + 1) * width + gx).to_u64()
-                                if pixels[pos2] == 0xFF08_0808u32 {
-                                    pixels[pos2] = packed
+                                if out[pos2] == 0xFF08_0808u32 {
+                                    out[pos2] = packed
                                 }
                             }
                         }
@@ -226,7 +260,7 @@ priv fn ses_minimap_render_pixels(
         }
         i += 1
     }
-    .Some(pixels)
+    .Some(out)
 }
 
 priv fn ses_minimap_collect_dots(s: Session) -> Vec<classicuo.gumps.MiniMapDot> {
@@ -259,7 +293,16 @@ priv fn ses_minimap_render_active(mut s: Session, st_base: classicuo.gumps.MiniM
     if st.width <= 0 || st.height <= 0 {
         return st
     }
-    let rendered = ses_minimap_render_pixels(s, st.width, st.height, st.player_x, st.player_y, st.map_index)
+    let frame_graphic = classicuo.gumps.mini_map_graphic(st)
+    let rendered = ses_minimap_render_pixels(
+        s,
+        st.width,
+        st.height,
+        st.player_x,
+        st.player_y,
+        st.map_index,
+        frame_graphic,
+    )
     if rendered is .Some(pix) {
         let dots = ses_minimap_collect_dots(s)
         classicuo.gumps.mini_map_composite_dots(
@@ -270,12 +313,14 @@ priv fn ses_minimap_render_active(mut s: Session, st_base: classicuo.gumps.MiniM
             dots.view_of(),
             st.draw,
         )
+        let _ = s.p5.ui.set_bitmap_pixels(st.map_view, st.width, st.height, pix.clone())
         if st.use_large_map {
             st.big_pixels = .Some(pix)
         } else {
             st.small_pixels = .Some(pix)
         }
     } else {
+        s.p5.ui.clear_bitmap_pixels(st.map_view)
         if st.use_large_map {
             st.big_pixels = .None
         } else {
@@ -2247,6 +2292,34 @@ pub fn ses_maps_chat_handle_text_event(mut s: Session, ev: classicuo.ui.UiEvent)
 }
 
 // ── MapGump (server treasure/plot map) ──────────────────────────────────────
+
+/// Attaches the pre-seeded `Multimap.rle`/facet texture pixels to an open map
+/// gump (ClassicUO `MapGump.SetMapTexture`). The key matches
+/// `ses_seed_multi_map_texture`: facet index or `0xFFFF` for legacy maps.
+pub fn ses_map_gump_attach_texture(mut s: Session, serial: u64, facet: Option<u16>) {
+    let key: u16 = facet ?? 0xFFFF
+    let .Some(info) = s.multi_map_infos.get_cloned(key) else { return }
+    if info.is_empty() || info.width() == 0 || info.height() == 0 {
+        return
+    }
+    let .Some(st_base) = s.map_gump_states.get_cloned(serial) else { return }
+    if st_base.id >= s.p5.ui.controls.len() || s.p5.ui.controls[st_base.id].is_disposed {
+        return
+    }
+    let st = st_base
+    let w = info.width().to_i32()
+    let h = info.height().to_i32()
+    classicuo.gumps.map_set_map_texture(mut s.p5.ui, mut st, w, h)
+    let _ = s.p5.ui.set_bitmap_pixels(st.map_view, w, h, info.pixels().to_vec())
+    let _ = s.map_gump_states.insert(serial, st)
+}
+
+pub fn Session.map_gump_pixels(s: Session, serial: u64) -> Option<classicuo.ui.UiBitmap> {
+    if s.map_gump_states.get_view(serial) is .Some(st) {
+        return s.p5.ui.bitmap_pixels(st.map_view)
+    }
+    .None
+}
 
 pub fn Session.map_gump_state(s: Session, serial: u64) -> Option<classicuo.gumps.MapGumpState> {
     s.map_gump_states.get_cloned(serial)
