@@ -27,6 +27,27 @@
 #include <math.h>
 #include <time.h>
 
+uint64_t uo_metal_clipboard_read(uint8_t *dst, size_t capacity) {
+    @autoreleasepool {
+        NSString *text = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        NSUInteger n = [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (n && dst && n <= capacity) memcpy(dst, text.UTF8String, n);
+        return n;
+    }
+}
+
+void uo_metal_clipboard_write(const uint8_t *bytes, size_t length) {
+    @autoreleasepool {
+        NSString *text = [[[NSString alloc] initWithBytes:bytes length:length
+            encoding:NSUTF8StringEncoding] autorelease];
+        if (text.length) {
+            NSPasteboard *board = NSPasteboard.generalPasteboard;
+            [board clearContents];
+            [board setString:text forType:NSPasteboardTypeString];
+        }
+    }
+}
+
 // The game host is a single AppKit window. Keep cursor updates off the GPU
 // path and let AppKit handle backing-scale changes and pointer motion.
 static NSCursor *uo_cursors[32];

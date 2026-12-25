@@ -1668,14 +1668,14 @@ priv fn ses_system_chat_ensure(mut s: Session) {
     let c = classicuo.gumps.SystemChatControl.new(
         mut s.p5.ui,
         s.p5.ui.root,
-        4,
-        4,
+        0,
+        0,
         w,
         h,
         settings,
     )
     s.system_chat = .Some(c)
-    // Keep the legacy Enter-to-talk path working unless the user explicitly focuses chat.
+    // Creating the control does not intercept gameplay keys until focused.
     s.p5.ui.clear_keyboard_focus()
 }
 
@@ -1685,6 +1685,52 @@ pub fn ses_system_chat_enter(mut s: Session) {
 
 pub fn Session.ensure_system_chat(mut s: Session) {
     ses_system_chat_ensure(mut s)
+}
+
+pub fn Session.system_chat_focused(s: Session) -> bool {
+    if s.system_chat is .Some(chat) {
+        return chat.is_active && s.p5.ui.keyboard_focus == .Some(chat.textbox_ui)
+    }
+    false
+}
+
+/// The interactive client uses Enter to switch between movement and chat.
+pub fn Session.begin_chat_input(mut s: Session) -> bool {
+    if s.phase != .InGame || s.text_focused() { return false }
+    s.clear_movement_keys()
+    s.game.walk_flags = [false, false, false, false, false]
+    if !s.focus_system_chat() { return false }
+    if s.system_chat.clone() is .Some(c) {
+        c.settings.activate_chat_after_enter = true
+        c.textbox.set_multiline(false)
+        c.sync_text_ui(mut s.p5.ui)
+        s.system_chat = .Some(c)
+    }
+    if s.prompt_active() { s.set_system_chat_mode(.Prompt) }
+    true
+}
+
+priv fn ses_finish_chat_input(mut s: Session, key: u32) -> bool {
+    let cancel = key == classicuo.input.KEY_ESCAPE
+    if !cancel && key != classicuo.input.KEY_RETURN && key != classicuo.input.KEY_KP_ENTER {
+        return false
+    }
+    let .Some(chat) = s.system_chat.clone() else { return false }
+    if !chat.settings.activate_chat_after_enter { return false }
+    if s.prompt_active() {
+        let _ = ses_dialogs_answer_prompt(mut s, if cancel { "" } else { chat.textbox.text() })
+    } else if !cancel && !chat.textbox.text().is_empty() {
+        let _ = s.system_chat_key_down(key, 0)
+        // A multipart send keeps the unsent remainder ready for the next Enter.
+        if s.system_chat is .Some(current) && !current.textbox.text().is_empty() { return true }
+    }
+    if s.system_chat.clone() is .Some(c) {
+        c.mode = .Default
+        c.reset_textbox(mut s.p5.ui)
+        c.set_active(mut s.p5.ui, false)
+        s.system_chat = .Some(c)
+    }
+    true
 }
 
 pub fn Session.focus_system_chat(mut s: Session) -> bool {
@@ -1916,13 +1962,13 @@ pub fn Session.system_chat_key_down(mut s: Session, key: u32, mods: u32) -> bool
     let .Some(c_base) = s.system_chat.clone() else { return false }
     let c = c_base
     let km = classicuo.gumps.ChatKeyModifiers {
-        ctrl: (mods & classicuo.input.MOD_CTRL) != 0,
+        ctrl: (mods & (classicuo.input.MOD_CTRL | classicuo.input.MOD_GUI)) != 0,
         shift: (mods & classicuo.input.MOD_SHIFT) != 0,
         alt: (mods & classicuo.input.MOD_ALT) != 0,
     }
     let handled = false
     if c.is_active
-        && (mods & classicuo.input.MOD_CTRL) != 0
+        && km.ctrl
         && (key == classicuo.input.KEY_A
             || key == classicuo.input.KEY_C
             || key == classicuo.input.KEY_X
@@ -1937,7 +1983,7 @@ pub fn Session.system_chat_key_down(mut s: Session, key: u32, mods: u32) -> bool
             )
             classicuo.gumps.SystemChatControl.sync_text_ui(mut c, mut s.p5.ui)
             s.system_chat = .Some(c)
-            ses_system_chat_flush(mut s)
+            ses_system_chat_update(mut s)
             return true
         }
     }
@@ -1959,6 +2005,10 @@ pub fn Session.system_chat_key_down(mut s: Session, key: u32, mods: u32) -> bool
         }
     } else if c.on_key_down(mut s.p5.ui, key, km) {
         classicuo.gumps.SystemChatControl.sync_text_ui(mut c, mut s.p5.ui)
+        handled = true
+    } else if c.is_active && ui10_key_to_text_box_key(key) is .Some(tkey) {
+        let _ = ses_clipboard_on_key(mut s, mut c.textbox, tkey, ses_clipboard_key_mods(mods))
+        c.sync_text_ui(mut s.p5.ui)
         handled = true
     }
     s.system_chat = .Some(c)
@@ -1984,7 +2034,13 @@ pub fn Session.system_chat_text_input(mut s: Session, code_point: u32) -> bool {
     if status == .Changed {
         let text = c.textbox.text()
         let caret = classicuo.textedit.StbTextBox.caret_index(c.textbox)
-        c.apply_text_change(mut s.p5.ui, text, caret)
+        if c.textbox.is_multiline() {
+            c.apply_text_change(mut s.p5.ui, text, caret)
+        } else {
+            // Keep the single-line editor and its undo stack intact. Sending
+            // splits long speech into packets without inserting hard returns.
+            c.sync_text_ui(mut s.p5.ui)
+        }
         s.system_chat = .Some(c)
         ses_system_chat_update(mut s)
         true

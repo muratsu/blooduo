@@ -26,6 +26,18 @@ def main(data_dir):
             assert execute(client, "capabilities", {})["backend"] == "metal"
             print(execute(client, "perf", {}))
             execute(client, "reset", {})
+            execute(client, "fixture", {"name": "world"})
+            execute(client, "press", {"key": "enter"})
+            execute(client, "type", {"text": "WASD is text"})
+            chat = client.request(layer="ui")
+            assert chat["keyboard_owner"]
+            line = chat["_image"].crop((0, chat["height"] - 18, 160, chat["height"]))
+            assert len(line.getcolors(4096) or []) > 2  # Glyphs, caret and background.
+            execute(client, "press", {"key": "enter"})
+            sent = client.request("step")
+            assert sent["last_packet"] == 0xAD and not sent["keyboard_owner"]
+            assert not any(e["kind"] == "walk-request" for e in execute(client, "events", {})["events"])
+            execute(client, "reset", {})
             execute(client, "fixture", {"name": "container"})
             # Inspect the item itself, excluding the +/- badge at (+12,+10).
             execute(client, "mousedown", {"target": "container.1073741826.item.1073741840"})

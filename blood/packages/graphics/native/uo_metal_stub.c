@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+uint64_t uo_metal_clipboard_read(uint8_t *dst, size_t n) { (void)dst; (void)n; return 0; }
+void uo_metal_clipboard_write(const uint8_t *text, size_t n) { (void)text; (void)n; }
 uint64_t uo_metal_cursor_select(uint16_t graphic, float scale) { (void)graphic; (void)scale; return 1; }
 void uo_metal_cursor_load(uint16_t graphic, uint32_t w, uint32_t h, const uint32_t *pixels, size_t len) {
     (void)graphic; (void)w; (void)h; (void)pixels; (void)len;
