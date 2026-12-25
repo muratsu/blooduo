@@ -55,12 +55,22 @@ typedef struct UoVBufferPool {
     size_t arena_offset;
 } UoVBufferPool;
 
+#define UO_METAL_BACK_RING 3
+
 typedef struct UoMetal {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipelines[8]; // 0 alpha/nonpremult, 1 additive, 2 opaque, 3 multiply, 4 screenless, 5 normalhalf, 6 shadowblue, 7 screen
-    id<MTLTexture> back;
-    IOSurfaceRef back_surface;
+    // Rotating IOSurface-backed backbuffers. The native compositor samples a
+    // frame asynchronously on its own command queue, so rendering the next frame
+    // into the surface just handed to it makes the window flash between old/new
+    // content. Each frame rotates to a different slot; the compositor can keep
+    // reading slot N while frame N+1 writes slot N+1.
+    id<MTLTexture> back_ring[UO_METAL_BACK_RING];
+    IOSurfaceRef back_surfaces[UO_METAL_BACK_RING];
+    uint32_t back_ring_count;
+    uint32_t back_index;
+    int back_ring_primed;
     uint32_t width;
     uint32_t height;
     uint32_t surface_stride;
@@ -615,12 +625,32 @@ static id<MTLTexture> uo_make_rgba_texture(UoMetal *m, uint32_t w, uint32_t h, B
     return [m->device newTextureWithDescriptor:td];
 }
 
+static id<MTLTexture> uo_back_texture(UoMetal *m) {
+    if (!m || m->back_ring_count == 0u) return nil;
+    return m->back_ring[m->back_index % m->back_ring_count];
+}
+
+static IOSurfaceRef uo_back_surface_ref(UoMetal *m) {
+    if (!m || m->back_ring_count == 0u) return NULL;
+    return m->back_surfaces[m->back_index % m->back_ring_count];
+}
+
+static void uo_release_backbuffers(UoMetal *m) {
+    if (!m) return;
+    for (uint32_t i = 0; i < UO_METAL_BACK_RING; i++) {
+        if (m->back_ring[i]) { [m->back_ring[i] release]; m->back_ring[i] = nil; }
+        if (m->back_surfaces[i]) { CFRelease(m->back_surfaces[i]); m->back_surfaces[i] = NULL; }
+    }
+    m->back_ring_count = 0u;
+    m->back_index = 0u;
+    m->back_ring_primed = 0;
+}
+
 static int uo_create_backbuffer(UoMetal *m, uint32_t w, uint32_t h) {
     if (w == 0 || h == 0) return 0;
-    if (m->back && m->width == w && m->height == h) return 1;
+    if (uo_back_texture(m) && m->width == w && m->height == h) return 1;
     uo_end_encoder(m);
-    if (m->back) { [m->back release]; m->back = nil; }
-    if (m->back_surface) { CFRelease(m->back_surface); m->back_surface = NULL; }
+    uo_release_backbuffers(m);
 
     uint32_t stride = ((w * 4u) + 63u) & ~63u;
     NSDictionary *props = @{
@@ -630,24 +660,38 @@ static int uo_create_backbuffer(UoMetal *m, uint32_t w, uint32_t h) {
         (id)kIOSurfaceBytesPerRow: @(stride),
         (id)kIOSurfacePixelFormat: @(kCVPixelFormatType_32RGBA),
     };
-    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-    if (surf) {
+    uint32_t made = 0u;
+    for (uint32_t i = 0; i < UO_METAL_BACK_RING; i++) {
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!surf) break;
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         td.storageMode = MTLStorageModeShared;
-        m->back = [m->device newTextureWithDescriptor:td iosurface:surf plane:0];
-        if (m->back) {
-            m->back_surface = surf;
-            m->surface_stride = stride;
-        } else {
+        id<MTLTexture> tex = [m->device newTextureWithDescriptor:td iosurface:surf plane:0];
+        if (!tex) {
             CFRelease(surf);
+            break;
+        }
+        m->back_surfaces[i] = surf;
+        m->back_ring[i] = tex;
+        made += 1u;
+    }
+    if (made > 0u) {
+        m->back_ring_count = made;
+        m->back_index = 0u;
+        m->back_ring_primed = 0;
+        m->surface_stride = stride;
+    } else {
+        id<MTLTexture> tex = uo_make_rgba_texture(m, w, h, YES);
+        if (tex) {
+            m->back_ring[0] = tex;
+            m->back_ring_count = 1u;
+            m->back_index = 0u;
+            m->back_ring_primed = 0;
+            m->surface_stride = w * 4u;
         }
     }
-    if (!m->back) {
-        m->back = uo_make_rgba_texture(m, w, h, YES);
-        m->surface_stride = w * 4u;
-    }
-    if (!m->back) {
+    if (!uo_back_texture(m)) {
         m->width = 0;
         m->height = 0;
         return 0;
@@ -779,7 +823,7 @@ static void uo_apply_scissor(UoMetal *m) {
 
 static void uo_ensure_encoder(UoMetal *m) {
     if (m->enc) return;
-    id<MTLTexture> target = m->active_target ? m->active_target : m->back;
+    id<MTLTexture> target = m->active_target ? m->active_target : uo_back_texture(m);
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = target;
     rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -803,7 +847,7 @@ static void uo_ensure_encoder(UoMetal *m) {
 static void uo_issue_clear(UoMetal *m, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (!m->cmd) return;
     uo_end_encoder(m);
-    id<MTLTexture> target = m->active_target ? m->active_target : m->back;
+    id<MTLTexture> target = m->active_target ? m->active_target : uo_back_texture(m);
     if (!target) return;
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = target;
@@ -887,8 +931,7 @@ void uo_metal_destroy(uint64_t handle) {
         uo_list_clear(&m->textures);
         uo_list_clear(&m->targets);
         if (m->hue_lut) { [m->hue_lut release]; m->hue_lut = nil; }
-        if (m->back) { [m->back release]; m->back = nil; }
-        if (m->back_surface) { CFRelease(m->back_surface); m->back_surface = NULL; }
+        uo_release_backbuffers(m);
         for (int i = 0; i < 8; i++) {
             if (m->pipelines[i]) { [m->pipelines[i] release]; m->pipelines[i] = nil; }
         }
@@ -923,7 +966,7 @@ uint32_t uo_metal_height(uint64_t handle) {
 
 uint64_t uo_metal_iosurface(uint64_t handle) {
     UoMetal *m = (UoMetal *)(uintptr_t)handle;
-    return m ? (uint64_t)(uintptr_t)m->back_surface : 0u;
+    return m ? (uint64_t)(uintptr_t)uo_back_surface_ref(m) : 0u;
 }
 
 int64_t uo_metal_set_hue_lut(uint64_t handle, const uint8_t *rgba, size_t len) {
@@ -959,6 +1002,13 @@ int64_t uo_metal_begin_frame(uint64_t handle, uint32_t width, uint32_t height, u
     if (!m || width == 0 || height == 0 || m->frame_active) return 0;
     @autoreleasepool {
         if (!uo_create_backbuffer(m, width, height)) return 0;
+        if (m->back_ring_count > 1u) {
+            if (m->back_ring_primed) {
+                m->back_index = (m->back_index + 1u) % m->back_ring_count;
+            } else {
+                m->back_ring_primed = 1;
+            }
+        }
         if (m->cmd) { [m->cmd release]; m->cmd = nil; }
         m->cmd = [[m->queue commandBuffer] retain];
         if (!m->cmd) return 0;
@@ -1017,7 +1067,7 @@ static int uo_read_texture_rgba(UoMetal *m, id<MTLTexture> tex, uint32_t w, uint
 
 int64_t uo_metal_present(uint64_t handle) {
     UoMetal *m = (UoMetal *)(uintptr_t)handle;
-    if (!m || m->frame_active || !m->has_frame || !m->back) return 0;
+    if (!m || m->frame_active || !m->has_frame || !uo_back_texture(m)) return 0;
     // Window presentation only needs the IOSurface texture updated on the GPU;
     // defer the CPU readback until presented_copy/read_pixels is actually asked.
     uint32_t w = m->width;
@@ -1025,6 +1075,10 @@ int64_t uo_metal_present(uint64_t handle) {
     uint64_t start_ns = uo_now_ns();
     UoSignpostSpan span;
     uo_sp_present_begin(&span, w, h);
+    // The IOSurface is handed to the window compositor on another command queue.
+    // Wait for this backend's submitted frame so the compositor never samples a
+    // half-written or stale world/UI surface (which shows up as whole-frame flashes).
+    if (m->last_committed) [m->last_committed waitUntilCompleted];
     size_t len = (size_t)w * (size_t)h * 4u;
     if (m->presented_len < len) {
         uint8_t *buf = (uint8_t *)realloc(m->presented, len);
@@ -1061,7 +1115,7 @@ int64_t uo_metal_presented_copy(uint64_t handle, uint8_t *out, size_t len) {
     if (!m || !m->presented || !out) return 0;
     if (len < m->presented_len) return 0;
     if (m->presented_pending) {
-        if (!uo_read_texture_rgba(m, m->back, m->width, m->height, m->presented)) return 0;
+        if (!uo_read_texture_rgba(m, uo_back_texture(m), m->width, m->height, m->presented)) return 0;
         m->presented_pending = 0;
     }
     memcpy(out, m->presented, m->presented_len);
@@ -1070,10 +1124,10 @@ int64_t uo_metal_presented_copy(uint64_t handle, uint8_t *out, size_t len) {
 
 int64_t uo_metal_read_pixels(uint64_t handle, uint8_t *out, size_t len) {
     UoMetal *m = (UoMetal *)(uintptr_t)handle;
-    if (!m || !m->back || !out) return 0;
+    if (!m || !uo_back_texture(m) || !out) return 0;
     size_t need = (size_t)m->width * (size_t)m->height * 4u;
     if (len < need) return 0;
-    return uo_read_texture_rgba(m, m->back, m->width, m->height, out) ? (int64_t)need : 0;
+    return uo_read_texture_rgba(m, uo_back_texture(m), m->width, m->height, out) ? (int64_t)need : 0;
 }
 
 int64_t uo_metal_set_render_target(uint64_t handle, uint64_t rt_id) {
