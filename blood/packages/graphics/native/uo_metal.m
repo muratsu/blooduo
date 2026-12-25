@@ -188,6 +188,49 @@ int64_t uo_metal_window_state(uint64_t host, int64_t *out, size_t out_len) {
     }
 }
 
+static void uo_metal_window_apply_standard_chrome_to(NSWindow *win) {
+    if (!win) return;
+    if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+    NSRect old_frame = win.frame;
+    NSRect old_content = [win contentRectForFrameRect:old_frame];
+    NSSize content_size = old_content.size;
+    if (content_size.width <= 0.0 || content_size.height <= 0.0) content_size = old_frame.size;
+    CGFloat top_y = old_frame.origin.y + old_frame.size.height;
+    NSWindowStyleMask desired = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+        | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+    [CATransaction setDisableActions:YES];
+    if (win.styleMask != desired) [win setStyleMask:desired];
+    win.titlebarAppearsTransparent = NO;
+    win.titleVisibility = NSWindowTitleVisible;
+    win.hasShadow = YES;
+    if (@available(macOS 11.0, *)) {
+        win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleAutomatic;
+    }
+    win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+    uo_metal_window_set_chrome_visible(win, YES);
+    if (win.contentView) {
+        win.contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    }
+    [win setContentSize:content_size];
+    NSRect next_frame = win.frame;
+    CGFloat new_top = next_frame.origin.y + next_frame.size.height;
+    if (fabs((double)(new_top - top_y)) > 0.5) {
+        next_frame.origin.y = top_y - next_frame.size.height;
+        [win setFrameOrigin:next_frame.origin];
+    }
+}
+
+int64_t uo_metal_window_apply_standard_chrome(uint64_t host) {
+    (void)host;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSWindow *win = uo_metal_find_window();
+        if (!win) return 0;
+        uo_metal_window_apply_standard_chrome_to(win);
+        return 1;
+    }
+}
+
 int64_t uo_metal_window_set_borderless(uint64_t host, uint64_t borderless) {
     (void)host;
     if (![NSThread isMainThread]) return 0;
@@ -196,29 +239,32 @@ int64_t uo_metal_window_set_borderless(uint64_t host, uint64_t borderless) {
         if (!win) return 0;
         bool want = borderless != 0u;
         bool current = uo_metal_window_is_borderless(win);
-        if (current == want) return 1;
+        if (current == want) {
+            if (!want) uo_metal_window_apply_standard_chrome_to(win);
+            return 1;
+        }
         if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0;
+        if (!want) {
+            uo_metal_window_apply_standard_chrome_to(win);
+            return 1;
+        }
         NSRect old_frame = win.frame;
         NSRect old_content = [win contentRectForFrameRect:old_frame];
         NSSize content_size = old_content.size;
         if (content_size.width <= 0.0 || content_size.height <= 0.0) content_size = old_frame.size;
         CGFloat top_y = old_frame.origin.y + old_frame.size.height;
-        NSWindowStyleMask desired = want
-            ? (NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
-            : (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
-               NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView);
+        NSWindowStyleMask desired = NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
+            | NSWindowStyleMaskFullSizeContentView;
         [CATransaction setDisableActions:YES];
         [win setStyleMask:desired];
         win.titlebarAppearsTransparent = YES;
         win.titleVisibility = NSWindowTitleHidden;
-        win.hasShadow = !want;
+        win.hasShadow = NO;
         if (@available(macOS 11.0, *)) {
-            win.titlebarSeparatorStyle = want
-                ? NSTitlebarSeparatorStyleNone
-                : NSTitlebarSeparatorStyleAutomatic;
+            win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
         }
         win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
-        uo_metal_window_set_chrome_visible(win, want ? NO : YES);
+        uo_metal_window_set_chrome_visible(win, NO);
         if (win.contentView) {
             win.contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         }
@@ -457,11 +503,29 @@ void uo_metal_cursor_load(uint16_t graphic, uint32_t w, uint32_t h, const uint32
             }
         }
         if (!visible) return;
+        // `scale` is the full DPI factor (backing × ScreenScale), so the bitmap
+        // carries physical pixels. NSCursor/NSImage sizes and hotspots are in
+        // logical points, which are physical pixels divided by the window's
+        // backing scale; otherwise Retina displays render the cursor at 2× size.
+        NSWindow *host_win = uo_metal_find_window();
+        CGFloat backing = host_win ? (CGFloat)host_win.backingScaleFactor : 1.0;
+        if (!(backing > 0.0)) backing = 1.0;
+        if (!host_win) {
+            NSScreen *screen = [NSScreen mainScreen];
+            if (screen) {
+                CGFloat sb = (CGFloat)screen.backingScaleFactor;
+                if (sb > 0.0) backing = sb;
+            }
+        }
+        CGFloat point_w = (CGFloat)sw / backing;
+        CGFloat point_h = (CGFloat)sh / backing;
+        if (point_w < 1.0) point_w = 1.0;
+        if (point_h < 1.0) point_h = 1.0;
         NSPoint hot = NSMakePoint(
-            (CGFloat)((int)(hot_src_x * scale)),
-            (CGFloat)((int)(hot_src_y * scale))
+            (CGFloat)((int)(hot_src_x * scale)) / backing,
+            (CGFloat)((int)(hot_src_y * scale)) / backing
         );
-        NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize((CGFloat)sw, (CGFloat)sh)] autorelease];
+        NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize(point_w, point_h)] autorelease];
         [image addRepresentation:bitmap];
         NSCursor *cursor = [[NSCursor alloc] initWithImage:image hotSpot:hot];
         if (cursor) {
