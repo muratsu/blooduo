@@ -9,6 +9,7 @@
 // native UI host can bind it as an external texture.
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreVideo/CoreVideo.h>
@@ -25,6 +26,91 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+
+// The game host is a single AppKit window. Keep cursor updates off the GPU
+// path and let AppKit handle backing-scale changes and pointer motion.
+static NSCursor *uo_cursors[32];
+static NSCursor *uo_active_cursor;
+static CGFloat uo_cursor_scale = 1;
+
+static int uo_cursor_slot(uint16_t graphic) {
+    if (graphic >= 0x206A && graphic <= 0x2079) return graphic - 0x206A;
+    if (graphic >= 0x2053 && graphic <= 0x2062) return 16 + graphic - 0x2053;
+    return -1;
+}
+
+static void uo_cursor_restore(void) {
+    if (uo_active_cursor && NSCursor.currentCursor == uo_active_cursor)
+        [NSCursor.arrowCursor set];
+    uo_active_cursor = nil;
+}
+
+uint64_t uo_metal_cursor_select(uint16_t graphic, float scale) {
+    if (![NSThread isMainThread]) return 1;
+    @autoreleasepool {
+        CGFloat size = isfinite(scale) && scale > 0 ? MIN(scale, 4.0) : 1.0;
+        if (size != uo_cursor_scale || (graphic == 0 && uo_active_cursor)) {
+            uo_cursor_restore();
+            for (int i = 0; i < 32; i++) {
+                [uo_cursors[i] release];
+                uo_cursors[i] = nil;
+            }
+            uo_cursor_scale = size;
+        }
+        int slot = uo_cursor_slot(graphic);
+        NSWindow *window = NSApp.keyWindow;
+        NSView *view = window.contentView;
+        if (slot < 0 || !NSApp.isActive || !view ||
+            !NSPointInRect([view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil], view.bounds)) {
+            uo_cursor_restore();
+            return 1;
+        }
+        NSCursor *cursor = uo_cursors[slot];
+        if (!cursor) return 0;
+        if (cursor != NSCursor.currentCursor) [cursor set];
+        uo_active_cursor = cursor;
+        return 1;
+    }
+}
+
+void uo_metal_cursor_load(uint16_t graphic, uint32_t w, uint32_t h, const uint32_t *pixels, size_t len) {
+    int slot = uo_cursor_slot(graphic);
+    if (slot < 0 || ![NSThread isMainThread] || uo_cursors[slot]) return;
+    @autoreleasepool {
+        // Cache a fallback for incomplete data sets as well.
+        uo_cursors[slot] = [NSCursor.arrowCursor retain];
+        if (!pixels || w < 2 || h < 2 || w > 256 || h > 256 || len != (size_t)w*h) return;
+        NSBitmapImageRep *bitmap = [[[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+            bytesPerRow:w*4 bitsPerPixel:32] autorelease];
+        uint32_t *out = (uint32_t *)bitmap.bitmapData;
+        if (!out) return;
+        NSPoint hot = NSZeroPoint;
+        BOOL visible = NO;
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t p = pixels[y*w+x];
+                if (p == 0xff00ff00) {
+                    if (!x) hot.y = y * uo_cursor_scale;
+                    if (!y) hot.x = x * uo_cursor_scale;
+                    p = 0;
+                }
+                if (!x || !y || x+1 == w || y+1 == h || p == 0xff000000) p = 0;
+                out[y*w+x] = p;
+                visible |= p != 0;
+            }
+        }
+        if (!visible) return;
+        NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize(w*uo_cursor_scale, h*uo_cursor_scale)] autorelease];
+        [image addRepresentation:bitmap];
+        NSCursor *cursor = [[NSCursor alloc] initWithImage:image hotSpot:hot];
+        if (cursor) {
+            [uo_cursors[slot] release];
+            uo_cursors[slot] = cursor;
+        }
+    }
+}
 
 typedef struct UoTexEntry {
     uint64_t id;

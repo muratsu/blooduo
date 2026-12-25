@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+uint64_t uo_metal_cursor_select(uint16_t graphic, float scale) { (void)graphic; (void)scale; return 1; }
+void uo_metal_cursor_load(uint16_t graphic, uint32_t w, uint32_t h, const uint32_t *pixels, size_t len) {
+    (void)graphic; (void)w; (void)h; (void)pixels; (void)len;
+}
 uint64_t uo_metal_available(void) { return 0u; }
 uint64_t uo_metal_create(uint32_t width, uint32_t height) { (void)width; (void)height; return 0u; }
 void uo_metal_destroy(uint64_t handle) { (void)handle; }

@@ -27,6 +27,15 @@ def main(data_dir):
             print(execute(client, "perf", {}))
             execute(client, "reset", {})
             execute(client, "fixture", {"name": "container"})
+            # Inspect the item itself, excluding the +/- badge at (+12,+10).
+            execute(client, "mousedown", {"target": "container.1073741826.item.1073741840"})
+            for x, y in [(440, 330), (520, 220)]:
+                client.request("hover", x=x, y=y)
+                held = client.request(layer="ui")
+                assert held["held_item"]["serial"] == 0x40000010
+                assert held["_image"].crop((x-12, y-12, x+12, y+10)).getbbox()
+            execute(client, "reset", {})
+            execute(client, "fixture", {"name": "container"})
             moved = execute(
                 client, "move", {"target": "container.1073741826", "to": [100, 90]}
             )
