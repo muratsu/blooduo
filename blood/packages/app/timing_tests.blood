@@ -88,6 +88,153 @@ test "app_loop_timing_offline_fixtures_keep_deterministic_steps" {
     assert t.resyncs == 0u64
 }
 
+test "window pacer estimates refresh from display ticks and schedules tick deadlines" {
+    let p = app8_window_pacer_new(60)
+    assert p.fallback_interval_ns == 16_666_666u64
+    let base = 10_000_000_000u64
+    assert app_window_pacer_should_render(p, base, 800u32, 600u32)
+    assert app_window_pacer_wait_ms(p, base, 800u32, 600u32) == 0u64
+    app_window_pacer_note_frame(mut p, base, base + 2_000_000u64, 800u32, 600u32, true, false)
+    assert p.frames == 1u64
+    let first_wait = app_window_pacer_wait_ms(p, base + 2_000_000u64, 800u32, 600u32)
+    assert first_wait > 0u64 && first_wait <= APP8_PACING_MAX_WAIT_MS
+
+    // First tick on a ~120 Hz ProMotion display wakes the poll and renders.
+    app_window_pacer_observe_tick(mut p, base + 10_000_000u64)
+    assert p.ticks_seen == 1u64 && p.tick_ready && p.have_tick
+    assert app_window_pacer_should_render(p, base + 10_000_000u64, 800u32, 600u32)
+    app_window_pacer_note_frame(mut p, base + 10_000_000u64, base + 12_000_000u64, 800u32, 600u32, true, false)
+    assert !p.tick_ready
+
+    // Second tick seeds the refresh interval; jitter is accepted without drops.
+    app_window_pacer_observe_tick(mut p, base + 18_333_333u64)
+    assert p.have_refresh
+    assert p.refresh_interval_ns == 8_333_333u64
+    assert p.missed_ticks == 0u64
+    assert app_pacing_refresh_hz(p.refresh_interval_ns) == 120u32
+    app_window_pacer_observe_tick(mut p, base + 26_666_666u64)
+    assert p.refresh_interval_ns >= 8_333_000u64 && p.refresh_interval_ns <= 8_334_000u64
+    app_window_pacer_note_frame(mut p, base + 26_666_666u64, base + 27_000_000u64, 800u32, 600u32, true, false)
+    assert p.next_deadline_ns == p.last_tick_ns + p.refresh_interval_ns
+    assert p.fallback_due_ns == p.next_deadline_ns
+    assert p.missed_frames == 0u64
+    let next_wait = app_window_pacer_wait_ms(p, base + 27_000_000u64, 800u32, 600u32)
+    assert next_wait > 0u64 && next_wait <= APP8_PACING_MAX_WAIT_MS
+}
+
+test "app pacing handles missed ticks and advances skipped deadlines" {
+    assert app_pacing_missed_ticks(16_666_666u64, 16_666_666u64) == 0u64
+    assert app_pacing_missed_ticks(17_000_000u64, 16_666_666u64) == 0u64
+    assert app_pacing_missed_ticks(33_333_334u64, 16_666_666u64) == 1u64
+    assert app_pacing_missed_ticks(50_000_000u64, 16_666_666u64) == 2u64
+
+    let (on_time, missed_on_time) = app_pacing_deadline_advance(
+        100_000_000u64,
+        100_000_000u64,
+        16_666_666u64,
+    )
+    assert missed_on_time == 0u64 && on_time == 116_666_666u64
+    let (advanced, missed) = app_pacing_deadline_advance(
+        100_000_000u64,
+        130_000_000u64,
+        16_666_666u64,
+    )
+    assert missed == 2u64 && advanced == 133_333_332u64
+    let (slightly_late, missed_early) = app_pacing_deadline_advance(
+        100_000_000u64,
+        105_000_000u64,
+        16_666_666u64,
+    )
+    assert missed_early == 1u64 && slightly_late == 116_666_666u64
+
+    // A tick gap of two refresh intervals counts one missed tick.
+    let gap = app8_window_pacer_new(60)
+    app_window_pacer_note_frame(mut gap, 0u64, 1_000_000u64, 800u32, 600u32, true, false)
+    app_window_pacer_observe_tick(mut gap, 10_000_000u64)
+    app_window_pacer_observe_tick(mut gap, 26_666_666u64)
+    assert gap.missed_ticks == 0u64
+    app_window_pacer_observe_tick(mut gap, 60_000_000u64)
+    assert gap.missed_ticks == 1u64
+
+    // A frame that overruns its tick skips missed deadlines instead of bursting.
+    let slow = app8_window_pacer_new(60)
+    app_window_pacer_note_frame(mut slow, 0u64, 1_000_000u64, 800u32, 600u32, true, false)
+    app_window_pacer_observe_tick(mut slow, 10_000_000u64)
+    app_window_pacer_observe_tick(mut slow, 26_666_666u64)
+    app_window_pacer_note_frame(mut slow, 26_666_666u64, 70_000_000u64, 800u32, 600u32, true, false)
+    assert slow.missed_frames >= 1u64
+    assert slow.next_deadline_ns > 70_000_000u64
+    assert !app_window_pacer_should_render(slow, 70_000_001u64, 800u32, 600u32)
+}
+
+test "window pacer falls back without display ticks and forces live-resize redraws" {
+    let cap30 = app8_window_pacer_new(30)
+    assert cap30.fallback_interval_ns == 33_333_333u64
+    let p = app8_window_pacer_new(60)
+    app_window_pacer_note_frame(mut p, 0u64, 5_000_000u64, 800u32, 600u32, true, false)
+    // No tick yet: probe for a display link up to the grace interval.
+    assert p.fallback_due_ns == 55_000_000u64
+    assert !app_window_pacer_should_render(p, 54_999_999u64, 800u32, 600u32)
+    let wait_ms = app_window_pacer_wait_ms(p, 5_000_000u64, 800u32, 600u32)
+    assert wait_ms > 0u64 && wait_ms <= APP8_PACING_MAX_WAIT_MS
+    assert app_window_pacer_should_render(p, 55_000_000u64, 800u32, 600u32)
+    app_window_pacer_note_frame(mut p, 55_000_000u64, 56_000_000u64, 800u32, 600u32, true, false)
+    assert p.fallback_frames == 1u64 && p.no_tick_probed
+    assert p.fallback_due_ns == 56_000_000u64 + 16_666_666u64
+    assert !app_window_pacer_should_render(p, 60_000_000u64, 800u32, 600u32)
+
+    // Live-resize size change forces an immediate frame before the next tick.
+    assert app_window_pacer_note_resize(mut p, 1024u32, 768u32)
+    assert p.resize_events == 1u64 && p.resize_pending
+    assert app_window_pacer_should_render(p, 60_000_000u64, 1024u32, 768u32)
+    assert app_window_pacer_wait_ms(p, 60_000_000u64, 1024u32, 768u32) == 0u64
+    app_window_pacer_note_frame(mut p, 60_000_000u64, 61_000_000u64, 1024u32, 768u32, true, false)
+    assert p.presented_width == 1024u32 && p.presented_height == 768u32
+    assert !p.resize_pending
+    // Any unapplied runtime size also forces a redraw, preventing stale-size presents.
+    assert app_window_pacer_should_render(p, 62_000_000u64, 1280u32, 720u32)
+
+    // Inactive reduce-FPS caps cadence at 217 ms even when display ticks arrive.
+    app_window_pacer_note_frame(mut p, 62_000_000u64, 63_000_000u64, 800u32, 600u32, false, true)
+    assert p.earliest_ns == 63_000_000u64 + APP8_LIVE_INACTIVE_INTERVAL_NS
+    app_window_pacer_observe_tick(mut p, 64_000_000u64)
+    assert !app_window_pacer_should_render(p, 64_000_000u64, 800u32, 600u32)
+    let inactive_wait = app_window_pacer_wait_ms(p, 64_000_000u64, 800u32, 600u32)
+    assert inactive_wait > 0u64 && inactive_wait <= APP8_PACING_MAX_WAIT_MS
+    assert app_window_pacer_should_render(p, p.earliest_ns, 800u32, 600u32)
+}
+
+test "window pacing selects display sync by default and keeps explicit fps cap option" {
+    let settings = classicuo.configuration.Settings.new()
+    let defaults = default_options()
+    assert app8_live_display_sync_enabled(defaults, settings)
+    let fixed_cli = default_options()
+    fixed_cli.fps = 60
+    fixed_cli.fps_set = true
+    assert !app8_live_display_sync_enabled(fixed_cli, settings)
+    let capped_settings = classicuo.configuration.Settings.new()
+    capped_settings.fps = 30
+    assert !app8_live_display_sync_enabled(defaults, capped_settings)
+    let forced_display = default_options()
+    forced_display.pacing = .Display
+    assert app8_live_display_sync_enabled(forced_display, capped_settings)
+    let forced_fixed = default_options()
+    forced_fixed.pacing = .Fixed
+    assert !app8_live_display_sync_enabled(forced_fixed, settings)
+    let parsed_display = try {
+        parse_args(["--pacing", "display"])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert parsed_display.pacing == .Display
+    let parsed_fixed = try {
+        parse_args(["--pacing", "fixed", "--fps", "60"])?
+    } catch {
+        CliError { .. } => default_options(),
+    }
+    assert parsed_fixed.pacing == .Fixed && parsed_fixed.fps_set && parsed_fixed.fps == 60i64
+}
+
 test "offline live prepare preserves deterministic fractional stepping and focus cleanup" {
     provide {
         classicuo.netio.NativeNet,

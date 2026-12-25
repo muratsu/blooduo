@@ -138,6 +138,67 @@ pub fn UiImageUploadTracker.stats(t: UiImageUploadTracker) -> UiImageUploadStats
     }
 }
 
+/// Latest display-link timing observed through `poll_events`/`poll_events_live`.
+/// `pkg/ui` emits `EV_TICK` (kind 1) from macOS `CADisplayLink` with `t_ns`
+/// in the monotonic host clock; the backend consumes those ticks for pacing
+/// rather than adding a `WindowEvent` variant.
+@derive(Copy, Eq, Show)
+pub struct UiDisplayTickState {
+    pub last_ns: u64 = 0
+    pub count: u64 = 0
+    pub unread: bool = false
+}
+
+pub fn UiDisplayTickState.new() -> UiDisplayTickState {
+    UiDisplayTickState { last_ns: 0u64, count: 0u64, unread: false }
+}
+
+pub fn UiDisplayTickState.observe(mut s: UiDisplayTickState, tick_ns: u64) {
+    if tick_ns > s.last_ns {
+        s.last_ns = tick_ns
+    }
+    s.count += 1u64
+    s.unread = true
+}
+
+pub fn UiDisplayTickState.take(mut s: UiDisplayTickState) -> Option<u64> {
+    if !s.unread {
+        return .None
+    }
+    s.unread = false
+    if s.last_ns == 0u64 {
+        .None
+    } else {
+        .Some(s.last_ns)
+    }
+}
+
+priv fn ui_scene_dim_round(v: f32) -> u32 {
+    if !(v > 0.0f32) || !std.f32.is_finite(v) {
+        return 1u32
+    }
+    let r = (v + 0.5f32).to_u32()
+    if r == 0u32 { 1u32 } else { r }
+}
+
+/// Resolves a scene viewport size change after a synchronous live-resize
+/// relayout, returning the new nonzero logical dimensions only when they differ
+/// from the last presented scene size.
+priv fn ui_live_resize_from_scene(
+    prev_w: u32,
+    prev_h: u32,
+    scene_w: f32,
+    scene_h: f32,
+) -> Option<(u32, u32)> {
+    let w = ui_scene_dim_round(scene_w)
+    let h = ui_scene_dim_round(scene_h)
+    if w == prev_w && h == prev_h {
+        .None
+    } else {
+        .Some((w, h))
+    }
+}
+
 pub struct UiWindowBackend {
     priv sh: ui.Window
     priv scene: ui.Scene<u64>
@@ -150,6 +211,8 @@ pub struct UiWindowBackend {
     priv open: bool
     priv present_count: u64
     priv upload: UiImageUploadTracker
+    priv display_tick: UiDisplayTickState
+    priv live_resize_presents: u64
 }
 
 /// Opens a native dark standard `ui.Window` and prepares a one-image scene of the
@@ -172,6 +235,8 @@ pub fn UiWindowBackend.open(desc: WindowDesc) -> UiWindowBackend needs { ui.Wind
         open,
         present_count: 0,
         upload: UiImageUploadTracker.new(),
+        display_tick: UiDisplayTickState.new(),
+        live_resize_presents: 0u64,
     }
 }
 
@@ -185,6 +250,29 @@ pub fn UiWindowBackend.window_size(s: UiWindowBackend) -> (u32, u32) {
 
 pub fn UiWindowBackend.present_count(s: UiWindowBackend) -> u64 {
     s.present_count
+}
+
+/// Number of synchronous live-resize relayouts presented by `pkg/ui` while
+/// servicing modal AppKit tracking loops.
+pub fn UiWindowBackend.live_resize_presents(s: UiWindowBackend) -> u64 {
+    s.live_resize_presents
+}
+
+/// Latest `EV_TICK` host timestamp in monotonic nanoseconds (`0` when none seen).
+pub fn UiWindowBackend.last_tick_ns(s: UiWindowBackend) -> u64 {
+    s.display_tick.last_ns
+}
+
+/// Total `EV_TICK` host events observed since the window opened.
+pub fn UiWindowBackend.tick_count(s: UiWindowBackend) -> u64 {
+    s.display_tick.count
+}
+
+/// Takes the most recent unread display-link tick timestamp, if any arrived
+/// since the previous take. Multiple coalesced ticks advance the timestamp to
+/// the latest one.
+pub fn UiWindowBackend.take_tick_ns(mut s: UiWindowBackend) -> Option<u64> {
+    s.display_tick.take()
 }
 
 pub fn UiWindowBackend.upload_stats(s: UiWindowBackend) -> UiImageUploadStats {
@@ -416,6 +504,22 @@ pub fn UiWindowBackend.present_gpu_layers(
     width: u32,
     height: u32,
 ) -> bool needs { ui.WindowHost } {
+    s.present_gpu_layers_with_active(primary_slot, overlay_slot, extra_slot, width, height, true)
+}
+
+/// Like `present_gpu_layers`, with an explicit `active` bit selecting whether
+/// the host display link should run. Callers pacing from `EV_TICK` pass `true`
+/// while focused; fixed-FPS/inactive loops pass `false` so the host does not
+/// emit unused display ticks.
+pub fn UiWindowBackend.present_gpu_layers_with_active(
+    mut s: UiWindowBackend,
+    primary_slot: Option<ui.ExternalSlot>,
+    overlay_slot: Option<ui.ExternalSlot>,
+    extra_slot: Option<ui.ExternalSlot>,
+    width: u32,
+    height: u32,
+    active: bool,
+) -> bool needs { ui.WindowHost } {
     if !s.open || !s.sh.is_open() {
         return false
     }
@@ -468,7 +572,7 @@ pub fn UiWindowBackend.present_gpu_layers(
     }
     s.scene.invalidate()
     let kind = s.scene.step_with(state, mut s.sh, ui.OutlineText {}, uiframe_draw)
-    let _ = ui.Window.present(mut s.sh, mut s.scene, kind, true)
+    let _ = ui.Window.present(mut s.sh, mut s.scene, kind, active)
     s.present_count += 1
     true
 }
@@ -598,12 +702,56 @@ pub fn UiWindowBackend.poll_events(
     n
 }
 
+/// Like `poll_events`, but polls through `pkg/ui`'s synchronous live-resize path
+/// (`Window.poll_window`), which runs modal `EV_RESIZE`/`EV_TICK` callbacks during
+/// AppKit's live-resize tracking loop and presents them inside the active
+/// transaction. A resize handled synchronously updates the backend scene viewport
+/// without returning an event, so this wrapper emits a trailing `.Resize` when the
+/// presented scene size changed, letting the app re-render its Metal layers at
+/// the new size before the next app frame.
+pub fn UiWindowBackend.poll_events_live(
+    mut s: UiWindowBackend,
+    wait_ms: u64,
+    mut out: Vec<WindowEvent>,
+) -> u64 needs { ui.WindowHost } {
+    if !s.open || !s.sh.is_open() {
+        return 0
+    }
+    let evs: Vec<ui.engine.HostEvent> = Vec.filled(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let prev_scene_w = s.scene_width
+    let prev_scene_h = s.scene_height
+    let n = ui.Window.poll_window(
+        mut s.sh,
+        wait_ms,
+        mut evs.slice_mut(0, 32),
+        mut s.scene,
+        ui.OutlineText {},
+    )
+    for i in 0..n {
+        map_host_event(mut s, evs[i], mut out)
+    }
+    let vp = ui.Scene.vp(s.scene)
+    if ui_live_resize_from_scene(prev_scene_w, prev_scene_h, vp.w, vp.h) is .Some(next) {
+        s.scene_width = next.0
+        s.scene_height = next.1
+        s.live_resize_presents += 1u64
+        if s.width != next.0 || s.height != next.1 {
+            s.width = next.0
+            s.height = next.1
+            out.push(.Resize { width: next.0, height: next.1 })
+        }
+    }
+    n
+}
+
 priv fn map_host_event(mut s: UiWindowBackend, ev: ui.engine.HostEvent, mut out: Vec<WindowEvent>) {
     let kind = ev.kind
     let mods = ev.mods
     let x = ev.a.to_f32() / 16.0f32
     let y = ev.b.to_f32() / 16.0f32
-    if kind == ui.engine.EV_RESIZE {
+    if kind == ui.engine.EV_TICK {
+        s.display_tick.observe(ev.t_ns)
+    } else if kind == ui.engine.EV_RESIZE {
         let w = (ev.a / 16).to_u32()
         let h = (ev.b / 16).to_u32()
         s.width = if w == 0 { 1u32 } else { w }

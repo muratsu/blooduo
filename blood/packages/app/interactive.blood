@@ -2137,6 +2137,8 @@ priv fn app11_live_run_window(
     }
     let gpu_surface = mut_gpu_surface
     let _ = write_line("gpu: native Metal renderer active (world + UI layers)")
+    let display_sync = app8_live_display_sync_enabled(options, settings)
+    let pacer = app8_window_pacer_new(rt.fps)
     let start_ns = std.sys.Clock.now()
     let frame_idx: u64 = 0
     let presented: u64 = 0
@@ -2150,17 +2152,43 @@ priv fn app11_live_run_window(
             rt.timed_out = true
             break
         }
-        let frame_start = std.sys.Clock.now()
+        let loop_start = std.sys.Clock.now()
         app8_live_sync_window(mut rt, mut win)
+        let poll_wait_ms = if display_sync {
+            app_window_pacer_wait_ms(pacer, loop_start, rt.width, rt.height)
+        } else {
+            0u64
+        }
         let events: Vec<classicuo.graphics.WindowEvent> = Vec.new()
-        let _ = win.poll_events(0u64, mut events)
+        let _ = win.poll_events_live(poll_wait_ms, mut events)
+        if display_sync {
+            if win.take_tick_ns() is .Some(tick_ns) {
+                app_window_pacer_observe_tick(mut pacer, tick_ns)
+            }
+        }
         for raw in events {
             polled_events += 1
             let mapped = app5_map_window_event(raw)
             app_apply_window_event(mut rt, mapped)
         }
+        app8_live_sync_backend_size(mut rt, win)
+        if display_sync && pacer.have_frame
+            && (rt.width != pacer.presented_width || rt.height != pacer.presented_height)
+        {
+            app_window_pacer_note_resize(mut pacer, rt.width, rt.height)
+        }
+        let now_frame = std.sys.Clock.now()
+        if display_sync && pacer.have_frame
+            && !app_window_pacer_should_render(pacer, now_frame, rt.width, rt.height)
+        {
+            continue
+        }
         if !options.debug_dir.is_empty() && !debug_begin(mut rt) {
-            app8_live_pace(frame_start, app8_live_interval_for(rt))
+            if display_sync {
+                app8_live_pace(loop_start, 1_000_000u64)
+            } else {
+                app8_live_pace(loop_start, app8_live_interval_for(rt))
+            }
             continue
         }
         if rt.automation.pending && rt.automation.request.op == "reset" && rt.automation.error.is_empty() {
@@ -2168,6 +2196,8 @@ priv fn app11_live_run_window(
         }
         if !rt.should_close {
             if !options.debug_dir.is_empty() { rt.automation.last_metal = false }
+            let frame_start = loop_start
+            let present_active = display_sync && rt.is_active
             let outcome: Result<
                 (bool, bool, u64, bool),
                 classicuo.graphics.GraphicsError,
@@ -2179,6 +2209,7 @@ priv fn app11_live_run_window(
                     overlay_slot,
                     extra_slot,
                     gpu_surface,
+                    present_active,
                 )?)
             } catch {
                 err => .Err(err),
@@ -2207,18 +2238,34 @@ priv fn app11_live_run_window(
             }
             frame_idx += 1
             app8_live_flush_screenshots(mut rt)
-            app8_live_pace(frame_start, app8_live_interval_for(rt))
+            if display_sync {
+                let frame_end = std.sys.Clock.now()
+                app_window_pacer_note_frame(
+                    mut pacer,
+                    frame_start,
+                    frame_end,
+                    rt.width,
+                    rt.height,
+                    rt.is_active,
+                    rt.reduce_fps_when_inactive,
+                )
+            } else {
+                app8_live_pace(frame_start, app8_live_interval_for(rt))
+            }
         }
     }
     app9_live_disable_gpu(mut rt, mut win, primary_slot)
     rt.perf_gpu.destroy_gpu()
     app11_interactive_gpu_shutdown(mut rt)
     let _ = classicuo.graphics.select_game_cursor(0, 1.0f32)
+    let live_resizes = win.live_resize_presents()
     win.close()
     if !options.debug_dir.is_empty() { debug_close(rt) }
     let finished = app8_live_finish(mut rt)
     let report = app8_live_report(rt, finished)
     app8_print_live_report(report, finished)
+    let pacing_line = app8_live_pacing_summary(pacer, display_sync, presented, live_resizes)
+    let _ = write_line(pacing_line)
     let _ = write_line("window: presented=$presented frames, mapped_events=$polled_events, closed=true")
     if report.render_failed || !finished.write_error.is_empty() {
         return 1

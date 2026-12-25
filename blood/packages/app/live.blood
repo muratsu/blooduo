@@ -1858,6 +1858,19 @@ priv fn app8_live_apply_logical_size(mut rt: App8LiveRuntime, width: u32, height
     }
 }
 
+/// Folds any backend-observed logical size (OS resize coalesced during a modal
+/// live-resize callback or host effect) into the live runtime before rendering,
+/// so a frame is never presented at a stale logical size.
+priv fn app8_live_sync_backend_size(
+    mut rt: App8LiveRuntime,
+    win: classicuo.graphics.UiWindowBackend,
+) {
+    let (bw, bh) = win.window_size()
+    if bw != rt.width || bh != rt.height {
+        app8_live_apply_logical_size(mut rt, bw, bh)
+    }
+}
+
 /// One window frame through the native Metal path. All visible layers (world,
 /// session UI overlay, perf overlay, login screen) are rendered on Metal surfaces
 /// and composited by the native window; there is no CPU software fallback.
@@ -1880,6 +1893,7 @@ priv fn app8_live_gpu_window_frame(
     overlay_slot: ui.ExternalSlot,
     extra_slot: ui.ExternalSlot,
     last_surface: u64,
+    present_active: bool = true,
 ) -> (bool, bool, u64, bool)
     needs {
         classicuo.netio.NativeNet,
@@ -1927,10 +1941,24 @@ priv fn app8_live_gpu_window_frame(
                 }
                 rt.gpu_world_surface = primary_surface
             }
-            win.present_gpu_layers(.Some(slot), .None, .None, rt.width, rt.height)
+            win.present_gpu_layers_with_active(
+                .Some(slot),
+                .None,
+                .None,
+                rt.width,
+                rt.height,
+                present_active,
+            )
         } else {
             // Non-interactive login backdrop: present only the native Metal window.
-            win.present_gpu_layers(.None, .None, .None, rt.width, rt.height)
+            win.present_gpu_layers_with_active(
+                .None,
+                .None,
+                .None,
+                rt.width,
+                rt.height,
+                present_active,
+            )
         }
         if !presented_ok {
             let _ = write_line("gpu: login present_gpu_layers failed")
@@ -2045,12 +2073,13 @@ priv fn app8_live_gpu_window_frame(
                         } else {
                             .None
                         }
-                        let ok = win.present_gpu_layers(
+                        let ok = win.present_gpu_layers_with_active(
                             .Some(slot),
                             overlay_arg,
                             extra_arg,
                             rt.width,
                             rt.height,
+                            present_active,
                         )
                         if !ok {
                             let _ = write_line("gpu: present_gpu_layers failed")
@@ -2711,6 +2740,364 @@ priv fn app8_live_interval_for(rt: App8LiveRuntime) -> u64 {
     }
 }
 
+/// Window pacing mode selected from CLI/config flags. Auto keeps display-link
+/// pacing for normal play and falls back to the classic fixed-FPS sleep loop
+/// when an explicit cap (`--fps` or non-default settings fps) is requested.
+priv const APP8_LIVE_DEFAULT_FPS: i64 = 60i64
+priv const APP8_PACING_MIN_INTERVAL_NS: u64 = 4_000_000u64
+priv const APP8_PACING_MAX_INTERVAL_NS: u64 = 50_000_000u64
+priv const APP8_PACING_MAX_WAIT_MS: u64 = 16u64
+priv const APP8_PACING_TICK_GRACE_NS: u64 = 50_000_000u64
+priv const APP8_PACING_DEFAULT_INTERVAL_NS: u64 = 16_666_666u64
+
+priv fn app8_live_display_sync_enabled(
+    options: AppOptions,
+    settings: classicuo.configuration.Settings,
+) -> bool {
+    match options.pacing {
+        .Display => true,
+        .Fixed => false,
+        .Auto => !options.fps_set && settings.fps == APP8_LIVE_DEFAULT_FPS,
+    }
+}
+
+/// Pure display-synchronized pacing state for windowed live loops. All
+/// deadline/refresh calculations are deterministic functions of observed
+/// timestamps so tests can drive ProMotion, 60 Hz, missed-tick and no-display
+/// fallback cases without a native window.
+priv struct AppWindowPacer {
+    fallback_interval_ns: u64
+    refresh_interval_ns: u64
+    have_refresh: bool
+    have_tick: bool
+    last_tick_ns: u64
+    tick_ready: bool
+    ticks_seen: u64
+    frames: u64
+    missed_ticks: u64
+    missed_frames: u64
+    fallback_frames: u64
+    no_tick_probed: bool
+    have_frame: bool
+    last_frame_ns: u64
+    earliest_ns: u64
+    fallback_due_ns: u64
+    next_deadline_ns: u64
+    presented_width: u32
+    presented_height: u32
+    resize_pending: bool
+    resize_events: u64
+}
+
+priv fn app8_window_pacer_new(fps: i64) -> AppWindowPacer {
+    let fallback = app8_live_interval_ns(fps)
+    let interval = if fallback == 0u64 { APP8_PACING_DEFAULT_INTERVAL_NS } else { fallback }
+    AppWindowPacer {
+        fallback_interval_ns: interval,
+        refresh_interval_ns: 0u64,
+        have_refresh: false,
+        have_tick: false,
+        last_tick_ns: 0u64,
+        tick_ready: false,
+        ticks_seen: 0u64,
+        frames: 0u64,
+        missed_ticks: 0u64,
+        missed_frames: 0u64,
+        fallback_frames: 0u64,
+        no_tick_probed: false,
+        have_frame: false,
+        last_frame_ns: 0u64,
+        earliest_ns: 0u64,
+        fallback_due_ns: 0u64,
+        next_deadline_ns: 0u64,
+        presented_width: 0u32,
+        presented_height: 0u32,
+        resize_pending: false,
+        resize_events: 0u64,
+    }
+}
+
+priv fn app_pacing_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn app_pacing_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        0u64
+    } else if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+/// Valid refresh interval sample between two display-link ticks, or 0 when
+/// timestamps are equal/backwards or implausibly far apart (sleep/wake).
+priv fn app_pacing_tick_sample(prev_tick_ns: u64, tick_ns: u64) -> u64 {
+    if prev_tick_ns == 0u64 || tick_ns <= prev_tick_ns {
+        return 0u64
+    }
+    let delta = tick_ns - prev_tick_ns
+    if delta < APP8_PACING_MIN_INTERVAL_NS || delta > APP8_PACING_MAX_INTERVAL_NS {
+        0u64
+    } else {
+        delta
+    }
+}
+
+/// Exponentially smoothed refresh interval estimate (weight 1/8 for new
+/// samples); the first valid sample seeds the estimate directly.
+priv fn app_pacing_estimate_refresh(previous_ns: u64, sample_ns: u64, have: bool) -> u64 {
+    if sample_ns == 0u64 {
+        if have && previous_ns > 0u64 { previous_ns } else { APP8_PACING_DEFAULT_INTERVAL_NS }
+    } else {
+        let clamped = if sample_ns < APP8_PACING_MIN_INTERVAL_NS {
+            APP8_PACING_MIN_INTERVAL_NS
+        } else if sample_ns > APP8_PACING_MAX_INTERVAL_NS {
+            APP8_PACING_MAX_INTERVAL_NS
+        } else {
+            sample_ns
+        }
+        if !have || previous_ns == 0u64 {
+            clamped
+        } else {
+            let blended = (app_pacing_sat_mul(previous_ns, 7u64) + clamped + 4u64) / 8u64
+            if blended == 0u64 { clamped } else { blended }
+        }
+    }
+}
+
+priv fn app_pacing_refresh_hz(interval_ns: u64) -> u32 {
+    if interval_ns == 0u64 { return 0u32 }
+    let hz = (1_000_000_000u64 + interval_ns / 2u64) / interval_ns
+    if hz == 0u64 {
+        1u32
+    } else if hz > 1000u64 {
+        1000u32
+    } else {
+        hz.to_u32()
+    }
+}
+
+/// Number of display refresh intervals skipped by a tick gap, tolerating up to
+/// 1.5x interval jitter so a 60 Hz display is never misreported as dropping.
+priv fn app_pacing_missed_ticks(delta_ns: u64, interval_ns: u64) -> u64 {
+    if delta_ns == 0u64 || interval_ns == 0u64 {
+        return 0u64
+    }
+    let tolerance = app_pacing_sat_add(interval_ns, interval_ns / 2u64)
+    if delta_ns <= tolerance {
+        return 0u64
+    }
+    let multiple = delta_ns / interval_ns
+    if multiple <= 1u64 { 0u64 } else { multiple - 1u64 }
+}
+
+/// Advances a periodic deadline to the first future slot at/after the rendered
+/// frame end. Returns `(next_deadline_ns, missed_frames)`; landing exactly on
+/// the deadline is on time (zero missed).
+priv fn app_pacing_deadline_advance(
+    deadline_ns: u64,
+    now_ns: u64,
+    interval_ns: u64,
+) -> (u64, u64) {
+    if interval_ns == 0u64 {
+        return (now_ns, 0u64)
+    }
+    if deadline_ns > now_ns {
+        return (deadline_ns, 0u64)
+    }
+    if deadline_ns == now_ns {
+        return (app_pacing_sat_add(deadline_ns, interval_ns), 0u64)
+    }
+    let behind = now_ns - deadline_ns
+    let steps = behind / interval_ns + 1u64
+    let next = app_pacing_sat_add(deadline_ns, app_pacing_sat_mul(steps, interval_ns))
+    (next, steps)
+}
+
+priv fn app_window_pacer_observe_tick(mut p: AppWindowPacer, tick_ns: u64) {
+    if tick_ns == 0u64 {
+        p.ticks_seen += 1u64
+        p.tick_ready = true
+        return
+    }
+    if p.have_tick {
+        let sample = app_pacing_tick_sample(p.last_tick_ns, tick_ns)
+        if sample > 0u64 {
+            let basis = if p.have_refresh && p.refresh_interval_ns > 0u64 {
+                p.refresh_interval_ns
+            } else {
+                sample
+            }
+            p.missed_ticks += app_pacing_missed_ticks(sample, basis)
+            p.refresh_interval_ns = app_pacing_estimate_refresh(
+                p.refresh_interval_ns,
+                sample,
+                p.have_refresh,
+            )
+            p.have_refresh = true
+        }
+    }
+    if tick_ns > p.last_tick_ns {
+        p.last_tick_ns = tick_ns
+    }
+    p.have_tick = true
+    p.ticks_seen += 1u64
+    p.tick_ready = true
+}
+
+priv fn app_window_pacer_note_resize(
+    mut p: AppWindowPacer,
+    width: u32,
+    height: u32,
+) -> bool {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    if p.have_frame && w == p.presented_width && h == p.presented_height {
+        p.resize_pending = false
+        return false
+    }
+    if !p.resize_pending {
+        p.resize_events += 1u64
+    }
+    p.resize_pending = true
+    true
+}
+
+priv fn app_window_pacer_should_render(
+    p: AppWindowPacer,
+    now_ns: u64,
+    width: u32,
+    height: u32,
+) -> bool {
+    if !p.have_frame {
+        return true
+    }
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    if p.resize_pending || w != p.presented_width || h != p.presented_height {
+        return true
+    }
+    if p.tick_ready && now_ns >= p.earliest_ns {
+        return true
+    }
+    p.fallback_due_ns > 0u64 && now_ns >= p.fallback_due_ns
+}
+
+/// Bounded poll wait until the next render is allowed (tick, fallback deadline
+/// or forced resize redraw), never more than 16 ms so input/timeouts stay
+/// responsive and no fixed sleep is layered on top of the wait.
+priv fn app_window_pacer_wait_ms(
+    p: AppWindowPacer,
+    now_ns: u64,
+    width: u32,
+    height: u32,
+) -> u64 {
+    if app_window_pacer_should_render(p, now_ns, width, height) {
+        return 0u64
+    }
+    let target = if p.tick_ready && p.earliest_ns > now_ns {
+        p.earliest_ns
+    } else if p.fallback_due_ns > now_ns {
+        p.fallback_due_ns
+    } else {
+        now_ns
+    }
+    if target <= now_ns {
+        return 0u64
+    }
+    let delta = target - now_ns
+    let mut_wait = delta / 1_000_000u64
+    let wait_ms = if delta % 1_000_000u64 != 0u64 { mut_wait + 1u64 } else { mut_wait }
+    if wait_ms > APP8_PACING_MAX_WAIT_MS {
+        APP8_PACING_MAX_WAIT_MS
+    } else if wait_ms == 0u64 {
+        1u64
+    } else {
+        wait_ms
+    }
+}
+
+priv fn app_window_pacer_note_frame(
+    mut p: AppWindowPacer,
+    frame_start_ns: u64,
+    frame_end_ns: u64,
+    width: u32,
+    height: u32,
+    active: bool,
+    reduce_inactive: bool,
+) {
+    let _ = frame_start_ns
+    let first_frame = !p.have_frame
+    let rendered_by_tick = p.tick_ready
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    p.have_frame = true
+    p.frames += 1u64
+    p.last_frame_ns = frame_end_ns
+    p.presented_width = w
+    p.presented_height = h
+    p.resize_pending = false
+    p.tick_ready = false
+    let interval = if p.have_refresh && p.refresh_interval_ns > 0u64 {
+        p.refresh_interval_ns
+    } else if p.fallback_interval_ns > 0u64 {
+        p.fallback_interval_ns
+    } else {
+        APP8_PACING_DEFAULT_INTERVAL_NS
+    }
+    if !active && reduce_inactive {
+        let due = app_pacing_sat_add(frame_end_ns, APP8_LIVE_INACTIVE_INTERVAL_NS)
+        p.earliest_ns = due
+        p.fallback_due_ns = due
+        p.next_deadline_ns = due
+        return
+    }
+    if first_frame {
+        let grace = if interval > APP8_PACING_TICK_GRACE_NS {
+            interval
+        } else {
+            APP8_PACING_TICK_GRACE_NS
+        }
+        let due = app_pacing_sat_add(frame_end_ns, grace)
+        p.earliest_ns = frame_end_ns
+        p.fallback_due_ns = due
+        p.next_deadline_ns = due
+        return
+    }
+    if rendered_by_tick && p.have_tick {
+        let ideal = app_pacing_sat_add(p.last_tick_ns, interval)
+        let (deadline, missed) = app_pacing_deadline_advance(ideal, frame_end_ns, interval)
+        p.missed_frames += missed
+        p.earliest_ns = frame_end_ns
+        p.fallback_due_ns = deadline
+        p.next_deadline_ns = deadline
+    } else {
+        p.no_tick_probed = true
+        p.fallback_frames += 1u64
+        let deadline = app_pacing_sat_add(frame_end_ns, interval)
+        p.earliest_ns = frame_end_ns
+        p.fallback_due_ns = deadline
+        p.next_deadline_ns = deadline
+    }
+}
+
+priv fn app8_live_pacing_summary(
+    p: AppWindowPacer,
+    display_sync: bool,
+    presented: u64,
+    live_resize_presents: u64,
+) -> str {
+    let mode = if display_sync { "display-synced" } else { "fixed-fps" }
+    let hz = app_pacing_refresh_hz(p.refresh_interval_ns)
+    let line = "pacing: mode=$mode, frames=${p.frames}, presented=$presented, ticks=${p.ticks_seen}, "
+    line.push("refresh_hz=$hz, interval_ns=${p.refresh_interval_ns}, missed_ticks=${p.missed_ticks}, ")
+    line.push("missed_frames=${p.missed_frames}, fallback_frames=${p.fallback_frames}, ")
+    line.push("resize_events=${p.resize_events}, live_resize_presents=$live_resize_presents")
+    line
+}
+
 priv fn app8_live_nominal_ms(fps: i64) -> f64 {
     let f = if fps < 1 { 1i64 } else { fps }
     1000.0f64 / f.to_f64()
@@ -3162,6 +3549,8 @@ priv fn app8_live_run_window(
     }
     let gpu_surface = mut_gpu_surface
     let _ = write_line("gpu: native Metal renderer active (world + UI layers)")
+    let display_sync = app8_live_display_sync_enabled(options, settings)
+    let pacer = app8_window_pacer_new(rt.fps)
     let start_ns = std.sys.Clock.now()
     let frame_idx: u64 = 0
     let presented: u64 = 0
@@ -3175,16 +3564,40 @@ priv fn app8_live_run_window(
             rt.timed_out = true
             break
         }
-        let frame_start = std.sys.Clock.now()
+        let loop_start = std.sys.Clock.now()
         app8_live_sync_window(mut rt, mut win)
+        let poll_wait_ms = if display_sync {
+            app_window_pacer_wait_ms(pacer, loop_start, rt.width, rt.height)
+        } else {
+            0u64
+        }
         let events: Vec<classicuo.graphics.WindowEvent> = Vec.new()
-        let _ = win.poll_events(0u64, mut events)
+        let _ = win.poll_events_live(poll_wait_ms, mut events)
+        if display_sync {
+            if win.take_tick_ns() is .Some(tick_ns) {
+                app_window_pacer_observe_tick(mut pacer, tick_ns)
+            }
+        }
         for raw in events {
             polled_events += 1
             let mapped = app5_map_window_event(raw)
             app_apply_window_event(mut rt, mapped)
         }
-        if !rt.should_close {
+        app8_live_sync_backend_size(mut rt, win)
+        if display_sync && pacer.have_frame
+            && (rt.width != pacer.presented_width || rt.height != pacer.presented_height)
+        {
+            app_window_pacer_note_resize(mut pacer, rt.width, rt.height)
+        }
+        if !rt.should_close && !rt.render_failed {
+            let now_frame = std.sys.Clock.now()
+            if display_sync
+                && !app_window_pacer_should_render(pacer, now_frame, rt.width, rt.height)
+            {
+                continue
+            }
+            let frame_start = loop_start
+            let present_active = display_sync && rt.is_active
             let outcome: Result<
                 (bool, bool, u64, bool),
                 classicuo.graphics.GraphicsError,
@@ -3196,6 +3609,7 @@ priv fn app8_live_run_window(
                     overlay_slot,
                     extra_slot,
                     gpu_surface,
+                    present_active,
                 )?)
             } catch {
                 err => .Err(err),
@@ -3220,17 +3634,33 @@ priv fn app8_live_run_window(
             let _ = rt.session.flush_profile_persistence(options.settings_path)
             frame_idx += 1
             app8_live_flush_screenshots(mut rt)
-            app8_live_pace(frame_start, app8_live_interval_for(rt))
+            if display_sync {
+                let frame_end = std.sys.Clock.now()
+                app_window_pacer_note_frame(
+                    mut pacer,
+                    frame_start,
+                    frame_end,
+                    rt.width,
+                    rt.height,
+                    rt.is_active,
+                    rt.reduce_fps_when_inactive,
+                )
+            } else {
+                app8_live_pace(frame_start, app8_live_interval_for(rt))
+            }
         }
     }
     app9_live_disable_gpu(mut rt, mut win, primary_slot)
     rt.perf_gpu.destroy_gpu()
     app11_interactive_gpu_shutdown(mut rt)
     let _ = classicuo.graphics.select_game_cursor(0, 1.0f32)
+    let live_resizes = win.live_resize_presents()
     win.close()
     let finished = app8_live_finish(mut rt)
     let report = app8_live_report(rt, finished)
     app8_print_live_report(report, finished)
+    let pacing_line = app8_live_pacing_summary(pacer, display_sync, presented, live_resizes)
+    let _ = write_line(pacing_line)
     let _ = write_line("window: presented=$presented frames, mapped_events=$polled_events, closed=true")
     if report.render_failed || !finished.write_error.is_empty() {
         return 1

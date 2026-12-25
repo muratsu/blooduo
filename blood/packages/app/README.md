@@ -33,7 +33,10 @@ transport encryption, `classicuo.session.Session` packet/login/game flows, and r
   shows a black backdrop and cycles every ported gump under `blood/packages/gumps` using the
   Prev/Next shell buttons or Left/Right arrow keys. Each gump opens centered with representative
   sample state and uses the normal input routing.
-- `--profile PATH`, `--settings PATH`, `--username`, `--password`, `--ip`, `--port`, `--fps`.
+- `--profile PATH`, `--settings PATH`, `--username`, `--password`, `--ip`, `--port`, `--fps`,
+  `--pacing auto|display|fixed` — `--fps` is an explicit fixed-FPS cap; window pacing defaults to
+  display-synchronized refresh pacing in `auto` mode unless `--fps` or a non-default configured FPS
+  requests the fixed cap.
 
 ## Runtime wiring
 
@@ -129,6 +132,44 @@ disconnects open the session `MessageBoxGump` connection-lost dialog and route O
 `Session.on_connection_lost_message_box` instead of closing the app. Login rejection
 codes 13/14 localize cliloc 1161061/1161062 with the `0xFD` delay range (falling back to
 delay-inclusive text when the cliloc is absent) and surface through the login popup UI.
+
+### Window pacing and live resize (`live.blood`, `interactive.blood`, `graphics/ui_window.blood`)
+
+Windowed live loops (`app8_live_run_window`, `app11_live_run_window`) default to
+display-synchronized pacing: the native window host's `CADisplayLink` emits `EV_TICK`
+(kind 1, monotonic nanosecond target timestamp), and `UiWindowBackend.poll_events_live`
+consumes those ticks into `take_tick_ns()`/`last_tick_ns()` instead of presenting them as
+`WindowEvent`s. `AppWindowPacer` (pure helpers in `live.blood`, tested in `timing_tests.blood`)
+estimates the display refresh interval from successive ticks with jitter filtering, skips
+misaligned/deadline-overrun frames without catch-up bursts, bounds every poll wait to at most
+16 ms (never layering a fixed sleep on top of the display wait), and falls back to the configured
+FPS interval when no display tick arrives (for example a headless/unavailable display link).
+While unfocused with `ReduceFPSWhenInactive`, pacing holds the 217 ms cadence even if ticks
+arrive. `--pacing display` forces display sync; `--pacing fixed` (or an explicit `--fps N` /
+non-default `settings.fps` in `auto`) uses the classic fixed-FPS sleep loop
+(`app8_live_pace`), and presentation passes `active=false` to the host so unused display ticks
+are not generated. Headless/offline loops keep their existing deterministic monotonic and
+fractional-stepping semantics unchanged.
+
+`UiWindowBackend.poll_events_live` polls through `pkg/ui`'s `Window.poll_window` synchronous
+live-resize path, which runs modal `EV_RESIZE`/`EV_TICK` relayout/presentation inside AppKit's
+live-resize tracking loop (`presentsWithTransaction` / `PRESENT_SYNC_TX` on macOS). Because
+the callback consumes modal resize events, the backend compares its scene viewport with the
+last presented scene size and emits a trailing `.Resize`; the live loops also fold
+`window_size()` into the runtime before rendering, so a frame is never rendered at a stale
+logical size. `UiWindowBackend.live_resize_presents()` counts synchronous relayout presents.
+The tiny `pkg/ui` wrapper scene only carries the fixed-size external layer images, so while a
+drag is in progress the synchronous relayout presents the previous Metal layer content at the
+new window frame until the app's next display-synced loop frame renders the resized
+world/UI surfaces.
+
+Windowed runs log a `pacing:` line with `mode`, `frames`, `presented`, `ticks`, estimated
+`refresh_hz`/`interval_ns`, `missed_ticks`, `missed_frames`, `fallback_frames`, `resize_events`
+and `live_resize_presents`; use it with `--perf-json` and the
+`docs/research/macos-performance.md` resize/Retina and 60 Hz/ProMotion scenarios to record
+pacing on a baseline Mac. Hardware-only checks (resize/fullscreen/Retina/ProMotion matrix,
+actual display-link cadence) still require a manual/windowed run; deterministic tests cover
+tick estimation, missed-tick math, no-display fallback, resize-forced redraws and mode selection.
 
 ## Tests
 
