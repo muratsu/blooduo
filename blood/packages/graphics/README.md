@@ -19,8 +19,12 @@ concrete backends and a real-window adapter:
   carry modifier bits, key/text auto-repeat is preserved separately (`KeyRepeat` /
   `Text.repeat`), and `EV_KEY_UP` no longer drops modifiers. `EV_SCROLL` decodes
   precision, direct-touch phase and momentum phase into `WindowEvent.Wheel {
-  dx, dy, precise, phase, momentum_phase, mods }`. Requires `ui.WindowHost` and
-  `NativeMetal` (FFI). `WindowEffect` covers native borderless
+  dx, dy, precise, phase, momentum_phase, mods }`. `EV_PREEDIT` / `EV_COMMIT` read
+  full UTF-8 payloads through `ui.Window.ime_preedit` / `ime_commit` into
+  `WindowEvent.Preedit` / `WindowEvent.Commit` (composed/repeat flags preserved);
+  `UiWindowBackend.set_ime_cursor` / `clear_ime_cursor` place or deactivate the
+  native IME candidate/caret rectangle. Requires `ui.WindowHost` and `NativeMetal`
+  (FFI). `WindowEffect` covers native borderless
   (`SetBorderless`), zoom/maximize/restore (`Maximize`/`Restore`), explicit fullscreen
   (`SetFullscreen`) and the existing logical-size/min-size/position/visibility/fullscreen-toggle
   operations.

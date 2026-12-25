@@ -255,7 +255,12 @@ or wheel dispatch; focus loss clears held modifier state. Wheel/trackpad input
 preserves precision, direct-touch phase, momentum phase and modifiers from the host,
 accumulates precise deltas into controlled scroll steps, throttles momentum (larger
 threshold and at most one step per event), and sends the actual tracked pointer
-position with wheel input in every interactive and non-interactive session path. `PrintScreen` captures the current Metal frame via readback and writes `<data-root>/Data/Client/Screenshots/screenshot_<timestamp>.png` with the
+position with wheel input in every interactive and non-interactive session path.
+IME preedit and multi-scalar committed UTF-8 text (`EV_PREEDIT`/`EV_COMMIT`) flow
+through `App5InputEvent` into login, chat, book and server-gump text controls without
+scalar splitting (dead keys, Option combos, emoji and Turkish text included). The
+focused control's caret rectangle is published to the native IME host with
+`UiWindowBackend.set_ime_cursor` and cleared when no text control is focused. `PrintScreen` captures the current Metal frame via readback and writes `<data-root>/Data/Client/Screenshots/screenshot_<timestamp>.png` with the
 shared `app5_write_png`/`screenshot_plan` helpers. Transport disconnects call
 `Session.on_transport_disconnected`: in-game reconnect switches to a reconnect LoginScene
 and re-dials a fresh login socket when the session reconnects, while non-reconnect

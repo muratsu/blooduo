@@ -921,6 +921,52 @@ pub fn host_event_window_event(ev: ui.engine.HostEvent) -> Option<WindowEvent> {
     host_event_to_window_event(ev)
 }
 
+/// Pure metadata decoder for `EV_PREEDIT` / `EV_COMMIT` (`cursor_start`, `cursor_end`,
+/// `composed`, `repeat`). Text payloads are fetched from the host ABI by the backend.
+pub fn host_ime_event_meta(ev: ui.engine.HostEvent) -> (u32, u32, bool, bool) {
+    if ev.kind == ui.engine.EV_PREEDIT {
+        if ev.mods == 0u32 {
+            return (0u32, 0u32, false, false)
+        }
+        let start = if ev.a < 0 { 0u32 } else { ev.a.to_u32() }
+        let end = if ev.b < 0 { 0u32 } else { ev.b.to_u32() }
+        return (start, end, false, false)
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        let composed = (ev.mods & ui.engine.COMMIT_COMPOSED) != 0u32
+        let repeat = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+        return (0u32, 0u32, composed, repeat)
+    }
+    (0u32, 0u32, false, false)
+}
+
+/// Decodes a UTF-8 IME payload captured from the native host (lossy on malformed bytes).
+pub fn decode_utf8_event_text(bytes: [u8]) -> str {
+    if bytes.len() == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn read_ime_event_text(mut s: UiWindowBackend, ev: ui.engine.HostEvent) -> str needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_PREEDIT && ev.mods == 0u32 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let cap = buf.len()
+    let n = if ev.kind == ui.engine.EV_COMMIT {
+        ui.Window.ime_commit(s.sh, mut buf.slice_mut(0u64, cap))
+    } else if ev.kind == ui.engine.EV_PREEDIT {
+        ui.Window.ime_preedit(s.sh, mut buf.slice_mut(0u64, cap))
+    } else {
+        0u64
+    }
+    if n == 0u64 || n > cap {
+        return ""
+    }
+    decode_utf8_event_text(buf.view_of()[0u64..n])
+}
+
 /// Drains pending host events, mapping the `ui.engine.EV_*` wire kinds into
 /// backend-neutral `WindowEvent`s and appending them to `out`. Native NSWindow
 /// state changes (titlebar zoom, fullscreen, user resize/move) are polled through
@@ -1008,7 +1054,7 @@ pub fn UiWindowBackend.poll_events_live(
 
 // Host coordinates and EV_RESIZE sizes stay in logical points; backing-pixel
 // dimensions come from `pixel_size`/`backing_scale`, never from resize events.
-priv fn map_host_event(mut s: UiWindowBackend, ev: ui.engine.HostEvent, mut out: Vec<WindowEvent>) {
+priv fn map_host_event(mut s: UiWindowBackend, ev: ui.engine.HostEvent, mut out: Vec<WindowEvent>) needs { ui.WindowHost, NativeMetal } {
     if ev.kind == ui.engine.EV_TICK {
         s.display_tick.observe(ev.t_ns)
     } else if ev.kind == ui.engine.EV_RESIZE {
@@ -1019,9 +1065,47 @@ priv fn map_host_event(mut s: UiWindowBackend, ev: ui.engine.HostEvent, mut out:
         out.push(.Resize { width: s.width, height: s.height })
         return
     }
+    if ev.kind == ui.engine.EV_PREEDIT {
+        let text = read_ime_event_text(mut s, ev)
+        let meta = host_ime_event_meta(ev)
+        out.push(.Preedit { text, cursor_start: meta.0, cursor_end: meta.1 })
+        return
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        let text = read_ime_event_text(mut s, ev)
+        let meta = host_ime_event_meta(ev)
+        out.push(.Commit { text, composed: meta.2, repeat: meta.3 })
+        return
+    }
     if host_event_to_window_event(ev) is .Some(mapped) {
         out.push(mapped)
     }
+}
+
+/// Commits the native IME candidate/caret rectangle (`ui.ImeCursor.at`) so AppKit/
+/// Wayland enable composed input and place their candidate window over the field.
+pub fn UiWindowBackend.set_ime_cursor(
+    mut s: UiWindowBackend,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    sel_start: u32,
+    sel_end: u32,
+) -> bool needs { ui.WindowHost } {
+    if !s.open || !s.sh.is_open() {
+        return false
+    }
+    let cursor = ui.ImeCursor.at(ui.Rect.new(x, y, width, height), sel_start, sel_end)
+    ui.Window.set_ime_cursor(mut s.sh, cursor)
+}
+
+/// Deactivates IME composition (focus left every text control or window blurred).
+pub fn UiWindowBackend.clear_ime_cursor(mut s: UiWindowBackend) -> bool needs { ui.WindowHost } {
+    if !s.open || !s.sh.is_open() {
+        return false
+    }
+    ui.Window.set_ime_cursor(mut s.sh, ui.ImeCursor.inactive())
 }
 
 priv fn native_pointer_button(button: u32) -> PointerButton {
