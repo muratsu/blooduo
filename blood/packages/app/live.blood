@@ -3025,6 +3025,10 @@ priv struct AppWindowPacer {
     have_refresh: bool
     have_tick: bool
     last_tick_ns: u64
+    /// Time between the display-link callback (now) and its targetTimestamp
+    /// when the tick was drained. `targetTimestamp` is the upcoming display
+    /// boundary, so the next callback occurs roughly interval - lead after it.
+    tick_lead_ns: u64
     tick_ready: bool
     ticks_seen: u64
     frames: u64
@@ -3052,6 +3056,7 @@ priv fn app8_window_pacer_new(fps: i64) -> AppWindowPacer {
         have_refresh: false,
         have_tick: false,
         last_tick_ns: 0u64,
+        tick_lead_ns: 0u64,
         tick_ready: false,
         ticks_seen: 0u64,
         frames: 0u64,
@@ -3170,7 +3175,7 @@ priv fn app_pacing_deadline_advance(
     (next, steps)
 }
 
-priv fn app_window_pacer_observe_tick(mut p: AppWindowPacer, tick_ns: u64) {
+priv fn app_window_pacer_observe_tick(mut p: AppWindowPacer, tick_ns: u64, observed_now_ns: u64 = 0u64) {
     if tick_ns == 0u64 {
         p.ticks_seen += 1u64
         p.tick_ready = true
@@ -3193,6 +3198,17 @@ priv fn app_window_pacer_observe_tick(mut p: AppWindowPacer, tick_ns: u64) {
             p.have_refresh = true
         }
     }
+    let now_ns = if observed_now_ns == 0u64 { tick_ns } else { observed_now_ns }
+    let mut_lead = if tick_ns > now_ns { tick_ns - now_ns } else { 0u64 }
+    let max_lead = if p.have_refresh && p.refresh_interval_ns > 0u64 {
+        p.refresh_interval_ns
+    } else {
+        p.fallback_interval_ns
+    }
+    if max_lead > 0u64 && mut_lead > max_lead {
+        mut_lead = max_lead
+    }
+    p.tick_lead_ns = mut_lead
     if tick_ns > p.last_tick_ns {
         p.last_tick_ns = tick_ns
     }
@@ -3259,7 +3275,9 @@ priv fn app_window_pacer_wait_ms(
         now_ns
     }
     if target <= now_ns {
-        return 0u64
+        // Waiting for a display callback that is due now: poll briefly instead
+        // of spinning in a zero-wait loop until the callback arrives.
+        return 1u64
     }
     let delta = target - now_ns
     let mut_wait = delta / 1_000_000u64
@@ -3322,7 +3340,16 @@ priv fn app_window_pacer_note_frame(
     }
     if rendered_by_tick && p.have_tick {
         let ideal = app_pacing_sat_add(p.last_tick_ns, interval)
-        let (deadline, missed) = app_pacing_deadline_advance(ideal, frame_end_ns, interval)
+        // `last_tick_ns` is the tick's targetTimestamp (upcoming display
+        // boundary), not the callback time; the next callback fires about
+        // `interval - lead` after it. Waiting until `last_tick_ns + interval`
+        // would skip a whole display refresh and halve the frame rate.
+        let next_callback = if p.tick_lead_ns < ideal {
+            ideal - p.tick_lead_ns
+        } else {
+            ideal
+        }
+        let (deadline, missed) = app_pacing_deadline_advance(next_callback, frame_end_ns, interval)
         p.missed_frames += missed
         p.earliest_ns = frame_end_ns
         p.fallback_due_ns = deadline
@@ -3870,7 +3897,8 @@ priv fn app8_live_run_window(
         let _ = win.poll_events_live(poll_wait_ms, mut events)
         if display_sync {
             if win.take_tick_ns() is .Some(tick_ns) {
-                app_window_pacer_observe_tick(mut pacer, tick_ns)
+                let tick_now = std.sys.Clock.now()
+                app_window_pacer_observe_tick(mut pacer, tick_ns, tick_now)
             }
         }
         for raw in events {
