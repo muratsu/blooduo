@@ -617,10 +617,13 @@ class Playtest(unittest.TestCase):
         c = self.c
         fixture(c, "container")
         item = "container.1073741826.item.1073741840"
-        before = c.request()["tick"]
+        state = c.request()
+        before = state["tick"]
+        # The installed item art determines the actionable pickup point.
+        source = select(state, item)
         for point, error in (
             ([660, 20], "OUT_OF_BOUNDS"),
-            ([61, 71], "DRAG_TOO_SHORT"),
+            ([source["px"] + 1, source["py"] + 1], "DRAG_TOO_SHORT"),
         ):
             with self.assertRaisesRegex(Error, error):
                 execute(c, "drag", {"target": item, "to": point})
@@ -796,6 +799,31 @@ class Playtest(unittest.TestCase):
             execute(c, "move", {"target": key, "to": [75, 55]})
             moved, = [row for row in execute(c, "gumps", {}) if row["key"] == key]
             self.assertEqual((moved["x"], moved["y"]), (75, 55))
+
+    def test_world_drag_and_target_health_bar(self):
+        c = self.c
+        fixture(c, "world")
+        c.request(layer="full")
+        start, end = [320, 202], [485, 220]
+        hit = c.request("pick", x=start[0], y=start[1])["pick"]
+        self.assertEqual(hit["serial"], 0x11223344)
+        execute(c, "mousedown", {"target": start})
+        execute(c, "hover", {"target": end})
+        execute(c, "mouseup", {"target": end})
+        bars = [
+            n for n in c.request()["nodes"]
+            if n["role"] == "window" and n["gump_type"] == "HealthBar"
+        ]
+        self.assertEqual(len(bars), 1)
+        bar = bars[0]
+        for axis, dim, coord in zip(("x", "y"), ("w", "h"), end):
+            self.assertTrue(bar[axis] <= coord < bar[axis] + bar[dim])
+        cursor = bytes.fromhex("6c 00 12345678 00").ljust(19, bytes(1))
+        c.request("feed", packet=list(cursor))
+        execute(c, "click", {"target": end})
+        result = c.request("step")
+        self.assertIsNone(result["target_cursor"])
+        self.assertEqual(result["last_packet"], 0x6C)
 
     def test_world_and_diagnostics(self):
         c = self.c

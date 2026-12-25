@@ -1660,6 +1660,8 @@ pub fn Session.process_ui_events(mut s: Session) -> Vec<classicuo.ui.UiEvent> {
 
 /// One screen-space world target resolved from a mouse click.
 pub struct SessionWorldHit {
+    pub graphic: u16 = 0
+    pub is_multi: bool = false
     pub serial: u64 = 0
     pub x: i32 = 0
     pub y: i32 = 0
@@ -1673,8 +1675,15 @@ priv fn ses_pick_camera(s: Session) -> classicuo.uo_renderer.UorCamera {
     s.render_world_camera()
 }
 
-priv fn ses_pick_order(x: i32, y: i32, z: i32, seq: u64) -> i64 {
-    (((x + y).to_i64() * 100i64) + (z + 127).to_i64()) * 100000i64 + seq.to_i64()
+/// Swap the two reusable buffers only after rendering succeeds. Picking
+/// reads the last visible frame without a Metal texture readback.
+pub fn Session.exchange_world_picks(mut s: Session, mut frame: classicuo.uo_renderer.UorPickFrame) {
+    let previous = std.mem.take(mut s.world_picks.sprites)
+    s.world_picks.width = frame.width
+    s.world_picks.height = frame.height
+    s.world_picks.camera = frame.camera
+    s.world_picks.sprites = std.mem.take(mut frame.sprites)
+    frame.sprites = previous
 }
 
 priv fn ses_pick_pixel_opaque(p: u32) -> bool {
@@ -1758,122 +1767,144 @@ pub fn Session.world_hit_test(s: Session, x: i32, y: i32) -> Option<SessionWorld
     let mut_is_mobile = false
     let mut_is_item = false
     let mut_found = false
-
-    // Ground items first, mobiles after, matching entity collection order.
-    let seq: u64 = 0u64
-    for it in s.render_items() {
-        seq += 1u64
-        if it.is_multi {
-            continue
+    let graphic = 0u16
+    let multi = false
+    let seq: u64 = 0
+    let presented = s.world_picks.width == vw_u && s.world_picks.height == vh_u
+        && s.world_picks.camera.map == camera.map && set_opt is .Some(_)
+    if presented {
+        if set_opt is .Some(set) && s.world_picks.pick(set, x, y) is .Some(hit) {
+            // The frame already resolved static and item ties. Mobile
+            // submissions come later, so start them at sequence one.
+            mut_best_order = classicuo.uo_renderer.uor_sprite_order(hit.x, hit.y, hit.z.to_i32(), 0)
+            mut_serial = hit.serial
+            mut_tx = hit.x
+            mut_ty = hit.y
+            mut_tz = hit.z
+            mut_is_item = hit.serial != 0
+            graphic = hit.graphic
+            multi = hit.is_multi
+            mut_found = true
         }
-        let ix = it.x.to_i32()
-        let iy = it.y.to_i32()
-        let iz = it.z.to_i32()
-        let order = ses_pick_order(ix, iy, iz, seq)
-        if order < mut_best_order {
-            continue
-        }
-        let mut_hit = false
-        if set_opt is .Some(set) {
-            let mut_graphic = it.graphic
-            for off in s.render_animated_static_offsets() {
-                if off.graphic == it.graphic {
-                    mut_graphic = ((it.graphic.to_i32() + off.offset.to_i32()) & 0xFFFF).to_u16()
-                }
+    } else {
+        // Sessions without a presented frame can still pick dynamic entities.u64
+        for it in s.render_items() {
+            seq += 1u64
+            if it.is_multi {
+                continue
             }
-            if ses_pick_art_hit(
-                set,
-                mut_graphic,
-                camera,
-                vw_u,
-                vh_u,
-                ix,
-                iy,
-                iz,
-                it.offset_x.to_i32(),
-                it.offset_y.to_i32(),
-                it.offset_z.to_i32(),
-                false,
-                0,
-                x,
-                y,
-            ) is .Some(_) {
-                mut_hit = true
-            } else if set.art_static(mut_graphic.to_u64()).is_empty() {
-                // No art dimensions available: keep conservative box fallback.
+            let ix = it.x.to_i32()
+            let iy = it.y.to_i32()
+            let iz = it.z.to_i32()
+            let order = classicuo.uo_renderer.uor_sprite_order(ix, iy, iz, seq)
+            if order < mut_best_order {
+                continue
+            }
+            let mut_hit = false
+            if set_opt is .Some(set) {
+                let mut_graphic = it.graphic
+                for off in s.render_animated_static_offsets() {
+                    if off.graphic == it.graphic {
+                        mut_graphic = ((it.graphic.to_i32() + off.offset.to_i32()) & 0xFFFF).to_u16()
+                    }
+                }
+                if ses_pick_art_hit(
+                    set,
+                    mut_graphic,
+                    camera,
+                    vw_u,
+                    vh_u,
+                    ix,
+                    iy,
+                    iz,
+                    it.offset_x.to_i32(),
+                    it.offset_y.to_i32(),
+                    it.offset_z.to_i32(),
+                    false,
+                    0,
+                    x,
+                    y,
+                ) is .Some(_) {
+                    mut_hit = true
+                } else if set.art_static(mut_graphic.to_u64()).is_empty() {
+                    // No art dimensions available: keep conservative box fallback.
+                    let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, ix, iy, iz)
+                    mut_hit = x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20
+                }
+            } else {
                 let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, ix, iy, iz)
                 mut_hit = x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20
             }
-        } else {
-            let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, ix, iy, iz)
-            mut_hit = x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20
-        }
-        if mut_hit && order >= mut_best_order {
-            mut_best_order = order
-            mut_serial = it.serial
-            mut_tx = ix
-            mut_ty = iy
-            mut_tz = it.z
-            mut_is_mobile = false
-            mut_is_item = true
-            mut_found = true
-        }
-    }
-    for hp in s.render_house_parts() {
-        if (hp.flags & classicuo.game.CHMOF_PREVIEW) != 0 {
-            continue
-        }
-        seq += 1u64
-        let hx = hp.x
-        let hy = hp.y
-        let hz = hp.z.to_i32()
-        let order = ses_pick_order(hx, hy, hz, seq)
-        if order < mut_best_order {
-            continue
-        }
-        let mut_hit = false
-        let mut_graphic = hp.graphic
-        if set_opt is .Some(set) {
-            for off in s.render_animated_static_offsets() {
-                if off.graphic == hp.graphic {
-                    mut_graphic = ((hp.graphic.to_i32() + off.offset.to_i32()) & 0xFFFF).to_u16()
-                }
+            if mut_hit && order >= mut_best_order {
+                mut_best_order = order
+                graphic = it.graphic
+                mut_serial = it.serial
+                mut_tx = ix
+                mut_ty = iy
+                mut_tz = it.z
+                mut_is_mobile = false
+                mut_is_item = true
+                mut_found = true
             }
-            if ses_pick_art_hit(
-                set,
-                mut_graphic,
-                camera,
-                vw_u,
-                vh_u,
-                hx,
-                hy,
-                hz,
-                0,
-                0,
-                0,
-                false,
-                0,
-                x,
-                y,
-            ) is .Some(_) {
-                mut_hit = true
-            } else if set.art_static(mut_graphic.to_u64()).is_empty() {
+        }
+        for hp in s.render_house_parts() {
+            if (hp.flags & classicuo.game.CHMOF_PREVIEW) != 0 {
+                continue
+            }
+            seq += 1u64
+            let hx = hp.x
+            let hy = hp.y
+            let hz = hp.z.to_i32()
+            let order = classicuo.uo_renderer.uor_sprite_order(hx, hy, hz, seq)
+            if order < mut_best_order {
+                continue
+            }
+            let mut_hit = false
+            let mut_graphic = hp.graphic
+            if set_opt is .Some(set) {
+                for off in s.render_animated_static_offsets() {
+                    if off.graphic == hp.graphic {
+                        mut_graphic = ((hp.graphic.to_i32() + off.offset.to_i32()) & 0xFFFF).to_u16()
+                    }
+                }
+                if ses_pick_art_hit(
+                    set,
+                    mut_graphic,
+                    camera,
+                    vw_u,
+                    vh_u,
+                    hx,
+                    hy,
+                    hz,
+                    0,
+                    0,
+                    0,
+                    false,
+                    0,
+                    x,
+                    y,
+                ) is .Some(_) {
+                    mut_hit = true
+                } else if set.art_static(mut_graphic.to_u64()).is_empty() {
+                    let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, hx, hy, hz)
+                    mut_hit = x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20
+                }
+            } else {
                 let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, hx, hy, hz)
                 mut_hit = x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20
             }
-        } else {
-            let (sx, sy) = classicuo.uo_renderer.tile_center(camera, vw_u, vh_u, hx, hy, hz)
-            mut_hit = x >= sx - 24 && x <= sx + 24 && y >= sy - 56 && y <= sy + 20
-        }
-        if mut_hit && order >= mut_best_order {
-            mut_best_order = order
-            mut_serial = 0u64
-            mut_tx = hx
-            mut_ty = hy
-            mut_tz = hp.z
-            mut_is_mobile = false
-            mut_is_item = true
-            mut_found = true
+            if mut_hit && order >= mut_best_order {
+                mut_best_order = order
+                graphic = hp.graphic
+                multi = true
+                mut_serial = 0u64
+                mut_tx = hx
+                mut_ty = hy
+                mut_tz = hp.z
+                mut_is_mobile = false
+                mut_is_item = false
+                mut_found = true
+            }
         }
     }
     for m in s.render_mobiles() {
@@ -1881,7 +1912,7 @@ pub fn Session.world_hit_test(s: Session, x: i32, y: i32) -> Option<SessionWorld
         let mx = m.x.to_i32()
         let my = m.y.to_i32()
         let mz = m.z.to_i32()
-        let order = ses_pick_order(mx, my, mz, seq)
+        let order = classicuo.uo_renderer.uor_sprite_order(mx, my, mz, seq)
         if order < mut_best_order {
             continue
         }
@@ -1978,6 +2009,8 @@ pub fn Session.world_hit_test(s: Session, x: i32, y: i32) -> Option<SessionWorld
         }
         if mut_hit && order >= mut_best_order {
             mut_best_order = order
+            graphic = m.graphic
+            multi = false
             mut_serial = m.serial
             mut_tx = mx
             mut_ty = my
@@ -1990,6 +2023,8 @@ pub fn Session.world_hit_test(s: Session, x: i32, y: i32) -> Option<SessionWorld
     if mut_found {
         return .Some(SessionWorldHit {
             serial: mut_serial,
+            graphic,
+            is_multi: multi,
             x: mut_tx,
             y: mut_ty,
             z: mut_tz,
@@ -2058,7 +2093,7 @@ priv fn ses_world_left_click(mut s: Session, x: i32, y: i32) {
                 target_type: t.targeting_type,
             })
         } else {
-            let graphic: u16 = if t.targeting_state is .Object { 1u16 } else { 0u16 }
+            let graphic = hit.graphic
             let _ = s.request_action(.TargetPosition {
                 x: hit.x.to_u16(),
                 y: hit.y.to_u16(),

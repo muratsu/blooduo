@@ -40,7 +40,7 @@ priv struct UorSprite {
     effect_blend: classicuo.game.GraphicEffectBlendMode
 }
 
-priv fn uor_sprite_order(x: i32, y: i32, z: i32, seq: u64) -> i64 {
+pub fn uor_sprite_order(x: i32, y: i32, z: i32, seq: u64) -> i64 {
     // Mirrors `GameObject.CalculateDepthZ`: (x+y) + (127+z)*0.01, stable by seq.
     (((x + y).to_i64() * 100i64) + (z + 127).to_i64()) * 100000i64 + seq.to_i64()
 }
@@ -1562,6 +1562,7 @@ priv fn uor_draw_sprites(
     mut cache: UorAssetCache,
     scene: UorScene,
     mut sprites: Vec<UorSprite>,
+    mut picks: UorPickFrame,
     mut stats: UorFrameStats,
 ) -> UorFrameStats fails { classicuo.graphics.GraphicsError } {
     let sorted = true
@@ -1664,6 +1665,22 @@ priv fn uor_draw_sprites(
         if !rect_visible(dest.0, dest.1, dw, dh, vw, vh, 8) {
             stats.sprites_culled += 1
             continue
+        }
+        if sp_eff.layer != .Effect && eff_alpha > 0 {
+            let preview = false
+            if sp_eff.entity_index >= 0 {
+                let entity = scene.entities[sp_eff.entity_index.to_u64()]
+                preview = entity.is_house_preview || (entity.house_flags & classicuo.game.CHMOF_PREVIEW) != 0
+                    || (entity.kind == .Multi && entity.serial == 0xFFFF_FFFF_FFFF_FFFE)
+            }
+            if !preview && sp_eff.z >= -128 && sp_eff.z <= 127 {
+                picks.sprites.push(UorPickSprite {
+                    serial: if sp_eff.layer == .Item { serial } else { 0 },
+                    x: sp_eff.x, y: sp_eff.y, z: sp_eff.z.to_i8(),
+                    graphic: sp_eff.graphic, art: draw_graphic, is_multi: sp_eff.layer == .MultiPart,
+                    left: dest.0, top: dest.1, width: dw, height: dh,
+                })
+            }
         }
         let alpha = sp_eff.alpha.to_f32() / 255.0f32
         if sp_eff.layer is .Effect {
@@ -2713,6 +2730,18 @@ pub fn render_scene(
     scene: UorScene,
     clear: color.Rgba,
 ) -> UorFrameStats fails { classicuo.graphics.GraphicsError } {
+    let picks = UorPickFrame {}
+    uor_render_scene(set, mut batcher, mut cache, scene, clear, mut picks)?
+}
+
+priv fn uor_render_scene(
+    set: classicuo.asset_set.UODataSet,
+    mut batcher: classicuo.renderer.GpuBatcher2D,
+    mut cache: UorAssetCache,
+    scene: UorScene,
+    clear: color.Rgba,
+    mut picks: UorPickFrame,
+) -> UorFrameStats fails { classicuo.graphics.GraphicsError } {
     batcher.begin_frame(clear)?
     let vw = batcher.width()
     let vh = batcher.height()
@@ -2862,7 +2891,11 @@ pub fn render_scene(
         }
     }
     stats = uor_draw_auras(mut batcher, mut cache, scene, mut stats)?
-    stats = uor_draw_sprites(set, mut batcher, mut cache, scene, mut sprites, mut stats)?
+    picks.sprites.clear()
+    picks.camera = scene.camera
+    picks.width = vw
+    picks.height = vh
+    stats = uor_draw_sprites(set, mut batcher, mut cache, scene, mut sprites, mut picks, mut stats)?
     if scene.use_lights {
         if !(scene.ambient_light >= 0.999f32 && !scene.draw_lights) {
             stats = uor_draw_lightmap_pass(
@@ -2901,7 +2934,20 @@ pub fn render_scene_to_software(
     clear: color.Rgba,
     mut software: classicuo.graphics.SoftwareBackend,
 ) -> (classicuo.graphics.SoftwareFrame, UorFrameStats) fails { classicuo.graphics.GraphicsError } {
-    let stats = render_scene(set, mut batcher, mut cache, scene, clear)?
+    let picks = UorPickFrame {}
+    uor_render_scene_to_software(set, mut batcher, mut cache, scene, clear, mut software, mut picks)?
+}
+
+priv fn uor_render_scene_to_software(
+    set: classicuo.asset_set.UODataSet,
+    mut batcher: classicuo.renderer.GpuBatcher2D,
+    mut cache: UorAssetCache,
+    scene: UorScene,
+    clear: color.Rgba,
+    mut software: classicuo.graphics.SoftwareBackend,
+    mut picks: UorPickFrame,
+) -> (classicuo.graphics.SoftwareFrame, UorFrameStats) fails { classicuo.graphics.GraphicsError } {
+    let stats = uor_render_scene(set, mut batcher, mut cache, scene, clear, mut picks)?
     let commands = batcher.take_commands()
     software.set_brightlight(scene.brightlight)
     let _ = classicuo.graphics.submit(mut software, move commands)?
@@ -2914,6 +2960,7 @@ pub fn render_scene_to_software(
 /// Stateful multi-frame renderer owning the batcher, asset cache and software backend,
 /// so cached textures survive across frames on the same command/backend pair.
 pub struct UorWorldRenderer {
+    pub picks: UorPickFrame
     pub batcher: classicuo.renderer.GpuBatcher2D
     pub cache: UorAssetCache
     pub software: Option<classicuo.graphics.SoftwareBackend>
@@ -2936,6 +2983,7 @@ pub fn UorWorldRenderer.new_scaled(
     pixel_scale: f32,
 ) -> UorWorldRenderer {
     UorWorldRenderer {
+        picks: UorPickFrame {},
         batcher: classicuo.renderer.GpuBatcher2D.new(width, height),
         cache: UorAssetCache.new(),
         software: .None,
@@ -2959,13 +3007,14 @@ pub fn UorWorldRenderer.render_frame(
                 (classicuo.graphics.SoftwareFrame, UorFrameStats),
                 classicuo.graphics.GraphicsError,
             > = try {
-                .Ok(render_scene_to_software(
+                .Ok(uor_render_scene_to_software(
                     set,
                     mut r.batcher,
                     mut r.cache,
                     scene,
                     clear,
                     mut sw,
+                    mut r.picks,
                 )?)
             } catch {
                 err => .Err(err),
@@ -2988,13 +3037,14 @@ pub fn UorWorldRenderer.render_frame(
                 (classicuo.graphics.SoftwareFrame, UorFrameStats),
                 classicuo.graphics.GraphicsError,
             > = try {
-                .Ok(render_scene_to_software(
+                .Ok(uor_render_scene_to_software(
                     set,
                     mut r.batcher,
                     mut r.cache,
                     scene,
                     clear,
                     mut sw,
+                    mut r.picks,
                 )?)
             } catch {
                 err => .Err(err),
@@ -3069,7 +3119,7 @@ pub fn UorWorldRenderer.render_frame_gpu(
         return .None
     }
     let clear = scene.clear
-    let stats = render_scene(set, mut r.batcher, mut r.cache, scene, clear)?
+    let stats = uor_render_scene(set, mut r.batcher, mut r.cache, scene, clear, mut r.picks)?
     let logical_w = r.batcher.width()
     let logical_h = r.batcher.height()
     let commands = r.batcher.take_commands()
