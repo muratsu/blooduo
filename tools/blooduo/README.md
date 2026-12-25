@@ -32,16 +32,16 @@ To exercise every ported gump without a login or shard, launch the playground:
 
 ```sh
 $uo launch --playground --window --data-dir "$DATA"
-# or automation: click the Gump playground "Next (F2)" button, or press f2
+# or automation: click the Gump playground "Next (Right)" button, or press arrowright
 $uo launch --playground --headless --data-dir "$DATA"
 $uo snapshot
-$uo press f2
+$uo press arrowright
 $uo observe --output /tmp/playground.png
 $uo stop
 ```
 
 The persistent shell (hover tooltip `Gump playground`) shows the selected name and
-`N / total`; `F1`/`F2` cycle backwards and forwards even while modal gumps are open.
+`N / total`; Left/Right arrow keys cycle backwards and forwards even while modal gumps are open.
 
 ## Sliders, scrolling and direct activation
 

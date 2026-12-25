@@ -29,9 +29,10 @@ transport encryption, `classicuo.session.Session` packet/login/game flows, and r
   fixed 640x480 login gumps). The TCP socket connects immediately but `Session.connect` waits
   for the login form submit; auto-login and `--create-character` fast paths remain for
   non-interactive `--live`.
-- `--playground` — offline interactive gump playground: stages a demo world without login and
-  cycles every ported gump under `blood/packages/gumps` using the Prev/Next shell buttons or
-  `F1`/`F2`. Each gump opens with representative sample state and uses the normal input routing.
+- `--playground` — offline interactive gump playground: stages a demo world without login,
+  shows a black backdrop and cycles every ported gump under `blood/packages/gumps` using the
+  Prev/Next shell buttons or Left/Right arrow keys. Each gump opens centered with representative
+  sample state and uses the normal input routing.
 - `--profile PATH`, `--settings PATH`, `--username`, `--password`, `--ip`, `--port`, `--fps`.
 
 ## Runtime wiring

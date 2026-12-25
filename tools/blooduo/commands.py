@@ -38,6 +38,8 @@ KEYS = {
     "delete": 127,
     "home": 0x4000004A,
     "end": 0x4000004D,
+    "right": 0x4000004F,
+    "left": 0x40000050,
     "arrowright": 0x4000004F,
     "arrowleft": 0x40000050,
     "arrowdown": 0x40000051,

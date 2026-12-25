@@ -204,7 +204,7 @@ Unchecked items include partial implementations and features still awaiting test
 - [ ] 162. Watch relevant source and fixture changes and rerun selected tests.
 - [ ] 163. Rebuild, relaunch and restore a compatible offline scenario after code edits.
 - [x] 164. Preview individual gumps in a fixture gallery independent of login.
-  - `--playground` (also `blooduo launch --playground`) stages an offline demo world and cycles all ported gumps with the persistent Prev/Next shell or `F1`/`F2`.
+  - `--playground` (also `blooduo launch --playground`) stages a black-backed offline demo world and cycles centered ported gumps with the persistent Prev/Next shell or Left/Right arrows.
 - [ ] 165. Render isolated normal, focused, hovered, pressed, disabled and selected controls.
 - [ ] 166. Produce local before, after and difference reports with links to failure evidence.
 - [x] 167. Run isolated headless workers in parallel with separate state and output directories.
