@@ -25,7 +25,7 @@ using static SDL3.SDL;
 
 namespace ClassicUO
 {
-    internal unsafe class GameController : Microsoft.Xna.Framework.Game
+    internal unsafe partial class GameController : Microsoft.Xna.Framework.Game
     {
         private SDL_EventFilter _filter;
 

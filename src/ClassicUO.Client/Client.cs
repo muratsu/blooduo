@@ -214,6 +214,12 @@ namespace ClassicUO
 
             using (Game = new GameController(pluginHost))
             {
+#if BLOODUO_DIFF_HARNESS
+                if (BloodUoDiffHarness.TryRun(Game))
+                {
+                    return;
+                }
+#endif
                 // https://github.com/FNA-XNA/FNA/wiki/7:-FNA-Environment-Variables#fna_graphics_enable_highdpi
                 CUOEnviroment.IsHighDPI = Environment.GetEnvironmentVariable("FNA_GRAPHICS_ENABLE_HIGHDPI") == "1";
 

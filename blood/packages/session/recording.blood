@@ -1,0 +1,506 @@
+// Bounded, allowlisted runtime trace for gameplay recording.
+//
+// Inactive by default. When explicitly begun after world entry, the session
+// appends privacy-safe rows in processing order: clock advance, mapped pointer
+// input, flush, typed server events, and semantic outgoing actions. No file I/O
+// or raw packet bytes are stored here; the host writes an opted-in bundle only
+// after stopping the trace.
+
+namespace classicuo.session
+
+pub const RECORDING_ROW_LIMIT: u64 = 2048u64
+
+@derive(Default, std.Json)
+pub struct SessionRecordingRow {
+    pub seq: u64 = 0
+    pub tick: u64 = 0
+    pub kind: str = ""
+    pub op: str = ""
+    pub button: str = ""
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub delta_us: i64 = 0
+    pub event: str = ""
+    pub entity: u64 = 0
+    pub packet_id: u16 = 0
+    pub v1: i64 = 0
+    pub v2: i64 = 0
+    pub v3: i64 = 0
+    pub v4: i64 = 0
+    pub v5: i64 = 0
+    pub v6: i64 = 0
+    pub v7: i64 = 0
+    pub v8: i64 = 0
+}
+
+@derive(Default, std.Json)
+pub struct SessionRecordingReport {
+    pub active: bool = false
+    pub started: bool = false
+    pub complete: bool = false
+    pub tick: u64 = 0
+    pub now_ms: i64 = 0
+    pub rows: Vec<SessionRecordingRow> = Vec.new()
+    pub high_water: u64 = 0
+    pub total_rows: u64 = 0
+    pub dropped: u64 = 0
+    pub overflow: bool = false
+    pub unsupported: u64 = 0
+    pub reason: str = ""
+    pub server_events: Vec<str> = Vec.new()
+    pub outgoing_actions: Vec<str> = Vec.new()
+}
+
+@derive(Default)
+pub struct SessionRecording {
+    active: bool = false
+    started: bool = false
+    complete: bool = false
+    tick: u64 = 0
+    seq: u64 = 0
+    rows: Vec<SessionRecordingRow> = Vec.new()
+    high_water: u64 = 0
+    total_rows: u64 = 0
+    dropped: u64 = 0
+    overflow: bool = false
+    unsupported: u64 = 0
+    reason: str = ""
+}
+
+pub fn SessionRecording.begin(mut r: SessionRecording, tick: u64) {
+    r.active = true
+    r.started = true
+    r.complete = false
+    r.tick = tick
+    r.seq = 0
+    r.rows = Vec.new()
+    r.high_water = 0
+    r.total_rows = 0
+    r.dropped = 0
+    r.overflow = false
+    r.unsupported = 0
+    r.reason = ""
+}
+
+priv fn rec_push(mut r: SessionRecording, row: SessionRecordingRow) {
+    if !r.active {
+        return
+    }
+    let var_row = row.clone()
+    var_row.seq = r.seq
+    r.seq += 1
+    r.total_rows += 1
+    if r.rows.len() >= RECORDING_ROW_LIMIT {
+        r.overflow = true
+        r.dropped += 1
+        r.complete = false
+        if r.reason.is_empty() {
+            r.reason = "QUEUE_OVERFLOW"
+        }
+        return
+    }
+    r.rows.push(move var_row)
+    if r.rows.len() > r.high_water {
+        r.high_water = r.rows.len()
+    }
+}
+
+priv fn rec_mark_unsupported(mut r: SessionRecording, code: str) {
+    if !r.active {
+        return
+    }
+    r.unsupported += 1
+    r.complete = false
+    if r.reason.is_empty() {
+        r.reason = code.clone()
+    }
+}
+
+pub fn Session.recording_begin(mut s: Session) -> bool {
+    if s.recording.active || s.phase != .InGame || !s.state.world.in_game() {
+        return false
+    }
+    s.recording.begin(s.tick_count)
+    true
+}
+
+pub fn Session.recording_end(mut s: Session) -> bool {
+    if !s.recording.active {
+        return false
+    }
+    s.recording.active = false
+    s.recording.complete = !s.recording.overflow && s.recording.reason.is_empty()
+    s.recording.complete
+}
+
+pub fn Session.recording_report(s: Session) -> SessionRecordingReport {
+    let report = SessionRecordingReport {
+        active: s.recording.active,
+        started: s.recording.started,
+        complete: s.recording.complete,
+        tick: s.recording.tick,
+        now_ms: s.now_ms,
+        rows: s.recording.rows.clone(),
+        high_water: s.recording.high_water,
+        total_rows: s.recording.total_rows,
+        dropped: s.recording.dropped,
+        overflow: s.recording.overflow,
+        unsupported: s.recording.unsupported,
+        reason: s.recording.reason.clone(),
+    }
+    report
+}
+
+pub fn Session.recording_has_rows(s: Session) -> bool {
+    s.recording.rows.len() > 0
+}
+
+pub fn Session.recording_record_advance(mut s: Session, elapsed_us: i64) {
+    if !s.recording.active {
+        return
+    }
+    let row = SessionRecordingRow {
+        tick: s.tick_count,
+        kind: "advance",
+        delta_us: elapsed_us,
+    }
+    rec_push(mut s.recording, row)
+}
+
+priv fn rec_button_name(button: classicuo.input.MouseButtonType) -> str {
+    match button {
+        .Left => "left",
+        .Right => "right",
+        _ => "",
+    }
+}
+
+pub fn Session.recording_record_input(mut s: Session, input: SessionInput) {
+    if !s.recording.active {
+        return
+    }
+    match input {
+        .MouseMove { x, y } => {
+            rec_push(mut s.recording, SessionRecordingRow {
+                tick: s.tick_count,
+                kind: "input",
+                op: "pointer_move",
+                x,
+                y,
+            })
+        },
+        .MouseDown { x, y, button, mods } => {
+            let name = rec_button_name(button)
+            if name.is_empty() {
+                rec_mark_unsupported(mut s.recording, "UNSUPPORTED_INPUT")
+            } else if mods != 0 {
+                rec_mark_unsupported(mut s.recording, "UNSUPPORTED_INPUT")
+            } else {
+                rec_push(mut s.recording, SessionRecordingRow {
+                    tick: s.tick_count,
+                    kind: "input",
+                    op: "pointer_down",
+                    button: name,
+                    x,
+                    y,
+                })
+            }
+        },
+        .MouseUp { x, y, button, mods } => {
+            let name = rec_button_name(button)
+            if name.is_empty() {
+                rec_mark_unsupported(mut s.recording, "UNSUPPORTED_INPUT")
+            } else if mods != 0 {
+                rec_mark_unsupported(mut s.recording, "UNSUPPORTED_INPUT")
+            } else {
+                rec_push(mut s.recording, SessionRecordingRow {
+                    tick: s.tick_count,
+                    kind: "input",
+                    op: "pointer_up",
+                    button: name,
+                    x,
+                    y,
+                })
+            }
+        },
+        .Mods { mods } => {
+            if mods != 0 {
+                rec_mark_unsupported(mut s.recording, "UNSUPPORTED_INPUT")
+            }
+        },
+        _ => {
+            rec_mark_unsupported(mut s.recording, "UNSUPPORTED_INPUT")
+        },
+    }
+}
+
+pub fn Session.recording_record_flush(mut s: Session) {
+    if !s.recording.active {
+        return
+    }
+    let row = SessionRecordingRow {
+        tick: s.tick_count,
+        kind: "flush",
+    }
+    rec_push(mut s.recording, row)
+}
+
+priv fn rec_u16(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8u16) | bytes[at + 1u64].to_u16()
+}
+
+priv fn rec_u32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24u32)
+        | (bytes[at + 1u64].to_u32() << 16u32)
+        | (bytes[at + 2u64].to_u32() << 8u32)
+        | bytes[at + 3u64].to_u32()
+}
+
+/// Records only typed, allowlisted incoming events. Raw bytes, names and text
+/// never enter the trace. Other packets mark the recording incomplete without
+/// copying their payload.
+pub fn Session.recording_record_packet(mut s: Session, id: u8, packet: [u8]) {
+    if !s.recording.active {
+        return
+    }
+    if id == 0xA1u8 && packet.len() >= 9 {
+        let serial = rec_u32(packet, 1u64)
+        let max_hits = rec_u16(packet, 5u64)
+        let hits = rec_u16(packet, 7u64)
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: s.tick_count + 1u64,
+            kind: "server_event",
+            event: "health",
+            entity: serial.to_u64(),
+            v1: max_hits.to_i64(),
+            v2: hits.to_i64(),
+        })
+        return
+    }
+    if id == 0x20u8 && packet.len() >= 19 {
+        let serial = rec_u32(packet, 1u64)
+        let x = rec_u16(packet, 11u64)
+        let y = rec_u16(packet, 13u64)
+        let direction = packet[17u64]
+        let z = packet[18u64].to_i8()
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: s.tick_count + 1u64,
+            kind: "server_event",
+            event: "movement",
+            entity: serial.to_u64(),
+            v1: x.to_i64(),
+            v2: y.to_i64(),
+            v3: z.to_i64(),
+            v4: direction.to_i64(),
+        })
+        return
+    }
+    if id == 0x21u8 && packet.len() >= 8 {
+        let x = rec_u16(packet, 2u64)
+        let y = rec_u16(packet, 4u64)
+        let direction = packet[6u64] & 0x07u8
+        let z = packet[7u64].to_i8()
+        let player = s.state.world.player_serial ?? 0u64
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: s.tick_count + 1u64,
+            kind: "server_event",
+            event: "movement",
+            entity: player,
+            v1: x.to_i64(),
+            v2: y.to_i64(),
+            v3: z.to_i64(),
+            v4: direction.to_i64(),
+        })
+        return
+    }
+    if id == 0x6Cu8 && packet.len() >= 7 {
+        let state = packet[1u64]
+        let cursor_id = rec_u32(packet, 2u64)
+        let target_type = packet[6u64]
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: s.tick_count + 1u64,
+            kind: "server_event",
+            event: "target_request",
+            v1: state.to_i64(),
+            v2: cursor_id.to_i64(),
+            v3: target_type.to_i64(),
+        })
+        return
+    }
+    rec_mark_unsupported(mut s.recording, "UNSUPPORTED_EVENT")
+}
+
+/// Decodes outgoing packets into stable semantic actions. Packet bytes stay in
+/// the process; the trace keeps only the packet id and allowlisted fields.
+pub fn Session.recording_record_outgoing(mut s: Session, id: u8, bytes: [u8]) {
+    if !s.recording.active {
+        return
+    }
+    let base_tick = s.tick_count
+    if id == 0x02u8 && bytes.len() >= 7 {
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: base_tick,
+            kind: "outgoing",
+            op: "walk",
+            packet_id: id.to_u16(),
+            v1: bytes[1u64].to_i64(),
+            v2: bytes[2u64].to_i64(),
+            v3: rec_u32(bytes, 3u64).to_i64(),
+        })
+        return
+    }
+    if (id == 0x05u8 || id == 0x06u8 || id == 0x09u8) && bytes.len() >= 5 {
+        let action = if id == 0x05u8 {
+            "attack"
+        } else if id == 0x06u8 {
+            "double_click"
+        } else {
+            "single_click"
+        }
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: base_tick,
+            kind: "outgoing",
+            op: action,
+            packet_id: id.to_u16(),
+            v1: rec_u32(bytes, 1u64).to_i64(),
+        })
+        return
+    }
+    if id == 0x07u8 && bytes.len() >= 7 {
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: base_tick,
+            kind: "outgoing",
+            op: "pick_up",
+            packet_id: id.to_u16(),
+            v1: rec_u32(bytes, 1u64).to_i64(),
+            v2: rec_u16(bytes, 5u64).to_i64(),
+        })
+        return
+    }
+    if id == 0x08u8 && bytes.len() >= 15 {
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: base_tick,
+            kind: "outgoing",
+            op: "drop",
+            packet_id: id.to_u16(),
+            v1: rec_u32(bytes, 1u64).to_i64(),
+            v2: rec_u16(bytes, 5u64).to_i64(),
+            v3: rec_u16(bytes, 7u64).to_i64(),
+            v4: bytes[9u64].to_i8().to_i64(),
+            v5: bytes[10u64].to_i64(),
+            v6: rec_u32(bytes, 11u64).to_i64(),
+        })
+        return
+    }
+    if id == 0x13u8 && bytes.len() >= 8 {
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: base_tick,
+            kind: "outgoing",
+            op: "equip",
+            packet_id: id.to_u16(),
+            v1: rec_u32(bytes, 1u64).to_i64(),
+            v2: bytes[5u64].to_i64(),
+            v3: rec_u32(bytes, 6u64).to_i64(),
+        })
+        return
+    }
+    if id == 0x34u8 && bytes.len() >= 10 {
+        let kind = bytes[5u64]
+        let action = if kind == 4u8 {
+            "status_request"
+        } else if kind == 5u8 {
+            "skills_request"
+        } else {
+            "extended_request"
+        }
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: base_tick,
+            kind: "outgoing",
+            op: action,
+            packet_id: id.to_u16(),
+            v1: kind.to_i64(),
+            v2: rec_u32(bytes, 6u64).to_i64(),
+        })
+        return
+    }
+    if id == 0x6Cu8 && bytes.len() >= 19 {
+        let mode = bytes[1u64]
+        let cursor_id = rec_u32(bytes, 2u64)
+        let target_type = bytes[6u64]
+        if mode == 0u8 {
+            rec_push(mut s.recording, SessionRecordingRow {
+                tick: base_tick,
+                kind: "outgoing",
+                op: "target_object",
+                packet_id: id.to_u16(),
+                v1: cursor_id.to_i64(),
+                v2: target_type.to_i64(),
+                v3: rec_u32(bytes, 7u64).to_i64(),
+                v4: rec_u16(bytes, 11u64).to_i64(),
+                v5: rec_u16(bytes, 13u64).to_i64(),
+                v6: rec_u16(bytes, 15u64).to_i16().to_i64(),
+                v7: rec_u16(bytes, 17u64).to_i64(),
+            })
+        } else if mode == 1u8 {
+            rec_push(mut s.recording, SessionRecordingRow {
+                tick: base_tick,
+                kind: "outgoing",
+                op: "target_xyz",
+                packet_id: id.to_u16(),
+                v1: cursor_id.to_i64(),
+                v2: target_type.to_i64(),
+                v3: rec_u16(bytes, 11u64).to_i64(),
+                v4: rec_u16(bytes, 13u64).to_i64(),
+                v5: rec_u16(bytes, 15u64).to_i16().to_i64(),
+                v6: rec_u16(bytes, 17u64).to_i64(),
+            })
+        } else {
+            rec_push(mut s.recording, SessionRecordingRow {
+                tick: base_tick,
+                kind: "outgoing",
+                op: "target_cancel",
+                packet_id: id.to_u16(),
+                v1: mode.to_i64(),
+                v2: cursor_id.to_i64(),
+                v3: target_type.to_i64(),
+            })
+        }
+        return
+    }
+    if id == 0xBFu8 && bytes.len() >= 5 {
+        let sub = rec_u16(bytes, 3u64)
+        if sub == 0x0Cu16 && bytes.len() >= 9 {
+            rec_push(mut s.recording, SessionRecordingRow {
+                tick: base_tick,
+                kind: "outgoing",
+                op: "close_status",
+                packet_id: id.to_u16(),
+                v1: rec_u32(bytes, 5u64).to_i64(),
+            })
+            return
+        }
+        rec_mark_unsupported(mut s.recording, "UNSUPPORTED_OUTGOING")
+        rec_push(mut s.recording, SessionRecordingRow {
+            tick: base_tick,
+            kind: "outgoing",
+            op: "extended_command",
+            packet_id: id.to_u16(),
+            v1: sub.to_i64(),
+        })
+        return
+    }
+    rec_mark_unsupported(mut s.recording, "UNSUPPORTED_OUTGOING")
+    let subcmd = if bytes.len() >= 5 && id == 0xBFu8 {
+        rec_u16(bytes, 3u64).to_i64()
+    } else {
+        0i64
+    }
+    rec_push(mut s.recording, SessionRecordingRow {
+        tick: base_tick,
+        kind: "outgoing",
+        op: "other_packet",
+        packet_id: id.to_u16(),
+        v1: bytes.len().to_i64(),
+        v2: subcmd,
+    })
+}

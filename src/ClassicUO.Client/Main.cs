@@ -216,6 +216,9 @@ namespace ClassicUO
                         break;
                 }
 
+#if BLOODUO_DIFF_HARNESS
+                BloodUoDiffHarness.Configure(args);
+#endif
                 Client.Run(pluginHost);
             }
 

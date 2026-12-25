@@ -219,6 +219,11 @@ namespace ClassicUO.Network
 
         public void Send(Span<byte> message, bool ignorePlugin = false, bool skipEncryption = false) =>
             TrySend(message, ignorePlugin, skipEncryption);
+#if BLOODUO_DIFF_HARNESS
+        // Test-only differential capture: collected before encryption/socket I/O.
+        public static bool DiffCaptureEnabled;
+        public static readonly System.Collections.Generic.List<byte[]> DiffCapturedSends = new();
+#endif
 
         // Success means queued locally. The book protocol has no write acknowledgement.
         internal bool TrySend(Span<byte> message, bool ignorePlugin = false, bool skipEncryption = false)
@@ -239,6 +244,13 @@ namespace ClassicUO.Network
             }
 
             PacketLogger.Default?.Log(message, true);
+
+#if BLOODUO_DIFF_HARNESS
+            if (DiffCaptureEnabled)
+            {
+                DiffCapturedSends.Add(message.ToArray());
+            }
+#endif
 
             if (!skipEncryption)
             {
