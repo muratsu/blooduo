@@ -248,7 +248,10 @@ Window focus drives `GameController` pacing: unfocused live loops use the 217 ms
 `ReduceFPSWhenInactive` interval when the profile enables it. Key down/up/text events
 are normalized through `KeyboardState` and routed by `GameController` so plugin hotkey
 gates, UI/scene key handlers and `PrintScreen` screenshots stay consistent across the
-interactive and world paths. `PrintScreen` captures the current Metal frame via readback and writes `<data-root>/Data/Client/Screenshots/screenshot_<timestamp>.png` with the
+interactive and world paths. Modifier-only (`EV_MODS`) changes, pointer/wheel modifier
+bits and key-repeat flags are carried through `WindowEvent`/`App5InputEvent`/
+`SessionInput`, updating `KeyboardState` and the UI/session modifier flags before click
+or wheel dispatch; focus loss clears held modifier state. `PrintScreen` captures the current Metal frame via readback and writes `<data-root>/Data/Client/Screenshots/screenshot_<timestamp>.png` with the
 shared `app5_write_png`/`screenshot_plan` helpers. Transport disconnects call
 `Session.on_transport_disconnected`: in-game reconnect switches to a reconnect LoginScene
 and re-dials a fresh login socket when the session reconnects, while non-reconnect

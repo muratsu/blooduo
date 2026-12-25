@@ -14,7 +14,10 @@ concrete backends and a real-window adapter:
   `ui.engine.HostEvent`s into `WindowEvent`s. Right/middle/extra buttons are decoded
   from host button bits (Ctrl+left maps to a secondary click on macOS), and a small
   guarded AppKit local-monitor adapter in `native/uo_metal.m` supplements right/other
-  mouse down/up/drag events that pinned `pkg/ui` forwards to `NSApp`. Requires
+  mouse down/up/drag events that pinned `pkg/ui` forwards to `NSApp`. `HostEvent`
+  modifier-only changes (`EV_MODS`) map to `WindowEvent.Mods`; pointer/wheel events
+  carry modifier bits, key/text auto-repeat is preserved separately (`KeyRepeat` /
+  `Text.repeat`), and `EV_KEY_UP` no longer drops modifiers. Requires
   `ui.WindowHost` and `NativeMetal` (FFI). `WindowEffect` covers native borderless
   (`SetBorderless`), zoom/maximize/restore (`Maximize`/`Restore`), explicit fullscreen
   (`SetFullscreen`) and the existing logical-size/min-size/position/visibility/fullscreen-toggle
