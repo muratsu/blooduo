@@ -130,6 +130,19 @@ ALSA on Linux), selected with `--audio-backend memory|coreaudio|alsa|native|auto
 `settings.json` `"audio_backend"`, or the `CLASSICUO_AUDIO_BACKEND` / `BLOODUO_AUDIO_BACKEND`
 environment variable. Native open failures and stub platforms fall back to memory without
 trapping; live frames pump through `process_frames_native` and close the device on shutdown.
+Before each native pump (`process_live_audio` / `process_frames_native`) the adapter refreshes
+route/device state and, when CoreAudio reports a default-output/route/nominal-rate/alive change,
+service restart, interruption, stopped queue or failure, calls `CoreAudioBackend.restart_native`
+to rebuild the queue on the current default device while preserving the mixer, voices and ring
+buffer. Recovery failures record a device/route fallback reason and switch to bounded memory
+without raising sustained underrun counters. Adapter getters/fields expose `backend_name()`,
+`fell_back_to_memory()`, `fallback_reason()`, `device_name()`, `device_sample_rate` (native
+device nominal Hz; 0 for memory), `device_id`, `route_changes`, `recoveries` and
+`recovery_failures`; `refresh_route()` / `restart_native_queue()` are the guarded public
+recovery hooks. Live report/log lines and `--perf-json` export include the audio device name,
+device rate, route-change/recovery counters and fallback flag alongside the existing backend and
+underrun metrics. The options UI does not yet show a dedicated audio-device/fallback indicator;
+it remains available through logs, perf output and adapter getters.
 Attaching a `UODataSet` wires real assets: `UODataSet.sound` / loose `Sounds/<id>.wav` decode
 through `decode_uosound_wave` with the C# `UOSound.Delay` spam guard, and music config tracks
 resolve case-insensitive `Music/Digital` / `Music` `.mp3`/`.wav` files through `prepare_music` +

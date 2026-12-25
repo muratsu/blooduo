@@ -171,6 +171,12 @@ pub struct AudioEngineAdapter {
     pub login_music_volume: f32
     pub backend_requested: str
     pub backend_fallback: bool
+    pub route_changes: u64
+    pub recoveries: u64
+    pub recovery_failures: u64
+    pub device_sample_rate: u32
+    pub device_id: u64
+    priv device_name_value: str
     priv fallback_reason_text: str
     priv mixer: classicuo.audio_engine.Mixer
     priv memory_backend: classicuo.audio_engine.MemoryAudioBackend
@@ -293,6 +299,12 @@ priv fn app9_audio_build_adapter(
         login_music_volume: 1.0f32,
         backend_requested: backend_requested.clone(),
         backend_fallback,
+        route_changes: 0,
+        recoveries: 0,
+        recovery_failures: 0,
+        device_sample_rate: 0,
+        device_id: 0,
+        device_name_value: if native_backend is .Some(_) { "" } else { "memory" },
         fallback_reason_text: fallback_reason.clone(),
         mixer,
         memory_backend,
@@ -353,7 +365,10 @@ pub fn AudioEngineAdapter.new_with_mode(
     if try_native {
         let backend = classicuo.audio_engine.CoreAudioBackend.new()
         if backend.open_native(format) {
-            return app9_audio_build_adapter(
+            let device_rate = backend.device_rate().to_u32()
+            let device_id = backend.device_id()
+            let device_name = classicuo.audio_engine.native_default_device_name()
+            let audio = app9_audio_build_adapter(
                 move mixer,
                 move memory,
                 .Some(backend),
@@ -362,6 +377,10 @@ pub fn AudioEngineAdapter.new_with_mode(
                 false,
                 "",
             )
+            audio.device_sample_rate = device_rate
+            audio.device_id = device_id
+            audio.device_name_value = device_name
+            return audio
         }
         fallback_reason = "native open failed (error=${classicuo.audio_engine.native_last_error()})"
     } else {
@@ -427,6 +446,26 @@ pub fn AudioEngineAdapter.native_active(a: AudioEngineAdapter) -> bool {
     a.native_backend is .Some(_)
 }
 
+pub fn AudioEngineAdapter.device_name(a: AudioEngineAdapter) -> str {
+    a.device_name_value.clone()
+}
+
+pub fn AudioEngineAdapter.route_change_count(a: AudioEngineAdapter) -> u64 {
+    a.route_changes
+}
+
+pub fn AudioEngineAdapter.recovery_count(a: AudioEngineAdapter) -> u64 {
+    a.recoveries
+}
+
+pub fn AudioEngineAdapter.recovery_failure_count(a: AudioEngineAdapter) -> u64 {
+    a.recovery_failures
+}
+
+pub fn AudioEngineAdapter.device_rate_hz(a: AudioEngineAdapter) -> u32 {
+    a.device_sample_rate
+}
+
 /// Switches to the bounded memory fallback and records why native output stopped.
 pub fn AudioEngineAdapter.activate_memory_fallback(
     mut a: AudioEngineAdapter,
@@ -454,10 +493,129 @@ priv fn app9_audio_record_fallback(mut a: AudioEngineAdapter, reason: str) {
     a.backend_fallback = true
     a.fallback_reason_text = reason.clone()
     a.backend_name_value = "memory"
+    a.device_name_value = "memory"
+    a.device_sample_rate = 0u32
+    a.device_id = 0u64
 }
 
 priv fn app9_audio_native_failure_reason(error: i64, status: i64) -> str {
     "native output failed (error=$error, status=$status)"
+}
+
+priv fn app9_audio_route_failure_reason(
+    error: i64,
+    status: i64,
+    device_id: u64,
+    device_rate: u64,
+) -> str {
+    "audio route/device recovery failed (device=$device_id@${device_rate}Hz, error=$error, status=$status)"
+}
+
+/// Checks native route/device state before pumping. A detected route change,
+/// interruption, stopped queue or failed queue is rebuilt in place on the
+/// current default output device/rate while preserving the mixer and ring;
+/// recovery failure switches to bounded memory with a device/route reason.
+/// Returns 1 when recovered, 0 when no recovery was needed, -1 on fallback.
+priv fn app9_audio_recover_native_route(
+    mut a: AudioEngineAdapter,
+) -> i64 needs { classicuo.audio_engine.NativeCoreAudio } {
+    if a.native_backend is .None {
+        return 0
+    }
+    let maybe = std.mem.take(mut a.native_backend)
+    match move maybe {
+        .Some(backend) => {
+            let device = backend
+            device.refresh_route()
+            a.device_sample_rate = device.device_rate().to_u32()
+            a.device_id = device.device_id()
+            if device.restart_required() {
+                a.route_changes += 1
+                let target_id = device.default_device_id()
+                let target_rate = device.default_device_rate()
+                if device.restart_native() {
+                    a.recoveries += 1
+                    a.device_sample_rate = device.device_rate().to_u32()
+                    a.device_id = device.device_id()
+                    let name = classicuo.audio_engine.native_default_device_name()
+                    if !name.is_empty() {
+                        a.device_name_value = name
+                    }
+                    a.native_backend = .Some(device)
+                    return 1
+                }
+                a.recovery_failures += 1
+                let reason = app9_audio_route_failure_reason(
+                    device.native_error_code(),
+                    classicuo.audio_engine.CoreAudioBackend.status_code(device),
+                    target_id,
+                    target_rate,
+                )
+                device.close_native()
+                a.native_backend = .None
+                app9_audio_record_fallback(mut a, reason)
+                return -1
+            }
+            a.native_backend = .Some(device)
+            0
+        },
+        .None => {
+            a.native_backend = .None
+            0
+        },
+    }
+}
+
+/// Public guarded recovery probe used by live callers/tests. Returns false when
+/// recovery forced a bounded-memory fallback.
+pub fn AudioEngineAdapter.refresh_route(
+    mut a: AudioEngineAdapter,
+) -> bool needs { classicuo.audio_engine.NativeCoreAudio } {
+    app9_audio_recover_native_route(mut a) >= 0
+}
+
+/// Explicitly rebuilds the native queue on the current default device/rate.
+pub fn AudioEngineAdapter.restart_native_queue(
+    mut a: AudioEngineAdapter,
+) -> bool needs { classicuo.audio_engine.NativeCoreAudio } {
+    if a.native_backend is .None {
+        return false
+    }
+    let maybe = std.mem.take(mut a.native_backend)
+    match move maybe {
+        .Some(backend) => {
+            let device = backend
+            device.refresh_route()
+            let target_id = device.default_device_id()
+            let target_rate = device.default_device_rate()
+            if device.restart_native() {
+                a.recoveries += 1
+                a.device_sample_rate = device.device_rate().to_u32()
+                a.device_id = device.device_id()
+                let name = classicuo.audio_engine.native_default_device_name()
+                if !name.is_empty() {
+                    a.device_name_value = name
+                }
+                a.native_backend = .Some(device)
+                return true
+            }
+            a.recovery_failures += 1
+            let reason = app9_audio_route_failure_reason(
+                device.native_error_code(),
+                classicuo.audio_engine.CoreAudioBackend.status_code(device),
+                target_id,
+                target_rate,
+            )
+            device.close_native()
+            a.native_backend = .None
+            app9_audio_record_fallback(mut a, reason)
+            false
+        },
+        .None => {
+            a.native_backend = .None
+            false
+        },
+    }
 }
 
 pub fn AudioEngineAdapter.backend_status(
@@ -1270,6 +1428,10 @@ pub fn AudioEngineAdapter.process_frames_native(
     if a.native_backend is .None {
         return a.process_frames(frames)
     }
+    let recovered = app9_audio_recover_native_route(mut a)
+    if recovered < 0 {
+        return a.process_frames(frames)
+    }
     if a.native_backend is .Some(backend) {
         if !(classicuo.audio_engine.CoreAudioBackend.backend_status(backend) is .Ready)
             || classicuo.audio_engine.CoreAudioBackend.native_failed(backend) {
@@ -1399,6 +1561,12 @@ pub fn AudioEngineAdapter.process_live_audio(
         return 0u64
     }
     if a.native_backend is .Some(_) {
+        let recovered = app9_audio_recover_native_route(mut a)
+        if recovered < 0 {
+            let accepted = app9_audio_mix_write_memory(mut a, requested)
+            a.live_frames_produced_value += requested
+            return accepted
+        }
         let maybe = std.mem.take(mut a.native_backend)
         match move maybe {
             .Some(backend) => {

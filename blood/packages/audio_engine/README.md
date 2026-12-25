@@ -19,9 +19,9 @@ decoding or playback, so it is intentionally not a dependency.
 | `mixer.blood` | `Mixer`: clip registry, generation-tagged voice slots, spam guard, priority/voice stealing, per-clip instance cap, distance/pan/volume/fade envelopes, looping clips, streaming buffers with underrun tracking, `mix_frames`/`mix_samples`/`mix_into`. |
 | `backend.blood` | Pure `AudioBackend` trait, `MemoryAudioBackend` (deterministic sink + write-limit fault injection), `WavFileBackend` (WAV render/save), `AudioEngine<B>` pump + backend-underun stats, `mix_to_wav`, `render_wav_file`. |
 | `device.blood` | `classicuo.io` adapters: `MixerAudioDevice` (`AudioDevice`), `WavMusicStream` and `PcmMusicStream` (`MusicStream`), `MusicStreamFeeder<S>` (`pump`, `pump_until`, `close`), `add_uosound_clip` / `play_uosound`. |
-| `native.blood` | Extern service `NativeCoreAudio`, `CoreAudioBackend` (inherent guarded API), `CoreAudioEngine`, platform probe/error helpers, `native_backend_name` (`coreaudio`/`alsa`). |
-| `native/aud_coreaudio.c` | C shim: macOS AudioQueue output over 16-bit signed LE PCM with a C-only callback draining a ring buffer; Linux ALSA `default` PCM with non-blocking S16_LE writes and `snd_pcm_recover`; guarded stubs elsewhere. |
-| `audio_engine_tests.blood` | 34 deterministic tests: WAV formats/errors, volume/pan/distance/master, clamping/resampling, spam/priority/instances, looping, fades, pause/resume/stop/stale ids, streaming underrun/loop/feed, `UOMusicPump` chunk/loop/eof, backend lifecycle/engine controls, WAV file render/save, UOSound/UOMusic integration, CoreAudio guard. |
+| `native.blood` | Extern service `NativeCoreAudio`, `CoreAudioBackend` (inherent guarded API plus route/device queries and guarded `refresh_route`/`needs_restart`/`restart_native`), `CoreAudioEngine`, platform probe/error helpers, `native_backend_name` (`coreaudio`/`alsa`), `native_default_device_name`. |
+| `native/aud_coreaudio.c` | C shim: macOS AudioQueue output over 16-bit signed LE PCM with a C-only callback draining a ring buffer, CoreAudio route/device listeners, nominal-rate adaptation with linear resampling; Linux ALSA `default` PCM with non-blocking S16_LE writes and `snd_pcm_recover`; guarded stubs elsewhere. |
+| `audio_engine_tests.blood` | 37 deterministic tests: WAV formats/errors, volume/pan/distance/master, clamping/resampling, spam/priority/instances, looping, fades, pause/resume/stop/stale ids, streaming underrun/loop/feed, `UOMusicPump` chunk/loop/eof, backend lifecycle/engine controls, WAV file render/save, UOSound/UOMusic integration, CoreAudio guard and route/device/recovery API guards. |
 
 ## API summary
 
@@ -85,14 +85,42 @@ decoding or playback, so it is intentionally not a dependency.
   `AudioQueue` with 16-bit signed LE PCM (`kAudioFormatLinearPCM`, packed/signed integer), two
   512-frame buffers (`set_buffering` configurable) and a C-only output callback draining a ring
   buffer. Blood calls only scalar/`[u8]` FFI symbols; no callback ever re-enters Blood.
-- `native_platform_supported()` is true on macOS and false on the stub platforms. `open_native`
-  returns false with `.Unavailable` off Apple and `.Failed` when AudioQueue creation/start fails
-  (for example no audio hardware); `write_native` returns accepted bytes (partial when the ring
-  is full); `close_native` stops/disposes the queue; `status_code` exposes `AudioQueue` liveness.
-- Observed test on macOS arm64: `blood test packages/audio_engine` opened a real 44.1 kHz stereo
-  AudioQueue, pumped 512 silent frames (2048 bytes, `accepted_bytes == 2048`, `write_calls == 1`,
-  status 1), then closed it (`status 0`, `.Closed`) and the test passed along with the other 28
-  deterministic tests.
+- **Route/device handling and sample-rate adaptation:** a process-wide watcher registers
+  `AudioObjectAddPropertyListener` callbacks (never calling Blood) for
+  `kAudioHardwarePropertyDefaultOutputDevice`, `DefaultSystemOutputDevice`, `Devices`,
+  `ServiceRestarted`, and for the current default device's `DeviceIsAlive`,
+  `NominalSampleRate` and output `StreamConfiguration`. The callbacks only set an atomic event
+  flag; the shim syncs device id/rate/alive, bumps a route-generation/counter, attaches listeners
+  to the new device, and keeps a per-handle `needs_restart` state when the default device,
+  device rate/alive state, CoreAudio service, or `AudioQueue` `IsRunning` state changes. Sleep/
+  wake and interruptions are covered by service restart/device change/queue-stopped detection.
+  `aud_native_rebuild` recreates the AudioQueue on the current default output device; the queue
+  is created at the device's **nominal sample rate** and the ring buffer stays in the requested
+  source format (44.1 kHz stereo PCM16 in the app). When the device rate differs, the C callback
+  linearly interpolates source frames to device frames (carrying fractional phase across
+  callbacks) and preserves the ring contents across a rebuild; recovery callbacks suppress
+  underrun accounting while `recovering` and the rebuild resets the queue start threshold, so
+  recovery silence is not counted as sustained underruns. A route change may lose the old
+  queue's already-dequeued two buffers (roughly 20 ms at 512 frames) while the ring and mixer
+  voices/positions continue seamlessly.
+- `native_platform_supported()` is true on macOS/Linux and false on stub platforms. `open_native`
+  returns false with `.Unavailable` off Apple/Linux and `.Failed` when AudioQueue/ALSA creation
+  or start fails (for example no audio hardware); `write_native` returns accepted bytes (partial
+  when the ring is full); `close_native` stops/disposes the queue; `status_code` exposes
+  `AudioQueue` liveness. `refresh_route` updates default/queue device id, nominal rate, route
+  change/event counters and `restart_required`; `needs_restart` is the guarded query;
+  `restart_native` rebuilds and returns false (status `.Failed`) on failure so the app can fall
+  back to memory. Device queries are `native_default_device_name()`,
+  `aud_native_default_device_id/rate/alive`, `aud_native_route_changes` and per-backend
+  `device_id`, `device_rate`, `source_rate`, `route_events`, `rebuilds`, `rebuild_failures`.
+  Single-argument queries (`default_device_id/rate/alive`, `route_changes`) are global before a
+  handle is opened; `CoreAudioBackend.refresh_route` populates the cached backend fields and the
+  handle-specific counters after `open_native`.
+- Observed test on macOS arm64: `blood test packages/audio_engine` opened a real stereo
+  AudioQueue at the host output device's nominal rate (linear resampling from the 44.1 kHz
+  source when needed), pumped 512 silent frames (2048 bytes, `accepted_bytes == 2048`,
+  `write_calls == 1`, status 1), exercised guarded route queries and an explicit rebuild, then
+  closed it (`status 0`, `.Closed`); all 37 deterministic tests passed.
 - **Trait note:** Blood `trait` operations are strictly pure, so a backend needing extern service
   authority cannot implement the pure `AudioBackend` trait. `CoreAudioBackend` exposes the same
   contract as inherent `open_native`/`write_native`/`close_native` methods carrying
@@ -112,4 +140,4 @@ decoding or playback, so it is intentionally not a dependency.
 ## Verification
 
 From the workspace copy: `blood check packages/audio_engine`, `blood test packages/audio_engine`
-(34 passed), `blood lint packages/audio_engine` (0 findings).
+(37 passed), `blood lint packages/audio_engine` (0 findings).
