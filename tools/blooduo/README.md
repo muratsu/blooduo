@@ -6,6 +6,7 @@ The launcher builds and reuses the development client. The default launch
 starts a paused offline headless session. No shard account is needed.
 
 ```sh
+export BLOODUO_DATA_DIR="$HOME/Downloads/Ultima Online Classic"
 uo=tools/blooduo/blooduo
 $uo launch
 $uo fixture gump
@@ -165,7 +166,7 @@ expectations are masked in diagnostics.
 
 Each launched client uses its own `runtime/` working directory inside
 the session directory. Relative settings and profile writes stay there.
-Pass `--data-dir` to point the client at installed assets.
+Set `BLOODUO_DATA_DIR` to the installed assets directory for headless tests, fixture audits and windowed runs. An explicit `--data-dir` overrides it.
 
 ## Regression checks
 

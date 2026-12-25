@@ -589,7 +589,9 @@ class Playtest(unittest.TestCase):
     def test_move_and_drop(self):
         c = self.c
         fixture(c, "container")
-        window = execute(c, "gumps", {})[0]
+        windows = {w["key"]: w for w in execute(c, "gumps", {})}
+        self.assertIn("topbar", windows)
+        window = windows["container.1073741826"]
         self.assertEqual((window["key"], window["active"]), ("container.1073741826", 1))
         moved = execute(c, "move", {"target": window["ref"], "to": [100, 90]})["window"]
         self.assertEqual((moved["x"], moved["y"]), (100, 90))
@@ -674,6 +676,7 @@ class Playtest(unittest.TestCase):
     def test_server_labels_and_stable_keys(self):
         c = self.c
         o = fixture(c, "gump")
+        self.assertEqual(select(o, "gump.7.34.button.7")["name"], "Submit")
         field = select(o, "Message")
         self.assertEqual(field["role"], "textbox")
         self.assertEqual(field["name_source"], "label")
@@ -684,8 +687,8 @@ class Playtest(unittest.TestCase):
         self.assertFalse(select(c.request(), "gump.7.34.checkbox.21")["checked"])
         layout = (
             "resizepic 0 0 0x0D60 300 200\n"
-            "button 10 20 0x0FA5 0x0FA6 1 0 5\ntext 32 20 0 0\n"
-            "button 10 60 0x0FA5 0x0FA6 1 0 5\ntext 32 60 0 1\n"
+            "button 10 20 0x0FA5 0x0FA6 1 0 5\ntext 44 20 0 0\n"
+            "button 10 60 0x0FA5 0x0FA6 1 0 5\ntext 44 60 0 1\n"
         )
         before = c.request("feed", packet=list(gump(layout, ["First", "Second"])))
         keys = [select(before, title)["key"] for title in ("First", "Second")]
@@ -706,7 +709,7 @@ class Playtest(unittest.TestCase):
         fixture(c, "world")
         data = gump(
             "resizepic 0 0 0x0D60 300 200\nbutton 60 20 0x0FA5 0x0FA6 1 0 5\n"
-            "text 20 20 0 0\ntext 80 20 0 1\n",
+            "text 20 20 0 0\ntext 94 20 0 1\n",
             ["Left", "Right"],
         )
         o = c.request("feed", packet=list(data))
@@ -786,13 +789,12 @@ class Playtest(unittest.TestCase):
         for name, key in (("gump", "gump.7.34"), ("paperdoll", "paperdoll")):
             c.request("reset")
             fixture(c, name)
-            w = execute(c, "gumps", {})[0]
-            self.assertEqual(w["key"], key)
+            w, = [row for row in execute(c, "gumps", {}) if row["key"] == key]
             if name == "gump":
                 self.assertTrue(w["server"])
                 self.assertEqual((w["serial"], w["local"]), (7, 34))
             execute(c, "move", {"target": key, "to": [75, 55]})
-            moved = execute(c, "gumps", {})[0]
+            moved, = [row for row in execute(c, "gumps", {}) if row["key"] == key]
             self.assertEqual((moved["x"], moved["y"]), (75, 55))
 
     def test_world_and_diagnostics(self):

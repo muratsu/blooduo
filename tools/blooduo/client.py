@@ -153,8 +153,9 @@ def launch(options):
         args.append("--playground")
     if options.get("read_only"):
         args.append("--debug-read-only")
-    if options.get("data_dir"):
-        args += ["--data-dir", str(Path(options["data_dir"]).expanduser().resolve())]
+    data_dir = options.get("data_dir") or os.environ.get("BLOODUO_DATA_DIR")
+    if data_dir:
+        args += ["--data-dir", str(Path(data_dir).expanduser().resolve())]
     env = os.environ.copy()
     for name in ("BLOODUO_USERNAME", "BLOODUO_PASSWORD"):
         env.pop(name, None)
@@ -224,6 +225,11 @@ NAMES = {
     "login.background.quit": "Quit",
     "servers.list": "Server list",
     "servers.entries": "Server entries",
+    "topbar": "Top bar",
+    "topbar.expand": "Expand top bar",
+    "topbar.minimize": "Minimize top bar",
+    "topbar.background.1": "Top bar background",
+    "topbar.background.2": "Minimized top bar background",
     "paperdoll.surface": "Paperdoll background",
     "paperdoll.minimize": "Minimize paperdoll",
     "paperdoll.virtues": "Virtues",
@@ -315,6 +321,14 @@ def enrich(obs, session):
                 key = "gallery." + n["kind"].lower()
                 if n["kind"] == "ScissorControl":
                     key += f".{n['order']}"
+        elif ancestor["key"] == "topbar":
+            if role == "tab":
+                role = "button"
+                key = "topbar.expand" if n["target_page"] == 1 else "topbar.minimize"
+            elif n["kind"] == "ResizePic":
+                key = f"topbar.background.{n['page']}"
+            elif role == "button":
+                key = f"topbar.button.{n['button']}"
         elif ancestor["gump_type"] == "PaperDoll":
             if role == "window":
                 key = "paperdoll"
@@ -439,6 +453,8 @@ def enrich(obs, session):
             }.get(obs["screen"], "login_ui/build.blood")
         if gallery:
             source = "session/control_gallery.blood"
+        elif ancestor["key"] == "topbar":
+            source = "gumps/top_bar_gump.blood"
         elif ancestor["gump_type"] == "PaperDoll":
             source = "gumps/paperdoll_gump.blood"
         if ancestor["gump_type"] == "Container":

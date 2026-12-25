@@ -71,7 +71,7 @@ PACKETS = {
         "a1 11223344 0078 005a a2 11223344 003c 001e a3 11223344 0050 0032"
     ),
     "gump": gump(
-        LAYOUT + "text 32 20 0 2\ntext 32 60 0 3\ntext 218 92 0 4\n",
+        LAYOUT + "text 44 20 0 2\ntext 32 60 0 3\ntext 218 92 0 4\n",
         ["", "Hello", "Submit", "Enabled", "Message"],
     ),
     "tabs": gump(

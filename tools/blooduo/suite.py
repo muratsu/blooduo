@@ -8,12 +8,16 @@ from html import escape
 from pathlib import Path
 
 from client import HOME, ROOT, Error, atomic, private
+from performance import SUITE as PERFORMANCE_MANIFEST
 from scenario import run
 from scenario_validation import read_scenario
 
 
 def files(path):
-    return sorted(path.rglob("*.json")) if path.is_dir() else [path]
+    if not path.is_dir():
+        return [path]
+    # The native benchmark matrix has its own runner and schema.
+    return sorted(p for p in path.rglob("*.json") if p.resolve() != PERFORMANCE_MANIFEST)
 
 
 def selected(paths, changed):

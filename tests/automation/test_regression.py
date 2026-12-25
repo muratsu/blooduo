@@ -13,6 +13,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools/blooduo"
 sys.path.insert(0, str(TOOLS))
 from client import Error
 from commands import COMMANDS, compare
+from suite import files
 from scenario import run
 from scenario_validation import RULES, read_scenario
 
@@ -32,7 +33,7 @@ class Regression(unittest.TestCase):
             set(COMMANDS) - RULES.keys(), {"credentials", "stop", "resume", "batch"}
         )
         self.assertTrue(RULES.keys() <= set(COMMANDS))
-        for file in Path(__file__).parent.glob("*.json"):
+        for file in files(Path(__file__).parent):
             self.assertTrue(read_scenario(file)["steps"])
 
     @patch("scenario.launch")
