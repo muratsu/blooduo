@@ -753,6 +753,7 @@ priv fn app11_apply_resize(
     let h = if height == 0u32 { 1u32 } else { height }
     rt.width = w
     rt.height = h
+    app8_live_refresh_surface_size(mut rt)
     let _ = rt.session.window_client_size_changed(
         w.to_i32(),
         h.to_i32(),
@@ -1598,14 +1599,14 @@ pub fn app11_interactive_login_overlay(
 priv fn app11_gpu_login_with<P: classicuo.ui_renderer.UiTextureProvider>(
     mut state: App11Interactive,
     provider: P,
-    width: u32,
-    height: u32,
+    surface_width: u32,
+    surface_height: u32,
     provider_key: u64,
     external_key: u64,
 ) -> Option<(u64, classicuo.ui_renderer.UiDrawStats)>
     needs { classicuo.graphics.NativeMetal }
     fails { classicuo.graphics.GraphicsError } {
-    let (off_x, off_y, ow, oh) = app11_fit_rect(width, height)
+    let (off_x, off_y, ow, oh) = app11_fit_rect(surface_width, surface_height)
     let sx = ow.to_f32() / APP11_CANVAS_WIDTH.to_f32()
     let sy = oh.to_f32() / APP11_CANVAS_HEIGHT.to_f32()
     let clear = color.Rgba.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
@@ -1622,8 +1623,8 @@ priv fn app11_gpu_login_with<P: classicuo.ui_renderer.UiTextureProvider>(
         opts,
         provider_key,
         external_key,
-        width,
-        height,
+        surface_width,
+        surface_height,
         sx,
         sy,
         off_x.to_f32(),
@@ -1650,6 +1651,8 @@ priv fn app11_gpu_overlay_with<P: classicuo.ui_renderer.UiTextureProvider>(
     ui: classicuo.ui.Ui,
     width: u32,
     height: u32,
+    target_width: u32,
+    target_height: u32,
     ui_controls: u64,
     provider_key: u64,
     external_key: u64,
@@ -1661,6 +1664,8 @@ priv fn app11_gpu_overlay_with<P: classicuo.ui_renderer.UiTextureProvider>(
         draw_base_backgrounds: false,
         draw_placeholders: false,
     }
+    let sx = classicuo.graphics.surface_scale_x(width, target_width)
+    let sy = classicuo.graphics.surface_scale_y(height, target_height)
     let result = state.gpu_overlay_cache.render_gpu(
         width,
         height,
@@ -1670,10 +1675,10 @@ priv fn app11_gpu_overlay_with<P: classicuo.ui_renderer.UiTextureProvider>(
         opts,
         provider_key,
         external_key,
-        width,
-        height,
-        1.0f32,
-        1.0f32,
+        target_width,
+        target_height,
+        sx,
+        sy,
         0.0f32,
         0.0f32,
     )?
@@ -1703,6 +1708,7 @@ pub fn app11_interactive_login_gpu(
     if snap.in_game || snap.phase == .InGame {
         return .None
     }
+    let (surface_w, surface_h) = app8_live_surface_pixels(rt)
     let state_opt = std.mem.take(mut rt.interactive)
     match move state_opt {
         .None => {
@@ -1726,8 +1732,8 @@ pub fn app11_interactive_login_gpu(
                             .Ok(app11_gpu_login_with(
                                 mut state,
                                 provider,
-                                rt.width,
-                                rt.height,
+                                surface_w,
+                                surface_h,
                                 ds_key,
                                 ext_key,
                             )?)
@@ -1748,8 +1754,8 @@ pub fn app11_interactive_login_gpu(
                                 .Ok(app11_gpu_login_with(
                                     mut state,
                                     provider,
-                                    rt.width,
-                                    rt.height,
+                                    surface_w,
+                                    surface_h,
                                     ds_key,
                                     ds_key,
                                 )?)
@@ -1782,6 +1788,7 @@ pub fn app11_interactive_overlay_gpu(
 ) -> Option<(u64, classicuo.ui_renderer.UiDrawStats)>
     needs { classicuo.graphics.NativeMetal }
     fails { classicuo.graphics.GraphicsError } {
+    let (surface_w, surface_h) = app8_live_surface_pixels(rt)
     let state_opt = std.mem.take(mut rt.interactive)
     match move state_opt {
         .None => {
@@ -1814,6 +1821,8 @@ pub fn app11_interactive_overlay_gpu(
                                 tree,
                                 rt.width,
                                 rt.height,
+                                surface_w,
+                                surface_h,
                                 snap.ui_controls,
                                 provider_key,
                                 rt.session.map_data_revision(),
@@ -1840,6 +1849,8 @@ pub fn app11_interactive_overlay_gpu(
                                     tree,
                                     rt.width,
                                     rt.height,
+                                    surface_w,
+                                    surface_h,
                                     snap.ui_controls,
                                     provider_key,
                                     rt.session.map_data_revision(),
@@ -1898,6 +1909,25 @@ pub fn app11_interactive_gpu_shutdown(
         .Some(state) => {
             state.gpu_overlay_cache.destroy_gpu()
             state.login_gpu_cache.destroy_gpu()
+            rt.interactive = .Some(state)
+        },
+        .None => { rt.interactive = .None },
+    }
+}
+
+/// Invalidates software overlay frames and GPU overlay/login caches after a
+/// backing-scale change; the next render recreates targets and texture atlases
+/// at the new physical resolution.
+pub fn app11_invalidate_backing_scale_caches(mut rt: App8LiveRuntime) {
+    let state_opt = std.mem.take(mut rt.interactive)
+    match move state_opt {
+        .Some(state) => {
+            state.overlay_cache.invalidate()
+            state.gpu_overlay_cache.clear()
+            state.login_gpu_cache.clear()
+            state.last_image_valid = false
+            state.last_image_width = 0u32
+            state.last_image_height = 0u32
             rt.interactive = .Some(state)
         },
         .None => { rt.interactive = .None },
@@ -2126,6 +2156,7 @@ priv fn app11_live_run_window(
     let .Some(primary_slot) = primary_slot_opt else { return 1 }
     let .Some(overlay_slot) = overlay_slot_opt else { return 1 }
     let .Some(extra_slot) = extra_slot_opt else { return 1 }
+    app8_live_sync_window_environment(mut rt, mut win)
     let mut_gpu_surface = app9_live_enable_gpu(mut rt, mut win, primary_slot)
     if mut_gpu_surface == 0u64 {
         let _ = write_line("error: native Metal renderer unavailable")

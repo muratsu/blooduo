@@ -58,6 +58,13 @@ let png = uir.render_png(ui, set, clear, UiDrawOptions {})?
 let cache = uir.cache_stats()
 ```
 
+GPU overlay rendering (`UiOverlayCache.render_gpu`) keeps the UI tree/canvas in
+logical points (`width`/`height`) while rendering into `target_w x target_h`
+physical backing pixels with an explicit `scale_x`/`scale_y`/offset transform.
+Changing the target dimensions (for example 1×↔2× backing scale) recreates the
+Metal backend and persistent texture cache, so text/glyph/art textures refresh
+for the new backing resolution.
+
 Texture providers:
 
 ```blood

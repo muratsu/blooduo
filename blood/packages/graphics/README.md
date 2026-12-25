@@ -235,6 +235,38 @@ Still needs FFI/native packages: audio device + codec; Metal/Vulkan/D3D12/WebGPU
 rasterization; direct window surface / GPU canvas integration (or native view
 hosting); `ui` already provides the FFI window shell on desktop.
 
+### Logical vs physical sizing (Retina/DPI) and cursor scale
+
+Window events, pointer coordinates, scene viewports and layout stay in **logical
+points**. `UiWindowBackend.window_size()` reports that logical client size, while
+`UiWindowBackend.pixel_size()` wraps `ui.Window.pixel_size` for the physical
+backing drawable and `UiWindowBackend.backing_scale()` reports the native display
+scale (falling back to the pixel/logical ratio, then `1.0`). Headless/offscreen
+paths use scale `1.0` so tests stay deterministic.
+
+Pure helpers in `types.blood` keep the conversion in one place:
+`render_scale` (normalizes/clamps to `1..4`), `physical_dim` / `logical_dim`,
+`surface_size`, `surface_scale_x` / `surface_scale_y`. Metal targets are allocated
+at `surface_size(logical_w, logical_h, backing_scale)`. Renderers keep their
+logical size for projection/layout and call `transform_commands` with the physical
+target dimensions when submitting to Metal, so `BeginFrame`, quads, triangles,
+viewport and scissor scale into native backing pixels. `present_gpu_layers` and
+`present_world_overlay` keep the `pkg/ui` scene viewport in logical points while
+binding physical-pixel external layers; the native compositor samples them into
+the drawable at backing resolution. A backing-scale change requires recreating
+Metal backbuffers/render targets and clearing overlay/text/atlas caches; callers
+track `(logical_size, backing_scale, physical_size)` and invalidate when the scale
+changes even if the logical size and graphic/cache keys are unchanged.
+
+Game cursors use ClassicUO's **full DPI scale** (`display backing scale ×
+ScreenScale`) rather than backing scale alone: `cursor_dpi_scale` normalizes it and
+`cursor_scaled_size` / `cursor_scaled_hotspot` mirror ClassicUO's truncating
+`(int)(value * dpiScale)` math. `load_game_cursor` rebuilds scaled cursor art even
+if a slot already exists, and `select_game_cursor` clears every cached slot when
+the scale changes, so the same graphic id reloads at 1×/2× with the hotspot scaled
+to match the art. Switching scales on real displays still needs a hardware pass
+(pointer/cursor placement across 1×↔2× screens).
+
 ### Window image upload caching and dirty-region boundary
 
 `UiWindowBackend.present_frame` / `present_world_overlay` hash each
@@ -283,9 +315,8 @@ blood run classicuo.graphics.main   # from packages/graphics; writes classicuo_g
    `classicuo.io.AudioDevice`/`MusicStream` over CoreAudio/WASAPI/ALSA (or SDL3
    audio FFI), add MP3/ADPCM decode and a ring-buffered mixer using `pkg/audio`
    resampling/format helpers; test headless with `MemoryAudioDevice` first.
-5. **UI/window polish:** extend `UiWindowBackend` for DPI-scale resizes (upload at
-   physical pixels or scale scene), map `HostEvent` keys to the ported SDL key codes,
-   add multi-window/multiple `UiWindowBackend` support and clipboard/IME if needed;
+5. **UI/window polish:** map `HostEvent` keys to the ported SDL key codes, add
+   multi-window/multiple `UiWindowBackend` support and clipboard/IME if needed;
    eventually expose a GPU-backed surface instead of CPU image upload.
 6. **Upstream gaps to file:** `pkg/image` needs a public `Image` constructor and
    accessors (`from_rgba`, `pixels`, `width`, `height`) to drop local PNG encoding

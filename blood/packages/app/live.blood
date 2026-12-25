@@ -59,8 +59,18 @@ priv fn app8_live_timing_new() -> App8LiveTiming {
 }
 
 priv struct App8LiveRuntime {
+    /// Logical client dimensions in points (layout/input/session UI).
     width: u32
     height: u32
+    /// Native display backing scale used for Metal surfaces (1.0 headless).
+    backing_scale: f32
+    /// Physical backing drawable dimensions derived from logical size × scale.
+    surface_width: u32
+    surface_height: u32
+    /// Last full-DPI cursor scale/graphic loaded into the native cursor cache.
+    cursor_scale_applied: f32
+    cursor_graphic_applied: u16
+    cursor_image_loaded: bool
     version: u32
     protocol: u32
     fps: i64
@@ -577,6 +587,7 @@ priv fn app11_live_start_core(
     controller.mark_initialized()
     controller.mark_content_loaded()
     controller.init_screen_scale(settings.screen_scale)
+    let _ = controller.initialize_display_scale(1.0f32)
     controller.set_run_mouse_in_a_separate_thread(settings.run_mouse_in_a_separate_thread)
     let audio = AudioEngineAdapter.new_with_mode(resolve_audio_backend(settings))
     if !(audio.backend_status() is .Ready) {
@@ -605,6 +616,12 @@ priv fn app11_live_start_core(
     App8LiveRuntime {
         width: w,
         height: h,
+        backing_scale: 1.0f32,
+        surface_width: w,
+        surface_height: h,
+        cursor_scale_applied: 1.0f32,
+        cursor_graphic_applied: 0xFFFFu16,
+        cursor_image_loaded: false,
         version,
         protocol,
         fps: settings.fps,
@@ -1313,6 +1330,7 @@ priv fn app8_live_apply_event(mut rt: App8LiveRuntime, ev: App5InputEvent) {
             let h = if height == 0u32 { 1u32 } else { height }
             rt.width = w
             rt.height = h
+            app8_live_refresh_surface_size(mut rt)
             let _ = rt.session.window_client_size_changed(
                 w.to_i32(),
                 h.to_i32(),
@@ -1800,6 +1818,7 @@ priv fn app9_live_enable_gpu(
     let stage_opt = std.mem.take(mut rt.world)
     match move stage_opt {
         .Some(stage) => {
+            stage.resize_gpu_scaled(stage.width, stage.height, rt.backing_scale)
             let ok = stage.enable_gpu()
             let surface = if ok { stage.gpu_surface() } else { 0u64 }
             rt.world = .Some(stage)
@@ -1835,6 +1854,20 @@ priv fn app9_live_disable_gpu(
     }
 }
 
+/// Recomputes physical backing dimensions from logical size × backing scale.
+priv fn app8_live_refresh_surface_size(mut rt: App8LiveRuntime) {
+    let (pw, ph) = classicuo.graphics.surface_size(rt.width, rt.height, rt.backing_scale)
+    rt.surface_width = pw
+    rt.surface_height = ph
+}
+
+/// Current physical Metal surface dimensions derived from the runtime's logical
+/// size and backing scale (immune to stale `surface_*` fields in direct-mutation
+/// test paths; normal resizes keep both in sync).
+priv fn app8_live_surface_pixels(rt: App8LiveRuntime) -> (u32, u32) {
+    classicuo.graphics.surface_size(rt.width, rt.height, rt.backing_scale)
+}
+
 /// Applies a programmatic native logical-size request (maximize/restore/login
 /// canvas) to the live surfaces. The mac host resizes the NSWindow without
 /// posting an EV_RESIZE for app-initiated effects, so the app must mirror it.
@@ -1849,6 +1882,7 @@ priv fn app8_live_apply_logical_size(mut rt: App8LiveRuntime, width: u32, height
     } else {
         rt.width = w
         rt.height = h
+        app8_live_refresh_surface_size(mut rt)
         let _ = rt.session.window_client_size_changed(
             w.to_i32(),
             h.to_i32(),
@@ -1875,14 +1909,27 @@ priv fn app8_live_sync_backend_size(
 /// session UI overlay, perf overlay, login screen) are rendered on Metal surfaces
 /// and composited by the native window; there is no CPU software fallback.
 /// Returns `(handled, presented, last_world_surface, metal_ok)`.
-priv fn app_sync_game_cursor(rt: App8LiveRuntime) needs { classicuo.graphics.NativeMetal } {
+///
+/// Cursor art uses ClassicUO's full DPI scale (display backing × ScreenScale) and
+/// reloads whenever that scale or the cursor graphic changes, even when only the
+/// backing scale changed while the cursor stayed on the same graphic id.
+priv fn app_sync_game_cursor(mut rt: App8LiveRuntime) needs { classicuo.graphics.NativeMetal } {
     let id = rt.session.cursor_graphic()
-    let scale = rt.controller.screen_scale
-    if classicuo.graphics.select_game_cursor(id, scale) { return }
+    let scale = classicuo.graphics.cursor_dpi_scale(rt.controller.display_scale)
+    let scale_changed = scale != rt.cursor_scale_applied
+    let graphic_changed = !rt.cursor_image_loaded || id != rt.cursor_graphic_applied
+    if !scale_changed && !graphic_changed && classicuo.graphics.select_game_cursor(id, scale) {
+        return
+    }
+    // Select first so the native cache clears/revalidates at the new scale.
+    let _ = classicuo.graphics.select_game_cursor(id, scale)
     if rt.world is .Some(stage) {
         let art = stage.dataset.art_static(id.to_u64())
         classicuo.graphics.load_game_cursor(id, art.width().to_u32(), art.height().to_u32(), art.pixels())
         let _ = classicuo.graphics.select_game_cursor(id, scale)
+        rt.cursor_scale_applied = scale
+        rt.cursor_graphic_applied = id
+        rt.cursor_image_loaded = true
     }
 }
 
@@ -1915,11 +1962,11 @@ priv fn app8_live_gpu_window_frame(
     rt.perf_now_ns = std.sys.Clock.now()
     perf_frame_begin(mut rt.perf, rt.perf_now_ns)
     app8_live_prepare(mut rt, rt.perf_now_ns)
-    app_sync_game_cursor(rt)
     app8_live_sync_window_environment(mut rt, mut win)
     if rt.window_runtime.apply_backend(mut win) is .Some(sz) {
         app8_live_apply_logical_size(mut rt, sz.0, sz.1)
     }
+    app_sync_game_cursor(mut rt)
     if rt.should_close || rt.render_failed {
         return (true, false, last_surface, true)
     }
@@ -1980,9 +2027,10 @@ priv fn app8_live_gpu_window_frame(
                 || rt.screenshot_requests > rt.screenshots_written
             {
                 // Capture-only opaque clear matching the native dark backdrop.
+                let (fallback_w, fallback_h) = app8_live_surface_pixels(rt)
                 rt.last_frame = .Some(classicuo.graphics.SoftwareFrame.new(
-                    rt.width,
-                    rt.height,
+                    fallback_w,
+                    fallback_h,
                     [2u8, 3u8, 5u8, 255u8],
                 ))
             }
@@ -1999,8 +2047,9 @@ priv fn app8_live_gpu_window_frame(
     match move stage_opt {
         .Some(stage) => {
             let resized = stage.width != rt.width || stage.height != rt.height
+                || stage.pixel_scale != rt.backing_scale
             if resized {
-                stage.resize_gpu(rt.width, rt.height)
+                stage.resize_gpu_scaled(rt.width, rt.height, rt.backing_scale)
             }
             let gpu_outcome: Result<
                 Option<classicuo.uo_renderer.UorFrameStats>,
@@ -2045,11 +2094,12 @@ priv fn app8_live_gpu_window_frame(
                         }
                         let perf_surface: u64 = 0u64
                         if rt.perf_overlay {
-                            let perf_opt = rt.perf_gpu.render(
+                            let perf_opt = rt.perf_gpu.render_scaled(
                                 perf_summary(rt.perf),
                                 true,
                                 rt.width,
                                 rt.height,
+                                rt.backing_scale,
                             )?
                             if perf_opt is .Some(surface) {
                                 perf_surface = surface
@@ -2211,9 +2261,10 @@ priv fn app8_live_gpu_headless_frame(mut rt: App8LiveRuntime) -> Option<classicu
             } else if rt.record_path is .Some(_)
                 || rt.screenshot_requests > rt.screenshots_written
             {
+                let (fallback_w, fallback_h) = app8_live_surface_pixels(rt)
                 rt.last_frame = .Some(classicuo.graphics.SoftwareFrame.new(
-                    rt.width,
-                    rt.height,
+                    fallback_w,
+                    fallback_h,
                     [2u8, 3u8, 5u8, 255u8],
                 ))
             }
@@ -2231,8 +2282,9 @@ priv fn app8_live_gpu_headless_frame(mut rt: App8LiveRuntime) -> Option<classicu
     match move stage_opt {
         .Some(stage) => {
             let resized = stage.width != rt.width || stage.height != rt.height
+                || stage.pixel_scale != rt.backing_scale
             if resized {
-                stage.resize_gpu(rt.width, rt.height)
+                stage.resize_gpu_scaled(rt.width, rt.height, rt.backing_scale)
             }
             let gpu_outcome: Result<
                 Option<classicuo.uo_renderer.UorFrameStats>,
@@ -2262,11 +2314,12 @@ priv fn app8_live_gpu_headless_frame(mut rt: App8LiveRuntime) -> Option<classicu
                             0u64
                         }
                         let perf_surface: u64 = if rt.perf_overlay {
-                            match rt.perf_gpu.render(
+                            match rt.perf_gpu.render_scaled(
                                 perf_summary(rt.perf),
                                 true,
                                 rt.width,
                                 rt.height,
+                                rt.backing_scale,
                             )? {
                                 .Some(surface) => surface,
                                 .None => 0u64,
@@ -3399,11 +3452,33 @@ priv fn app8_live_sync_window_environment(
             borders,
             borders_retrieved,
         )
+        let next_backing = geom.window_display_scale
+        let scale_changed = next_backing != rt.backing_scale
+        rt.backing_scale = next_backing
+        if scale_changed {
+            app8_live_refresh_surface_size(mut rt)
+        }
+        let px = win.pixel_size()
+        if px.0 != 0u32 && px.1 != 0u32 {
+            geom.surface_width = px.0
+            geom.surface_height = px.1
+        } else {
+            let (sw, sh) = app8_live_surface_pixels(rt)
+            geom.surface_width = sw
+            geom.surface_height = sh
+        }
         rt.window_runtime.geometry = geom
         rt.session.set_window_display_environment(geom.dpi_scale, .Some(geom.display_usable))
         rt.session.set_viewport_dpi_scale(geom.dpi_scale)
-        if rt.controller.display_scale != geom.dpi_scale {
-            let _ = rt.controller.initialize_display_scale(geom.window_display_scale)
+        let _ = app_window_sync_display_scale(mut rt.controller, geom)
+        if scale_changed {
+            // Backing scale changed (window moved 1x <-> 2x): force Metal
+            // targets, external slot bindings, overlay caches and glyph/text
+            // atlases to recreate on the next frame.
+            app11_invalidate_backing_scale_caches(mut rt)
+            rt.gpu_world_surface = 0u64
+            rt.gpu_ui_surface = 0u64
+            rt.gpu_perf_surface = 0u64
         }
     }
 }
@@ -3538,6 +3613,7 @@ priv fn app8_live_run_window(
     let .Some(primary_slot) = primary_slot_opt else { return 1 }
     let .Some(overlay_slot) = overlay_slot_opt else { return 1 }
     let .Some(extra_slot) = extra_slot_opt else { return 1 }
+    app8_live_sync_window_environment(mut rt, mut win)
     let mut_gpu_surface = app9_live_enable_gpu(mut rt, mut win, primary_slot)
     if mut_gpu_surface == 0u64 {
         let _ = write_line("error: native Metal renderer unavailable")

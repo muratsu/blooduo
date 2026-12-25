@@ -42,6 +42,9 @@ Public entry points:
   caller-owned `SoftwareBackend`, returning `(SoftwareFrame, UorFrameStats)`.
 - `UorWorldRenderer` — owns `GpuBatcher2D`, `UorAssetCache` and `SoftwareBackend` so texture cache
   entries and backend resources persist across `render_frame` calls (`set_hue_lut`, `cache_stats`).
+  `new_scaled(width, height, pixel_scale)` keeps layout/projection logical while allocating the
+  Metal target at `surface_size(width, height, pixel_scale)` and transforming the command stream
+  into physical backing pixels (`surface_size()` reports that target size).
 - `UorAssetCache` — `art_land`, `art_static`, `gump`, `texmap`, `light`, `text`, `stats`, `clear`.
 - Positioning: `iso_base`, `tile_center`, `tile_screen`, `static_dest`, `mobile_dest`,
   `cull_tile_range`, `rect_visible`.

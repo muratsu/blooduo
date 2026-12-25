@@ -86,6 +86,34 @@ journal/overhead text into live frames. Tests cover a preloaded `UODataSet`
 map/static rendering, UltimaLive terrain/statics updates, tooltip overlay pixels,
 death-screen overlay pixels and journal/overhead scene composition.
 
+### Window sizing, backing scale and cursors
+
+`App8LiveRuntime.width`/`height` stay logical points for layout, input, session
+viewport and `window_client_size_changed`. The runtime also tracks
+`backing_scale` and physical `surface_width`/`surface_height` (computed with
+`classicuo.graphics.surface_size`, always scale `1` for headless runs). Each
+windowed frame `app8_live_sync_window_environment` refreshes `WindowHostGeometry`
+from `window_display` plus `UiWindowBackend.pixel_size`, updates session DPI
+viewport/display environment, and synchronizes `GameController.display_scale`
+(`backing scale × ScreenScale`) and cursor DPI metadata. When the backing scale
+changes (window moved between 1× and 2× displays) it invalidates overlay/login GPU
+caches and rebinds external slots; world/UI/login/perf Metal targets are recreated
+at the new physical size while their logical scene layout and the `pkg/ui`
+presentation viewport stay unchanged. World GPU rendering uses
+`UorWorldRenderer.new_scaled` / `App9WorldStage.resize_gpu_scaled` to transform
+logical commands into physical targets; the login canvas, in-game UI overlay and
+perf HUD pass physical target sizes into `UiOverlayCache.render_gpu` /
+`PerfGpuOverlay.render_scaled`. No coordinate is multiplied by the backing scale
+twice: logical resize events and `rt.width`/`rt.height` remain logical.
+
+`app_sync_game_cursor` passes the full `controller.display_scale`
+(`backing scale × ScreenScale`, ClassicUO's `DpiScale`) into
+`select_game_cursor`/`load_game_cursor`, and reloads cursor art when either the
+scale or graphic id changes even if the cursor stayed on the same graphic. Native
+`uo_metal.m` builds nearest-neighbour scaled cursor bitmaps and scales the hotspot
+by the same factor. Headless/offscreen tests cover the scale math at 1×/2×; real
+display switching and physical cursor placement still require a hardware check.
+
 ### Transport encryption (`transport.blood`, `live.blood`)
 
 `settings.encryption != 0` makes live startup load the version-calibrated

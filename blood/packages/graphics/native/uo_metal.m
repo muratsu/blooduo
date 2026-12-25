@@ -51,6 +51,7 @@ void uo_metal_clipboard_write(const uint8_t *bytes, size_t length) {
 // The game host is a single AppKit window. Keep cursor updates off the GPU
 // path and let AppKit handle backing-scale changes and pointer motion.
 static NSCursor *uo_cursors[32];
+static CGFloat uo_cursor_slot_scale[32];
 static NSCursor *uo_active_cursor;
 static CGFloat uo_cursor_scale = 1;
 
@@ -75,10 +76,16 @@ uint64_t uo_metal_cursor_select(uint16_t graphic, float scale) {
             for (int i = 0; i < 32; i++) {
                 [uo_cursors[i] release];
                 uo_cursors[i] = nil;
+                uo_cursor_slot_scale[i] = 0;
             }
             uo_cursor_scale = size;
         }
         int slot = uo_cursor_slot(graphic);
+        if (slot >= 0 && uo_cursors[slot] && uo_cursor_slot_scale[slot] != uo_cursor_scale) {
+            [uo_cursors[slot] release];
+            uo_cursors[slot] = nil;
+            uo_cursor_slot_scale[slot] = 0;
+        }
         NSWindow *window = NSApp.keyWindow;
         NSView *view = window.contentView;
         if (slot < 0 || !NSApp.isActive || !view ||
@@ -96,34 +103,61 @@ uint64_t uo_metal_cursor_select(uint16_t graphic, float scale) {
 
 void uo_metal_cursor_load(uint16_t graphic, uint32_t w, uint32_t h, const uint32_t *pixels, size_t len) {
     int slot = uo_cursor_slot(graphic);
-    if (slot < 0 || ![NSThread isMainThread] || uo_cursors[slot]) return;
+    if (slot < 0 || ![NSThread isMainThread]) return;
     @autoreleasepool {
+        // Rebuild even when the slot already exists: a backing/DPI scale change
+        // keeps the same graphic id but requires new scaled art and hotspot.
+        if (uo_cursors[slot]) {
+            [uo_cursors[slot] release];
+            uo_cursors[slot] = nil;
+        }
         // Cache a fallback for incomplete data sets as well.
         uo_cursors[slot] = [NSCursor.arrowCursor retain];
+        uo_cursor_slot_scale[slot] = uo_cursor_scale;
         if (!pixels || w < 2 || h < 2 || w > 256 || h > 256 || len != (size_t)w*h) return;
-        NSBitmapImageRep *bitmap = [[[NSBitmapImageRep alloc]
-            initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8
-            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
-            bytesPerRow:w*4 bitsPerPixel:32] autorelease];
-        uint32_t *out = (uint32_t *)bitmap.bitmapData;
-        if (!out) return;
-        NSPoint hot = NSZeroPoint;
-        BOOL visible = NO;
+        // Find the green hotspot marker on the source pixel grid before scaling.
+        int hot_src_x = 0, hot_src_y = 0;
         for (uint32_t y = 0; y < h; y++) {
             for (uint32_t x = 0; x < w; x++) {
-                uint32_t p = pixels[y*w+x];
-                if (p == 0xff00ff00) {
-                    if (!x) hot.y = y * uo_cursor_scale;
-                    if (!y) hot.x = x * uo_cursor_scale;
-                    p = 0;
+                if (pixels[y*w+x] == 0xff00ff00) {
+                    if (!x) hot_src_y = (int)y;
+                    if (!y) hot_src_x = (int)x;
                 }
-                if (!x || !y || x+1 == w || y+1 == h || p == 0xff000000) p = 0;
-                out[y*w+x] = p;
+            }
+        }
+        // ClassicUO scales cursor surfaces by the full DPI factor with nearest
+        // sampling: (int)(w * dpiScale) x (int)(h * dpiScale). Match that art
+        // and hotspot scaling so 1x and 2x placement stay aligned.
+        CGFloat scale = isfinite(uo_cursor_scale) && uo_cursor_scale > 0 ? MIN(uo_cursor_scale, 4.0) : 1.0;
+        uint32_t sw = (uint32_t)((CGFloat)w * scale);
+        uint32_t sh = (uint32_t)((CGFloat)h * scale);
+        if (sw < 1u) sw = 1u;
+        if (sh < 1u) sh = 1u;
+        if (sw > 1024u || sh > 1024u) return;
+        NSBitmapImageRep *bitmap = [[[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:sw pixelsHigh:sh bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+            bytesPerRow:sw*4 bitsPerPixel:32] autorelease];
+        uint32_t *out = (uint32_t *)bitmap.bitmapData;
+        if (!out) return;
+        BOOL visible = NO;
+        for (uint32_t y = 0; y < sh; y++) {
+            uint32_t sy = (y * h) / sh;
+            for (uint32_t x = 0; x < sw; x++) {
+                uint32_t sx = (x * w) / sw;
+                uint32_t p = pixels[sy*w+sx];
+                if (p == 0xff00ff00 || p == 0xff000000 ||
+                    !sx || !sy || sx + 1 == w || sy + 1 == h) p = 0;
+                out[y*sw+x] = p;
                 visible |= p != 0;
             }
         }
         if (!visible) return;
-        NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize(w*uo_cursor_scale, h*uo_cursor_scale)] autorelease];
+        NSPoint hot = NSMakePoint(
+            (CGFloat)((int)(hot_src_x * scale)),
+            (CGFloat)((int)(hot_src_y * scale))
+        );
+        NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize((CGFloat)sw, (CGFloat)sh)] autorelease];
         [image addRepresentation:bitmap];
         NSCursor *cursor = [[NSCursor alloc] initWithImage:image hotSpot:hot];
         if (cursor) {
