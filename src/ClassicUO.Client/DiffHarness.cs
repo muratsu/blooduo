@@ -3,6 +3,8 @@
 // Compiled only with -p:BloodUoDiffHarness=true; normal launches are unchanged.
 #if BLOODUO_DIFF_HARNESS
 
+using ClassicUO.Configuration;
+using ClassicUO.Game.Scenes;
 using ClassicUO.Game;
 using ClassicUO.Game.Data;
 using ClassicUO.Game.GameObjects;
@@ -14,18 +16,19 @@ using Microsoft.Xna.Framework;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Buffers.Binary;
 using System.Linq;
 using System.Text.Json;
 
 namespace ClassicUO
 {
-    internal static class BloodUoDiffHarness
+    internal static partial class BloodUoDiffHarness
     {
         private static string[] _args;
 
         public static void Configure(string[] args)
         {
-            if (args != null && args.Contains("--blooduo-diff"))
+            if (args != null && (args.Contains("--blooduo-diff") || args.Contains("--local-capture") || args.Contains("--local-replay")))
             {
                 _args = args;
             }
@@ -37,6 +40,9 @@ namespace ClassicUO
             {
                 return false;
             }
+
+            if (_args.Contains("--local-capture") || _args.Contains("--local-replay"))
+                return LocalRun(game);
 
             string caseDir = ArgValue("--blooduo-diff");
             string outDir = ArgValue("--output");
@@ -52,7 +58,7 @@ namespace ClassicUO
             }
             catch (Exception ex)
             {
-                WriteBlocked(outDir, "NATIVE_HARNESS_FAILED", ex.GetType().Name + ": " + ex.Message);
+                WriteBlocked(outDir, "NATIVE_HARNESS_FAILED", ex.ToString());
                 Environment.ExitCode = 2;
             }
             return true;
@@ -104,32 +110,52 @@ namespace ClassicUO
             {
                 throw new InvalidOperationException("ClassicUO world was not initialized");
             }
-            if (world.Player == null)
-            {
-                world.CreatePlayer(playerSerial);
-            }
+            ProfileManager.Load("offline", "offline", "player");
+            var profile = ProfileManager.CurrentProfile;
+            profile.GameWindowPosition = Point.Zero;
+            profile.GameWindowSize = new Point(width, height);
+            profile.DefaultScale = (float)manifest.GetProperty("zoom").GetDouble();
+            profile.TopbarGumpIsDisabled = true;
+            Settings.GlobalSettings.IsWindowMaximized = false;
+            Settings.GlobalSettings.WindowSize = profile.GameWindowSize;
+            world.CreatePlayer(playerSerial);
             PlayerMobile player = world.Player;
-            if (player != null)
-            {
-                if (aliases.TryGetValue("player", out var serial))
-                {
-                    player.Serial = serial;
-                }
-                player.X = 3310;
-                player.Y = 910;
-                player.Z = 0;
-                player.Direction = Direction.East;
-                player.Hits = 100;
-                player.HitsMax = 100;
-            }
-
-            NetClient.Socket?.Disconnect();
-            NetClient.DiffCapturedSends.Clear();
+            player.Graphic = 0x190;
+            player.CheckGraphicChange();
+            world.MapIndex = 0;
+            player.SetInWorldTile(1000, 1000, 0);
+            world.RangeSize.X = player.X;
+            world.RangeSize.Y = player.Y;
+            player.Direction = Direction.North;
+            player.Hits = player.HitsMax = 0;
             NetClient.DiffCaptureEnabled = true;
+            game.SetScene(new GameScene(world));
+            Time.Ticks = 0;
+            Mouse.MouseInWindow = true;
+            var pick = File.ReadLines(Path.Combine(caseDir, "checks.jsonl"))
+                .Where(line => !string.IsNullOrWhiteSpace(line))
+                .Select(line => JsonSerializer.Deserialize<JsonElement>(line))
+                .First(row => row.GetProperty("checkpoint").GetString() == "start"
+                    && row.TryGetProperty("op", out var op) && op.GetString() == "pick");
+            Mouse.Position = new Point(pick.GetProperty("x").GetInt32(), pick.GetProperty("y").GetInt32());
+            game.DiffAdvance(16, true);
+            game.DiffAdvance(16, true);
+            var initialPick = SelectedObject.Object is Entity picked ? SerialToAlias(picked.Serial, aliases) : null;
+            NetClient.DiffCapturedSends.Clear();
 
-            var observations = new List<string>();
-            var results = new List<string>();
-            int baseTick = 0;
+            var start = Snapshot(game, world, player, aliases, 0, width, height);
+            var initialScene = new
+            {
+                fixture = manifest.GetProperty("fixture").GetString(),
+                map = world.MapIndex,
+                player = start["player"],
+                entities = world.Mobiles.Values.Select(m => SerialToAlias(m.Serial, aliases)).OrderBy(a => a).ToArray()
+            };
+            var observations = new List<string>
+            {
+                JsonSerializer.Serialize(new { version = 1, case_id = caseId, checkpoint = "start", state = start, actions = Array.Empty<object>() })
+            };
+
             var checkpoints = new Dictionary<int, List<string>>();
             foreach (string line in File.ReadAllLines(timelinePath))
             {
@@ -152,17 +178,20 @@ namespace ClassicUO
                 .Where(l => !string.IsNullOrWhiteSpace(l))
                 .Select(l => JsonDocument.Parse(l))
                 .ToList();
+            // Blood's checkpoint trace is cumulative across the whole case.
+            var actionList = new List<Dictionary<string, object>>();
+            int remainderUs = 0;
             foreach (var group in rows.GroupBy(d => d.RootElement.GetProperty("tick").GetInt32()))
             {
-                var actionList = new List<Dictionary<string, object>>();
                 foreach (var doc in group)
                 {
                     var r = doc.RootElement;
                     string kind = r.GetProperty("kind").GetString();
                     if (kind == "advance")
                     {
-                        uint deltaMs = (uint)Math.Max(1, r.GetProperty("delta_us").GetInt32() / 1000);
-                        game.DiffAdvance(deltaMs, true);
+                        remainderUs += r.GetProperty("delta_us").GetInt32();
+                        game.DiffAdvance((uint)(remainderUs / 1000), true);
+                        remainderUs %= 1000;
                     }
                     else if (kind == "input")
                     {
@@ -235,7 +264,7 @@ namespace ClassicUO
             string fixtureDigest = ArgValue("--fixture-digest") ?? "unknown";
             string sourceRevision = ArgValue("--source-revision") ?? "unknown";
             string assets = ArgValue("--assets") ?? manifest.GetProperty("compatibility").GetProperty("assets").GetString();
-            string protocol = manifest.GetProperty("compatibility").GetProperty("protocol").ToString();
+            int protocol = manifest.GetProperty("compatibility").GetProperty("protocol").GetInt32();
             var metadata = new Dictionary<string, object>
             {
                 ["case_id"] = caseId,
@@ -247,8 +276,8 @@ namespace ClassicUO
                 ["scale"] = manifest.GetProperty("backing_scale").GetDouble(),
                 ["zoom"] = manifest.GetProperty("zoom").GetDouble(),
                 ["animation_phase"] = 0,
-                ["initial_scene"] = new Dictionary<string, object> { ["fixture"] = manifest.GetProperty("fixture").GetString() },
-                ["initial_pick"] = "player",
+                ["initial_scene"] = initialScene,
+                ["initial_pick"] = initialPick,
                 ["source_revision"] = sourceRevision,
                 ["fixture_digest"] = fixtureDigest,
                 ["setup"] = "ok",
@@ -347,11 +376,28 @@ namespace ClassicUO
             byte id = packet[0];
             try
             {
-                if (id == 0x02 && packet.Length >= 2)
+                if (id == 0x34 && packet.Length >= 10)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["action"] = packet[5] == 4 ? "status_request" : "skills_request",
+                        ["kind"] = packet[5],
+                        ["entity"] = SerialToAlias(BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(6)), aliases)
+                    };
+                }
+                if (id == 0xBF && packet.Length >= 9 && BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(3)) == 12)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["action"] = "close_status",
+                        ["entity"] = SerialToAlias(BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(5)), aliases)
+                    };
+                }
+                if (id == 0x02 && packet.Length >= 7)
                 {
                     int direction = packet[1] & 0x07;
-                    int sequence = (packet[1] >> 3) & 0x1F;
-                    uint fastWalk = packet.Length >= 6 ? BitConverter.ToUInt32(packet, 2) : 0u;
+                    int sequence = packet[2];
+                    uint fastWalk = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(3));
                     return new Dictionary<string, object>
                     {
                         ["action"] = "walk", ["direction"] = direction,
@@ -360,8 +406,8 @@ namespace ClassicUO
                 }
                 if (id == 0x07 && packet.Length >= 7)
                 {
-                    uint serial = BitConverter.ToUInt32(packet, 1);
-                    ushort amount = BitConverter.ToUInt16(packet, 5);
+                    uint serial = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(1));
+                    ushort amount = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(5));
                     return new Dictionary<string, object>
                     {
                         ["action"] = "pick_up",
@@ -371,12 +417,12 @@ namespace ClassicUO
                 }
                 if (id == 0x08 && packet.Length >= 15)
                 {
-                    uint serial = BitConverter.ToUInt32(packet, 1);
-                    ushort x = BitConverter.ToUInt16(packet, 5);
-                    ushort y = BitConverter.ToUInt16(packet, 7);
+                    uint serial = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(1));
+                    ushort x = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(5));
+                    ushort y = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(7));
                     sbyte z = (sbyte)packet[9];
                     byte slot = packet[10];
-                    uint container = BitConverter.ToUInt32(packet, 11);
+                    uint container = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(11));
                     return new Dictionary<string, object>
                     {
                         ["action"] = "drop",
@@ -385,36 +431,54 @@ namespace ClassicUO
                         ["container"] = SerialToAlias(container, aliases)
                     };
                 }
-                if (id == 0x09 && packet.Length >= 5)
+                if (id == 0x13 && packet.Length >= 10)
                 {
-                    uint serial = BitConverter.ToUInt32(packet, 1);
                     return new Dictionary<string, object>
                     {
-                        ["action"] = "single_click", ["entity"] = SerialToAlias(serial, aliases)
+                        ["action"] = "equip", ["layer"] = packet[5],
+                        ["entity"] = SerialToAlias(BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(1)), aliases),
+                        ["container"] = SerialToAlias(BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(6)), aliases)
+                    };
+                }
+                if (id is 0x05 or 0x06 or 0x09 && packet.Length >= 5)
+                {
+                    uint serial = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(1));
+                    return new Dictionary<string, object>
+                    {
+                        ["action"] = id == 5 ? "attack" : id == 6 ? "double_click" : "single_click",
+                        ["entity"] = SerialToAlias(serial, aliases)
                     };
                 }
                 if (id == 0x6C && packet.Length >= 19)
                 {
-                    byte type = packet[1];
-                    uint cursorId = BitConverter.ToUInt32(packet, 2);
-                    if (type == 0)
+                    byte type = packet[6];
+                    uint cursorId = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(2));
+                    if (packet[11] == 255 && packet[12] == 255 && packet[13] == 255 && packet[14] == 255)
                     {
                         return new Dictionary<string, object>
                         {
-                            ["action"] = "target_cancel", ["mode"] = 0,
-                            ["cursor_id"] = cursorId, ["target_type"] = 0
+                            ["action"] = "target_cancel", ["mode"] = packet[1],
+                            ["cursor_id"] = cursorId, ["target_type"] = type
                         };
                     }
-                    uint serial = BitConverter.ToUInt32(packet, 6);
-                    ushort x = BitConverter.ToUInt16(packet, 10);
-                    ushort y = BitConverter.ToUInt16(packet, 12);
-                    sbyte z = (sbyte)packet[14];
-                    ushort graphic = BitConverter.ToUInt16(packet, 15);
+                    uint serial = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(7));
+                    ushort x = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(11));
+                    ushort y = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(13));
+                    short z = BinaryPrimitives.ReadInt16BigEndian(packet.AsSpan(15));
+                    ushort graphic = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(17));
+                    if (packet[1] == 1)
+                    {
+                        return new Dictionary<string, object>
+                        {
+                            ["action"] = "target_xyz", ["cursor_id"] = cursorId, ["target_type"] = type,
+                            ["x"] = x, ["y"] = y, ["z"] = z, ["graphic"] = graphic
+                        };
+                    }
                     return new Dictionary<string, object>
                     {
                         ["action"] = "target_object",
                         ["cursor_id"] = cursorId,
-                        ["target_type"] = (int)type - 1,
+                        ["target_type"] = type,
                         ["entity"] = SerialToAlias(serial, aliases),
                         ["x"] = x, ["y"] = y, ["z"] = z, ["graphic"] = graphic
                     };
@@ -433,12 +497,14 @@ namespace ClassicUO
         {
             int healthBars = 0;
             int playerBars = 0;
+            var bars = new List<object>();
             foreach (Gump g in UIManager.Gumps)
             {
                 if (g is BaseHealthBarGump)
                 {
                     healthBars++;
-                    if (player != null && g.ServerSerial == player.Serial)
+                    bars.Add(new { x = g.X, y = g.Y, w = g.Width, h = g.Height, gump_type = "HealthBar", serial_alias = SerialToAlias(g.LocalSerial, aliases) });
+                    if (player != null && g.LocalSerial == player.Serial)
                     {
                         playerBars++;
                     }
@@ -447,7 +513,6 @@ namespace ClassicUO
             var entities = new List<object>();
             foreach (var mobile in world.Mobiles.Values)
             {
-                if (player != null && mobile.Serial == player.Serial) continue;
                 entities.Add(new Dictionary<string, object>
                 {
                     ["alias"] = SerialToAlias(mobile.Serial, aliases),
@@ -480,7 +545,7 @@ namespace ClassicUO
                 },
                 ["player"] = new Dictionary<string, object>
                 {
-                    ["alias"] = "player",
+                    ["alias"] = "player", ["graphic"] = player.Graphic,
                     ["x"] = player?.X ?? 0, ["y"] = player?.Y ?? 0, ["z"] = player?.Z ?? 0,
                     ["direction"] = player != null ? (int)player.Direction : 0,
                     ["hits"] = player?.Hits ?? 0, ["max_hits"] = player?.HitsMax ?? 0
@@ -492,7 +557,7 @@ namespace ClassicUO
                     ["pointer_down"] = Mouse.LButtonPressed || Mouse.RButtonPressed,
                     ["left_down"] = Mouse.LButtonPressed, ["right_down"] = Mouse.RButtonPressed,
                     ["dragging"] = UIManager.IsDragging,
-                    ["target_cursor"] = world.TargetManager.TargetingState != 0 ? (object)305419896 : null,
+                    ["target_cursor"] = targeting ? (object)world.TargetManager.DiffCursorId : null,
                     ["targeting"] = targeting,
                     ["selected_target"] = SerialToAlias(world.TargetManager.SelectedTarget, aliases),
                     ["held_item"] = held
@@ -501,9 +566,7 @@ namespace ClassicUO
                 {
                     ["health_bar_count"] = healthBars,
                     ["player_bar_count"] = playerBars,
-                    ["player_bar"] = playerBars > 0
-                        ? new Dictionary<string, object> { ["owner"] = "player", ["offset_x"] = 165 }
-                        : null
+                    ["health_bars"] = bars
                 }
             };
         }

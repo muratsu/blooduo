@@ -1,40 +1,43 @@
-# Native ClassicUO differential harness
+# Native ClassicUO differential harness on macOS
 
-The test-only harness source is `src/ClassicUO.Client/DiffHarness.cs` plus
-`src/ClassicUO.Client/GameController.DiffHarness.cs`, compiled only when the
-C# project receives `-p:BloodUoDiffHarness=true` (define
-`BLOODUO_DIFF_HARNESS`).
+Use an interactive Mac desktop, the .NET 10 SDK, initialized submodules and
+a local Ultima Online installation. The test uses synthetic world entry.
+No shard login or RunUO server is required.
 
-Build:
-
-```sh
-dotnet build src/ClassicUO.Client/ClassicUO.Client.csproj -c Debug -p:BloodUoDiffHarness=true
-```
-
-Run one canonical bundle:
+From the repository root, adjust the asset path as needed.
 
 ```sh
-bin/Debug/cuo --blooduo-diff tools/blooduo/differential/cases/drag-threshold \
-  --output /tmp/classicuo-drag \
-  --fixture-digest <sha256> --source-revision <git-rev> --assets synthetic
+export PATH="$HOME/.dotnet:$HOME/.blood/bin:$PATH"
+export BLOODUO_DATA_DIR="$HOME/Downloads/Ultima Online Classic"
+python3 tools/blooduo/differential/cli.py probe-native
+python3 tools/blooduo/differential/cli.py run tools/blooduo/differential/cases/drag-threshold --output /tmp/classicuo-drag --runs 2
 ```
 
-## Exact blocker on this machine (2026-12-25)
+To isolate the C# side, use the same Python runner without launching Blood.
 
-```text
-$ dotnet --info
-zsh: command not found: dotnet
+```sh
+PYTHONPATH=tools/blooduo/differential python3 - <<'NATIVE'
+from runner import run_native_case
+result = run_native_case("tools/blooduo/differential/cases/drag-threshold", "/tmp/classicuo-only")
+print(result)
+raise SystemExit(result["status"] != "completed")
+NATIVE
 ```
 
-No `dotnet` binary exists on `PATH` or in
-`/usr/local/share/dotnet/dotnet`, `/opt/homebrew/share/dotnet/dotnet`,
-`~/.dotnet/dotnet`, `/usr/local/bin/dotnet`, `/opt/homebrew/bin/dotnet`.
-Therefore `dotnet build` and the native harness could not be compiled or
-executed. `runner.probe_native()` records `DOTNET_NOT_FOUND` with step
-`dotnet --info`, and every `run` writes `classicuo-run-XX/native-blocked.json`.
-No parity result is emitted without a native reference.
+The runner builds with `-p:BloodUoDiffHarness=true` and launches
+`dotnet bin/Debug/net10.0/cuo.dll`. It passes the bundle client version,
+local data path and a fresh temporary settings and profile directory.
+The test build enables JSON reflection and replaces the x86-64 plugin bridge
+with inactive callbacks. Regular builds keep their original plugin support.
+Input uses logical coordinates without moving the desktop pointer.
 
-The harness also needs the local UO assets and profile isolation; the synthetic
-bootstrap currently creates the player only. Full nearby-entity/gold/static
-bootstrap (cases `target-overlap`, `drag-gold-reject`) must be supplied by the
-native harness test setup once the toolchain is available.
+A completed native run produces `metadata.json` and `observations.jsonl`.
+A blocked run records the failing step in `native-blocked.json`. Read
+`report.html` or `report.json` for the combined result. A nonzero comparison
+exit can mean the two streams differ even though both clients ran.
+
+The supported starting scene is the synthetic world player with a start
+pick. The harness does not construct additional mobiles, raised statics or
+backpack contents for the overlap and gold fixtures. The viewport and asset
+labels reflect the requested configuration. This does not validate native
+Retina pixel equivalence. Full state schemas still differ between clients.

@@ -7,13 +7,13 @@ exact failing step and command.  Blocked runs never produce parity.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-from bundle import Blocked, canonical_json, compute_fixture_digest, default_data_dir, load_bundle, sha256_text
+from bundle import Blocked, canonical_json, default_data_dir, load_bundle, sha256_text
 from cases import mock_streams
 from comparator import Stream, compare_streams, load_stream, write_stream
 from equivalence import verify_equivalence
@@ -98,7 +98,7 @@ def probe_native() -> dict:
     return {"available": True, "dotnet": dotnet, "info": (info.stdout or "")[:4000]}
 
 
-def run_native_case(case_dir, out_dir, *, dotnet: str | None = None, timeout: int = 300) -> dict:
+def run_native_case(case_dir, out_dir, *, data_dir=None, dotnet: str | None = None, timeout: int = 300) -> dict:
     """Build/run the C# test-only harness. Returns status + exact blocker details."""
     probe = probe_native() if dotnet is None else {"available": True, "dotnet": dotnet}
     out = Path(out_dir)
@@ -149,11 +149,7 @@ def run_native_case(case_dir, out_dir, *, dotnet: str | None = None, timeout: in
         }
         (out / "native-blocked.json").write_text(json.dumps(blocker, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         return blocker
-    exe = ROOT / "bin" / "Debug" / ("cuo.exe" if os.name == "nt" else "cuo")
-    if not exe.is_file():
-        candidates = sorted((ROOT / "bin" / "Debug").glob("cuo*")) if (ROOT / "bin" / "Debug").is_dir() else []
-        if candidates:
-            exe = candidates[0]
+    exe = ROOT / "bin" / "Debug" / "net10.0" / "cuo.dll"
     if not exe.is_file():
         blocker = {
             "version": 1,
@@ -167,19 +163,24 @@ def run_native_case(case_dir, out_dir, *, dotnet: str | None = None, timeout: in
         }
         (out / "native-blocked.json").write_text(json.dumps(blocker, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         return blocker
-    try:
-        digest = compute_fixture_digest(case_dir)
-    except Blocked:
-        digest = "unknown"
-    manifest_path = Path(case_dir) / "manifest.json"
-    assets = "synthetic"
-    if manifest_path.is_file():
-        try:
-            assets = json.loads(manifest_path.read_text())["compatibility"]["assets"]
-        except Exception:
-            pass
+    bundle = load_bundle(case_dir, require_complete=True)
+    digest = bundle["fixture_digest"]
+    compatibility = bundle["manifest"]["compatibility"]
+    assets = compatibility["assets"]
+    data_dir = data_dir or default_data_dir()
+    if not data_dir or not Path(data_dir).is_dir():
+        blocker = {"version": 1, "case_id": Path(case_dir).name, "client": "classicuo",
+                   "status": "blocked", "step": "locate UO assets", "reason": "MISSING_DATA_DIR",
+                   "detail": "Set BLOODUO_DATA_DIR to your local Ultima Online installation"}
+        (out / "native-blocked.json").write_text(json.dumps(blocker, indent=2) + "\n")
+        return blocker
+    # Only accept observations produced by this invocation.
+    for name in ("metadata.json", "observations.jsonl", "native-blocked.json"):
+        (out / name).unlink(missing_ok=True)
     run_cmd = [
-        str(exe),
+        dotnet, str(exe),
+        "-uopath", str(Path(data_dir).resolve()),
+        "-clientversion", compatibility["client_version"],
         "--blooduo-diff",
         str(Path(case_dir).resolve()),
         "--output",
@@ -192,7 +193,10 @@ def run_native_case(case_dir, out_dir, *, dotnet: str | None = None, timeout: in
         str(assets),
     ]
     try:
-        run = subprocess.run(run_cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+        with tempfile.TemporaryDirectory(prefix="classicuo-diff-") as profile:
+            run_cmd.extend(["-settings", str(Path(profile) / "settings.json"),
+                            "-profilespath", str(Path(profile) / "profiles")])
+            run = subprocess.run(run_cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
     except Exception as exc:
         blocker = {
             "version": 1,
@@ -206,7 +210,12 @@ def run_native_case(case_dir, out_dir, *, dotnet: str | None = None, timeout: in
         }
         (out / "native-blocked.json").write_text(json.dumps(blocker, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         return blocker
-    if run.returncode != 0 or not (out / "observations.jsonl").is_file():
+    if run.returncode != 0 or not all((out / name).is_file() for name in ("metadata.json", "observations.jsonl")):
+        diagnostic = out / "native-blocked.json"
+        detail = (run.stderr or "") + (run.stdout or "")
+        if diagnostic.is_file():
+            detail = diagnostic.read_text(encoding="utf-8")
+
         blocker = {
             "version": 1,
             "case_id": Path(case_dir).name,
@@ -216,7 +225,7 @@ def run_native_case(case_dir, out_dir, *, dotnet: str | None = None, timeout: in
             "command": " ".join(run_cmd),
             "reason": "NATIVE_RUN_FAILED",
             "returncode": run.returncode,
-            "detail": ((run.stderr or "") + (run.stdout or ""))[-4000:],
+            "detail": detail[-4000:],
         }
         (out / "native-blocked.json").write_text(json.dumps(blocker, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         return blocker
@@ -226,6 +235,7 @@ def run_native_case(case_dir, out_dir, *, dotnet: str | None = None, timeout: in
         "status": "completed",
         "client": "classicuo",
         "command": " ".join(run_cmd),
+        "stream": str(out),
         "output": str(out),
     }
 
@@ -419,7 +429,7 @@ def run_case(
             )
         )
         native_runs.append(
-            native_runner(case_dir, out / f"classicuo-run-{index:02d}", timeout=300)
+            native_runner(case_dir, out / f"classicuo-run-{index:02d}", data_dir=data_dir, timeout=300)
         )
 
     def load_completed(entry: dict) -> Stream | None:

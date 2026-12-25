@@ -7,12 +7,48 @@ using ClassicUO.Game.Managers;
 using ClassicUO.Input;
 using Microsoft.Xna.Framework;
 using System;
+using System.Text.Json;
 using static SDL3.SDL;
 
 namespace ClassicUO
 {
     internal unsafe partial class GameController
     {
+        // Feed recorded controls through the same double-click, scene and UI routing as SDL.
+        internal void ReplayControl(JsonElement row)
+        {
+            SDL_Event input = default;
+            string op = row.GetProperty("op").GetString();
+            if (op == "keydown" || op == "keyup")
+            {
+                input.key.type = op == "keydown" ? SDL_EventType.SDL_EVENT_KEY_DOWN : SDL_EventType.SDL_EVENT_KEY_UP;
+                input.key.key = row.GetProperty("key").GetUInt32();
+            }
+            else
+            {
+                Mouse.MouseInWindow = true;
+                Mouse.Position = new Point(row.GetProperty("x").GetInt32(), row.GetProperty("y").GetInt32());
+                string button = row.GetProperty("button").GetString();
+                if (op == "scroll")
+                {
+                    input.wheel.type = SDL_EventType.SDL_EVENT_MOUSE_WHEEL;
+                    input.wheel.y = button == "up" ? 1 : -1;
+                }
+                else
+                {
+                    input.type = (uint)(op switch
+                    {
+                        "pointer_move" => SDL_EventType.SDL_EVENT_MOUSE_MOTION,
+                        "pointer_down" => SDL_EventType.SDL_EVENT_MOUSE_BUTTON_DOWN,
+                        "pointer_up" => SDL_EventType.SDL_EVENT_MOUSE_BUTTON_UP,
+                        _ => throw new ArgumentException("Invalid pointer input")
+                    });
+                    input.button.button = (byte)(button == "right" ? MouseButtonType.Right : MouseButtonType.Left);
+                }
+            }
+            HandleSdlEvent(new IntPtr(1), &input);
+        }
+
         internal void DiffAdvance(uint deltaMs, bool draw)
         {
             uint total = Time.Ticks + deltaMs;
@@ -20,18 +56,18 @@ namespace ClassicUO
                 TimeSpan.FromMilliseconds(total),
                 TimeSpan.FromMilliseconds(deltaMs)
             );
-            base.Update(gameTime);
+            Update(gameTime);
             Time.Ticks = total;
             Time.Delta = deltaMs / 1000f;
             if (draw)
             {
-                base.Draw(gameTime);
+                Draw(gameTime);
             }
         }
 
         internal void DiffPointerMove(int x, int y)
         {
-            SDL_WarpMouseInWindow(Window.Handle, x, y);
+            Mouse.Position = new Point(x, y);
             Mouse.MouseInWindow = true;
             Mouse.Update();
             Scene?.OnMouseDragging();
@@ -40,22 +76,24 @@ namespace ClassicUO
 
         internal void DiffPointerDown(int x, int y, string button)
         {
-            SDL_WarpMouseInWindow(Window.Handle, x, y);
+            Mouse.Position = new Point(x, y);
             Mouse.MouseInWindow = true;
             Mouse.Update();
             MouseButtonType type = button == "right" ? MouseButtonType.Right : MouseButtonType.Left;
+            DiffAdvance(0, true);
             Mouse.ButtonPress(type);
-            UIManager.OnMouseButtonDown(type);
+            if (!Scene.OnMouseDown(type)) UIManager.OnMouseButtonDown(type);
         }
 
         internal void DiffPointerUp(int x, int y, string button)
         {
-            SDL_WarpMouseInWindow(Window.Handle, x, y);
+            Mouse.Position = new Point(x, y);
             Mouse.MouseInWindow = true;
             Mouse.Update();
             MouseButtonType type = button == "right" ? MouseButtonType.Right : MouseButtonType.Left;
+            if (!Scene.OnMouseUp(type) || UIManager.LastControlMouseDown(type) != null)
+                UIManager.OnMouseButtonUp(type);
             Mouse.ButtonRelease(type);
-            UIManager.OnMouseButtonUp(type);
         }
     }
 }

@@ -113,6 +113,9 @@ namespace ClassicUO.Network
                     // It will be fixed once the new plugin system is done.
                     if (!allowPlugins || Plugin.ProcessRecvPacket(packetBuffer, ref packetlength))
                     {
+#if BLOODUO_DIFF_HARNESS
+                        BloodUoDiffHarness.Receive(packetBuffer.AsSpan(0, packetlength));
+#endif
                         AnalyzePacket(world, packetBuffer.AsSpan(0, packetlength), offset);
 
                         ++packetsCount;

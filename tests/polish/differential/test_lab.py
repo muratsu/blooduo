@@ -1,0 +1,106 @@
+"""Server-independent checks for private differential testing."""
+
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import lab
+import support  # noqa: F401
+
+
+class LaboratoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / "captures" / "probe" / "capture"
+        self.source.mkdir(parents=True)
+        self.rows = [
+            {
+                "index": 0,
+                "delta": 0,
+                "steps": [0],
+                "events": [{"step": 0, "packet": "1B00"}],
+                "active": True,
+                "image": False,
+                "actions": [],
+                "state": {"serial": 1},
+            },
+            {
+                "index": 1,
+                "delta": 30,
+                "steps": [13, 17],
+                "events": [],
+                "active": True,
+                "image": True,
+                "actions": [{"action": "single_click"}],
+                "state": {"serial": 1},
+            },
+        ]
+        self.save()
+        (self.source / "1.png").write_bytes(b"example")
+        (self.root / "tiledata.mul").write_bytes(b"local")
+
+    def save(self):
+        (self.source / "frames.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in self.rows)
+        )
+
+    def test_reject_invalid_capture(self):
+        for field, value in (
+            ("steps", [1]),
+            ("events", [{"step": 0, "packet": "9100"}]),
+            ("index", 3),
+            ("events", [{"step": 0, "op": "keydown", "key": 97}]),
+            ("image", False),
+        ):
+            with self.subTest(field=field), patch.dict(self.rows[1], {field: value}):
+                self.save()
+                with self.assertRaises(ValueError):
+                    lab.read_capture(self.source)
+
+    def test_comparison_preserves_duplicates_and_state(self):
+        actual = copy.deepcopy(self.rows)
+        actual[1]["actions"] *= 2
+        actual[1]["state"]["serial"] = 2
+        diffs = lab.compare_frames(self.rows, actual, reference=False)
+        self.assertEqual([d["field"] for d in diffs], ["serial", "actions"])
+        with self.assertRaises(ValueError):
+            lab.compare_frames(self.rows, actual[:-1], reference=True)
+
+    def test_offline_test_needs_validation_but_no_server_or_classic(self):
+        case = self.source.parent
+        manifest = case / "manifest.json"
+        lab.write(
+            manifest,
+            {
+                "format": "modernuo-local-v1",
+                "client_version": lab.VERSION,
+                "files": lab.inventory(self.source, self.rows),
+                "viewport": [640, 480],
+                "tiledata": lab.digest(self.root / "tiledata.mul"),
+            },
+        )
+        # Preserve the enclosing test process's file creation mode.
+        with (
+            patch.object(lab, "HOME", self.root),
+            patch("lab.os.umask"),
+            patch.dict("os.environ", BLOODUO_DATA_DIR=str(self.root)),
+            patch("sys.argv", ["lab.py", "test", "probe"]),
+            patch("lab.running", side_effect=AssertionError("unexpected server")),
+            patch("lab.classic", side_effect=AssertionError("unexpected classic")),
+            patch("lab.blood", return_value=self.rows) as blood,
+            patch("lab.report", return_value=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "validation"):
+                lab.main()
+            blood.assert_not_called()
+            lab.write(case / "validated.json", {"manifest": lab.digest(manifest)})
+            self.assertEqual(lab.main(), 0)
+            blood.assert_called_once()
+            (self.source / "1.png").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "modified"):
+                lab.main()

@@ -1,6 +1,9 @@
 # P0 · Compare BloodUO with ClassicUO on macOS
 
-Proposed implementation handoff for one agent. Run the same controlled interaction through Blood and the original C# client. Show the earliest observable difference, what the player would notice and how to reproduce it. Treat discrepancies as findings for review until the intended behavior is established.
+For the working ModernUO recording and server-free regression workflow, see
+[Differential testing](differential-testing.md).
+
+Original implementation handoff for one agent. Run the same controlled interaction through Blood and the original C# client. Show the earliest observable difference, what the player would notice and how to reproduce it. Treat discrepancies as findings for review until the intended behavior is established.
 
 ## Start here
 

@@ -103,6 +103,9 @@ namespace ClassicUO.Game.Managers
     internal sealed class TargetManager
     {
         private uint _targetCursorId;
+#if BLOODUO_DIFF_HARNESS
+        internal uint DiffCursorId => _targetCursorId;
+#endif
         private readonly World _world;
         private readonly byte[] _lastDataBuffer = new byte[19];
         private Action<GameObject> _targetCallback;

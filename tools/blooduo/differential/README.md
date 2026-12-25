@@ -1,4 +1,10 @@
-# ClassicUO differential testing (P0)
+# Differential testing
+
+For local server recording and offline regression runs, start with the
+[ModernUO capture and replay guide](../../../docs/research/differential-testing.md).
+Use `lab.py` to record, validate and test. Only recording starts the shard.
+
+## Synthetic comparisons
 
 Compares controlled interaction streams from Blood and the reference C#
 ClassicUO client checkpoint-by-checkpoint. Inputs are canonical v1 bundles
@@ -24,7 +30,7 @@ equivalence preconditions, comparator, reports and the test-only C# harness.
   paired crop comparison through `tools/blooduo/commands.py compare`.
 - `cli.py`: local commands.
 - `sample-report/`: mock-labelled seeded wrong-target report.
-- `native/`: native blocker record and C# harness build notes.
+- `native/`: macOS setup and C# harness build notes.
 
 ## Commands
 
@@ -43,30 +49,11 @@ python3 tools/blooduo/differential/cli.py materialize
 python3 -m unittest discover -s tests/polish/differential -v
 ```
 
-Native C# reference build (blocked on this Mac — see below):
-
-```sh
-dotnet build src/ClassicUO.Client/ClassicUO.Client.csproj -c Debug -p:BloodUoDiffHarness=true
-```
-
-## Native C# blocker (2026-12-25)
-
-`dotnet --info` fails with exit 127: `dotnet` is not on `PATH` and no SDK was
-found in the standard install locations. `probe-native` records:
-
-```json
-{
-  "available": false,
-  "step": "dotnet --info",
-  "command": "dotnet --info",
-  "reason": "DOTNET_NOT_FOUND",
-  "detail": "dotnet not found on PATH or standard install locations; cannot build or run ClassicUO.Client"
-}
-```
-
-`run` records `native-blocked.json` under `classicuo-run-XX/` and marks parity
-blocked. The C# harness below is test-only and has not been compiled in this
-environment; it is compiled out of normal builds.
+The [native reference](native/README.md) uses the .NET 10 SDK. The runner
+checks PATH and standard locations including `~/.dotnet/dotnet`. On macOS
+the C# client opens an FNA window using the local game assets. The runner
+creates temporary settings and profiles and captures outgoing actions offline.
+No RunUO server or shard account is needed.
 
 ## Test-only C# changes (inert unless `-p:BloodUoDiffHarness=true`)
 
@@ -94,8 +81,12 @@ Blood-only runs at 60 Hz, two fresh offline generations each, were repeatable
 | `target-bar-world` | 8/10 pass | yes | `input.selected_target` remains `null` at `bar_selected`/`world_selected`; target replies are ordered and match expected entities/cursors |
 | `cancel-then-click` | 4/8 pass | yes | right-click at world `(320,400)` leaves `input.targeting=true` and sends no `target_cancel`; subsequent normal click produces no `single_click` |
 
-Native ClassicUO comparison is blocked by `DOTNET_NOT_FOUND`, so none of these
-can be classified against the reference yet.
+The C# runner now produces a real stream on Apple Silicon. Inspect both
+clients' `observations.jsonl` files before classifying discrepancies. The full
+state comparison includes fields only one adapter exposes. A mismatch at
+`start` can reflect different observation schemas even if the initial pick
+and scene agree. The current `target-bar-world` timeline clicks the player
+twice without first creating a bar, so it cannot prove health-bar targeting.
 
 ## Canonical schema integration
 

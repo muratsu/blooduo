@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import json
 import unittest
+from unittest.mock import patch
+from subprocess import CompletedProcess
 from pathlib import Path
 
 from support import ROOT, temp_dir, make_stream_from_doc
@@ -146,6 +148,30 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(report["status"], "blocked")
         self.assertFalse(report["parity_established"])
         self.assertEqual(report["blockers"][0]["reason"], "INCOMPLETE_RECORDING")
+
+    def test_native_sdk_launch_and_stream(self):
+        root = self._tmp / "fake-root"
+        assembly = root / "bin/Debug/net10.0/cuo.dll"
+        assembly.parent.mkdir(parents=True, exist_ok=True)
+        assembly.touch()
+        out = self._tmp / "native-success"
+
+        def invoke(cmd, **kwargs):
+            if "--blooduo-diff" in cmd:
+                self.assertEqual(cmd[:2], ["sdk", str(assembly)])
+                self.assertEqual(cmd[cmd.index("-uopath") + 1], str(root.resolve()))
+                self.assertEqual(cmd[cmd.index("-clientversion") + 1], "7.0.60.0")
+                settings = Path(cmd[cmd.index("-settings") + 1])
+                self.assertTrue(settings.parent.is_dir())
+                self.assertEqual(settings.parent, Path(cmd[cmd.index("-profilespath") + 1]).parent)
+                (out / "metadata.json").write_text("{}")
+                (out / "observations.jsonl").write_text('{"checkpoint":"start","state":{}}\n')
+            return CompletedProcess(cmd, 0, "", "")
+
+        with patch("runner.ROOT", root), patch("runner.subprocess.run", side_effect=invoke):
+            result = run_native_case(self.cases["drag-threshold"], out, dotnet="sdk", data_dir=root)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["stream"], str(out))
 
     def test_native_probe_documents_exact_blocker(self):
         probe = probe_native()

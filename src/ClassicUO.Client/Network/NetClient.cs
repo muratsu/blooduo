@@ -119,6 +119,10 @@ namespace ClassicUO.Network
 
         public void Connect(string ip, ushort port)
         {
+#if BLOODUO_DIFF_HARNESS
+            if (BloodUoDiffHarness.Offline || (BloodUoDiffHarness.Local && (ip != "127.0.0.1" || port != 25934)))
+                throw new InvalidOperationException("Unexpected differential connection");
+#endif
             _sendStream.Clear();
             _huffman.Reset();
             Statistics.Reset();
@@ -228,6 +232,14 @@ namespace ClassicUO.Network
         // Success means queued locally. The book protocol has no write acknowledgement.
         internal bool TrySend(Span<byte> message, bool ignorePlugin = false, bool skipEncryption = false)
         {
+#if BLOODUO_DIFF_HARNESS
+            BloodUoDiffHarness.Sent(message);
+            if (DiffCaptureEnabled && !message.IsEmpty)
+            {
+                DiffCapturedSends.Add(message.ToArray());
+                return true;
+            }
+#endif
             if (!IsConnected || message.IsEmpty)
             {
                 return false;
@@ -244,13 +256,6 @@ namespace ClassicUO.Network
             }
 
             PacketLogger.Default?.Log(message, true);
-
-#if BLOODUO_DIFF_HARNESS
-            if (DiffCaptureEnabled)
-            {
-                DiffCapturedSends.Add(message.ToArray());
-            }
-#endif
 
             if (!skipEncryption)
             {

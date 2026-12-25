@@ -636,6 +636,21 @@ namespace ClassicUO.Game.Scenes
             }
             else if (!haveAnyCharacter)
             {
+#if BLOODUO_DIFF_HARNESS
+                if (BloodUoDiffHarness.Local)
+                {
+                    var hero = new PlayerMobile(_world, 1)
+                    {
+                        Name = "Test Pilot", Graphic = 400, Hue = 1002,
+                        Strength = 45, Dexterity = 35, Intelligence = 10
+                    };
+                    hero.CheckGraphicChange();
+                    foreach (int skill in new[] { 17, 27, 40, 1 })
+                        hero.Skills[skill].ValueFixed = 30;
+                    CreateCharacter(hero, 0, 1);
+                    return;
+                }
+#endif
                 StartCharCreation();
             }
         }

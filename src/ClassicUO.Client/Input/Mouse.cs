@@ -113,6 +113,13 @@ namespace ClassicUO.Input
 
         public static void Update()
         {
+#if BLOODUO_DIFF_HARNESS
+            if (Network.NetClient.DiffCaptureEnabled)
+            {
+                IsDragging = LButtonPressed || RButtonPressed || MButtonPressed;
+                return;
+            }
+#endif
             if (!MouseInWindow)
             {
                 SDL.SDL_GetGlobalMouseState(out float x, out float y);

@@ -386,6 +386,9 @@ namespace ClassicUO
             }
 
             Time.Ticks = (uint)gameTime.TotalGameTime.TotalMilliseconds;
+#if BLOODUO_DIFF_HARNESS
+            BloodUoDiffHarness.Clock();
+#endif
             Time.Delta = (float)gameTime.ElapsedGameTime.TotalSeconds;
 
             Mouse.Update();
@@ -530,6 +533,9 @@ namespace ClassicUO
             Plugin.ProcessDrawCmdList(GraphicsDevice);
 
             base.Draw(gameTime);
+#if BLOODUO_DIFF_HARNESS
+            BloodUoDiffHarness.Frame(this);
+#endif
         }
 
         private float _screenScale = Settings.GlobalSettings.ScreenScale;
@@ -603,6 +609,11 @@ namespace ClassicUO
                 return true;
             }
 
+#if BLOODUO_DIFF_HARNESS
+            if (BloodUoDiffHarness.Offline && userData == IntPtr.Zero) return true;
+            if (BloodUoDiffHarness.Local && !BloodUoDiffHarness.Offline)
+                BloodUoDiffHarness.Control(*sdlEvent);
+#endif
             switch ((SDL_EventType)sdlEvent->type)
             {
                 case SDL_EventType.SDL_EVENT_AUDIO_DEVICE_ADDED:
@@ -723,6 +734,9 @@ namespace ClassicUO
 
                     Mouse.Update();
 
+#if BLOODUO_DIFF_HARNESS
+                    BloodUoDiffHarness.Pointer("pointer_move", MouseButtonType.Left);
+#endif
                     if (Mouse.IsDragging)
                     {
                         if (!Scene.OnMouseDragging())
@@ -782,6 +796,9 @@ namespace ClassicUO
                             break;
                     }
 
+#if BLOODUO_DIFF_HARNESS
+                    BloodUoDiffHarness.Pointer("pointer_down", buttonType);
+#endif
                     Mouse.ButtonPress(buttonType);
                     Mouse.Update();
 
@@ -878,6 +895,9 @@ namespace ClassicUO
                             break;
                     }
 
+#if BLOODUO_DIFF_HARNESS
+                    BloodUoDiffHarness.Pointer("pointer_up", buttonType);
+#endif
                     if (lastClickTime != 0xFFFF_FFFF)
                     {
                         if (
