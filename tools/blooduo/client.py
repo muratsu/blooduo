@@ -143,10 +143,14 @@ def launch(options):
     ]
     if not all(64 <= options.get(k, 640) <= 4096 for k in ("width", "height")):
         raise Error("INVALID_SIZE")
+    if options.get("playground") and options.get("connect"):
+        raise Error("CONFLICTING_OPTIONS")
     if options.get("connect"):
         args += ["--connect", options["connect"]]
     else:
         args += ["--offline", "--no-encryption"]
+    if options.get("playground"):
+        args.append("--playground")
     if options.get("read_only"):
         args.append("--debug-read-only")
     if options.get("data_dir"):
@@ -173,6 +177,7 @@ def launch(options):
         "offline": "--offline" in args,
         "window": "--window" in args,
         "read_only": "--debug-read-only" in args,
+        "playground": "--playground" in args,
     }
     atomic(directory / "session.json", info)
     try:

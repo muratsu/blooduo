@@ -27,6 +27,8 @@ POINTER = [
     "activate",
 ]
 KEYS = {
+    "f1": 0x4000003A,
+    "f2": 0x4000003B,
     "enter": 13,
     "return": 13,
     "tab": 9,
