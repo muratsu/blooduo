@@ -249,6 +249,7 @@ pub fn ses_state_store_mobile_state(
 /// Mirrors `Mobile.ClearSteps`: clears queued movement steps and pixel offsets for
 /// the session mobile state when one has been created.
 pub fn ses_state_clear_mobile_steps(mut s: Session, serial: u64) {
+    let _ = s.render_offsets.remove(serial)
     if s.state_actions.mobile_states.get_cloned(serial) is .Some(st_base) {
         let st = st_base
         st.clear_steps()
@@ -345,41 +346,40 @@ pub fn ses_state_mobile_animation_override(
 
 // ── Player walk / walk-to / auto-walk ───────────────────────────────────────
 
-priv fn sa_direction_delta(dir_code: u8) -> (i32, i32) {
-    let dx: i32 = if dir_code == 1 || dir_code == 2 || dir_code == 3 {
-        1
-    } else if dir_code == 5 || dir_code == 6 || dir_code == 7 {
-        -1
-    } else {
-        0
+// A single step needs just the destination and its two adjacent cells.
+// Reuse the pathfinder's terrain rules, including doors and multi components.
+priv fn ses_walk_destination(
+    s: Session, x: i32, y: i32, z: i32, dir: u8,
+) -> Option<(i32, i32, i32, u8)> {
+    if s.path_grid is .Some(grid) {
+        let ox = s.path_grid_origin_x
+        let oy = s.path_grid_origin_y
+        let .Some(step) = classicuo.game.can_walk(grid, x - ox, y - oy, z, dir) else { return .None }
+        return .Some((step.0 + ox, step.1 + oy, step.2, step.3))
     }
-    let dy: i32 = if dir_code == 3 || dir_code == 4 || dir_code == 5 {
-        1
-    } else if dir_code == 7 || dir_code == 0 || dir_code == 1 {
-        -1
-    } else {
-        0
+    if s.has_terrain_pathfinding() && s.dataset is .Some(data) {
+        let map = (s.state.world.map_index ?? 0).to_u64()
+        let grid = ses_build_dataset_grid(s, data, map, x - 1, y - 1, 3, 3)
+        let .Some(step) = classicuo.game.can_walk(grid, 1, 1, z, dir) else { return .None }
+        return .Some((x + step.0 - 1, y + step.1 - 1, step.2, step.3))
     }
-    (dx, dy)
+    let (nx, ny) = classicuo.game.get_new_xy(dir, x, y)
+    .Some((nx, ny, z, dir))
 }
 
-priv fn sa_clamp_u16(v: i32) -> u16 {
-    if v < 0 {
-        0
-    } else if v > 65535 {
-        65535
-    } else {
-        v.to_u16()
-    }
+priv fn ses_request_walk(
+    mut s: Session, direction: classicuo.game.Direction, run: bool,
+) -> bool {
+    ses_state_player_walk(mut s, direction, run, false)
 }
 
-/// Mirrors the core of `PlayerMobile.Walk` for a server `MovePlayer` (0x97) or
-/// pathfinder step: guard checks, run-mode restrictions, walker/step queue and
-/// outgoing 0x02 request, plus the mobile animation/action state update.
+/// Only a server MovePlayer command supplies an unconditional step. Player
+/// input first turns in place and can only advance onto accessible terrain.
 pub fn ses_state_player_walk(
     mut s: Session,
-    direction: classicuo.game.Direction,
+    requested: classicuo.game.Direction,
     run_requested: bool,
+    server_step: bool = true,
 ) -> bool {
     if s.phase != .InGame {
         return false
@@ -401,11 +401,38 @@ pub fn ses_state_player_walk(
     if s.version >= classicuo.utility.CV_60142 && (player.flags & classicuo.game.FLAG_FROZEN) != 0 {
         return false
     }
-    let dir_code = classicuo.game.Direction.code(direction) & 0x07
+    if requested == .None { return false }
+    let dir_code = requested.code() & 7u8
+    let old_dir_code = player.direction.code() & 7u8
+    let (bx, by) = ses_predicted_player_position(s, player)
+    let count = s.state.walker.steps_count.to_u64()
+    let bz = if count > 0 { s.state.walker.step_infos[count - 1].z } else { player.z }
+    let nx = bx
+    let ny = by
+    let nz = bz
+    if server_step {
+        let dest = classicuo.game.get_new_xy(dir_code, bx, by)
+        nx = dest.0
+        ny = dest.1
+    } else if ses_walk_destination(s, bx, by, bz.to_i32(), dir_code) is .Some(step) {
+        dir_code = step.3
+        if old_dir_code == dir_code {
+            nx = step.0
+            ny = step.1
+            if step.2 < -128 || step.2 > 127 { return false }
+            nz = step.2.to_i8()
+        }
+    } else if old_dir_code == dir_code {
+        return false
+    }
+    if nx < 0 || ny < 0 || nx > 65535 || ny > 65535 { return false }
+    let direction = classicuo.game.Direction.from_code(dir_code) ?? return false
+    let turning = nx == bx && ny == by
     let .Some(st_base) = ses_state_get_mobile_state(mut s, serial) else {
         return false
     }
     let st = st_base
+    if st.steps.len() >= classicuo.game.MAX_STEP_COUNT.to_u64() { return false }
     let mut_run = run_requested || s.profile.always_run
     let stamina_known = st.stamina_max > 0 || s.state.player_stats.stamina_max > 0
     if st.speed_mode.code() >= classicuo.game.CharacterSpeedType.CantRun.code()
@@ -422,22 +449,6 @@ pub fn ses_state_player_walk(
     let bytes = classicuo.network.build_walk_request(len, dir_code, seq, mut_run, fast_walk)
     ses_queue_packet(mut s, 0x02, bytes)
 
-    let (dx, dy) = sa_direction_delta(dir_code)
-    let prev_count = s.state.walker.steps_count.to_u64()
-    let base_x = if prev_count > 0 && prev_count <= s.state.walker.step_infos.len() {
-        s.state.walker.step_infos[prev_count - 1].x
-    } else {
-        player.x
-    }
-    let base_y = if prev_count > 0 && prev_count <= s.state.walker.step_infos.len() {
-        s.state.walker.step_infos[prev_count - 1].y
-    } else {
-        player.y
-    }
-    let nx = sa_clamp_u16(base_x.to_i32() + dx)
-    let ny = sa_clamp_u16(base_y.to_i32() + dy)
-
-    let old_dir_code = classicuo.game.Direction.code(player.direction) & 0x07
     if s.state.world.mobiles.get_cloned(serial) is .Some(m) {
         m.direction = direction
         let _ = s.state.world.mobiles.insert(serial, m)
@@ -464,9 +475,9 @@ pub fn ses_state_player_walk(
             running: mut_run,
             no_rotation: false,
             timer: now,
-            x: nx,
-            y: ny,
-            z: player.z,
+            x: nx.to_u16(),
+            y: ny.to_u16(),
+            z: nz,
         }
         s.state.walker.current_walk_sequence = idx.to_u8()
         s.state.walker.steps_count += 1
@@ -477,7 +488,7 @@ pub fn ses_state_player_walk(
     // `PlayerMobile.Walk`: on an empty stack reset to idle animation (0xFF) unless
     // still inside the walking delay, then record the step in Mobile.Steps.
     let empty = st.steps.is_empty()
-    if empty {
+    if empty && !turning {
         if !st.is_walking(now) || st.base.last_step_time == 0 {
             st.set_animation(
                 0xFF,
@@ -502,25 +513,26 @@ pub fn ses_state_player_walk(
     }
     st.base.direction = direction
     st.is_running = mut_run
-    if st.steps.len() < classicuo.game.MAX_STEP_COUNT.to_u64() {
+    if !turning {
         st.steps.push(classicuo.game.MobileStep {
-            x: nx.to_i32(),
-            y: ny.to_i32(),
-            z: player.z,
+            x: nx,
+            y: ny,
+            z: nz,
             direction: dir_code,
             run: mut_run,
         })
     }
     ses_state_store_mobile_state(mut s, serial, st)
 
-    let same_dir = (classicuo.game.Direction.code(player.direction) & 0x07) == dir_code
-    let walk_time = if same_dir {
-        classicuo.game.time_to_complete_movement(classicuo.game.MovementMode {
-            run: mut_run,
-            mounted: false,
-        })
+    let walk_time = if turning {
+        classicuo.game.turn_delay(s.profile.fast_rotation)
     } else {
-        classicuo.game.turn_delay(false)
+        let fast = ses_state_mobile_is_mounted(s, serial)
+            || st.is_flying(s.version >= classicuo.utility.CV_7000)
+            || st.speed_mode == .FastUnmount || st.speed_mode == .FastUnmountAndCantRun
+        classicuo.game.time_to_complete_movement(classicuo.game.MovementMode {
+            run: mut_run, mounted: fast,
+        })
     }
     s.state.walker.last_step_request_time = now + walk_time.to_i64()
     s.events.push(SessionEvent.WalkRequested {
