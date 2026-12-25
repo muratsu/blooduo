@@ -843,14 +843,11 @@ priv fn app9_world_scene_for_session(
         0
     }
     let scene = app9_world_scene_at(set, cam_x, cam_y, z, map)
-    // Follow the player's interpolated step offset with the camera (ClassicUO
-    // subtracts `Player.Offset` in `GetViewPort`). Without this the world stays
-    // frozen mid-step and snaps a whole tile whenever a step completes, while
-    // the player sprite drifts away from centre and snaps back.
-    if snap.in_game && snap.player_serial is .Some(serial) {
-        let poff = session.render_offset(serial)
-        scene.camera.offset_x = -poff.x.to_f32()
-        scene.camera.offset_y = -poff.y.to_f32() + poff.z.to_f32()
+    // Use the session's live world camera: it follows the player's interpolated
+    // step offset (ClassicUO subtracts `Player.Offset` in `GetViewPort`), applies
+    // the configured zoom scale and the look-at-mouse peek offset.
+    if snap.in_game {
+        scene.camera = session.render_world_camera()
     }
     scene.map_revision = session.map_data_revision()
     let opts = session.render_options()
@@ -868,6 +865,14 @@ priv fn app9_world_scene_for_session(
     scene.circle_of_transparency = opts.use_circle_of_transparency
     scene.cot_radius = opts.cot_radius.to_f32()
     scene.cot_gradient = opts.cot_type == 1i64
+    scene.tree_to_stumps = opts.tree_to_stumps
+    scene.hide_vegetation = opts.hide_vegetation
+    scene.use_objects_fading = opts.use_objects_fading
+    scene.highlight_serial = opts.highlight_serial
+    scene.no_color_objects_out_of_range = opts.no_color_objects_out_of_range
+    scene.enable_black_white_effect = opts.enable_black_white_effect
+    scene.player_dead = opts.player_dead
+    scene.view_range = opts.view_range
     if scene.circle_of_transparency {
         scene.cot_center_x = (view_w.to_i32() / 2).to_f32()
         scene.cot_center_y = (view_h.to_i32() / 2).to_f32()
@@ -928,14 +933,35 @@ priv fn app9_world_scene_for_session(
         }
         scene.add_entity(e)
     }
+    // House/multi placement ghost preview at the mouse target tile.
+    if session.render_multi_preview() is .Some(mp) {
+        let pe = classicuo.uo_renderer.UorEntity.new(
+            0xFFFF_FFFF_FFFF_FFFEu64,
+            .Multi,
+            mp.x,
+            mp.y,
+            mp.z,
+            mp.model,
+        )
+        pe.hue = mp.hue
+        pe.alpha = 128u8
+        scene.add_entity(pe)
+    }
     // Overhead speech/messages and damage numbers. The session positions them
     // relative to a camera centred on the player's tile; apply the camera's
     // movement offset and the owner's step offset so they follow the world and
     // their mobile smoothly.
     let cam_off_x = scene.camera.offset_x.to_i32()
     let cam_off_y = scene.camera.offset_y.to_i32()
+    let cam_scale = scene.camera.zoom
+    let view_cx = view_w.to_i32() / 2
+    let view_cy = view_h.to_i32() / 2
     for wt in session.render_world_texts(snap.now_ms.to_u64()) {
         let owner_off = session.render_offset(wt.owner)
+        let tx = view_cx + ((wt.x - view_cx).to_f32() * cam_scale).to_i32()
+            + (owner_off.x.to_f32() * cam_scale).to_i32() + cam_off_x
+        let ty = view_cy + ((wt.y - view_cy).to_f32() * cam_scale).to_i32()
+            + ((owner_off.y - owner_off.z).to_f32() * cam_scale).to_i32() + cam_off_y
         app9_add_world_text(
             set,
             mut scene,
@@ -943,12 +969,37 @@ priv fn app9_world_scene_for_session(
             wt.text,
             wt.hue,
             wt.unicode,
-            wt.x + owner_off.x.to_i32() + cam_off_x,
-            wt.y + owner_off.y.to_i32() - owner_off.z.to_i32() + cam_off_y,
+            tx,
+            ty,
             wt.layer,
             0i64,
             wt.alpha,
         )
+    }
+    // Auras under mobile feet.
+    for a in session.render_auras_readonly() {
+        let off = session.render_offset(a.serial)
+        let ax = view_cx + ((a.x - view_cx).to_f32() * cam_scale).to_i32()
+            + (off.x.to_f32() * cam_scale).to_i32() + cam_off_x
+        let ay = view_cy + ((a.y - view_cy).to_f32() * cam_scale).to_i32()
+            + ((off.y - off.z).to_f32() * cam_scale).to_i32() + cam_off_y
+        let ua = classicuo.uo_renderer.UorAura.new(a.serial, ax, ay, a.hue)
+        ua.radius = a.radius
+        scene.add_aura(ua)
+    }
+    // Floating mobile health lines/percentage bars.
+    for h in session.render_health_lines() {
+        let off = session.render_offset(h.serial)
+        let hx = view_cx + ((h.x - view_cx).to_f32() * cam_scale).to_i32()
+            + (off.x.to_f32() * cam_scale).to_i32() + cam_off_x
+        let hy = view_cy + ((h.y - view_cy).to_f32() * cam_scale).to_i32()
+            + ((off.y - off.z).to_f32() * cam_scale).to_i32() + cam_off_y
+        let ul = classicuo.uo_renderer.UorHealthLine.new(h.serial, hx, hy, h.per)
+        ul.fill_hue = h.fill_hue
+        ul.notoriety_hue = h.notoriety_hue
+        ul.show_missing = h.hits != h.hits_max || h.hits_max == 0
+        ul.alpha = if h.passive { 127u8 } else { 255u8 }
+        scene.add_health_line(ul)
     }
     // Ground items and multis.
     for it in session.render_items() {
@@ -1087,8 +1138,8 @@ priv fn app9_world_scene_for_session(
                     m.y.to_i32(),
                     m.z.to_i32(),
                 )
-                let sx = sx_raw + m.offset_x.to_i32()
-                let sy = sy_raw + m.offset_y.to_i32() - m.offset_z.to_i32()
+                let sx = sx_raw + (m.offset_x.to_f32() * cam_scale).to_i32()
+                let sy = sy_raw + ((m.offset_y - m.offset_z).to_f32() * cam_scale).to_i32()
                 let hue = classicuo.game.fixed_hue(m.notoriety) ?? 0u16
                 app9_add_world_text(
                     set,

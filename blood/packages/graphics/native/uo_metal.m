@@ -28,6 +28,17 @@
 #include <math.h>
 #include <time.h>
 
+int64_t uo_metal_open_url(const uint8_t *bytes, size_t length) {
+    @autoreleasepool {
+        if (!bytes || length == 0) return 0;
+        NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+        if (!text) return 0;
+        NSURL *url = [NSURL URLWithString:text];
+        if (!url) return 0;
+        return [[NSWorkspace sharedWorkspace] openURL:url] ? 1 : 0;
+    }
+}
+
 uint64_t uo_metal_clipboard_read(uint8_t *dst, size_t capacity) {
     @autoreleasepool {
         NSString *text = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
