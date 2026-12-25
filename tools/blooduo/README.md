@@ -164,8 +164,10 @@ four matching controls with blockers, and recent event kinds for event
 conditions. A missing string target can include similar keys. Login text
 expectations are masked in diagnostics.
 
-Each launched client uses its own `runtime/` working directory inside
-the session directory. Relative settings and profile writes stay there.
+Each launched client uses its own `runtime/` data root (`BLOODUO_DATA_ROOT`)
+and working directory inside the session directory. Settings, profiles, logs,
+screenshots and relative writes stay there instead of the user's
+`~/Library/Application Support/BloodUO`.
 Set `BLOODUO_DATA_DIR` to the installed assets directory for headless tests, fixture audits and windowed runs. An explicit `--data-dir` overrides it.
 
 ## Regression checks

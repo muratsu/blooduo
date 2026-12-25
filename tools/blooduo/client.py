@@ -159,12 +159,16 @@ def launch(options):
     env = os.environ.copy()
     for name in ("BLOODUO_USERNAME", "BLOODUO_PASSWORD"):
         env.pop(name, None)
+    runtime = private(directory / "runtime")
+    # Keep settings, profiles, logs and screenshots inside this session instead of
+    # touching the user's ~/Library/Application Support/BloodUO.
+    env["BLOODUO_DATA_ROOT"] = str(runtime)
     with (directory / "runtime.log").open("wb") as log:
         binary = build(blood, log)
         process = subprocess.Popen(
             [binary, *args],
-            # Settings and relative profile files belong to this session.
-            cwd=private(directory / "runtime"),
+            # Legacy relative paths and session data belong to this session.
+            cwd=runtime,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,

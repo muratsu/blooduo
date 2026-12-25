@@ -1,0 +1,203 @@
+// Deterministic tests for platform app-data paths, overrides and legacy migration.
+
+namespace classicuo.app
+
+test "default app data roots follow macOS Linux and Windows conventions" {
+    let mac = app_default_data_root(.MacOs, "/Users/alice", "", "")
+    assert mac == "/Users/alice/Library/Application Support/BloodUO"
+    let mac_empty = app_default_data_root(.MacOs, "", "", "")
+    assert mac_empty == "."
+
+    let linux_home = app_default_data_root(.Linux, "/home/alice", "", "")
+    assert linux_home == "/home/alice/.local/share/BloodUO"
+    let linux_xdg = app_default_data_root(.Linux, "/home/alice", "", "/xdg/data")
+    assert linux_xdg == "/xdg/data/BloodUO"
+    let linux_empty = app_default_data_root(.Linux, "", "", "")
+    assert linux_empty == "."
+
+    let win_roaming = app_default_data_root(.Windows, "/Users/alice", "/win/AppData", "")
+    assert win_roaming == "/win/AppData/BloodUO"
+    let win_home = app_default_data_root(.Windows, "/Users/alice", "", "")
+    assert win_home == "/Users/alice/AppData/Roaming/BloodUO"
+    let win_empty = app_default_data_root(.Windows, "", "", "")
+    assert win_empty == "."
+}
+
+test "data root override expansion and env resolution keep UO data dir separate" {
+    assert app_data_root_from(.MacOs, "/Users/alice", "", "", "/portable/BloodUO")
+        == "/portable/BloodUO"
+    assert app_data_root_from(.MacOs, "/Users/alice", "", "", "~/BloodUO")
+        == "/Users/alice/BloodUO"
+    assert app_data_root_from(.Linux, "/home/alice", "", "/xdg", "   ")
+        == "/xdg/BloodUO"
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/alice")
+        std.sys.Env.Test.set("BLOODUO_DATA_DIR", "/uo/assets")
+        let resolved = app_resolve_data_root()
+        assert !resolved.contains("/uo/assets")
+        if app_target_platform() is .MacOs {
+            assert resolved == "/Users/alice/Library/Application Support/BloodUO"
+        }
+
+        std.sys.Env.Test.set("BLOODUO_DATA_ROOT", "/session/data")
+        assert app_resolve_data_root() == "/session/data"
+        std.sys.Env.Test.set("BLOODUO_DATA_ROOT", "~/BloodUO-Test")
+        assert app_resolve_data_root() == "/Users/alice/BloodUO-Test"
+        std.sys.Env.Test.set("BLOODUO_DATA_ROOT", "   ")
+        std.sys.Env.Test.set("HOME", "")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        std.sys.Env.Test.set("APPDATA", "")
+        assert app_resolve_data_root() == "."
+    }
+}
+
+test "app path helpers derive settings profiles logs screenshots and explicit overrides" {
+    let root = "/Users/alice/Library/Application Support/BloodUO"
+    assert app_settings_file(root) == "$root/settings.json"
+    assert app_profiles_root(root, "") == "$root/Data/Profiles"
+    assert app_profiles_root(root, "   ") == "$root/Data/Profiles"
+    assert app_profiles_root(root, "/custom/profiles") == "/custom/profiles"
+    assert app_profiles_root(root, "relative/profiles") == "relative/profiles"
+    assert app_screenshots_dir(root) == "$root/Data/Client/Screenshots"
+    assert app_default_packet_log_path(root) == "$root/Logs/Network/packets.log"
+    assert app_plugin_root(root) == root
+
+    // Explicit relative --settings paths keep cwd relative behavior; absolute paths
+    // use their own location; app-managed settings use the data root.
+    assert app_settings_base(root, .None) == root
+    assert app_settings_base(root, .Some("/etc/blooduo/settings.json")) == root
+    assert app_settings_base(root, .Some("local-settings.json")) == "."
+}
+
+test "legacy settings and profiles migrate without overwriting new files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/legacy/Data/Profiles/alice/Shard/Hero")?
+        std.sys.write_text("/legacy/settings.json", "{\"fps\":45}")?
+        std.sys.write_text("/legacy/Data/Profiles/globalprofile.json", "{\"max_journal_files\":7}")?
+        std.sys.write_text(
+            "/legacy/Data/Profiles/alice/Shard/Hero/profile.json",
+            "{\"sound_volume\":22}",
+        )?
+        std.sys.write_text(
+            "/legacy/Data/Profiles/alice/Shard/Hero/macros.xml",
+            "<macros/>",
+        )?
+
+        // Existing destination data must win.
+        std.sys.Fs.make_dir_all("/target")?
+        std.sys.write_text("/target/settings.json", "{\"fps\":120}")?
+        let target = app_migrate_legacy_data("/legacy", "/target")
+        assert !target.settings_copied
+        assert target.files_skipped == 1u64
+        assert target.errors == 0u64
+        assert target.profile_files_copied == 3u64
+        assert std.sys.Fs.read_text("/target/settings.json")? == "{\"fps\":120}"
+        assert std.sys.Fs.read_text("/target/Data/Profiles/globalprofile.json")?
+            .contains("max_journal_files")
+        assert std.sys.Fs.read_text("/target/Data/Profiles/alice/Shard/Hero/profile.json")?
+            .contains("sound_volume")
+        assert std.sys.Fs.read_text("/target/Data/Profiles/alice/Shard/Hero/macros.xml")?
+            == "<macros/>"
+        // Source stays in place so the copy is safe and repeatable.
+        assert std.sys.Fs.exists("/legacy/settings.json")?
+
+        let again = app_migrate_legacy_data("/legacy", "/target")
+        assert !again.settings_copied
+        assert again.profile_files_copied == 0u64
+        assert again.files_skipped == 4u64
+
+        let fresh = app_migrate_legacy_data("/legacy", "/fresh")
+        assert fresh.settings_copied
+        assert fresh.profile_files_copied == 3u64
+        assert fresh.errors == 0u64
+        assert std.sys.Fs.read_text("/fresh/settings.json")?.contains("45")
+        assert std.sys.Fs.exists("/fresh/Data/Profiles/alice/Shard/Hero/profile.json")?
+
+        // Same legacy/target root is a no-op.
+        let same = app_migrate_legacy_data("/target", "/target")
+        assert !same.settings_copied && same.profile_files_copied == 0u64
+    }
+}
+
+test "live runtime roots profile storage packet logs plugins screenshots and settings in app data" {
+    provide {
+        classicuo.netio.NativeNet,
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+        classicuo.audio_engine.NativeCoreAudio,
+    } {
+        std.sys.Env.Test.set("BLOODUO_DATA_ROOT", "/appdata")
+        std.sys.Fs.make_dir_all("/appdata/Data/Plugins")?
+        std.sys.write_text("/appdata/Data/Plugins/loaded.dll", "x")?
+
+        let version = classicuo.utility.CV_706000
+        let settings = classicuo.configuration.Settings.new()
+        settings.client_version = "7.0.60.0"
+        settings.packet_log = true
+        settings.plugins = ["loaded.dll"]
+        let profile = classicuo.configuration.Profile.new()
+        let rt = app8_live_start(
+            version,
+            0u32,
+            settings,
+            profile,
+            "offline",
+            0u16,
+            APP8_FRAME_WIDTH,
+            APP8_FRAME_HEIGHT,
+            5u64,
+            .None,
+        )?
+        assert rt.data_root == "/appdata"
+        assert rt.session.profiles_root() == "/appdata/Data/Profiles"
+        assert rt.session.packet_log_path() == "/appdata/Logs/Network/packets.log"
+        let plugins = rt.session.plugin_bridge_report()
+        assert plugins.configured == 1u64 && plugins.loaded == 1u64 && plugins.missing == 0u64
+        let _ = app8_live_finish(mut rt)
+        assert std.sys.Fs.exists("/appdata/settings.json")?
+        assert std.sys.Fs.exists("/appdata/Data/Profiles/lastcharacter.json")?
+    }
+}
+
+test "build config resolves default profile and packet log under env override" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODUO_DATA_ROOT", "/appdata")
+        std.sys.Fs.make_dir_all("/appdata/Data/Profiles")?
+        std.sys.write_text(
+            "/appdata/Data/Profiles/default.json",
+            "{\"sound_volume\":33}",
+        )?
+        std.sys.write_text(
+            "/appdata/Data/Profiles/globalprofile.json",
+            "{\"max_journal_files\":5}",
+        )?
+        let opts = default_options()
+        opts.packet_log = true
+        let config = build_config(opts)?
+        assert config.profile_loaded
+        assert config.profile_source == "/appdata/Data/Profiles/default.json"
+        assert config.profile.sound_volume == 33
+        assert config.global_profile.max_journal_files == 5
+        assert config.packet_log
+        assert config.packet_log_path == "/appdata/Logs/Network/packets.log"
+
+        // Explicit --profiles-dir still wins over the app data root.
+        std.sys.Fs.make_dir_all("/other/profiles")?
+        std.sys.write_text(
+            "/other/profiles/default.json",
+            "{\"sound_volume\":77}",
+        )?
+        let override_opts = default_options()
+        override_opts.profiles_dir = "/other/profiles"
+        let overridden = build_config(override_opts)?
+        assert overridden.profile_loaded
+        assert overridden.profile_source == "/other/profiles/default.json"
+        assert overridden.profile.sound_volume == 77
+    }
+}
