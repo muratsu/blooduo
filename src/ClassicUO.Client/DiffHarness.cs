@@ -449,6 +449,19 @@ namespace ClassicUO
                         ["entity"] = SerialToAlias(serial, aliases)
                     };
                 }
+                if (id == 0xB1 && packet.Length >= 15)
+                {
+                    uint local = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(3));
+                    uint server = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(7));
+                    uint button = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(11));
+                    uint identity = server != 0 && server != 0xFFFFFFFFu ? server : local;
+                    return new Dictionary<string, object>
+                    {
+                        ["action"] = "gump_reply",
+                        ["gump"] = SerialToAlias(identity, aliases),
+                        ["button"] = (int)button
+                    };
+                }
                 if (id == 0x6C && packet.Length >= 19)
                 {
                     byte type = packet[6];

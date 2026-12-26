@@ -49,6 +49,39 @@ namespace ClassicUO
             HandleSdlEvent(new IntPtr(1), &input);
         }
 
+        // Live script input is injected through the same SDL event path as user input.
+        internal void DiffScriptEvent(string op, int x, int y, string button, uint key)
+        {
+            SDL_Event input = default;
+            if (op == "keydown" || op == "keyup")
+            {
+                input.key.type = op == "keydown" ? SDL_EventType.SDL_EVENT_KEY_DOWN : SDL_EventType.SDL_EVENT_KEY_UP;
+                input.key.key = key;
+            }
+            else
+            {
+                Mouse.MouseInWindow = true;
+                Mouse.Position = new Point(x, y);
+                if (op == "scroll")
+                {
+                    input.wheel.type = SDL_EventType.SDL_EVENT_MOUSE_WHEEL;
+                    input.wheel.y = button == "up" ? 1 : -1;
+                }
+                else
+                {
+                    input.type = (uint)(op switch
+                    {
+                        "pointer_move" => SDL_EventType.SDL_EVENT_MOUSE_MOTION,
+                        "pointer_down" => SDL_EventType.SDL_EVENT_MOUSE_BUTTON_DOWN,
+                        "pointer_up" => SDL_EventType.SDL_EVENT_MOUSE_BUTTON_UP,
+                        _ => throw new ArgumentException("Invalid scripted pointer input")
+                    });
+                    input.button.button = (byte)(button == "right" ? MouseButtonType.Right : MouseButtonType.Left);
+                }
+            }
+            HandleSdlEvent(new IntPtr(1), &input);
+        }
+
         internal void DiffAdvance(uint deltaMs, bool draw)
         {
             uint total = Time.Ticks + deltaMs;

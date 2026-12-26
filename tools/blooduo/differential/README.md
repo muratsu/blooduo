@@ -4,6 +4,29 @@ For local server recording and offline regression runs, start with the
 [ModernUO capture and replay guide](../../../docs/research/differential-testing.md).
 Use `lab.py` to record, validate and test. Only recording starts the shard.
 
+## Storage and cleanup
+
+Scenario definitions, server setup templates, scripts, checks and tests are
+committed under `tools/blooduo/differential/` and `tests/polish/differential/`.
+Private recordings and reports are generated under `.local-differential/captures/`
+(ignored by Git). Each validated scenario is roughly 55–85 MB because live
+captures, the ClassicUO reference run and two BloodUO runs retain screenshots,
+crops and diff images.
+
+Regenerate a scenario end to end when needed, then remove its generated artifacts:
+
+```sh
+python3 tools/blooduo/differential/lab.py record --scenario 01
+python3 tools/blooduo/differential/lab.py test 01-crossing --runs 2
+python3 tools/blooduo/differential/lab.py clean 01-crossing
+python3 tools/blooduo/differential/lab.py clean --all --dry-run
+python3 tools/blooduo/differential/lab.py clean --all
+```
+
+`clean` only deletes directories under `.local-differential/captures/`; it leaves
+the private ModernUO checkout, local toolchains, setup outcomes outside that
+directory, and every repository file untouched.
+
 ## Synthetic comparisons
 
 Compares controlled interaction streams from Blood and the reference C#

@@ -92,6 +92,9 @@ namespace ClassicUO.Input
         public static uint LastRightButtonClickTime { get; set; }
 
         public static bool CancelDoubleClick { get; set; }
+#if BLOODUO_DIFF_HARNESS
+        public static bool DiffFreezePointer { get; set; }
+#endif
 
         public static bool LButtonPressed { get; set; }
 
@@ -116,6 +119,13 @@ namespace ClassicUO.Input
 #if BLOODUO_DIFF_HARNESS
             if (Network.NetClient.DiffCaptureEnabled)
             {
+                IsDragging = LButtonPressed || RButtonPressed || MButtonPressed;
+                return;
+            }
+            if (DiffFreezePointer)
+            {
+                // Live scripted capture supplies pointer coordinates through SDL
+                // events; keep them instead of polling the OS cursor.
                 IsDragging = LButtonPressed || RButtonPressed || MButtonPressed;
                 return;
             }

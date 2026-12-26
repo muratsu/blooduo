@@ -79,6 +79,21 @@ Open `report.html` for paired frames and differences. Use `report.json` for auto
 2. Check whether both clients received the same sequence and whether the difference reflects input routing, timing or field interpretation. Later differences may follow from an earlier action because playback continues with the original server responses.
 3. Review screenshots separately. The three panels show captured ClassicUO, the replay and the difference image. The changed-pixel count uses an RGBA channel threshold of 3. Animation phase, lighting, the OS cursor and renderer differences can affect pixels even during self-replay. **A state match does not certify visual parity.**
 
+## Storage and cleanup
+
+Reusable scenario definitions, setup templates, scripts and checks live in the
+repository. Generated private captures, screenshots, reference reports and
+BloodUO runs live under `.local-differential/captures/` and are disposable; a
+validated scenario with its reference and two Blood runs is typically 55–85 MB.
+When a recording is no longer needed locally, remove it and regenerate the
+capture, reference and comparison when you next run it end to end:
+
+```sh
+python3 tools/blooduo/differential/lab.py clean my-recording
+python3 tools/blooduo/differential/lab.py clean --all --dry-run
+python3 tools/blooduo/differential/lab.py clean --all
+```
+
 ## What is covered
 
 - The private format `modernuo-local-v1` stores decoded inbound world packets beginning with 0x1B, ordered logical input, ClassicUO update intervals and event positions within each checkpoint. This preserves server responses without a running server. The [synthetic v1 tools](../../tools/blooduo/differential/README.md) remain separate.

@@ -71,6 +71,64 @@ class LaboratoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lab.compare_frames(self.rows, actual[:-1], reference=True)
 
+
+    def test_legacy_rows_remain_readable_and_visual_review_is_not_certified(self):
+        from PIL import Image
+
+        original = Image.new("RGBA", (32, 24), (10, 20, 30, 255))
+        original.save(self.source / "1.png")
+        output = self.root / "legacy-output"
+        output.mkdir()
+        original.save(output / "1.png")
+        self.assertTrue(
+            lab.report(
+                self.source,
+                output,
+                self.rows,
+                copy.deepcopy(self.rows),
+                reference=True,
+            )
+        )
+        doc = json.loads((output / "report.json").read_text())
+        self.assertEqual(doc["status"], "match")
+        self.assertEqual(doc["differences"], [])
+        self.assertEqual(doc["observation_format"], "legacy-v1")
+        self.assertEqual(doc["visual_status"], "review_required")
+        self.assertFalse(doc["certified"])
+        self.assertFalse(doc["visual_parity_certified"])
+        self.assertFalse(doc["state_match_certifies_visual"])
+        self.assertEqual(doc["review_required"], [1])
+
+    def test_clean_removes_only_generated_capture_directories(self):
+        home = self.root / "clean-home"
+        captures = home / "captures"
+        scenario = captures / "01-crossing"
+        smoke = captures / "smoke-123"
+        unrelated = home / "keep"
+        for folder in (scenario, smoke, unrelated):
+            folder.mkdir(parents=True)
+        (scenario / "frames.jsonl").write_bytes(b"x" * 128)
+        (smoke / "frames.jsonl").write_bytes(b"y" * 64)
+        with patch.object(lab, "HOME", home):
+            dry = lab.clean_captures(["01-crossing"], dry_run=True)
+            self.assertEqual(dry[0]["name"], "01-crossing")
+            self.assertEqual(dry[0]["bytes"], 128)
+            self.assertTrue(scenario.exists())
+            removed = lab.clean_captures(["01-crossing"])
+            self.assertEqual(removed[0]["bytes"], 128)
+            self.assertFalse(scenario.exists())
+            self.assertTrue(smoke.exists() and unrelated.exists())
+            with self.assertRaises(ValueError):
+                lab.clean_captures(["../keep"])
+            with self.assertRaises(ValueError):
+                lab.clean_captures(["missing"])
+            with self.assertRaises(ValueError):
+                lab.clean_captures()
+            all_removed = lab.clean_captures(all_captures=True)
+            self.assertEqual([r["name"] for r in all_removed], ["smoke-123"])
+            self.assertFalse(smoke.exists())
+            self.assertTrue(unrelated.exists())
+
     def test_offline_test_needs_validation_but_no_server_or_classic(self):
         case = self.source.parent
         manifest = case / "manifest.json"
