@@ -8,6 +8,7 @@ The goal is to let a person or coding agent inspect and operate a running client
 - [Runtime and protocol design](runtime.md) covers integration points, commands, observable state, input, capture and safety.
 - [Testing and delivery](testing.md) defines milestones, fixtures, replay, benchmarks and acceptance checks.
 - [macOS performance and stability](macos-performance.md) prioritizes Blood client fixes and proposes native gameplay benchmarks.
+- [Mac playability](macos-playability.md) traces how player input reaches the game and defines a hands-on test route.
 
 ## Delivery order
 
