@@ -49,6 +49,18 @@ class LaboratoryTests(unittest.TestCase):
             "".join(json.dumps(r) + "\n" for r in self.rows)
         )
 
+    def test_script_input_captures_draw_before_trailing_zero_step(self):
+        frames = [{"image": True}]
+        self.assertTrue(lab.needs_pre_input_image(frames, 0, [149, 0], 1))
+        self.assertFalse(lab.needs_pre_input_image(frames, 0, [149, 0], 0))
+        self.assertFalse(lab.needs_pre_input_image(frames, 0, [149, 1], 1))
+        frames[0]["image"] = False
+        self.assertFalse(lab.needs_pre_input_image(frames, 0, [149, 0], 1))
+        frames.append({"image": True, "steps": [0], "delta": 0, "events": []})
+        self.assertTrue(lab.needs_pre_input_image(frames, 0, [149, 0], 1))
+        frames[1]["events"] = [{"step": 0, "op": "pointer_move"}]
+        self.assertFalse(lab.needs_pre_input_image(frames, 0, [149, 0], 1))
+
     def test_reject_invalid_capture(self):
         for field, value in (
             ("steps", [1]),

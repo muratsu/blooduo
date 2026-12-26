@@ -1081,7 +1081,7 @@ priv fn oh_text_width(s: Session, font: u8, text: str, unicode: bool) -> i32 {
 }
 
 priv fn oh_text_object_from_message(
-    s: Session,
+    mut s: Session,
     parent: Option<u64>,
     text: str,
     hue: u16,
@@ -1123,8 +1123,23 @@ priv fn oh_text_object_from_message(
     obj.rendered_present = true
     obj.rendered_width = if width < 1 { 1 } else { width }
     obj.rendered_height = (mut_lines * OVERHEAD_TEXT_LINE_HEIGHT.to_i64()).to_i32()
+    if s.dataset is .Some(ds) {
+        let metrics = if mut_unicode { ds.unicode_text_metrics(mut_font, text) } else { ds.ascii_text_metrics(mut_font, text) }
+        if raw_width <= OVERHEAD_MAX_TEXT_WIDTH {
+            if metrics.0 > 0 {
+                // RenderedText.Width is GetWidth + 4 for both ASCII and Unicode fonts.
+                obj.rendered_width = metrics.0.to_i32() + 4
+            }
+            if metrics.1 > 0 {
+                // GeneratePixelsUnicode adds 4 rows of padding; ASCII does not.
+                obj.rendered_height = metrics.1.to_i32() + if mut_unicode { 4 } else { 0 }
+            }
+        }
+    }
     obj.rendered_has_content = true
     obj.rendered_destroyed = false
+    obj.created_seq = s.world_text_sequence
+    s.world_text_sequence += 1u64
     obj.text = text.clone()
     obj.font = mut_font
     obj.unicode = mut_unicode
@@ -1132,7 +1147,7 @@ priv fn oh_text_object_from_message(
 }
 
 pub fn ses_text_object_from_message(
-    s: Session,
+    mut s: Session,
     parent: Option<u64>,
     text: str,
     hue: u16,
@@ -1140,7 +1155,7 @@ pub fn ses_text_object_from_message(
     font: u8,
     unicode: bool,
 ) -> Option<classicuo.game.TextObjectState> {
-    oh_text_object_from_message(s, parent, text, hue, mtype, font, unicode)
+    oh_text_object_from_message(mut s, parent, text, hue, mtype, font, unicode)
 }
 
 priv fn oh_attach_text_to_gumps(
@@ -1230,7 +1245,7 @@ pub fn ses_overheads_on_text_message(
     }
     let .Some(parent_serial) = parent else { return }
     let .Some(obj) = oh_text_object_from_message(
-        s,
+        mut s,
         parent,
         text,
         hue,
@@ -1371,11 +1386,78 @@ pub fn ses_world_text_update(mut s: Session, now: u64) {
         let rebuilt = classicuo.game.TextContainerState.new()
         rebuilt.max_size = c.max_size
         for i in 0..view.len() {
-            let updated = view[i].clone()
-            oh_fade_text(mut updated, now.to_i64(), text_fading)
-            let _ = classicuo.game.TextContainerState.add(mut rebuilt, updated.clone())
+            let _ = classicuo.game.TextContainerState.add(mut rebuilt, view[i].clone())
         }
         let _ = s.world_text_containers.insert(key, rebuilt)
+    }
+    // Global TextRenderer.ProcessWorldText(true): collision transparency is
+    // tested newest -> oldest across all entity texts, then fading is applied
+    // with that collision state (matching ClassicUO's draw-time pass).
+    let order: Vec<(u64, u64, u64)> = Vec.new()
+    let keys = s.world_text_containers.keys_view().to_vec()
+    for key in keys {
+        if s.world_text_containers.get_cloned(key) is .Some(c) {
+            let view = c.items_view()
+            for i in 0..view.len() {
+                order.push((view[i].created_seq, key, i))
+            }
+        }
+    }
+    if order.len() > 1u64 {
+        order.sort_by { a, b => b.0.cmp(a.0) }
+    }
+    let bounds: Vec<classicuo.renderer.Rect> = Vec.new()
+    let cam = s.render_world_camera()
+    let cam_off_x = cam.offset_x.to_i32()
+    let cam_off_y = cam.offset_y.to_i32()
+    let cam_scale = cam.zoom
+    let view_cx = s.p5.ui.client_width / 2
+    let view_cy = s.p5.ui.client_height / 2
+    let mut_i = 0u64
+    while mut_i < order.len() {
+        let tuple = order[mut_i]
+        mut_i += 1u64
+        let key = tuple.1
+        let idx = tuple.2
+        let .Some(c_base) = s.world_text_containers.get_cloned(key) else { continue }
+        let view = c_base.items_view()
+        if idx >= view.len() {
+            continue
+        }
+        let updated = view[idx].clone()
+        if updated.time >= now.to_i64() && updated.rendered_present && !updated.rendered_destroyed {
+            if updated.owner is .Some(_) {
+                // RealScreenPosition used by Mobile.UpdateTextCoordsV includes the
+                // mobiles' interpolated step Offset and the camera transform.
+                let off = s.render_offset(key)
+                let rx = view_cx
+                    + ((updated.real_screen_x - view_cx).to_f32() * cam_scale).to_i32()
+                    + (off.x.to_f32() * cam_scale).to_i32()
+                    + cam_off_x
+                let ry = view_cy
+                    + ((updated.real_screen_y - view_cy).to_f32() * cam_scale).to_i32()
+                    + ((off.y - off.z).to_f32() * cam_scale).to_i32()
+                    + cam_off_y
+                let rw = updated.rendered_width
+                let rh = updated.rendered_height
+                let hit = false
+                let b = 0u64
+                while b < bounds.len() {
+                    let q = bounds[b]
+                    if rx < q.x + q.width && q.x < rx + rw && ry < q.y + q.height && q.y < ry + rh {
+                        hit = true
+                        break
+                    }
+                    b += 1u64
+                }
+                bounds.push(classicuo.renderer.Rect.new(rx, ry, rw, rh))
+                updated.is_transparent = hit
+                oh_fade_text(mut updated, now.to_i64(), text_fading)
+                let c = c_base
+                classicuo.game.TextContainerState.replace_item(mut c, idx, updated)
+                let _ = s.world_text_containers.insert(key, c)
+            }
+        }
     }
 }
 
@@ -1386,7 +1468,8 @@ priv fn oh_cache_body_height(mut s: Session, serial: u64) {
     let graphic = m.graphic
     if s.overhead_body_heights.contains(graphic) { return }
     let .Some(ds) = s.dataset else { return }
-    let frames = classicuo.uo_renderer.uor_mobile_frames(ds, graphic, 0, 0, false)
+    let (direction, _) = classicuo.uo_renderer.uor_anim_direction(0)
+    let frames = classicuo.uo_renderer.uor_mobile_frames(ds, graphic, 0, direction, false)
     if !frames.is_empty() {
         let height = frames[0].height().to_i32() + frames[0].center_y().to_i32()
         let _ = s.overhead_body_heights.insert(graphic, height)

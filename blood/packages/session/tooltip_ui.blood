@@ -14,6 +14,9 @@ pub struct SessionTooltipRuntime {
     pub layout: Option<classicuo.ui.TooltipLayout>,
     pub anchor_x: i32,
     pub anchor_y: i32,
+    pub layout_dims_key: str,
+    pub layout_dims_w: i32,
+    pub layout_dims_h: i32,
 }
 
 pub fn SessionTooltipRuntime.new() -> SessionTooltipRuntime {
@@ -24,6 +27,9 @@ pub fn SessionTooltipRuntime.new() -> SessionTooltipRuntime {
         layout: .None,
         anchor_x: 0,
         anchor_y: 0,
+        layout_dims_key: "",
+        layout_dims_w: 0,
+        layout_dims_h: 0,
     }
 }
 
@@ -317,8 +323,57 @@ pub fn Session.update_tooltip(mut s: Session, now: u64) -> bool {
     let ready = tip.has_text && classicuo.ui.Tooltip.is_ready(tip, now)
     let mouse = s.p5.ui.mouse_position
     let zoom = profile.tooltip_display_zoom.to_f32() / 100.0f32
+    let dims_key = s.extras.tooltip_runtime.layout_dims_key.clone()
+    let dims_w = s.extras.tooltip_runtime.layout_dims_w
+    let dims_h = s.extras.tooltip_runtime.layout_dims_h
     let layout: Option<classicuo.ui.TooltipLayout> = if ready {
         let dims = ses_tooltip_estimate_dims(tip)
+        if tip.max_width == 0 && s.dataset is .Some(ds) {
+            let key = "${profile.tooltip_font}|${profile.tooltip_text_hue}|${tip.text}|${tip.html}"
+            if dims_w > 0 && dims_h > 0 && dims_key == key {
+                dims = (dims_w, dims_h)
+            } else {
+                let (w, _h) = ds.unicode_text_metrics(profile.tooltip_font, tip.text)
+                if w > 0 {
+                    let mut_mw = if w > 600 { 600i64 } else { w }
+                    if ds.fonts_view() is .Some(fonts) {
+                        let ex = fonts.get_width_ex_unicode(
+                            profile.tooltip_font,
+                            tip.text,
+                            mut_mw,
+                            .Center,
+                            classicuo.assets.UOFONT_BLACK_BORDER,
+                        )
+                        if ex > 0 {
+                            mut_mw = ex
+                        }
+                    }
+                    if mut_mw > 600 {
+                        mut_mw = 600
+                    }
+                    let html = if tip.html.is_empty() {
+                        tip.text.clone()
+                    } else {
+                        tip.html.clone()
+                    }
+                    if ds.fonts_view() is .Some(fonts) {
+                        let (iw, ih) = fonts.html_measure(
+                            profile.tooltip_font,
+                            html,
+                            mut_mw,
+                            .Center,
+                            classicuo.assets.UOFONT_BLACK_BORDER,
+                        )
+                        if iw > 0 && ih > 0 {
+                            dims = (iw.to_i32(), ih.to_i32())
+                            dims_w = dims.0
+                            dims_h = dims.1
+                            dims_key = key
+                        }
+                    }
+                }
+            }
+        }
         .Some(classicuo.ui.Tooltip.layout(
             tip,
             mouse.x,
@@ -338,6 +393,9 @@ pub fn Session.update_tooltip(mut s: Session, now: u64) -> bool {
     s.extras.tooltip_runtime.anchor_x = mouse.x
     s.extras.tooltip_runtime.anchor_y = mouse.y + 24
     s.extras.tooltip_runtime.layout = layout
+    s.extras.tooltip_runtime.layout_dims_key = dims_key
+    s.extras.tooltip_runtime.layout_dims_w = dims_w
+    s.extras.tooltip_runtime.layout_dims_h = dims_h
     ready
 }
 
@@ -410,4 +468,46 @@ priv fn ses_tooltip_opl_contains(mut s: Session, serial: u32) -> bool {
 
 pub fn ses_tooltip_update(mut s: Session, now: u64) {
     let _ = Session.update_tooltip(mut s, now)
+}
+
+// The world surface is composited before gumps. Promote overlapping tips to
+// the presentation tree without adding any controls to the input tree.
+pub fn Session.tooltip_over_ui(s: Session) -> bool {
+    if !s.tooltip_visible() || s.tooltip_style().zoom != 1.0f32 { return false }
+    let .Some(layout) = s.extras.tooltip_runtime.layout else { return false }
+    let b = layout.bg
+    for id in s.p5.ui.controls[s.p5.ui.root].children {
+        let c = s.p5.ui.controls[id]
+        if c.kind != .Gump || c.is_disposed || !c.is_visible { continue }
+        if c.x < b.x + b.width && b.x < c.x + c.width
+            && c.y < b.y + b.height && b.y < c.y + c.height {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_draw_overlay_tooltip(s: Session, mut tree: classicuo.ui.Ui) {
+    if !s.tooltip_over_ui() { return }
+    let .Some(tip) = s.tooltip_snapshot() else { return }
+    let .Some(layout) = tip.layout else { return }
+    let b = layout.bg
+    let style = s.tooltip_style()
+    let alpha = style.background_opacity.to_f32() / 100.0f32
+    let _ = tree.new_alpha_blend(tree.root, b.x, b.y, b.width, b.height, alpha)
+    let border = ((alpha * 255.0f32).to_u32() << 24) | 0x00808080u32
+    // UltimaBatcher2D.DrawRectangle: top/bottom span width, right/left use
+    // the original height; the right edge is x+width and bottom is y+height.
+    ses_overlay_line(mut tree, b.x, b.y, b.width, 1, border)
+    ses_overlay_line(mut tree, b.x + b.width, b.y, 1, b.height + 1, border)
+    ses_overlay_line(mut tree, b.x, b.y + b.height, b.width, 1, border)
+    ses_overlay_line(mut tree, b.x, b.y, 1, b.height, border)
+    let html = !tip.html.is_empty()
+    let text = if html { tip.html.clone() } else { tip.text.clone() }
+    let id = tree.new_label(tree.root, layout.text_x, layout.text_y, text, style.hue, b.width - 12, b.height - 8)
+    tree.controls[id].label.font = style.font
+    tree.controls[id].label.align = .Center
+    tree.controls[id].label.max_width = b.width - 12
+    tree.controls[id].label.is_html = html
+    tree.controls[id].label.style.black_border = true
 }

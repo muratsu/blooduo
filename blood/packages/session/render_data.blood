@@ -21,6 +21,7 @@ pub struct SessionRenderMobile {
     pub y: u16
     pub z: i8
     pub direction: u8
+    pub override_hue: u16
     pub anim_action: u8
     pub anim_index: u8
     pub flags: u8
@@ -53,9 +54,41 @@ pub struct SessionRenderItem {
     pub offset_z: i8
 }
 
+// Keep the server hue intact and tint the whole animation, including equipment.
+priv fn ses_mobile_override_hue(s: Session, m: classicuo.world.WorldMobile, hovered_bar: u64) -> u16 {
+    let ctx = classicuo.game.MobileHueContext.new()
+    ctx.is_healthbar_object = m.serial == hovered_bar
+    ctx.is_selected = s.extras.selected_object.object_serial == .Some(m.serial)
+    ctx.is_attack_target = s.state.world.target.last_attack == m.serial
+    ctx.is_targeting = s.state.world.target.is_targeting
+    ctx.is_local_player = s.state.world.player_serial == .Some(m.serial)
+    ctx.notoriety_is_invulnerable = m.notoriety == .Invulnerable
+    if ctx.is_healthbar_object || ctx.is_attack_target || (ctx.is_targeting && ctx.is_selected) {
+        let settings = classicuo.gumps.HealthBarSettings.from_profile(s.profile)
+        ctx.notoriety_hue = classicuo.gumps.notoriety_hue(m.notoriety, settings)
+    }
+    ctx.is_dead = m.is_dead
+    ctx.is_human = m.is_human
+    ctx.highlight_paralyzed = s.profile.highlight_mobiles_by_paralize
+    ctx.is_paralyzed = (m.flags & classicuo.game.FLAG_FROZEN) != 0
+    ctx.paralyzed_hue = s.profile.paralyzed_hue
+    ctx.highlight_poisoned = s.profile.highlight_mobiles_by_poisoned
+    ctx.is_poisoned = m.is_poisoned || if s.version >= classicuo.utility.CV_7000 {
+        s.state.mobile_sa_poisoned(m.serial.to_u32())
+    } else {
+        (m.flags & classicuo.game.FLAG_POISONED) != 0
+    }
+    ctx.poison_hue = s.profile.poison_hue
+    ctx.highlight_invul = s.profile.highlight_mobiles_by_invul
+    ctx.is_yellow_hits = (m.flags & classicuo.game.FLAG_YELLOW_BAR) != 0
+    ctx.invulnerable_hue = s.profile.invulnerable_hue
+    classicuo.game.mobile_view_overrided_hue(ctx).hue
+}
+
 /// All live mobiles with their equipped-item layers. Hidden/destroyed mobiles are excluded.
 pub fn Session.render_mobiles(s: Session) -> Vec<SessionRenderMobile> {
     let out = Vec.new<SessionRenderMobile>()
+    let hovered_bar = ses_hovered_health_bar(s)
     let keys = s.state.world.mobiles.keys_view().to_vec()
     for key in keys {
         let .Some(m) = s.state.world.get_mobile(key) else { continue }
@@ -100,6 +133,7 @@ pub fn Session.render_mobiles(s: Session) -> Vec<SessionRenderMobile> {
             y: m.y,
             z: m.z,
             direction: m.direction.code() & 7u8,
+            override_hue: ses_mobile_override_hue(s, m, hovered_bar),
             anim_action,
             anim_index,
             flags: m.flags,
@@ -183,7 +217,6 @@ pub struct SessionRenderOptions {
     pub tree_to_stumps: bool
     pub hide_vegetation: bool
     pub highlight_serial: u64
-    pub hovered_health_bar: u64 = 0
     pub no_color_objects_out_of_range: bool
     pub enable_black_white_effect: bool
     pub player_dead: bool
@@ -213,7 +246,6 @@ pub fn Session.render_options(s: Session) -> SessionRenderOptions {
         tree_to_stumps: p.tree_to_stumps,
         hide_vegetation: p.hide_vegetation,
         highlight_serial,
-        hovered_health_bar: ses_hovered_health_bar(s),
         no_color_objects_out_of_range: p.no_color_objects_out_of_range,
         enable_black_white_effect: p.enable_black_white_effect,
         player_dead,
@@ -528,6 +560,9 @@ pub fn Session.render_overhead_texts(s: Session, now: u64) -> Vec<SessionRenderW
     let out: Vec<SessionRenderWorldText> = Vec.new()
     let keys = s.world_text_containers.keys_view().to_vec()
     keys.sort_by { a, b => a.cmp(b) }
+    // Collect alive overhead texts and restore creation order (ClassicUO draws
+    // oldest first even though AddMessage inserts newest first).
+    let alive: Vec<classicuo.game.TextObjectState> = Vec.new()
     for key in keys {
         if s.world_text_containers.get_cloned(key) is .Some(c) {
             for item in c.items_view() {
@@ -538,25 +573,31 @@ pub fn Session.render_overhead_texts(s: Session, now: u64) -> Vec<SessionRenderW
                 if t.time < now.to_i64() || t.text.is_empty() {
                     continue
                 }
-                let mut_alpha = t.alpha
-                if t.is_transparent && mut_alpha == 0xFF {
-                    mut_alpha = 0x7F
-                }
-                out.push(SessionRenderWorldText {
-                    owner: key,
-                    text: t.text.clone(),
-                    hue: t.hue,
-                    font: t.font,
-                    unicode: t.unicode,
-                    alpha: mut_alpha,
-                    x: t.real_screen_x,
-                    y: t.real_screen_y,
-                    offset_y: t.offset_y,
-                    layer: 1,
-                    is_damage: false,
-                })
+                alive.push(t)
             }
         }
+    }
+    if alive.len() > 1u64 {
+        alive.sort_by { a, b => a.created_seq.cmp(b.created_seq) }
+    }
+    for t in alive {
+        let mut_alpha = t.alpha
+        if t.is_transparent && mut_alpha == 0xFF {
+            mut_alpha = 0x7F
+        }
+        out.push(SessionRenderWorldText {
+            owner: t.owner ?? 0u64,
+            text: t.text.clone(),
+            hue: t.hue,
+            font: t.font,
+            unicode: t.unicode,
+            alpha: mut_alpha,
+            x: t.real_screen_x,
+            y: t.real_screen_y,
+            offset_y: t.offset_y,
+            layer: 1,
+            is_damage: false,
+        })
     }
     out
 }
@@ -584,13 +625,25 @@ fn ses_render_damage_anchor(
 pub fn Session.render_damage_numbers(s: Session, now: u64) -> Vec<SessionRenderWorldText> {
     let out: Vec<SessionRenderWorldText> = Vec.new()
     let entries = s.state.world_text.render_entries(now)
+    let cur_serial: u32 = 0xFFFF_FFFFu32
+    let stack_off: i32 = 0
     for entry in entries {
         let anchor_opt = ses_render_damage_anchor(s, entry.clone())
         let .Some(anchor) = anchor_opt else { continue }
         let raw_width = oh_text_width(s, 3, entry.text, false)
-        let text_width = if raw_width < 1 { 1 } else { raw_width }
-        let line_height = OVERHEAD_TEXT_LINE_HEIGHT
-        let stack_off = (entry.entry_index * line_height.to_u64()).to_i32()
+        // OverheadDamage uses RenderedText.Create(..., font: 3, isunicode: false):
+        // ASCII Width is GetWidth + 4 and Height is GetHeight (no +4 padding).
+        let (mw, mh) = if s.dataset is .Some(ds) {
+            ds.ascii_text_metrics(3u8, entry.text)
+        } else {
+            (0i64, 0i64)
+        }
+        let text_width = if mw > 0 { mw.to_i32() + 4 } else if raw_width < 1 { 1 } else { raw_width + 4 }
+        let text_height = if mh > 0 { mh.to_i32() } else { OVERHEAD_TEXT_LINE_HEIGHT }
+        if entry.serial != cur_serial {
+            cur_serial = entry.serial
+            stack_off = 0
+        }
         out.push(SessionRenderWorldText {
             owner: entry.serial.to_u64(),
             text: entry.text.clone(),
@@ -599,11 +652,12 @@ pub fn Session.render_damage_numbers(s: Session, now: u64) -> Vec<SessionRenderW
             unicode: false,
             alpha: 255u8,
             x: anchor.0 - (text_width >> 1),
-            y: anchor.1 - stack_off - line_height - entry.offset_y,
+            y: anchor.1 - stack_off - text_height - entry.offset_y,
             offset_y: entry.offset_y,
             layer: 1,
             is_damage: true,
         })
+        stack_off += text_height
     }
     out
 }

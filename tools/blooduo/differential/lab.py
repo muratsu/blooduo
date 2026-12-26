@@ -146,6 +146,23 @@ def classic(
     ]
 
 
+def needs_pre_input_image(frames, pos, steps, step_index):
+    """A final zero-duration input step follows the last rendered frame."""
+    if step_index != len(steps) - 1 or steps[step_index] != 0:
+        return False
+    if frames[pos]["image"]:
+        return True
+    if pos + 1 == len(frames):
+        return False
+    following = frames[pos + 1]
+    return (
+        following["image"]
+        and following.get("delta") == 0
+        and following.get("steps") == [0]
+        and not following["events"]
+    )
+
+
 def blood(data, output, frames, roles=None):
     import client
     from fixtures import fixture
@@ -226,7 +243,8 @@ def blood(data, output, frames, roles=None):
                 seen = len(report["rows"])
                 return out
 
-            for frame in frames:
+            drawn_image = None
+            for pos, frame in enumerate(frames):
                 frame_has_input = False
                 steps = [int(duration) for duration in (frame.get("steps") or [])]
                 if not steps:
@@ -246,6 +264,7 @@ def blood(data, output, frames, roles=None):
                     and not frame["events"]
                 )
                 if not synthetic_zero:
+                    drawn_image = None
                     deferred_pending = False
 
                     def send_ticks(durations):
@@ -292,6 +311,14 @@ def blood(data, output, frames, roles=None):
                             continue
                         if step_index > last_step:
                             send_ticks(steps[last_step:step_index])
+                        # ProcessScript runs after Draw. Preserve that image before
+                        # applying the trailing input, then observe state afterward.
+                        # A synthetic trigger row can reuse this draw even when
+                        # the input row itself did not request an image.
+                        if needs_pre_input_image(frames, pos, steps, step_index):
+                            drawn_image = send(
+                                "observe", tree=False, events=False, fresh=True, layer="full"
+                            )["_image"]
                         input_applied = False
                         for event in events:
                             if "packet" in event:
@@ -359,7 +386,7 @@ def blood(data, output, frames, roles=None):
                     tree=True,
                     entities=True,
                     fresh=True,
-                    **({"layer": "full"} if frame["image"] else {}),
+                    **({"layer": "full"} if frame["image"] and drawn_image is None else {}),
                 )
                 # Blood's debug entity JSON names the max-health field
                 # `hits_max`; canonical observations use `max_hits`.
@@ -408,7 +435,9 @@ def blood(data, output, frames, roles=None):
                     # recording.begin() resets the trace row list.
                     seen = 0
                 if frame["image"]:
-                    obs["_image"].save(output / f"{frame['index']}.png")
+                    if drawn_image is None:
+                        drawn_image = obs["_image"]
+                    drawn_image.save(output / f"{frame['index']}.png")
                 manual = list(frame.get("manual_triggers") or [])
                 trigger_evidence = visual.detect_triggers(previous_state, state, manual)
                 previous_state = state
