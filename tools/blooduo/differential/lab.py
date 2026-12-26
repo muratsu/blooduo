@@ -192,7 +192,7 @@ def blood(data, output, frames, roles=None):
             if send("step")["last_packet"] != 0x5D:
                 raise RuntimeError("Blood offline character selection failed")
             tracing = False
-            ticks = elapsed = seen = 0
+            seen = 0
             blob = bytearray()
             previous_state = None
             event_count = 0
@@ -211,64 +211,143 @@ def blood(data, output, frames, roles=None):
                     if r["kind"] != "outgoing" or r["packet_id"] == 0x73:
                         continue
                     if r.get("op") == "gump_reply":
-                        out.append(
-                            observations.canonical_action(
-                                r, aliases.alias_for, normalize_action
-                            )
+                        action = observations.canonical_action(
+                            r, aliases.alias_for, normalize_action
                         )
                     else:
-                        out.append(normalize_action(r, aliases))
+                        action = normalize_action(r, aliases)
+                    # The native capture translator ignores outgoing packets
+                    # outside its allowlist; do not surface Blood diagnostics
+                    # for those same packets as action differences.
+                    if action.get("action") == "unsupported":
+                        continue
+                    out.append(action)
                 seen = len(report["rows"])
                 return out
 
             for frame in frames:
                 frame_has_input = False
+                steps = [int(duration) for duration in (frame.get("steps") or [])]
+                if not steps:
+                    steps = [0]
+                events_by_step = {}
                 for event in frame["events"]:
-                    if "packet" in event:
-                        packet = bytes.fromhex(event["packet"])
-                        if len(blob) + len(packet) > 65535:
-                            flush()
-                        blob.extend(packet)
-                    elif event["op"] in ("keydown", "keyup"):
-                        flush()
-                        frame_has_input = True
-                        send(event["op"], key=event["key"], tree=False, events=False)
-                    elif event["op"] == "scroll":
-                        flush()
-                        frame_has_input = True
-                        send(
-                            "scroll",
-                            x=event["x"],
-                            y=event["y"],
-                            count=1,
-                            button=event["button"],
-                            tree=False,
-                            events=False,
-                        )
-                    else:
-                        flush()
-                        frame_has_input = True
-                        send(
-                            "queue",
-                            input_op=event["op"],
-                            x=event["x"],
-                            y=event["y"],
-                            button=event["button"],
-                            tree=False,
-                            events=False,
-                        )
-                flush()
-                if frame["delta"]:
-                    elapsed += frame["delta"]
-                    # Keep simulated time at or ahead of recorded elapsed time so
-                    # boundary timers (e.g. the 1000 ms world-entry paperdoll
-                    # double click) fire in the same checkpoint as live capture.
-                    # Blood's offline step advances its clock by 16 ms per
-                    # step, so advance at least as many steps as the recorded
-                    # elapsed time to keep timers from slipping a checkpoint.
-                    count = max(1, math.ceil(elapsed / 16) - ticks)
-                    ticks += count
-                    send("step", count=count, tree=False, events=False)
+                    step = int(event.get("step", 0) or 0)
+                    if step < 0:
+                        step = 0
+                    if step >= len(steps):
+                        step = len(steps) - 1
+                    events_by_step.setdefault(step, []).append(event)
+                synthetic_zero = (
+                    len(steps) == 1
+                    and steps[0] == 0
+                    and frame.get("delta", -1) == 0
+                    and not frame["events"]
+                )
+                if not synthetic_zero:
+                    deferred_pending = False
+
+                    def send_ticks(durations):
+                        nonlocal deferred_pending
+                        deltas = [duration for duration in durations if duration > 0]
+                        if not deltas and deferred_pending:
+                            deltas = [0]
+                        if deltas:
+                            if blob:
+                                flush()
+                            send(
+                                "step",
+                                tick_deltas=deltas,
+                                tree=False,
+                                events=False,
+                            )
+                            deferred_pending = False
+
+                    last_step = 0
+                    for step_index in sorted(events_by_step):
+                        events = events_by_step[step_index]
+                        packet_only = all("packet" in event for event in events)
+                        if packet_only:
+                            # Packets arrive during ClassicUO's Update after the
+                            # step clock advances but before the scene/world update;
+                            # queue them for the step tick where they were recorded.
+                            if step_index > last_step:
+                                send_ticks(steps[last_step:step_index])
+                            for event in events:
+                                packet = bytes.fromhex(event["packet"])
+                                if len(blob) + len(packet) > 65535:
+                                    flush()
+                                blob.extend(packet)
+                            if blob:
+                                send(
+                                    "queue_packet_deferred",
+                                    packet=list(blob),
+                                    tree=False,
+                                    events=False,
+                                )
+                                blob.clear()
+                            deferred_pending = True
+                            last_step = step_index
+                            continue
+                        if step_index > last_step:
+                            send_ticks(steps[last_step:step_index])
+                        input_applied = False
+                        for event in events:
+                            if "packet" in event:
+                                packet = bytes.fromhex(event["packet"])
+                                if len(blob) + len(packet) > 65535:
+                                    flush()
+                                blob.extend(packet)
+                            elif event["op"] in ("keydown", "keyup"):
+                                flush()
+                                frame_has_input = True
+                                send(
+                                    event["op"],
+                                    key=event["key"],
+                                    tree=False,
+                                    events=False,
+                                )
+                                send("flush_input", tree=False, events=False)
+                                input_applied = True
+                            elif event["op"] == "scroll":
+                                flush()
+                                frame_has_input = True
+                                send(
+                                    "scroll",
+                                    x=event["x"],
+                                    y=event["y"],
+                                    count=1,
+                                    button=event["button"],
+                                    tree=False,
+                                    events=False,
+                                )
+                                send("flush_input", tree=False, events=False)
+                                input_applied = True
+                            else:
+                                flush()
+                                frame_has_input = True
+                                send(
+                                    "queue",
+                                    input_op=event["op"],
+                                    x=event["x"],
+                                    y=event["y"],
+                                    button=event["button"],
+                                    tree=False,
+                                    events=False,
+                                )
+                                # ClassicUO handles pointer events immediately in SDL
+                                # event routing; UI item pickup is deferred internally
+                                # until the next update pass.
+                                send("flush_input", tree=False, events=False)
+                                input_applied = True
+                        # A scripted input at a zero-duration trailing interval
+                        # occurs after the draw; ClassicUO replay skips its Update.
+                        if input_applied and steps[step_index] == 0:
+                            last_step = step_index + 1
+                        else:
+                            last_step = step_index
+                    if last_step < len(steps):
+                        send_ticks(steps[last_step:])
                 actions = []
                 trace = None
                 if tracing:
@@ -325,6 +404,8 @@ def blood(data, output, frames, roles=None):
                     begin_result = c.request("record_begin", tree=False, events=False)
                     if begin_result.get("error"):
                         raise RuntimeError(f"record_begin: {begin_result['error']}")
+                    # recording.begin() resets the trace row list.
+                    seen = 0
                 if frame["image"]:
                     obs["_image"].save(output / f"{frame['index']}.png")
                 manual = list(frame.get("manual_triggers") or [])

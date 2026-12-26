@@ -38,6 +38,8 @@ priv struct UorSprite {
     offset_z: f32
     effect_angle: f32
     effect_blend: classicuo.game.GraphicEffectBlendMode
+    /// False for active foliage that ClassicUO's CheckMouseSelection excludes.
+    selectable: bool
 }
 
 pub fn uor_sprite_order(x: i32, y: i32, z: i32, seq: u64) -> i64 {
@@ -284,6 +286,7 @@ priv fn uor_push_sprite(
         offset_z,
         effect_angle,
         effect_blend,
+        selectable: true,
     })
 }
 
@@ -370,6 +373,7 @@ priv fn uor_sprite_placeholder() -> UorSprite {
         offset_z: 0.0f32,
         effect_angle: 0.0f32,
         effect_blend: .Normal,
+        selectable: true,
     }
 }
 
@@ -1673,7 +1677,7 @@ priv fn uor_draw_sprites(
                 preview = entity.is_house_preview || (entity.house_flags & classicuo.game.CHMOF_PREVIEW) != 0
                     || (entity.kind == .Multi && entity.serial == 0xFFFF_FFFF_FFFF_FFFE)
             }
-            if !preview && sp_eff.z >= -128 && sp_eff.z <= 127 {
+            if !preview && sp_eff.selectable && sp_eff.z >= -128 && sp_eff.z <= 127 {
                 picks.sprites.push(UorPickSprite {
                     serial: if sp_eff.layer == .Item { serial } else { 0 },
                     x: sp_eff.x, y: sp_eff.y, z: sp_eff.z.to_i8(),
@@ -2652,6 +2656,233 @@ priv fn uor_draw_lightmap_pass(
     stats
 }
 
+priv fn uor_rect_overlap(a: classicuo.renderer.Rect, b: classicuo.renderer.Rect) -> bool {
+    let overlap = false
+    if a.x < b.x {
+        if b.x < a.x + a.width {
+            overlap = true
+        }
+    } else if a.x < b.x + b.width {
+        overlap = true
+    }
+    if overlap {
+        if a.y < b.y {
+            overlap = b.y < a.y + a.height
+        } else {
+            overlap = a.y < b.y + b.height
+        }
+    }
+    overlap
+}
+
+priv fn uor_art_real_bounds(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+) -> classicuo.renderer.Rect {
+    let info = set.art_static(graphic.to_u64())
+    let w = info.width().to_i64()
+    let h = info.height().to_i64()
+    if w <= 0 || h <= 0 {
+        return classicuo.renderer.Rect.empty()
+    }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let pixels = info.pixels()
+    let min_x = wi
+    let min_y = hi
+    let max_x = 0i32
+    let max_y = 0i32
+    let pos: u64 = 0
+    let y: i32 = 0
+    while y < hi {
+        let x: i32 = 0
+        while x < wi {
+            if pos < pixels.len() && pixels[pos] != 0u32 {
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            pos += 1u64
+            x += 1
+        }
+        y += 1
+    }
+    classicuo.renderer.Rect {
+        x: min_x,
+        y: min_y,
+        width: max_x - min_x,
+        height: max_y - min_y,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct UorPlayerFoliage {
+    found: bool = false
+    x: i32 = 0
+    y: i32 = 0
+    rect: classicuo.renderer.Rect = classicuo.renderer.Rect.empty()
+}
+
+/// `_world.Player` tile and `_rectanglePlayer` (union of the player's drawn
+/// body/equipment frame rectangles) needed by `CheckIfBehindATree`.
+priv fn uor_player_foliage(
+    set: classicuo.asset_set.UODataSet,
+    scene: UorScene,
+    vw: u32,
+    vh: u32,
+) -> UorPlayerFoliage {
+    if scene.player_serial == 0 {
+        return UorPlayerFoliage {}
+    }
+    let player_index: i64 = -1i64
+    let scan: u64 = 0
+    while scan < scene.entities.len() {
+        let candidate = scene.entities[scan]
+        if candidate.kind == .Mobile && candidate.serial == scene.player_serial {
+            player_index = scan.to_i64()
+            break
+        }
+        scan += 1u64
+    }
+    if player_index < 0i64 {
+        return UorPlayerFoliage {}
+    }
+    let entity = scene.entities[player_index.to_u64()]
+    let base_action = entity.anim_group
+    let frame_hint: u8 = if entity.anim_per_mobile {
+        entity.anim_frame
+    } else {
+        let delay = classicuo.game.CHARACTER_ANIMATION_DELAY.to_u64()
+        if scene.animation_time_ms > 0u64 && delay > 0u64 {
+            ((entity.anim_frame.to_u64() + scene.animation_time_ms / delay) % 8u64).to_u8()
+        } else {
+            entity.anim_frame
+        }
+    }
+    let (dir, mirror) = uor_anim_direction(entity.direction)
+    let frames = uor_mobile_frames(set, entity.graphic, base_action, dir, false)
+    if frames.is_empty() {
+        return UorPlayerFoliage {}
+    }
+    let fi = frames[frame_hint.to_u64() % frames.len()]
+    let raw_w = fi.width().to_i32()
+    let raw_h = fi.height().to_i32()
+    if raw_w <= 0 || raw_h <= 0 {
+        return UorPlayerFoliage {}
+    }
+    let zoom = if scene.camera.zoom > 0.0f32 { scene.camera.zoom } else { 1.0f32 }
+    let fw = (raw_w.to_f32() * zoom).to_i32()
+    let fh = (raw_h.to_f32() * zoom).to_i32()
+    let fcx = (fi.center_x().to_f32() * zoom).to_i32()
+    let fcy = (fi.center_y().to_f32() * zoom).to_i32()
+    let (cx, cy) = tile_center(scene.camera, vw, vh, entity.x, entity.y, entity.z.to_i32())
+    let off_x = (entity.off_x.to_f32() * zoom).to_i32()
+    let off_y = (entity.off_y.to_f32() * zoom).to_i32()
+    let off_z = (entity.off_z.to_f32() * zoom).to_i32()
+    let left = cx - if mirror { fw - fcx } else { fcx } + off_x
+    let top = cy - (3.0f32 * zoom).to_i32() - fh - fcy + off_y - off_z
+    UorPlayerFoliage {
+        found: true,
+        x: entity.x,
+        y: entity.y,
+        rect: classicuo.renderer.Rect { x: left, y: top, width: fw, height: fh },
+    }
+}
+
+/// Mirrors `CheckIfBehindATree` / `IsFoliageUnion` / foliage alpha + selection:
+/// foliage sprites occluding the player become translucent and unselectable.
+priv fn uor_apply_active_foliage(
+    mut cache: UorAssetCache,
+    mut sprites: Vec<UorSprite>,
+    set: classicuo.asset_set.UODataSet,
+    scene: UorScene,
+    vw: u32,
+    vh: u32,
+    max_z: i32,
+) {
+    let player = uor_player_foliage(set, scene, vw, vh)
+    if !player.found {
+        return
+    }
+    let count = sprites.len()
+    if count == 0u64 {
+        return
+    }
+    let active: Vec<bool> = Vec.with_capacity(count)
+    let foliage: Vec<bool> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        active.push(false)
+        foliage.push(false)
+        i += 1u64
+    }
+    let bounds_cache: Map<u16, classicuo.renderer.Rect> = Map.new()
+    i = 0
+    while i < count {
+        let sp = sprites[i]
+        let is_sortable = sp.layer == .MapStatic || sp.layer == .MultiPart || sp.layer == .Item
+        if is_sortable && sp.z < max_z {
+            let tile_opt = set.static_tile(sp.graphic.to_u64())
+            if tile_opt is .Some(tile) && tile.is_foliage() {
+                foliage[i] = true
+                let already = active[i]
+                if !already {
+                    let check_xy = player.x <= sp.x && player.y <= sp.y
+                        || (player.y <= sp.y && player.x <= sp.x + 1)
+                        || (player.x <= sp.x && player.y <= sp.y + 1)
+                    if check_xy {
+                        let bounds = if bounds_cache.get_cloned(sp.graphic) is .Some(cached) {
+                            cached
+                        } else {
+                            let b = uor_art_real_bounds(set, sp.graphic)
+                            let _ = bounds_cache.insert(sp.graphic, b)
+                            b
+                        }
+                        let (cx, cy) = tile_center(scene.camera, vw, vh, sp.x, sp.y, sp.z)
+                        let rect = classicuo.renderer.Rect {
+                            x: (cx - 22) - (bounds.width >> 1) + bounds.x,
+                            y: (cy - 22) - bounds.height + bounds.y,
+                            width: bounds.width,
+                            height: bounds.height,
+                        }
+                        if uor_rect_overlap(rect, player.rect) {
+                            active[i] = true
+                            for target in classicuo.scenes.foliage_union_targets(sp.graphic, sp.x, sp.y, sp.z.to_i8()) {
+                                let j: u64 = 0
+                                while j < count {
+                                    let t = sprites[j]
+                                    let t_sortable = t.layer == .MapStatic || t.layer == .MultiPart || t.layer == .Item
+                                    if t_sortable && t.x == target.x && t.y == target.y
+                                        && t.z == target.z.to_i32() && t.graphic == target.graphic {
+                                        active[j] = true
+                                    }
+                                    j += 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    i = 0
+    while i < count {
+        if foliage[i] {
+            let target_alpha: u8 = if active[i] { classicuo.game.FOLIAGE_ALPHA } else { 255u8 }
+            let sp = sprites[i]
+            let key = uor_fade_key(scene, sp) ^ 0x5D5D_5D5D_5D5D_5D5Du64
+            let alpha = cache.step_fade_alpha(key, target_alpha, scene.use_objects_fading)
+            sprites[i].alpha = alpha
+            if active[i] && sp.layer != .Item {
+                sprites[i].selectable = false
+            }
+        }
+        i += 1u64
+    }
+}
+
 @derive(Copy, Eq)
 priv struct UorDrawZ {
     max_z: i32
@@ -2834,6 +3065,7 @@ priv fn uor_render_scene(
     while sprites.len() > kept {
         let _ = sprites.pop() ?? uor_sprite_placeholder()
     }
+    uor_apply_active_foliage(mut cache, mut sprites, set, scene, vw, vh, dz.max_z)
     let extra_lights: Vec<UorLight> = Vec.new()
     if scene.draw_lights {
         for sp in sprites {

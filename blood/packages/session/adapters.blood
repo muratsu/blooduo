@@ -1081,9 +1081,11 @@ priv fn ses_apply_packet5_actions(
                 ses_apply_game_events(mut s, events)
             },
             .RequestMobileStatus { serial } => {
-                let ctx = ses_action_context(s)
-                let events = classicuo.world.request_mobile_status(mut s.state.world, serial, true, ctx)
-                ses_apply_game_events(mut s, events)
+                // UpdateGameObject already updated HitsRequest and emitted the
+                // socket request; only send the status request itself here.
+                let len = s.net.packet_length(0x34).to_i64()
+                let bytes = classicuo.network.build_status_request(len, serial.to_u32())
+                ses_queue_packet(mut s, 0x34, bytes)
             },
             .MegaClilocRequest { serial } => {
                 classicuo.packets.add_mega_cliloc_request(mut s.state, serial)
@@ -1145,9 +1147,40 @@ priv fn ses_apply_packet5_actions(
                 ses_queue_packet(mut s, 0x71, bytes)
             },
             .CheckItemControlPosition { container, item_serial } => {
-                if s.state.world.get_item(item_serial) is .Some(it) {
-                    if it.container == container.to_u32() {
-                        s.p5.ui.controls[s.p5.ui.root].tag = item_serial.to_i64()
+                let cgump_opt = ses_find_gump(s.p5.ui, .Container, container.to_u32())
+                if cgump_opt is .Some(gid) {
+                    if s.container_states.get_cloned(gid) is .Some(cg) {
+                        if s.state.world.get_item(item_serial) is .Some(it_base) {
+                            if it_base.container == container.to_u32() {
+                                let it = it_base.clone()
+                                let displayed = it.displayed_graphic()
+                                let has_texture = false
+                                let tw = 0
+                                let th = 0
+                                if s.dataset is .Some(ds) {
+                                    let info = ds.art_static(displayed.to_u64())
+                                    if !info.is_empty() && info.width() > 0 && info.height() > 0 {
+                                        has_texture = true
+                                        tw = info.width().to_i32()
+                                        th = info.height().to_i32()
+                                    }
+                                }
+                                let (nx, ny) = classicuo.gumps.container_gump_check_item_position(
+                                    cg,
+                                    it.x.to_i32(),
+                                    it.y.to_i32(),
+                                    tw,
+                                    th,
+                                    has_texture,
+                                )
+                                if nx != it.x.to_i32() || ny != it.y.to_i32() {
+                                    it.x = nx.to_u16()
+                                    it.y = ny.to_u16()
+                                    let _ = s.state.world.items.insert(item_serial, it);
+                                }
+                                s.p5.ui.controls[s.p5.ui.root].tag = item_serial.to_i64()
+                            }
+                        }
                     }
                 }
                 s.events.push(SessionEvent.Log { message: "item_position_checked" })
@@ -1186,6 +1219,7 @@ priv fn ses_apply_packet5_actions(
                     if s.state.world.mobiles.get_cloned(ps) is .Some(p) {
                         s.state.walker_player.direction = classicuo.game.Direction.code(p.direction)
                         s.state.walker_player.server_direction = s.state.walker_player.direction
+                        s.state.walker_player.server_direction_initialized = true
                     }
                 }
                 // C# `Walker.DenyWalk(seq, -1, -1, -1)` only resets walker state;
@@ -2111,7 +2145,12 @@ priv fn ses_apply_packet1_actions(
                     ses_container_refresh(mut s, container_serial)
                 }
             },
-            .RemoveMobile { serial } => {
+            .RemoveMobile { serial, close_status } => {
+                if close_status {
+                    let len = s.net.packet_length(0xBF).to_i64()
+                    let bytes = classicuo.network.build_close_status_bar_gump(len, serial)
+                    ses_queue_packet(mut s, 0xBF, bytes)
+                }
                 let _ = ses_corpse_remove_object(mut s, serial)
                 let _ = s.state.world.remove_mobile(serial.to_u64(), true)
                 let _ = s.p5.mobile_extras.remove(serial.to_u64())
@@ -2264,58 +2303,12 @@ priv fn ses_apply_packet1_actions(
                 }
             },
             .CalculateContainerPosition { serial, graphic } => {
-                let cached: Option<(i32, i32)> = if s.state.ui.gump_positions.get_cloned(serial) is .Some(pos) {
-                    .Some((pos.x, pos.y))
-                } else if s.p5.gump_positions.get_cloned(serial) is .Some(pos) {
-                    .Some((pos.x, pos.y))
-                } else if s.ctx2.ui.saved_positions.get_cloned(serial.to_u64()) is .Some(pos) {
-                    .Some((pos.x, pos.y))
-                } else {
-                    .None
-                }
-                let mut_has_texture = false
-                let mut_gw: i32 = 0
-                let mut_gh: i32 = 0
-                if s.dataset is .Some(ds) {
-                    if ds.gump(graphic.to_u64()) is .Some(info) && !info.is_empty() {
-                        let gw = info.width().to_i32()
-                        let gh = info.height().to_i32()
-                        if gw > 0 && gh > 0 {
-                            mut_has_texture = true
-                            mut_gw = gw
-                            mut_gh = gh
-                        }
-                    }
-                }
-                let placement = classicuo.game.ContainerPlacement {
-                    has_gump_texture: mut_has_texture,
-                    override_location: s.profile.override_container_location,
-                }
-                let rect = classicuo.game.ContainerRect {
-                    x: s.state.container_x,
-                    y: s.state.container_y,
-                    w: 0,
-                    h: 0,
-                }
-                let placed = classicuo.game.calculate_container_position(
-                    mut rect,
-                    cached,
-                    mut_gw,
-                    mut_gh,
-                    1.0f32,
-                    s.p5.ui.client_width,
-                    s.p5.ui.client_height,
-                    placement,
-                    s.profile.override_container_location_setting.to_i32(),
-                    s.profile.override_container_location_position.x,
-                    s.profile.override_container_location_position.y,
-                    .None,
-                )
-                s.state.container_x = placed.x
-                s.state.container_y = placed.y
+                // Packet 0x24 analysis already ran ContainerManager.CalculateContainerPosition
+                // and updated state.container_x/y. Do not run it a second time here.
+                let _ = graphic
                 s.calculated_container_serial = serial
-                s.calculated_container_x = placed.x
-                s.calculated_container_y = placed.y
+                s.calculated_container_x = s.state.container_x
+                s.calculated_container_y = s.state.container_y
                 if s.p5.ui.controls.len() > s.p5.ui.root {
                     s.p5.ui.controls[s.p5.ui.root].tag = serial.to_i64()
                 }
@@ -3599,7 +3592,9 @@ priv fn ses_apply_game_events(
                 }
             },
             .ClearItemText { serial } => {
-                let _ = s.state.world.remove_item(serial, true)
+                // Item.TextContainer.Clear() does not remove the item itself;
+                // World.ObjectToRemove sweeps it on the next World.Update.
+                let _ = s.world_text_containers.remove(serial);
             },
             .DropRequest { serial, x, y, z, container, old_protocol } => {
                 let len = s.net.packet_length(0x08).to_i64()

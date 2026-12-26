@@ -76,6 +76,20 @@ def identify_windows(nodes):
                     identify(node, "paperdoll.profile", "Character profile", "asset")
                 else:
                     identify(node, "paperdoll.party", "Party manifest", "asset")
+            if node["kind"] == "GumpPic" and node["graphic"] == 0x2B34:
+                identify(
+                    node,
+                    "paperdoll.combat_book",
+                    "Combat abilities book",
+                    "asset",
+                )
+            if node["kind"] == "GumpPic" and node["graphic"] == 0x2B28:
+                identify(
+                    node,
+                    "paperdoll.racial_book",
+                    "Racial abilities book",
+                    "asset",
+                )
         if (
             parent["kind"] == "Base"
             and nodes.get(parent["parent"], {}).get("gump_type") == "PaperDoll"

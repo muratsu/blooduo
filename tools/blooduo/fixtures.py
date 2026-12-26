@@ -51,10 +51,14 @@ PACKETS = {
         0xA9,
         b"\2"
         + b"Hero".ljust(120, b"\0")
+        # ModernUO 7.0.118 character list: one 7.0.13+ city record.
         + b"\1\1"
-        + b"Britain".ljust(31, b"\0")
-        + b"Castle".ljust(31, b"\0")
-        + bytes(4),
+        + b"Britain".ljust(32, b"\0")
+        + b"Castle".ljust(32, b"\0")
+        + bytes(24)
+        # Endless Journey character-list flags from the loopback shard:
+        # ContextMenus | AOS | SE | ML (tooltips, context menus, paperdoll books).
+        + struct.pack(">I", 0x000001A8),
     ),
     "world": (
         b"\x1b" + struct.pack(">IIHHHHB", 0x11223344, 0, 400, 1000, 1000, 0, 0)

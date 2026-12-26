@@ -2108,8 +2108,20 @@ priv fn ses_world_left_click(mut s: Session, x: i32, y: i32) {
         }
         return
     }
-    if hit.serial != 0 {
-        let _ = s.request_action(.SingleClick { serial: hit.serial })
+    if hit.serial != 0 && !s.extras.delayed_click.is_enabled {
+        // ClassicUO delays world single-click/popup requests until the double
+        // click window expires so a following double click can cancel them.
+        let m = s.extras.delayed_click
+        m.set(
+            hit.serial.to_u32(),
+            x,
+            y,
+            s.now_ms.to_u64().to_u32() + classicuo.input.MOUSE_DELAY_DOUBLE_CLICK,
+            s.p5.ui.mouse_position.x,
+            s.p5.ui.mouse_position.y,
+        )
+        s.extras.delayed_click = m
+        s.events.push(SessionEvent.Log { message: "delayed_click_scheduled" })
     }
 }
 
@@ -2167,8 +2179,16 @@ priv fn ui10_within_drop_range(s: Session, x: i32, y: i32) -> bool {
     return classicuo.utility.distance(p.x.to_i32(), p.y.to_i32(), x, y) <= classicuo.game.DRAG_ITEMS_DISTANCE
 }
 
-priv fn ui10_item_looks_like_container(it: classicuo.world.WorldItem) -> bool {
-    it.layer == .Backpack || it.children.len() > 0u64
+priv fn ui10_item_looks_like_container(s: Session, it: classicuo.world.WorldItem) -> bool {
+    if it.layer == .Backpack || it.children.len() > 0u64 {
+        return true
+    }
+    if s.dataset is .Some(ds) {
+        if ds.static_tile(it.graphic.to_u64()) is .Some(tile) {
+            return tile.is_container()
+        }
+    }
+    false
 }
 
 pub struct SessionDropTarget {
@@ -2215,7 +2235,7 @@ pub fn Session.item_drop_target(s: Session, x: i32, y: i32) -> Option<SessionDro
             }
             if target_serial != 0u64 {
                 if s.state.world.get_item(target_serial) is .Some(tit) {
-                    if ui10_item_looks_like_container(tit) {
+                    if ui10_item_looks_like_container(s, tit) {
                         return .Some(SessionDropTarget { serial: target_serial })
                     }
                     if tit.is_stackable && tit.graphic == hold.graphic {
@@ -2236,7 +2256,7 @@ pub fn Session.item_drop_target(s: Session, x: i32, y: i32) -> Option<SessionDro
             let target_serial = s.p5.ui.controls[ctrl].local_serial.to_u64()
             if target_serial != 0u64 && target_serial != hold_serial {
                 if s.state.world.get_item(target_serial) is .Some(tit) {
-                    if ui10_item_looks_like_container(tit) {
+                    if ui10_item_looks_like_container(s, tit) {
                         return .Some(SessionDropTarget { serial: target_serial })
                     }
                 }
@@ -2256,7 +2276,7 @@ pub fn Session.item_drop_target(s: Session, x: i32, y: i32) -> Option<SessionDro
     let .Some(hit) = s.world_hit_test(x, y) else { return .None }
     if hit.serial != 0u64 && !hit.is_ground {
         if s.state.world.get_item(hit.serial) is .Some(tit) {
-            if ui10_item_looks_like_container(tit) {
+            if ui10_item_looks_like_container(s, tit) {
                 if ui10_within_drop_range(s, hit.x, hit.y) {
                     return .Some(SessionDropTarget { serial: hit.serial })
                 }
@@ -2290,7 +2310,7 @@ priv fn ui10_try_begin_world_drag(mut s: Session, x: i32, y: i32) {
     if !s.p5.ui.left_pressed || s.state.cursor.item_hold.is_enabled() {
         return
     }
-    if s.ui10_item_press is .Some(id) {
+    if s.ui10_item_press is .Some(_) {
         let dx = (x - s.ui10_item_press_x).abs()
         let dy = (y - s.ui10_item_press_y).abs()
         if dx <= classicuo.game.MIN_PICKUP_DRAG_DISTANCE_PIXELS
@@ -2298,36 +2318,11 @@ priv fn ui10_try_begin_world_drag(mut s: Session, x: i32, y: i32) {
         {
             return
         }
-        let serial = 0u32
-        if id < s.p5.ui.controls.len() && !s.p5.ui.controls[id].is_disposed {
-            serial = s.p5.ui.controls[id].local_serial
-        }
-        s.ui10_item_press = .None
+        // ClassicUO starts container/paperdoll item pickup in the UI Update
+        // pass, not in the mouse-motion event itself.
+        s.ui10_pending_item_pick = true
         s.ui10_drag_candidate = .None
         s.ui10_drag_moved = false
-        let handled = ses_paperdoll_try_begin_equipment_drag(
-            mut s,
-            id,
-            x,
-            y,
-            s.ui10_item_press_x,
-            s.ui10_item_press_y,
-        )
-        if !handled && serial != 0u32 {
-            // Container items normally reference static art. Only a genuine
-            // gump texture uses the cursor's special graphic offset.
-            let ctrl = s.p5.ui.controls[id]
-            let is_gump = if ctrl.kind == .GumpPic && s.state.world.get_item(serial.to_u64()) is .Some(item) {
-                item.graphic.to_i32() == ctrl.gump_pic.graphic.to_i32() + classicuo.world.CURSOR_ITEM_GUMP_TEXTURE_OFFSET
-            } else { false }
-            let offset: Option<classicuo.game.Point> = if s.profile.relative_drag_and_drop_items {
-                .Some(classicuo.game.Point.new(
-                    (ctrl.width >> 1) - (s.ui10_item_press_x - s.p5.ui.screen_x(id)),
-                    (ctrl.height >> 1) - (s.ui10_item_press_y - s.p5.ui.screen_y(id)),
-                ))
-            } else { Option<classicuo.game.Point>.None }
-            let _ = ses_world_pick_up(mut s, serial.to_u64(), 0, is_gump, offset)
-        }
         return
     }
     if s.ui10_world_press_serial != 0u64 {
@@ -2354,6 +2349,54 @@ priv fn ui10_try_begin_world_drag(mut s: Session, x: i32, y: i32) {
         } else if s.state.world.get_item(serial) is .Some(_) {
             let _ = ses_world_pick_up(mut s, serial, 0, false)
         }
+    }
+}
+
+pub fn ui10_process_pending_item_pick(mut s: Session) {
+    if !s.ui10_pending_item_pick {
+        return
+    }
+    s.ui10_pending_item_pick = false
+    if !s.p5.ui.left_pressed || s.state.cursor.item_hold.is_enabled() {
+        s.ui10_item_press = .None
+        return
+    }
+    let .Some(id) = s.ui10_item_press else {
+        return
+    }
+    let press_x = s.ui10_item_press_x
+    let press_y = s.ui10_item_press_y
+    let x = s.p5.ui.mouse_position.x
+    let y = s.p5.ui.mouse_position.y
+    let serial = 0u32
+    if id < s.p5.ui.controls.len() && !s.p5.ui.controls[id].is_disposed {
+        serial = s.p5.ui.controls[id].local_serial
+    }
+    s.ui10_item_press = .None
+    s.ui10_drag_candidate = .None
+    s.ui10_drag_moved = false
+    let handled = ses_paperdoll_try_begin_equipment_drag(
+        mut s,
+        id,
+        x,
+        y,
+        press_x,
+        press_y,
+    )
+    if !handled && serial != 0u32 {
+        // Container items normally reference static art. Only a genuine
+        // gump texture uses the cursor's special graphic offset.
+        let ctrl = s.p5.ui.controls[id]
+        let is_gump = if ctrl.kind == .GumpPic && s.state.world.get_item(serial.to_u64()) is .Some(item) {
+            item.graphic.to_i32() == ctrl.gump_pic.graphic.to_i32() + classicuo.world.CURSOR_ITEM_GUMP_TEXTURE_OFFSET
+        } else { false }
+        let offset: Option<classicuo.game.Point> = if s.profile.relative_drag_and_drop_items {
+            .Some(classicuo.game.Point.new(
+                (ctrl.width >> 1) - (press_x - s.p5.ui.screen_x(id)),
+                (ctrl.height >> 1) - (press_y - s.p5.ui.screen_y(id)),
+            ))
+        } else { Option<classicuo.game.Point>.None }
+        let _ = ses_world_pick_up(mut s, serial.to_u64(), 0, is_gump, offset)
     }
 }
 
@@ -2640,21 +2683,6 @@ priv fn ui10_route_mouse_up(
                 }
             }
         }
-        let down_opt = if s.p5.ui.capture is .Some(_) {
-            s.p5.ui.capture
-        } else {
-            s.p5.ui.mouse_down
-        }
-        if down_opt is .Some(tid) {
-            if ses_dialogs_entity_context(mut s, tid, x, y) {
-                s.p5.ui.right_pressed = false
-                s.p5.ui.mouse_down = .None
-                s.p5.ui.capture = .None
-                let cache = Vec.new<Ui10GumpReplyData>()
-                ui10_flush_events_with_cache(mut s, cache)
-                return
-            }
-        }
     }
     let cache = ui10_capture_replies(s)
     if button == .Left {
@@ -2705,12 +2733,20 @@ priv fn ui10_route_mouse_double_click(
     y: i32,
     button: classicuo.input.MouseButtonType,
 ) -> bool {
+    if button == .Left && s.extras.delayed_click.is_enabled {
+        // ClassicUO clears any pending single-click/popup delay when a left
+        // double click arrives before the timer expires.
+        s.extras.delayed_click.clear()
+    }
     let ui_hit = s.p5.ui.hit_test(x, y)
     if ui_hit is .Some(_) {
         let handled = s.p5.ui.mouse_double_click(x, y, button)
         let cache = Vec.new<Ui10GumpReplyData>()
         ui10_flush_events_with_cache(mut s, cache)
         s.ui10_last_mouse_down_ui = false
+        if handled && button == .Left {
+            s.extras.delayed_click.clear()
+        }
         return handled
     }
     if button == .Right {
@@ -2728,10 +2764,12 @@ priv fn ui10_route_mouse_double_click(
     }
     let .Some(hit) = s.world_hit_test(x, y) else { return false }
     if s.state.world.target.is_targeting {
+        s.extras.delayed_click.clear()
         ses_world_left_click(mut s, x, y)
         return true
     }
     if hit.serial != 0 {
+        s.extras.delayed_click.clear()
         let _ = s.request_action(.DoubleClick { serial: hit.serial })
         return true
     }
