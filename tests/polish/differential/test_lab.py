@@ -157,6 +157,13 @@ class LaboratoryTests(unittest.TestCase):
                 lab.main()
             blood.assert_not_called()
             lab.write(case / "validated.json", {"manifest": lab.digest(manifest)})
+            with self.assertRaisesRegex(ValueError, "validation directory"):
+                lab.main()
+            blood.assert_not_called()
+            lab.write(
+                case / "validated.json",
+                {"manifest": lab.digest(manifest), "report": "reference-123"},
+            )
             self.assertEqual(lab.main(), 0)
             blood.assert_called_once()
             (self.source / "1.png").write_bytes(b"changed")

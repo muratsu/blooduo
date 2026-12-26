@@ -73,11 +73,35 @@ Each execution writes a separate directory under `.local-differential/captures/<
 | `validated.json` | Binds the successful self-check to this manifest |
 | `blood-*/` | Offline Blood observations and reports for one run |
 
-Open `report.html` for paired frames and differences. Use `report.json` for automation. Exit code 0 means the measured state and actions matched, 1 means a mismatch, and 2 indicates a blocked or invalid run. An interrupted process can also leave a partial directory. No validation marker means no regression run.
+Open `report.html` for paired frames and differences. Use `report.json` for automation. Exit code 0 means no automated failure, 1 means a mismatch or a blocked comparison, and 2 indicates a launch or input error. Check `visual_status` even on success. Manual review can still be pending. An interrupted process can also leave a partial directory. No validation marker means no regression run.
 
 1. Start at the earliest differing checkpoint and compare its inputs and packets in `capture/frames.jsonl` with the corresponding output row.
 2. Check whether both clients received the same sequence and whether the difference reflects input routing, timing or field interpretation. Later differences may follow from an earlier action because playback continues with the original server responses.
 3. Review screenshots separately. The three panels show captured ClassicUO, the replay and the difference image. The changed-pixel count uses an RGBA channel threshold of 3. Animation phase, lighting, the OS cursor and renderer differences can affect pixels even during self-replay. **A state match does not certify visual parity.**
+
+### Visual scoring and review
+
+Blood reports compare each screenshot with the capture and exclude locations where the validated ClassicUO replay also changed by more than 3 in any RGBA channel. Hover over a cell for raw, noisy and remaining counts. The percentage divides remaining changes by the entire region area. A single replay can mask a real difference at the same location. Inspect the linked self-replay and raw difference before attributing a cause.
+
+The initial thresholds are 2% for review, 15% for failure and 30% for critical failure in **any** region. Noise covering 30% also requests review. These defaults need calibration across scenarios. The toolbar, scene and message bands use fixed 640 × 480 viewport coordinates. The pointer crop and backpack bounds come from the recording when available. Regions overlap and include the background and overlays. A high message score alone cannot identify a text bug.
+
+The lab stores per-frame counts in `visual_review[].regions` and groups flagged or review-worthy checkpoints in `visual_analysis.groups`. Three or more affected checkpoints mark a region as recurring. The following commands rebuild a saved run's reports and derived diffs in place, then list regions that recur within a run or across runs. Neither command starts a client or server. Rescoring uses the current validated reference for that recording.
+
+```sh
+python3 tools/blooduo/differential/lab.py rescore 21-rising-chest blood-1798262498759496000
+python3 tools/blooduo/differential/lab.py recurring
+```
+
+Each scored run includes `visual-review.md` with links to image trios. Start with peaks and trigger frames. Grouping by region helps prioritize investigation and can combine unrelated causes. For an optional model review of one frame, run the following from the repository root only if the images may be shared with your configured Codex provider. The automated lab never sends them.
+
+```sh
+case_dir=.local-differential/captures/21-rising-chest
+run="$case_dir/blood-1798262498759496000"
+ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["visual_analysis"]["baseline"])' "$run/report.json")
+codex exec --sandbox read-only --ephemeral -o "$run/review-194.md" \
+  -i "$case_dir/capture/194.png" -i "$case_dir/$ref/194.png" -i "$run/194.png" \
+  "Compare the attached capture, ClassicUO replay and BloodUO at checkpoint 194. Identify visible differences unique to BloodUO by location and impact. Separate observations from hypotheses."
+```
 
 ## Storage and cleanup
 

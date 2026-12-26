@@ -16,6 +16,7 @@ from pathlib import Path
 
 from modernuo import HOME, PIN, ROOT, running, setup
 import observations
+import parity
 import scenarios
 import server_setups
 import visual
@@ -718,10 +719,9 @@ def report(
     expected_triggers=None,
     roles=None,
     observation_format=None,
+    baseline=None,
 ):
     from html import escape
-
-    from commands import compare
 
     diffs = compare_frames(
         rows,
@@ -740,6 +740,9 @@ def report(
         roles=roles,
     )
     images = visual_doc["images"]
+    analysis = None
+    if not reference and baseline is not None:
+        analysis = parity.analyze(visual_doc, rows, output, baseline)
     panels = []
     for entry in images:
         if entry.get("visual_id"):
@@ -748,7 +751,7 @@ def report(
         if not entry.get("expected_image") or not entry.get("actual_image"):
             continue
         panels.append(
-            f"<h2>Checkpoint {i} · {entry.get('changed_pixels')} changed pixels</h2>"
+            f"<h2 id='frame-{i}'>Checkpoint {i} · {entry.get('changed_pixels')} changed pixels</h2>"
             f'<img src="{escape(str(entry["expected_image"]))}">'
             f'<img src="{escape(str(entry["actual_image"]))}">'
             f'<img src="{escape(str(entry["diff_image"]))}">'
@@ -774,6 +777,7 @@ def report(
         "checkpoints": len(rows),
         "differences": diffs,
         "first_difference": diffs[0] if diffs else None,
+        "visual_analysis": analysis,
         "visual_review": images,
         "visual_checkpoints": visual_doc["checkpoints"],
         "visual_checks": visual_doc["checks"],
@@ -792,17 +796,21 @@ def report(
         "roles": observations.normalize_roles(roles or {}),
         "blocked": blocked,
     }
+    if analysis:
+        parity.guide(output, doc)
     write(output / "report.json", doc)
+    headline = "state match · visual review pending" if status == "match" and doc["visual_review_required"] else status
     title = (
         "ClassicUO offline validation" if reference else "BloodUO offline comparison"
     )
     (output / "report.html").write_text(
         '<!doctype html><meta charset="utf-8"><style>body{font:16px system-ui;margin:3vw}'
         "img{width:32%;margin-right:1%}pre{white-space:pre-wrap}</style>"
-        f"<title>{title}</title><h1>{title}</h1><p>{status} · {len(rows)} checkpoints · "
+        f"<title>{title}</title><h1>{title}</h1><p>{headline} · {len(rows)} checkpoints · "
         f"{len(diffs)} state and action differences · visual {escape(visual_doc['visual_status'])}</p>"
         "<p>Captured ClassicUO, offline result and pixel difference. Images are for review. "
         "Automated visual checks are separate from state comparison; a state match never certifies visual parity.</p>"
+        + parity.render(analysis, images)
         + visual.render_visual_html(visual_doc)
         + "".join(panels)
         + "<pre>"
@@ -810,7 +818,7 @@ def report(
         + "</pre>"
     )
     print(
-        f"{title} — {status}, {len(rows)} checkpoints. {output / 'report.html'}",
+        f"{title} — {headline}, {len(rows)} checkpoints. {output / 'report.html'}",
         flush=True,
     )
     return status == "match"
@@ -883,6 +891,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="cmd", required=True)
     subs.add_parser("setup", help="build ModernUO and the test-only ClassicUO client")
+    subs.add_parser("recurring", help="list recurring visual differences across scored runs")
+    rescore = subs.add_parser("rescore", help="rebuild a saved Blood report without replay")
+    rescore.add_argument("name")
+    rescore.add_argument("run", help="blood-<timestamp> directory name")
     clean = subs.add_parser(
         "clean",
         help="delete generated private captures, references and Blood reports",
@@ -957,6 +969,9 @@ def main():
             )
     args = parser.parse_args()
     os.umask(0o077)
+    if args.cmd == "recurring":
+        print(json.dumps(parity.recurring(HOME / "captures"), indent=2))
+        return 0
     if args.cmd == "clean":
         removed = clean_captures(
             args.names,
@@ -1209,7 +1224,7 @@ def main():
         roles=roles,
         observation_format=obs_format,
     )
-    if args.cmd != "test":
+    if args.cmd not in ("test", "rescore"):
         marker.unlink(missing_ok=True)
         if digest(DLL) != meta["client_build"]:
             raise ValueError("Rebuild the matching ClassicUO harness or record again")
@@ -1224,6 +1239,22 @@ def main():
         manifest
     ):
         raise ValueError("This recording has no matching offline ClassicUO validation")
+    reference_name = json.loads(marker.read_text()).get("report")
+    if not (
+        isinstance(reference_name, str)
+        and reference_name.startswith("reference-")
+        and reference_name[10:].isdecimal()
+    ):
+        raise ValueError("Invalid ClassicUO validation directory")
+    report_args["baseline"] = case / reference_name
+    if args.cmd == "rescore":
+        if not args.run.startswith("blood-") or not args.run[6:].isdecimal():
+            raise ValueError("Expected blood-<timestamp>")
+        output = case / args.run
+        if output.is_symlink() or not (output / "report.json").is_file():
+            raise ValueError("Expected an existing Blood report")
+        actual = [json.loads(line) for line in (output / "frames.jsonl").read_text().splitlines()]
+        return 0 if report(source, output, rows, actual, reference=False, **report_args) else 1
     runs = int(getattr(args, "runs", 1) or 1)
     all_match = True
     for _ in range(runs):

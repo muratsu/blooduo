@@ -654,7 +654,7 @@ def render_visual_html(doc: dict) -> str:
             pointer = entry.get("pointer")
             crop = entry.get("crop")
             parts.append(
-                f"<h4>{escape(phase)} · checkpoint {escape(str(entry['index']))} · "
+                f"<h4 id='frame-{entry['index']}'>{escape(phase)} · checkpoint {escape(str(entry['index']))} · "
                 f"{escape(str(entry.get('changed_pixels')))} changed pixels · "
                 f"phase={escape(str(entry.get('phase')))}</h4>"
                 f"<p>Trigger: {escape(str(entry.get('trigger')))} · entities: "

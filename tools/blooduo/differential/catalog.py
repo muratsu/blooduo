@@ -1962,7 +1962,8 @@ def _parse_blood_run(folder):
             "malformed_blood_report",
             f"{folder.name}: differences must be a list",
         )
-    if (status == "match" and differences) or (status == "mismatch" and not differences):
+    failed = bool(differences) or report.get("visual_status") == "flagged"
+    if (status == "mismatch") != failed:
         raise ArtifactError(
             "malformed_blood_report",
             f"{folder.name}: status disagrees with differences",
@@ -1996,6 +1997,11 @@ def _parse_blood_run(folder):
         {
             "status": status,
             "differences": differences,
+            "visual_failures": {
+                name: group["failed"]
+                for name, group in (report.get("visual_analysis") or {}).get("groups", {}).items()
+                if group["severity"] in ("major", "critical")
+            },
             "frames": frames,
         },
         sort_keys=True,
