@@ -12,7 +12,22 @@ from pathlib import Path
 SETUP_SCHEMA = "blooduo-setup-outcome-v1"
 SETUP_REVISION = "1"
 SERVER_PIN = "ad44b97a5866980a979b342c2ddaefdfcaf0e074"
-ORDER = ("01", "02", "06", "09", "13", "21")
+ORDER = (
+    "01",
+    "02",
+    "06",
+    "09",
+    "13",
+    "21",
+    "07",
+    "08",
+    "10",
+    "03",
+    "04",
+    "05",
+    "11",
+    "12",
+)
 
 COMMON_CHECKS = (
     "required_actors_present",
@@ -123,6 +138,128 @@ SETUP_DEFINITIONS = {
             "clip of roughly 30 seconds for the chest to surface."
         ),
     ),
+    "07": _definition(
+        "07",
+        order=7,
+        name="The disappearing target",
+        required_actors=("target_a", "target_b"),
+        required_triggers=("spell_target_requested", "target_a_removed"),
+        required_inventory=("spell_scroll",),
+        note=(
+            "A Magic Arrow scroll is staged with target_a and target_b. After the spell "
+            "target request, target_a is removed; the player clicks the vacated pixel "
+            "and then presses Escape."
+        ),
+    ),
+    "08": _definition(
+        "08",
+        order=8,
+        name="Poison at half health",
+        required_actors=("helper",),
+        required_triggers=("poison_tick", "cure_used", "heal_applied"),
+        note=(
+            "The player is staged poisoned at half health with a helper beside them. A "
+            "controlled poison tick, cure and delayed heal are observed while the player "
+            "health bar stays open."
+        ),
+    ),
+    "10": _definition(
+        "10",
+        order=9,
+        name="Loot before the corpse disappears",
+        required_triggers=(
+            "first_item_looted",
+            "corpse_near_decay",
+            "second_item_picked_up",
+            "corpse_deleted",
+            "drop_attempted",
+        ),
+        required_inventory=("corpse", "item_a", "item_b"),
+        note=(
+            "A nearly decayed corpse containing item_a and item_b is staged beside the "
+            "player. Looting item_a, picking up item_b just before decay and dropping it "
+            "as the corpse is deleted are observed."
+        ),
+    ),
+    "03": _definition(
+        "03",
+        order=10,
+        name="The wrong side of the door",
+        required_triggers=(
+            "diagonal_route_attempted",
+            "door_opened",
+            "moved_through_door",
+            "object_used",
+        ),
+        required_inventory=("door", "object"),
+        note=(
+            "A closed door blocks a diagonal route to a usable object just beyond it. "
+            "The blocked diagonal attempt, door open, move through and object use are "
+            "observed."
+        ),
+    ),
+    "04": _definition(
+        "04",
+        order=11,
+        name="Dress in a hurry",
+        required_triggers=(
+            "two_handed_equip_attempted",
+            "conflict_reported",
+            "gear_restored",
+        ),
+        required_inventory=("sword", "shield", "two_handed_weapon"),
+        note=(
+            "A sword and shield are equipped while a two-handed weapon sits in the "
+            "backpack. The rejected two-handed equip attempt and the restored gear are "
+            "observed."
+        ),
+    ),
+    "05": _definition(
+        "05",
+        order=12,
+        name="One coin short",
+        required_actors=("vendor",),
+        required_triggers=(
+            "vendor_opened",
+            "purchase_submitted",
+            "insufficient_funds_reply",
+            "purchase_accepted",
+        ),
+        required_inventory=("gold", "item_a", "item_b"),
+        note=(
+            "A provisioner's fixed stock is staged one gold above the full basket cost. "
+            "The insufficient-funds rejection, reduced basket and accepted purchase are "
+            "observed."
+        ),
+    ),
+    "11": _definition(
+        "11",
+        order=13,
+        name="The house that eats clicks",
+        required_triggers=("entered_house", "chest_used", "left_house", "sign_used"),
+        required_inventory=("chest", "sign", "roof", "door"),
+        note=(
+            "A chest sits under a roof and an exterior sign aligns along the same sight "
+            "line. Entering the house, using the chest, leaving and using the sign are "
+            "observed."
+        ),
+    ),
+    "12": _definition(
+        "12",
+        order=14,
+        name="Craft with the last ingot",
+        required_triggers=(
+            "craft_succeeded",
+            "failure_message_shown",
+            "message_closed",
+        ),
+        required_inventory=("tool", "ingot"),
+        note=(
+            "A crafting tool and exactly enough resources for one guaranteed success are "
+            "staged. A successful craft, a repeated failure and closing the failure "
+            "message are observed."
+        ),
+    ),
 }
 
 # Kept as a mapping alias for callers that expect a plain lookup.
@@ -174,6 +311,16 @@ def required_triggers_for(setup_id, variant=None):
 VARIANT_TRIGGERS = {
     ("02", "full-bag-rejected"): ("full_bag_rejected",),
     ("02", "empty-bag-success"): ("empty_bag_drop",),
+    ("05", "insufficient-funds-reject"): (
+        "vendor_opened",
+        "purchase_submitted",
+        "insufficient_funds_reply",
+    ),
+    ("05", "reduced-basket-purchase"): (
+        "vendor_opened",
+        "purchase_submitted",
+        "purchase_accepted",
+    ),
 }
 
 

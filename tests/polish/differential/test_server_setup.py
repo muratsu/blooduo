@@ -99,7 +99,25 @@ def make_outcome(setup_id):
 
 class DefinitionTests(unittest.TestCase):
     def test_first_six_are_defined_in_plan_order(self):
-        self.assertEqual(server_setups.ORDER, ("01", "02", "06", "09", "13", "21"))
+        self.assertEqual(
+            server_setups.ORDER,
+            (
+                "01",
+                "02",
+                "06",
+                "09",
+                "13",
+                "21",
+                "07",
+                "08",
+                "10",
+                "03",
+                "04",
+                "05",
+                "11",
+                "12",
+            ),
+        )
         for order, setup_id in enumerate(server_setups.ORDER, start=1):
             definition = server_setups.definition(setup_id)
             self.assertEqual(definition["id"], setup_id)

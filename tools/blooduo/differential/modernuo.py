@@ -206,17 +206,33 @@ def _stop_process(proc):
 
 def _wait_for_listener(proc, master, log_path):
     deadline = time.monotonic() + 90
-    sent = set()
+    sent = {}
     while time.monotonic() < deadline and proc.poll() is None:
         text = log_path.read_text(errors="replace")
+        now = time.monotonic()
         for prompt, answer in [
             ("Please choose an expansion", b"\n"),
             ("and enter to toggle", b"\n"),
             ("create the owner account now", b"n\n"),
         ]:
-            if prompt in text and prompt not in sent:
-                os.write(master, answer)
-                sent.add(prompt)
+            if prompt not in text:
+                continue
+            last = sent.get(prompt)
+            # The console input pump reads lines on a background thread; a
+            # prompt answer written before AccountPrompt registers can be
+            # consumed as an unknown console command. Retry the idempotent
+            # owner-account decline until the listener starts.
+            retry = (
+                prompt == "create the owner account now"
+                and last is not None
+                and now - last >= 0.5
+            )
+            if last is None or retry:
+                try:
+                    os.write(master, answer)
+                except OSError:
+                    pass
+                sent[prompt] = now
         if f"Listening: 127.0.0.1:{PORT}" in text:
             with socket.socket() as sock:
                 if sock.connect_ex(("127.0.0.1", PORT)) == 0:

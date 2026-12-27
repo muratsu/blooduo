@@ -59,6 +59,7 @@ namespace ClassicUO
             public string Item;
             public string Button;
             public string GumpType;
+            public string Control;
             public int X, Y, Z, Dx, Dy, ButtonId;
             public ScriptTarget Of;
         }
@@ -71,6 +72,7 @@ namespace ClassicUO
             public uint Key;
             public string Name;
             public bool HasTarget, HasFrom, HasTo;
+            public bool Atomic;
             public ScriptTarget Target, From, To;
             public long DueMs;
         }
@@ -884,6 +886,7 @@ namespace ClassicUO
                 Item = JsonString(e, "item"),
                 Button = JsonString(e, "button"),
                 GumpType = JsonString(e, "gump_type"),
+                Control = JsonString(e, "control"),
                 X = JsonInt(e, "x"),
                 Y = JsonInt(e, "y"),
                 Z = JsonInt(e, "z"),
@@ -1049,11 +1052,24 @@ namespace ClassicUO
             return null;
         }
 
+        private static Control FindDescendantControl(Control parent, Func<Control, bool> predicate)
+        {
+            if (parent?.Children == null) return null;
+            foreach (Control child in parent.Children)
+            {
+                if (child == null || child.IsDisposed) continue;
+                if (predicate(child)) return child;
+                var nested = FindDescendantControl(child, predicate);
+                if (nested != null) return nested;
+            }
+            return null;
+        }
+
         private static Point CenterOfControl(Control control)
         {
             return new Point(
-                control.ScreenCoordinateX + Math.Max(1, control.Width) / 2,
-                control.ScreenCoordinateY + Math.Max(1, control.Height) / 2);
+                control.ScreenCoordinateX + control.Offset.X + Math.Max(1, control.Width) / 2,
+                control.ScreenCoordinateY + control.Offset.Y + Math.Max(1, control.Height) / 2);
         }
 
         private static Point ResolveScriptTarget(GameController game, ScriptTarget target)
@@ -1261,6 +1277,83 @@ namespace ClassicUO
                     point = new Point(point.X + target.Dx, point.Y + target.Dy);
                     goto resolved;
                 }
+                case "gump_control":
+                {
+                    uint? serial = string.IsNullOrEmpty(target.Role) ? null : SerialForRole(target.Role);
+                    Gump foundGump = null;
+                    Gump firstMatching = null;
+                    foreach (Gump g in UIManager.Gumps)
+                    {
+                        if (g == null || g.IsDisposed || !g.IsVisible) continue;
+                        if (g is TopBarGump) continue;
+                        if (!string.IsNullOrEmpty(target.GumpType) &&
+                            !string.Equals(g.GumpType.ToString(), target.GumpType, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (serial.HasValue && g.LocalSerial != serial.Value) continue;
+                        firstMatching ??= g;
+                        if (g is ShopGump)
+                        {
+                            foundGump = g;
+                            break;
+                        }
+                    }
+                    foundGump ??= firstMatching;
+                    if (foundGump == null)
+                        throw new InvalidOperationException(
+                            $"Script gump '{target.GumpType}' was not found for control '{target.Control}'");
+                    string control = (target.Control ?? "").Trim().ToLowerInvariant();
+                    Control found = null;
+                    switch (control)
+                    {
+                        case "shop_item":
+                        {
+                            uint itemSerial = SerialForRole(target.Item);
+                            found = FindDescendantControl(foundGump, c =>
+                                c.GetType().Name == "ShopItem" && c.LocalSerial == itemSerial);
+                            if (found == null)
+                                throw new InvalidOperationException(
+                                    $"Script shop item role '{target.Item}' was not found in gump");
+                            break;
+                        }
+                        case "accept":
+                        case "clear":
+                        {
+                            string label = control == "accept" ? "Accept" : "Clear";
+                            found = FindDescendantControl(foundGump, c =>
+                                c is HitBox && c.Tooltip is string tip &&
+                                string.Equals(tip.Trim(), label, StringComparison.OrdinalIgnoreCase));
+                            if (found == null)
+                                found = FindDescendantControl(foundGump, c =>
+                                    c is HitBox && c.Tooltip is string tip &&
+                                    tip.IndexOf(label, StringComparison.OrdinalIgnoreCase) >= 0);
+                            if (found == null)
+                                throw new InvalidOperationException($"Script gump has no '{label}' control");
+                            break;
+                        }
+                        case "plus":
+                        case "minus":
+                        {
+                            uint itemSerial = SerialForRole(target.Item);
+                            Control row = FindDescendantControl(foundGump, c =>
+                                c.GetType().Name == "TransactionItem" && c.LocalSerial == itemSerial);
+                            if (row == null)
+                                throw new InvalidOperationException(
+                                    $"Script transaction item role '{target.Item}' was not found in gump");
+                            int buttonId = control == "plus" ? 0 : 1;
+                            found = FindButtonControl(row, buttonId);
+                            if (found == null)
+                                throw new InvalidOperationException(
+                                    $"Script transaction item role '{target.Item}' has no {control} button");
+                            break;
+                        }
+                        default:
+                            throw new InvalidOperationException(
+                                $"Unknown gump_control control '{target.Control}'");
+                    }
+                    point = CenterOfControl(found);
+                    point = new Point(point.X + target.Dx, point.Y + target.Dy);
+                    goto resolved;
+                }
                 case "topbar_button":
                 {
                     var top = UIManager.GetGump<TopBarGump>();
@@ -1311,7 +1404,7 @@ namespace ClassicUO
             return new ScriptTarget { Kind = "offset", Of = of, Dx = dx, Dy = dy };
         }
 
-        private static ScriptStep ScriptAction(string op, long dueMs, ScriptTarget target = null, string button = null, uint key = 0, string name = null)
+        private static ScriptStep ScriptAction(string op, long dueMs, ScriptTarget target = null, string button = null, uint key = 0, string name = null, bool atomic = false)
         {
             return new ScriptStep
             {
@@ -1322,6 +1415,7 @@ namespace ClassicUO
                 Button = button ?? "left",
                 Key = key,
                 Name = name,
+                Atomic = atomic,
                 AtMs = (int)Math.Max(0, dueMs)
             };
         }
@@ -1332,15 +1426,15 @@ namespace ClassicUO
             {
                 case "click":
                     pendingScriptSteps.Enqueue(ScriptAction("pointer_move", now, evt.Target, evt.Button));
-                    pendingScriptSteps.Enqueue(ScriptAction("pointer_down", now + 70, evt.Target, evt.Button));
-                    pendingScriptSteps.Enqueue(ScriptAction("pointer_up", now + 130, evt.Target, evt.Button));
+                    pendingScriptSteps.Enqueue(ScriptAction("pointer_down", now + 70, evt.Target, evt.Button, atomic: true));
+                    pendingScriptSteps.Enqueue(ScriptAction("pointer_up", now + 130, evt.Target, evt.Button, atomic: true));
                     break;
                 case "double_click":
                     pendingScriptSteps.Enqueue(ScriptAction("pointer_move", now, evt.Target, evt.Button));
-                    pendingScriptSteps.Enqueue(ScriptAction("pointer_down", now + 70, evt.Target, evt.Button));
-                    pendingScriptSteps.Enqueue(ScriptAction("pointer_up", now + 110, evt.Target, evt.Button));
-                    pendingScriptSteps.Enqueue(ScriptAction("pointer_down", now + 150, evt.Target, evt.Button));
-                    pendingScriptSteps.Enqueue(ScriptAction("pointer_up", now + 190, evt.Target, evt.Button));
+                    pendingScriptSteps.Enqueue(ScriptAction("pointer_down", now + 70, evt.Target, evt.Button, atomic: true));
+                    pendingScriptSteps.Enqueue(ScriptAction("pointer_up", now + 110, evt.Target, evt.Button, atomic: true));
+                    pendingScriptSteps.Enqueue(ScriptAction("pointer_down", now + 150, evt.Target, evt.Button, atomic: true));
+                    pendingScriptSteps.Enqueue(ScriptAction("pointer_up", now + 190, evt.Target, evt.Button, atomic: true));
                     break;
                 case "drag":
                 {
@@ -1398,7 +1492,22 @@ namespace ClassicUO
             }
             var step = pendingScriptSteps.Peek();
             if (step.DueMs > now) return markers;
-            pendingScriptSteps.Dequeue();
+            if (step.Atomic)
+            {
+                while (pendingScriptSteps.Count > 0 &&
+                       pendingScriptSteps.Peek().Atomic &&
+                       pendingScriptSteps.Peek().DueMs <= now)
+                {
+                    ExecuteScriptStep(game, pendingScriptSteps.Dequeue(), markers);
+                }
+                return markers;
+            }
+            ExecuteScriptStep(game, pendingScriptSteps.Dequeue(), markers);
+            return markers;
+        }
+
+        private static void ExecuteScriptStep(GameController game, ScriptStep step, List<string> markers)
+        {
             switch (step.Op)
             {
                 case "trigger":
@@ -1428,7 +1537,6 @@ namespace ClassicUO
                     DispatchScriptInput(game, step.Op, 0, 0, null, step.Key);
                     break;
             }
-            return markers;
         }
 
         internal static void Frame(GameController game)
