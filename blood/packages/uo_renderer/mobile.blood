@@ -18,6 +18,242 @@ pub fn uor_anim_direction(dir_raw: u8) -> (u8, bool) {
     }
 }
 
+priv struct UorMobileAnimIndex {
+    body: u16 = 0
+    file_index: u64 = 0
+    flags: u32 = 0
+    anim_type: classicuo.assets.AnimationGroupsType = .Unknown
+    hue: u16 = 0
+    use_uop: bool = false
+}
+
+/// Mirrors `AnimationsLoader.GetIndices` metadata lookup for one graphic id
+/// (before the caller's `ReplaceBody` pass): mobtypes flags/type, `Bodyconv.def`
+/// file/graphic remap and calculated type fallback.
+priv fn uor_mobile_index_lookup(
+    set: classicuo.asset_set.UODataSet,
+    id: u16,
+) -> UorMobileAnimIndex {
+    let flags: u32 = 0
+    let mob_type = classicuo.assets.AnimationGroupsType.Unknown
+    if set.mob_type_info(id.to_i32()) is .Some(info) {
+        flags = info.flags()
+        mob_type = info.anim_type()
+    }
+    let use_uop = (flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0
+    let body = id
+    let file_index: u64 = 0
+    let anim_type = mob_type
+    if use_uop {
+        if anim_type is .Unknown {
+            anim_type = classicuo.assets.calculate_type_by_graphic(body, 0)
+        }
+    } else if set.body_conv_info(id) is .Some(conv) {
+        body = conv.graphic()
+        file_index = conv.file_index()
+        if anim_type is .Unknown {
+            anim_type = classicuo.assets.calculate_type_by_graphic(
+                body,
+                file_index.to_i32(),
+            )
+        }
+    } else if anim_type is .Unknown {
+        anim_type = classicuo.assets.calculate_type_by_graphic(body, 0)
+    }
+    UorMobileAnimIndex {
+        body,
+        file_index,
+        flags,
+        anim_type,
+        hue: 0,
+        use_uop,
+    }
+}
+
+/// Mirrors `Animations.GetAnimationFrames` index resolution: `GetIndexAnim`,
+/// then `Body.def` `ReplaceBody` iterations while the non-UOP index stays in
+/// `anim.mul` (file index 0). Returns the final body, type/flags, file index and
+/// the `Body.def` replacement hue.
+priv fn uor_mobile_resolve(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+    is_equip: bool,
+) -> UorMobileAnimIndex {
+    let id = if is_equip { graphic } else { uor_mobile_anim_graphic(graphic) }
+    let anim = uor_mobile_index_lookup(set, id)
+    let hue: u16 = 0
+    let steps: u64 = 0
+    while !anim.use_uop && anim.file_index == 0 {
+        if steps >= 16u64 {
+            break
+        }
+        let .Some(repl) = set.body_replacements() else {
+            break
+        }
+        let (nb, nh, changed) = repl.replace(id, hue)
+        hue = nh
+        if !changed {
+            break
+        }
+        id = nb
+        anim = uor_mobile_index_lookup(set, id)
+        steps += 1u64
+    }
+    anim.hue = hue
+    anim
+}
+
+/// Corpse counterpart of `uor_mobile_resolve`: mirrors `GetAnimationFrames`'s
+/// `ReplaceCorpse` loop, which reads `Corpse.def` instead of `Body.def`.
+priv fn uor_mobile_resolve_corpse(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+) -> UorMobileAnimIndex {
+    let id = uor_mobile_anim_graphic(graphic)
+    let anim = uor_mobile_index_lookup(set, id)
+    let hue: u16 = 0
+    let steps: u64 = 0
+    while !anim.use_uop && anim.file_index == 0 {
+        if steps >= 16u64 {
+            break
+        }
+        let .Some(repl) = set.corpse_replacements() else {
+            break
+        }
+        let (nb, nh, changed) = repl.replace(id, hue)
+        hue = nh
+        if !changed {
+            break
+        }
+        id = nb
+        anim = uor_mobile_index_lookup(set, id)
+        steps += 1u64
+    }
+    anim.hue = hue
+    anim
+}
+
+/// Resolves ClassicUO `ItemView.DrawCorpse` death animation frames for a corpse
+/// item's `Item.Amount` body graphic. Returns all frames of the death action for
+/// the corpse direction (callers draw the final frame, matching `AnimIndex=99`
+/// clamped by `ProcessAnimation`).
+pub fn uor_corpse_frames(
+    set: classicuo.asset_set.UODataSet,
+    body_graphic: u16,
+    raw_direction: u8,
+    used_layer: bool,
+) -> Vec<classicuo.assets.FrameInfo> {
+    let resolved = uor_mobile_resolve_corpse(set, body_graphic)
+    let flags = resolved.flags
+    let anim_type = uor_mobile_flag_type(resolved.anim_type, flags)
+    let death_frame: classicuo.assets.DeathActionFrame = if used_layer {
+        classicuo.assets.DeathActionFrame.Second
+    } else {
+        classicuo.assets.DeathActionFrame.First
+    }
+    let action = classicuo.assets.get_death_action(
+        resolved.body,
+        flags,
+        anim_type,
+        death_frame,
+        false,
+    )
+    if action.to_u64() >= classicuo.assets.MAX_ACTIONS {
+        return []
+    }
+    let (dir, _mirror) = uor_anim_direction(raw_direction & 7u8)
+    let body = resolved.body
+    let file_index = resolved.file_index
+    if resolved.use_uop {
+        let frames = set.animation_uop_frames(body, action.to_u64(), anim_type, dir.to_u64())
+        if !frames.is_empty() {
+            return frames
+        }
+    }
+    let dirs = set.animation_directions(file_index, body, anim_type, flags)
+    if dirs.is_empty() {
+        return []
+    }
+    let idx = action.to_u64() * classicuo.assets.MAX_DIRECTIONS + dir.to_u64()
+    if idx >= dirs.len() {
+        return []
+    }
+    let direction = dirs[idx]
+    if direction.is_verdata() || direction.size() > 0 {
+        return set.animation_frames(file_index, direction, anim_type)
+    }
+    []
+}
+
+/// `Animations.ConvertBodyIfNeeded` for `Body.def`: replaces `graphic` once
+/// when the pre-conversion index would live in `anim.mul` (file index 0 and
+/// without the UOP flag). The replacement hue is exposed separately via
+/// `uor_mobile_body_hue`.
+pub fn uor_mobile_convert_body(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+    is_equip: bool,
+) -> u16 {
+    let id = if is_equip { graphic } else { uor_mobile_anim_graphic(graphic) }
+    let flags: u32 = 0
+    if set.mob_type_info(id.to_i32()) is .Some(info) {
+        flags = info.flags()
+    }
+    if (flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0 {
+        return id
+    }
+    if set.body_conv_info(id) is .Some(conv) {
+        if conv.file_index() != 0 {
+            return id
+        }
+    }
+    if set.body_replacements() is .Some(repl) {
+        let (nb, _h, changed) = repl.replace(id, 0)
+        if changed {
+            return nb
+        }
+    }
+    id
+}
+
+/// `Body.def`/`Bodyconv.def` hue returned by `Animations.GetAnimationFrames`
+/// (`index.Hue`) for a non-equipment mobile body graphic.
+pub fn uor_mobile_body_hue(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+    is_equip: bool,
+) -> u16 {
+    uor_mobile_resolve(set, graphic, is_equip).hue
+}
+
+/// `MobileView.DrawInternal` body hue selection: an explicit mobile hue wins;
+/// when it is zero the animation lookup's `Body.def` replacement hue is used.
+pub fn uor_mobile_effective_body_hue(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+    mobile_hue: u16,
+) -> u16 {
+    if mobile_hue != 0u16 {
+        return mobile_hue
+    }
+    uor_mobile_body_hue(set, graphic, false)
+}
+
+priv fn uor_mobile_flag_type(
+    anim_type_in: classicuo.assets.AnimationGroupsType,
+    flags: u32,
+) -> classicuo.assets.AnimationGroupsType {
+    let anim_type = anim_type_in
+    if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED) != 0 {
+        anim_type = .Monster
+    } else if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP) != 0 {
+        anim_type = .Animal
+    } else if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_PEOPLE_GROUP) != 0 {
+        anim_type = .Human
+    }
+    anim_type
+}
+
 pub fn uor_mobile_frames(
     set: classicuo.asset_set.UODataSet,
     graphic: u16,
@@ -28,45 +264,15 @@ pub fn uor_mobile_frames(
     if action.to_u64() >= classicuo.assets.MAX_ACTIONS || dir.to_u64() >= classicuo.assets.MAX_DIRECTIONS {
         return []
     }
-    let flags: u32 = 0
-    let body_graphic = if is_equip { graphic } else { uor_mobile_anim_graphic(graphic) }
-    let anim_type = classicuo.assets.calculate_type_by_graphic(body_graphic, 0)
-    if set.mob_type_info(body_graphic.to_i32()) is .Some(info) {
-        flags = info.flags()
-        if info.anim_type() != .Unknown {
-            anim_type = info.anim_type()
-        }
-    }
-    if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED) != 0 {
-        anim_type = .Monster
-    } else if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP) != 0 {
-        anim_type = .Animal
-    } else if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_PEOPLE_GROUP) != 0 {
-        anim_type = .Human
-    }
-    if is_equip && anim_type != .Equipment && anim_type != .Human {
+    let resolved = uor_mobile_resolve(set, graphic, is_equip)
+    let flags = resolved.flags
+    let anim_type = uor_mobile_flag_type(resolved.anim_type, flags)
+    if is_equip && resolved.anim_type != .Equipment && resolved.anim_type != .Human {
         return []
     }
-    let use_uop = (flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0
-    let body = body_graphic
-    let file_index: u64 = 0
-    if !use_uop {
-        if set.body_conv_info(body_graphic) is .Some(conv) {
-            body = conv.graphic()
-            file_index = conv.file_index()
-            if set.mob_type_info(body_graphic.to_i32()) is .None {
-                anim_type = classicuo.assets.calculate_type_by_graphic(body, file_index.to_i32())
-            }
-        } else if file_index == 0 && set.mob_type_info(body_graphic.to_i32()) is .None {
-            anim_type = classicuo.assets.calculate_type_by_graphic(body, 0)
-        }
-        if file_index == 0 && set.body_replacements() is .Some(repl) {
-            let (nb, _h, changed) = repl.replace(body, 0)
-            if changed {
-                body = nb
-            }
-        }
-    }
+    let use_uop = resolved.use_uop
+    let body = resolved.body
+    let file_index = resolved.file_index
     if use_uop {
         let frames = set.animation_uop_frames(body, action.to_u64(), anim_type, dir.to_u64())
         if !frames.is_empty() {
@@ -112,25 +318,10 @@ pub fn uor_mobile_action_group(
     is_dead: bool,
     is_equip: bool,
 ) -> u8 {
-    let graphic = if is_equip { graphic_in } else { uor_mobile_anim_graphic(graphic_in) }
-    let flags: u32 = 0
-    let anim_type = classicuo.assets.calculate_type_by_graphic(graphic, 0)
-    let anim_type2 = anim_type
-    flags = 0
-    if set.mob_type_info(graphic.to_i32()) is .Some(info) {
-        flags = info.flags()
-        if info.anim_type() != .Unknown {
-            anim_type2 = info.anim_type()
-        }
-    }
-    if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_LOW_GROUP_EXTENDED) != 0 {
-        anim_type2 = .Monster
-    } else if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_LOW_GROUP) != 0 {
-        anim_type2 = .Animal
-    } else if (flags & classicuo.assets.ANIM_FLAG_CALCULATE_OFFSET_BY_PEOPLE_GROUP) != 0 {
-        anim_type2 = .Human
-    }
-    let use_uop = (flags & classicuo.assets.ANIM_FLAG_USE_UOP_ANIMATION) != 0
+    let resolved = uor_mobile_resolve(set, graphic_in, is_equip)
+    let flags = resolved.flags
+    let anim_type2 = uor_mobile_flag_type(resolved.anim_type, flags)
+    let use_uop = resolved.use_uop
     match anim_type2 {
         .Human => {
             if is_mounted { 25u8 }

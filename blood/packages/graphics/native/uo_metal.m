@@ -789,7 +789,7 @@ static const char *UO_METAL_SHADER =
 "  float x = verts[base + 0u];\n"
 "  float y = verts[base + 1u];\n"
 "  VOut o;\n"
-"  o.position = float4((x / p.target_w) * 2.0 - 1.0, 1.0 - (y / p.target_h) * 2.0, 0.0, 1.0);\n"
+"  o.position = float4((x / p.target_w) * 2.0 - 1.0 - 0.5 / p.target_w, 1.0 - (y / p.target_h) * 2.0 + 0.5 / p.target_h, 0.0, 1.0);\n"
 "  o.uv = float2(verts[base + 3u], verts[base + 4u]);\n"
 "  o.normal = float3(verts[base + 5u], verts[base + 6u], verts[base + 7u]);\n"
 "  o.hue = verts[base + 8u];\n"
@@ -1513,7 +1513,6 @@ void uo_metal_set_brightlight(uint64_t handle, float value) {
     if (!m) return;
     if (!isfinite(value)) value = 0.0f;
     if (value < 0.0f) value = 0.0f;
-    if (value > 1.0f) value = 1.0f;
     m->brightlight = value;
 }
 

@@ -146,6 +146,33 @@ def classic(
     ]
 
 
+TRACE_ROW_LIMIT = 2048
+TRACE_ROTATE_ROWS = 512
+
+
+def trace_rotation_needed(row_count, projected_rows=0):
+    """True when the bounded Blood trace should rotate before it can overflow."""
+    return row_count > 0 and row_count + max(0, projected_rows) >= TRACE_ROTATE_ROWS
+
+
+def trace_stable(obs, state):
+    """True when `record_begin` accepts a fresh trace at this checkpoint."""
+    return (
+        not state.get("held")
+        and not state.get("targeting")
+        and not (state.get("target") or {}).get("active")
+        and not obs.get("held_item")
+        and not obs.get("dragging")
+        and not obs.get("target_cursor")
+    )
+
+
+def trace_frame_projection(steps, events):
+    """Conservative upper bound for trace rows added by one frame."""
+    ticks = sum(1 for duration in steps if int(duration) > 0)
+    return ticks * 2 + len(events) * 4
+
+
 def needs_pre_input_image(frames, pos, steps, step_index):
     """A final zero-duration input step follows the last rendered frame."""
     if step_index != len(steps) - 1 or steps[step_index] != 0:
@@ -211,8 +238,10 @@ def blood(data, output, frames, roles=None):
                 raise RuntimeError("Blood offline character selection failed")
             tracing = False
             seen = 0
+            trace_row_count = 0
             blob = bytearray()
             previous_state = None
+            previous_obs = None
             event_count = 0
 
             def flush():
@@ -243,9 +272,27 @@ def blood(data, output, frames, roles=None):
                 seen = len(report["rows"])
                 return out
 
+            def rotate_trace(accumulated):
+                nonlocal seen, trace_row_count
+                # The private trace is bounded to 2048 rows and records both
+                # an advance and a flush row per tick. Rotate the trace at a
+                # stable checkpoint while actions are accumulated by this
+                # runner, preserving the same ordered action stream without
+                # overflowing.
+                end_result = c.request("record_end", tree=False, events=False)
+                if end_result.get("error"):
+                    raise RuntimeError(f"record_end: {end_result['error']}")
+                final_trace = send("record_drain", tree=False, events=False)["recording"]
+                accumulated.extend(trace_actions(final_trace))
+                begin_result = c.request("record_begin", tree=False, events=False)
+                if begin_result.get("error"):
+                    raise RuntimeError(f"record_begin: {begin_result['error']}")
+                # recording.begin() resets the trace row list.
+                seen = 0
+                trace_row_count = 0
+
             drawn_image = None
             for pos, frame in enumerate(frames):
-                frame_has_input = False
                 steps = [int(duration) for duration in (frame.get("steps") or [])]
                 if not steps:
                     steps = [0]
@@ -263,6 +310,20 @@ def blood(data, output, frames, roles=None):
                     and frame.get("delta", -1) == 0
                     and not frame["events"]
                 )
+                actions = []
+                projected_rows = (
+                    0
+                    if synthetic_zero
+                    else trace_frame_projection(steps, frame["events"])
+                )
+                if (
+                    tracing
+                    and previous_state is not None
+                    and previous_obs is not None
+                    and trace_stable(previous_obs, previous_state)
+                    and trace_rotation_needed(trace_row_count, projected_rows)
+                ):
+                    rotate_trace(actions)
                 if not synthetic_zero:
                     drawn_image = None
                     deferred_pending = False
@@ -328,7 +389,6 @@ def blood(data, output, frames, roles=None):
                                 blob.extend(packet)
                             elif event["op"] in ("keydown", "keyup"):
                                 flush()
-                                frame_has_input = True
                                 send(
                                     event["op"],
                                     key=event["key"],
@@ -339,7 +399,6 @@ def blood(data, output, frames, roles=None):
                                 input_applied = True
                             elif event["op"] == "scroll":
                                 flush()
-                                frame_has_input = True
                                 send(
                                     "scroll",
                                     x=event["x"],
@@ -353,7 +412,6 @@ def blood(data, output, frames, roles=None):
                                 input_applied = True
                             else:
                                 flush()
-                                frame_has_input = True
                                 send(
                                     "queue",
                                     input_op=event["op"],
@@ -376,10 +434,10 @@ def blood(data, output, frames, roles=None):
                             last_step = step_index
                     if last_step < len(steps):
                         send_ticks(steps[last_step:])
-                actions = []
                 trace = None
                 if tracing:
                     trace = send("record_drain", tree=False, events=False)["recording"]
+                    trace_row_count = len(trace["rows"])
                     actions.extend(trace_actions(trace))
                 obs = send(
                     "observe",
@@ -408,32 +466,15 @@ def blood(data, output, frames, roles=None):
                         resolver._bind("player", int(player["serial"]))
                     send("record_begin", tree=False, events=False)
                     tracing = True
+                    trace_row_count = 0
                 state = observations.state_from_blood(obs, resolver, width=640, height=480)
                 if (
                     tracing
                     and trace is not None
-                    and len(trace["rows"]) >= 1400
-                    and not frame_has_input
-                    and not actions
-                    and not state.get("held")
-                    and not state.get("targeting")
-                    and not (state.get("target") or {}).get("active")
+                    and trace_rotation_needed(trace_row_count)
+                    and trace_stable(obs, state)
                 ):
-                    # The private trace is bounded to 2048 rows and records both
-                    # an advance and a flush row per 16 ms tick. Long clips
-                    # rotate the trace at a stable checkpoint while actions are
-                    # accumulated by this runner, preserving the same ordered
-                    # action stream without overflowing.
-                    end_result = c.request("record_end", tree=False, events=False)
-                    if end_result.get("error"):
-                        raise RuntimeError(f"record_end: {end_result['error']}")
-                    final_trace = send("record_drain", tree=False, events=False)["recording"]
-                    actions.extend(trace_actions(final_trace))
-                    begin_result = c.request("record_begin", tree=False, events=False)
-                    if begin_result.get("error"):
-                        raise RuntimeError(f"record_begin: {begin_result['error']}")
-                    # recording.begin() resets the trace row list.
-                    seen = 0
+                    rotate_trace(actions)
                 if frame["image"]:
                     if drawn_image is None:
                         drawn_image = obs["_image"]
@@ -453,6 +494,8 @@ def blood(data, output, frames, roles=None):
                 if manual:
                     row["manual_triggers"] = manual
                 rows.append(row)
+                previous_obs = obs
+                previous_state = state
             send("stop", tree=False)
     finally:
         child = client.CHILDREN.pop(info["session"], None)

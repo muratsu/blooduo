@@ -1903,6 +1903,155 @@ priv fn app8_perf_note_readback(mut rt: App8LiveRuntime) {
 /// Composites a GPU-layer readback (premultiplied RGB, straight alpha from the
 /// transparent Metal overlay surface) over an opaque base frame. Used only for
 /// explicit screenshot/record/debug captures, never for window presentation.
+/// Mirrors ClassicUO's UI-render-target blending for the targeting aura:
+/// `GameCursor.Draw` uses `BlendState.NonPremultiplied`, whose alpha source
+/// factor is source alpha, so the aura lowers the overlay's alpha by
+/// `a * (1 - a)` while leaving RGB premultiplied-over as usual. Blood's UI
+/// overlay blend writes alpha with a One source factor, so add back the
+/// world-visible `base * a * (1 - a)` leak when compositing the overlay over
+/// the opaque world layer.
+priv fn app8_apply_target_aura_alpha_correction(
+    move frame: classicuo.graphics.SoftwareFrame,
+    base: classicuo.graphics.SoftwareFrame,
+    aura: classicuo.session.TargetAuraOverlay,
+) -> classicuo.graphics.SoftwareFrame {
+    if frame.width != base.width || frame.height != base.height {
+        return frame
+    }
+    let size = aura.size
+    if size <= 0 {
+        return frame
+    }
+    let width = frame.width.to_i32()
+    let height = frame.height.to_i32()
+    let n = frame.width.to_u64() * frame.height.to_u64() * 4u64
+    if frame.pixels.len() < n || base.pixels.len() < n {
+        return frame
+    }
+    let row: i32 = 0
+    while row < size {
+        let col: i32 = 0
+        while col < size {
+            let px = aura.left + col
+            let py = aura.top + row
+            if px >= 0 && py >= 0 && px < width && py < height {
+                let idx = row.to_u64() * size.to_u64() + col.to_u64()
+                if idx < aura.pixels.len() {
+                    let a = (aura.pixels[idx] >> 24u32) & 255u32
+                    if a > 0u32 && a < 255u32 {
+                        let off = (py.to_u64() * frame.width.to_u64() + px.to_u64()) * 4u64
+                        let num = a.to_u64() * (255u32 - a).to_u64()
+                        let den = 65025u64
+                        let dr = (base.pixels[off].to_u64() * num + den / 2u64) / den
+                        let dg = (base.pixels[off + 1u64].to_u64() * num + den / 2u64) / den
+                        let db = (base.pixels[off + 2u64].to_u64() * num + den / 2u64) / den
+                        let r = frame.pixels[off].to_u64() + dr
+                        let g = frame.pixels[off + 1u64].to_u64() + dg
+                        let b = frame.pixels[off + 2u64].to_u64() + db
+                        frame.pixels[off] = if r > 255u64 { 255u8 } else { r.to_u8() }
+                        frame.pixels[off + 1u64] = if g > 255u64 { 255u8 } else { g.to_u8() }
+                        frame.pixels[off + 2u64] = if b > 255u64 { 255u8 } else { b.to_u8() }
+                    }
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+    frame
+}
+
+/// Bakes the reference compositing result for the targeting aura into an
+/// opaque copy of the UI overlay layer. The debug/recording capture pipeline
+/// hands `world` and `overlay` RGBA layers to the host for straight-alpha
+/// compositing, which cannot represent ClassicUO's NonPremultiplied aura alpha
+/// reduction directly; making the already-composited aura pixels opaque keeps
+/// the saved full frame exact while leaving all other overlay pixels layered.
+priv fn app8_bake_target_aura_overlay(
+    move overlay: classicuo.graphics.SoftwareFrame,
+    world: classicuo.graphics.SoftwareFrame,
+    aura: classicuo.session.TargetAuraOverlay,
+) -> classicuo.graphics.SoftwareFrame {
+    if overlay.width != world.width || overlay.height != world.height {
+        return overlay
+    }
+    let size = aura.size
+    if size <= 0 {
+        return overlay
+    }
+    let width = overlay.width.to_i32()
+    let height = overlay.height.to_i32()
+    let n = overlay.width.to_u64() * overlay.height.to_u64() * 4u64
+    if overlay.pixels.len() < n || world.pixels.len() < n {
+        return overlay
+    }
+    let row: i32 = 0
+    while row < size {
+        let col: i32 = 0
+        while col < size {
+            let px = aura.left + col
+            let py = aura.top + row
+            if px >= 0 && py >= 0 && px < width && py < height {
+                let idx = row.to_u64() * size.to_u64() + col.to_u64()
+                if idx < aura.pixels.len() {
+                    let a = (aura.pixels[idx] >> 24u32) & 255u32
+                    if a > 0u32 && a < 255u32 {
+                        let off = (py.to_u64() * overlay.width.to_u64() + px.to_u64()) * 4u64
+                        let oa = overlay.pixels[off + 3u64].to_u64()
+                        // Reference overlay alpha is reduced by a*(255-a)/255.
+                        // Remaining world weight = (255 - overlayA) + a*(255-a)/255.
+                        let weight_num = (255u64 - oa) * 255u64
+                            + a.to_u64() * (255u32 - a).to_u64()
+                        let den = 65025u64
+                        let fr = overlay.pixels[off].to_u64()
+                            + (world.pixels[off].to_u64() * weight_num + den / 2u64) / den
+                        let fg = overlay.pixels[off + 1u64].to_u64()
+                            + (world.pixels[off + 1u64].to_u64() * weight_num + den / 2u64) / den
+                        let fb = overlay.pixels[off + 2u64].to_u64()
+                            + (world.pixels[off + 2u64].to_u64() * weight_num + den / 2u64) / den
+                        overlay.pixels[off] = if fr > 255u64 { 255u8 } else { fr.to_u8() }
+                        overlay.pixels[off + 1u64] = if fg > 255u64 { 255u8 } else { fg.to_u8() }
+                        overlay.pixels[off + 2u64] = if fb > 255u64 { 255u8 } else { fb.to_u8() }
+                        overlay.pixels[off + 3u64] = 255u8
+                    }
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+    overlay
+}
+
+/// Metal UI overlay targets store premultiplied RGB (One/OneMinusSourceAlpha
+/// alpha blend). The debug capture pipeline hands the overlay layer to the host
+/// as straight-alpha RGBA, so unpremultiply RGB before publishing; otherwise
+/// translucent pixels (tooltip borders, dimmed overlays) are darkened twice.
+priv fn app8_unpremultiply_overlay_rgb(
+    move frame: classicuo.graphics.SoftwareFrame,
+) -> classicuo.graphics.SoftwareFrame {
+    let width = frame.width
+    let height = frame.height
+    let n = width.to_u64() * height.to_u64() * 4u64
+    if frame.pixels.len() < n {
+        return frame
+    }
+    let i: u64 = 0
+    while i + 3u64 < n {
+        let a = frame.pixels[i + 3u64].to_u64()
+        if a > 0u64 && a < 255u64 {
+            let r = (frame.pixels[i].to_u64() * 255u64 + a / 2u64) / a
+            let g = (frame.pixels[i + 1u64].to_u64() * 255u64 + a / 2u64) / a
+            let b = (frame.pixels[i + 2u64].to_u64() * 255u64 + a / 2u64) / a
+            frame.pixels[i] = if r > 255u64 { 255u8 } else { r.to_u8() }
+            frame.pixels[i + 1u64] = if g > 255u64 { 255u8 } else { g.to_u8() }
+            frame.pixels[i + 2u64] = if b > 255u64 { 255u8 } else { b.to_u8() }
+        }
+        i += 4u64
+    }
+    frame
+}
+
 priv fn app8_gpu_composite_overlay(
     move base: classicuo.graphics.SoftwareFrame,
     overlay: classicuo.graphics.SoftwareFrame,
@@ -2385,13 +2534,35 @@ priv fn app8_live_gpu_window_frame(
                                     rt.automation.world = .Some(f.clone())
                                 }
                                 if ui_frame is .Some(f) {
-                                    rt.automation.overlay = .Some(f.clone())
+                                    let saved_overlay = f.clone()
+                                    if rt.automation.layer == "full" {
+                                        if world_frame is .Some(wf) {
+                                            if rt.session.target_aura_overlay() is .Some(aura) {
+                                                saved_overlay = app8_bake_target_aura_overlay(
+                                                    move saved_overlay,
+                                                    wf,
+                                                    aura,
+                                                )
+                                            }
+                                        }
+                                        saved_overlay = app8_unpremultiply_overlay_rgb(
+                                            move saved_overlay,
+                                        )
+                                    }
+                                    rt.automation.overlay = .Some(saved_overlay)
                                 }
                             }
                             if world_frame is .Some(base_world) {
-                                let frame = base_world
+                                let frame = base_world.clone()
                                 if ui_frame is .Some(ui_f) {
                                     frame = app8_gpu_composite_overlay(move frame, ui_f)
+                                    if rt.session.target_aura_overlay() is .Some(aura) {
+                                        frame = app8_apply_target_aura_alpha_correction(
+                                            move frame,
+                                            base_world,
+                                            aura,
+                                        )
+                                    }
                                 }
                                 if perf_frame is .Some(perf_f) {
                                     frame = app8_gpu_composite_overlay(move frame, perf_f)
@@ -2579,13 +2750,35 @@ priv fn app8_live_gpu_headless_frame(mut rt: App8LiveRuntime) -> Option<classicu
                                     rt.automation.world = .Some(f.clone())
                                 }
                                 if ui_frame is .Some(f) {
-                                    rt.automation.overlay = .Some(f.clone())
+                                    let saved_overlay = f.clone()
+                                    if rt.automation.layer == "full" {
+                                        if world_frame is .Some(wf) {
+                                            if rt.session.target_aura_overlay() is .Some(aura) {
+                                                saved_overlay = app8_bake_target_aura_overlay(
+                                                    move saved_overlay,
+                                                    wf,
+                                                    aura,
+                                                )
+                                            }
+                                        }
+                                        saved_overlay = app8_unpremultiply_overlay_rgb(
+                                            move saved_overlay,
+                                        )
+                                    }
+                                    rt.automation.overlay = .Some(saved_overlay)
                                 }
                             }
                             if world_frame is .Some(base_world) {
-                                let frame = base_world
+                                let frame = base_world.clone()
                                 if ui_frame is .Some(ui_f) {
                                     frame = app8_gpu_composite_overlay(move frame, ui_f)
+                                    if rt.session.target_aura_overlay() is .Some(aura) {
+                                        frame = app8_apply_target_aura_alpha_correction(
+                                            move frame,
+                                            base_world,
+                                            aura,
+                                        )
+                                    }
                                 }
                                 if perf_frame is .Some(perf_f) {
                                     frame = app8_gpu_composite_overlay(move frame, perf_f)

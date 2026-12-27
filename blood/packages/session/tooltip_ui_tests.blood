@@ -216,3 +216,187 @@ test "tooltip overlapping a health bar is presented above it without changing hi
     s.p5.ui.dispose(bar)
     assert !s.tooltip_over_ui()
 }
+
+priv fn tip_add_ground(
+    mut s: Session,
+    serial: u64,
+    graphic: u16,
+    x: u16,
+    y: u16,
+    z: i8,
+) -> bool {
+    let item = classicuo.world.WorldItem.new(serial)
+    item.graphic = graphic
+    item.amount = 1
+    item.x = x
+    item.y = y
+    item.z = z
+    s.state.world.add_item(move item)
+}
+
+priv fn tip_tile_point(s: Session, dx: i32, dy: i32) -> (i32, i32) {
+    let .Some(p) = s.state.world.player() else { return (0, 0) }
+    let camera = s.render_world_camera()
+    classicuo.uo_renderer.tile_center(
+        camera,
+        s.p5.ui.client_width.to_u32(),
+        s.p5.ui.client_height.to_u32(),
+        p.x.to_i32() + dx,
+        p.y.to_i32() + dy,
+        p.z.to_i32(),
+    )
+}
+
+test "tooltip stationary hover refresh handles world appear move and disappear" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.p5.features.tooltips_enabled = true
+    s.resize(640, 480)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let .Some(pl) = s.state.world.player() else {
+        assert false
+        return
+    }
+    let px = pl.x
+    let py = pl.y
+    let pz = pl.z
+    let (ix, iy) = tip_tile_point(s, 1, 0)
+    s.ui_mouse_move(ix, iy)
+    let _ = s.tick(16.0f32)
+    assert s.extras.selected_object.object_serial is .None
+    assert s.tooltip_text() is .None
+
+    // An entity appears under a stationary pointer: per-tick hit testing picks
+    // it up without any pointer_move event.
+    let first: u64 = 0x4000_1001
+    assert tip_add_ground(mut s, first, 0x0914, (px + 1), py, pz)
+    s.ctx2.opl.add(first.to_u32(), 1, "Dirt Patch", "", 0, [])
+    let _ = s.tick(16.0f32)
+    assert s.extras.selected_object.object_serial == .Some(first)
+    assert s.tooltip_text() == .Some("Dirt Patch")
+    assert !s.tooltip_visible() && !s.tooltip_ready(s.now_ms.to_u64())
+    let _ = s.tick(100.0f32)
+    assert !s.tooltip_visible()
+    let _ = s.tick(200.0f32)
+    assert s.tooltip_visible() && s.tooltip_serial() == .Some(first.to_u32())
+
+    // Replacing the hovered entity with another serial at the same tile
+    // re-arms the tooltip delay immediately (ClassicUO SetGameObject).
+    let second: u64 = 0x4000_1002
+    assert tip_add_ground(mut s, second, 0x0915, (px + 1), py, pz)
+    s.ctx2.opl.add(second.to_u32(), 1, "Treasure Chest", "", 0, [])
+    let _ = s.state.world.remove_item(first, true)
+    let _ = s.tick(16.0f32)
+    assert s.extras.selected_object.object_serial == .Some(second)
+    assert s.tooltip_text() == .Some("Treasure Chest")
+    assert s.tooltip_serial() == .Some(second.to_u32())
+    assert !s.tooltip_visible()
+    let _ = s.tick(200.0f32)
+    assert !s.tooltip_visible()
+    let _ = s.tick(100.0f32)
+    assert s.tooltip_visible()
+
+    // Entity moves away under the stationary pointer: tooltip and selection clear.
+    if s.state.world.get_item(second) is .Some(it) {
+        it.x = px + 5
+        it.y = py + 5
+        let _ = s.state.world.items.insert(second, it)
+    }
+    let _ = s.tick(16.0f32)
+    assert s.extras.selected_object.object_serial is .None
+    assert s.tooltip_text() is .None
+    assert !s.tooltip_visible()
+}
+
+test "tooltip stale control and container refresh re-resolve stationary pointer" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.p5.features.tooltips_enabled = true
+    s.resize(640, 480)
+    let _ = s.drain_outgoing()
+    let _ = s.drain_events()
+    let serial: u64 = 0x4000_2001
+    let .Some(pl) = s.state.world.player() else {
+        assert false
+        return
+    }
+    assert tip_add_ground(mut s, serial, 0x0E76, pl.x, pl.y, pl.z)
+    s.ctx2.opl.add(serial.to_u32(), 1, "Empty Bag", "", 0, [])
+
+    let first = s.p5.ui.new_hit_box(s.p5.ui.root, 100, 100, 40, 40, "")
+    s.p5.ui.set_tooltip_entity(first, serial.to_u32())
+    s.ui_mouse_move(110, 110)
+    let _ = s.tick(16.0f32)
+    assert s.p5.ui.mouse_over == .Some(first)
+    assert s.extras.selected_object.object_serial == .Some(serial)
+    assert s.tooltip_text() == .Some("Empty Bag")
+    let _ = s.tick(300.0f32)
+    assert s.tooltip_visible()
+
+    // Closing the gump control with a stationary pointer clears stale tooltip
+    // and selected object instead of leaving the last entity/gump hover behind.
+    s.p5.ui.dispose(first)
+    let _ = s.tick(16.0f32)
+    assert s.extras.selected_object.object_serial is .None
+    assert s.tooltip_text() is .None
+    assert !s.tooltip_visible()
+
+    // A refreshed control created under the same stationary pointer is
+    // re-resolved without requiring a pointer_move; its tooltip delay re-arms.
+    let second = s.p5.ui.new_hit_box(s.p5.ui.root, 100, 100, 40, 40, "")
+    s.p5.ui.set_tooltip_entity(second, serial.to_u32())
+    let _ = s.tick(16.0f32)
+    assert s.p5.ui.mouse_over == .Some(second)
+    assert s.extras.selected_object.object_serial == .Some(serial)
+    assert s.tooltip_text() == .Some("Empty Bag")
+    assert !s.tooltip_visible()
+    let _ = s.tick(200.0f32)
+    assert !s.tooltip_visible()
+    let _ = s.tick(100.0f32)
+    assert s.tooltip_visible()
+
+    // Holding a non-fixed item clears the tooltip; dropping it while stationary
+    // re-resolves the same control and re-arms the display delay.
+    s.state.cursor.item_hold.set_enabled(true)
+    s.state.cursor.item_hold.is_fixed_position = false
+    let _ = s.tick(16.0f32)
+    assert s.tooltip_text() is .None
+    assert !s.tooltip_visible()
+    s.state.cursor.item_hold.set_enabled(false)
+    let _ = s.tick(16.0f32)
+    assert s.extras.selected_object.object_serial == .Some(serial)
+    assert s.tooltip_text() == .Some("Empty Bag")
+    assert !s.tooltip_visible()
+    let _ = s.tick(200.0f32)
+    assert !s.tooltip_visible()
+    let _ = s.tick(100.0f32)
+    assert s.tooltip_visible()
+}
+
+test "adapters deny move handle message uses ascii message path" {
+    let s = Session.new(classicuo.configuration.Settings.new())
+    assert ses_stage_login(mut s, 0x1122_3344)
+    s.resize(640, 480)
+    let _ = s.drain_events()
+    let _ = s.drain_outgoing()
+    assert gmp_add_ground_item(mut s, 0x4000_0800, 0x0EED, 1000, 1000, 0)
+    assert ses_world_pick_up(mut s, 0x4000_0800, 0, false)
+    let _ = s.tick(16.0f32)
+    assert ses_world_drop_held_at(mut s, 0xFFFF, 0xFFFF, 0, 0xFFFF_FFFF)
+    let before = s.system_chat_entries().len()
+    let deny: Vec<u8> = []
+    deny.push_byte(0)
+    assert ses_inject(mut s, 0x27, deny) == 1
+    let _ = s.tick(16.0f32)
+    let entries = s.system_chat_entries()
+    assert entries.len() >= before
+    if entries.len() > 0u64 {
+        let line = entries[entries.len() - 1]
+        // C# HandleMessage defaults unicode=false; ASCII font path renders the
+        // dim yellow system line instead of bright Unicode text.
+        assert !line.is_unicode
+    } else {
+        assert false
+    }
+}

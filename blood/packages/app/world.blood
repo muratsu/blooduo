@@ -33,6 +33,10 @@ pub struct App9WorldStage {
     priv last_player_x: i32
     priv last_player_y: i32
     priv player_moving_until_ms: i64
+    /// Last non-death-screen world scene. ClassicUO's `CheckDeathScreen`
+    /// returns before `DrawWorld`, freezing the world render target while UI
+    /// and cursor continue to update; reuse the frozen world fields here.
+    priv frozen_scene: Option<classicuo.uo_renderer.UorScene>
 }
 
 pub fn App9WorldStage.new(
@@ -76,6 +80,7 @@ pub fn App9WorldStage.new_scaled(
         last_player_x: 0,
         last_player_y: 0,
         player_moving_until_ms: 0i64,
+        frozen_scene: .None,
     }
     if stage.dataset.hues_count() > 0u64 {
         let _ = stage.renderer.set_hue_lut(stage.dataset)
@@ -230,7 +235,7 @@ priv fn App9WorldStage.next_session_scene(
     s.last_player_x = px
     s.last_player_y = py
     let moving_now = snap.in_game && now_ms < s.player_moving_until_ms
-    app9_world_scene_for_session(
+    let scene = app9_world_scene_for_session(
         s.dataset,
         s.camera,
         session,
@@ -241,6 +246,36 @@ priv fn App9WorldStage.next_session_scene(
         s.height,
         moving_now,
     )
+    if session.death_screen_active() {
+        if s.frozen_scene is .Some(frozen_in) {
+            // ClassicUO `GameScene.CheckDeathScreen` draws only the death
+            // screen text and returns before DrawWorld, so the world target
+            // keeps the last pre-death frame while UI, chat and cursor update.
+            let frozen = frozen_in.clone()
+            frozen.world_frozen = true
+            frozen.gumps = scene.gumps.clone()
+            frozen.tooltip = scene.tooltip.clone()
+            frozen.world_map = scene.world_map.clone()
+            // Chat lines are UI text and keep updating; overhead/world texts
+            // stay frozen with the world.
+            let texts: Vec<classicuo.uo_renderer.UorText> = Vec.new()
+            for t in frozen.texts {
+                if t.width <= 0i64 {
+                    texts.push(t.clone())
+                }
+            }
+            for t in scene.texts {
+                if t.width > 0i64 {
+                    texts.push(t.clone())
+                }
+            }
+            frozen.texts = texts
+            return frozen
+        }
+        return scene
+    }
+    s.frozen_scene = .Some(scene.clone())
+    scene
 }
 
 pub fn App9WorldStage.render_session(
@@ -700,54 +735,6 @@ priv fn app9_apply_session_tooltip(
     scene.set_tooltip(move overlay)
 }
 
-/// Mirrors `GameScene.CheckDeathScreen`: when the player is dead and the death
-/// timer is armed, add the centered "You are dead." overlay text to the scene.
-priv fn app9_apply_session_death_screen(
-    set: classicuo.asset_set.UODataSet,
-    mut scene: classicuo.uo_renderer.UorScene,
-    session: classicuo.session.Session,
-    view_w: u32,
-    view_h: u32,
-) {
-    if !session.death_screen_active() {
-        return
-    }
-    let text = "You are dead."
-    let mut_font = 3u8
-    let (mut_tw, mut_th) = app9_text_metrics(set, mut_font, text, false)
-    if mut_tw <= 0i64 || mut_th <= 0i64 {
-        for candidate in [1u8, 0u8, 3u8] {
-            let m = app9_text_metrics(set, candidate, text, false)
-            if m.0 > 0i64 && m.1 > 0i64 {
-                mut_font = candidate
-                mut_tw = m.0
-                mut_th = m.1
-                break
-            }
-        }
-    }
-    if mut_tw <= 0i64 || mut_th <= 0i64 {
-        return
-    }
-    let tw = mut_tw
-    let font = mut_font
-    let bounds = classicuo.renderer.Rect.new(0, 0, view_w.to_i32(), view_h.to_i32())
-    let .Some(pos) = session.death_screen_overlay_position(bounds, tw.to_i32()) else {
-        return
-    }
-    scene.set_death_screen(classicuo.uo_renderer.UorDeathScreen {
-        visible: true,
-        text: text.clone(),
-        x: pos.x,
-        y: pos.y,
-        font,
-        hue: 0xFFFFu16,
-        flags: classicuo.assets.UOFONT_BLACK_BORDER,
-        align: .Left,
-        unicode: false,
-    })
-}
-
 /// Copies the session's deterministic world-map canvas into the `UorScene`
 /// screen-space overlay and re-emits its marker/mobile/coordinate text spans.
 priv fn app9_apply_session_world_map(
@@ -814,7 +801,6 @@ priv fn app9_world_scene_for_session(
         scene.map_revision = session.map_data_revision()
         if snap.in_game {
             app9_apply_session_tooltip(set, mut scene, session)
-            app9_apply_session_death_screen(set, mut scene, session, view_w, view_h)
             app9_apply_session_world_map(set, mut scene, session)
         }
         return scene
@@ -875,7 +861,9 @@ priv fn app9_world_scene_for_session(
     scene.highlight_serial = opts.highlight_serial
     scene.no_color_objects_out_of_range = opts.no_color_objects_out_of_range
     scene.enable_black_white_effect = opts.enable_black_white_effect
-    scene.player_dead = opts.player_dead
+    // ClassicUO skips world draws while CheckDeathScreen's timer is active, so
+    // the dead-world desaturation only becomes visible once the timer expires.
+    scene.player_dead = opts.player_dead && !session.death_screen_active()
     scene.view_range = opts.view_range
     scene.static_filters = .Some(session.static_filters())
     scene.static_filters_revision = session.static_filters_revision()
@@ -888,8 +876,9 @@ priv fn app9_world_scene_for_session(
     scene.use_lights = light.use_lights || light.use_alt_lights
     scene.ambient_light = light.ambient
     scene.draw_lights = set.lights_loaded() && scene.use_lights
-    let bright = (opts.terrain_shadows_level.to_f32() * 0.1f32)
-    scene.brightlight = if bright > 1.0f32 { 1.0f32 } else if bright < 0.0f32 { 0.0f32 } else { bright }
+    // ClassicUO passes `TerrainShadowsLevel * 0.1f` straight to the shader
+    // (default 15 -> 1.5; profile slider range 5..25 -> 0.5..2.5).
+    scene.brightlight = opts.terrain_shadows_level.to_f32() * 0.1f32
     // Animated statics offsets from the session manager (`graphic + offset`).
     scene.clear_animated_static_offsets()
     for off in session.render_animated_static_offsets() {
@@ -1021,6 +1010,9 @@ priv fn app9_world_scene_for_session(
         )
         e.hue = it.hue
         e.partial_hue = it.is_partial_hue
+        e.light_id = it.light_id
+        e.direction = it.direction
+        e.amount = it.amount
         e.off_x = it.offset_x
         e.off_y = it.offset_y
         e.off_z = it.offset_z
@@ -1055,7 +1047,7 @@ priv fn app9_world_scene_for_session(
             m.z,
             m.graphic,
         )
-        e.hue = m.hue
+        e.hue = classicuo.uo_renderer.uor_mobile_effective_body_hue(set, m.graphic, m.hue)
         e.mobile_override_hue = m.override_hue
         e.is_dead = m.is_dead
         e.is_human = m.is_human
@@ -1184,7 +1176,7 @@ priv fn app9_world_scene_for_session(
             }
         }
     }
-    let journal = session.render_chat_tail(6u64)
+    let journal = session.render_chat_tail(classicuo.gumps.G5_CHAT_MAX_LINES)
     if journal.len() > 0u64 {
         // SystemChatControl creates each line with RenderedText.Create(maxWidth: 320).
         let wrap_w = 320i64
@@ -1225,7 +1217,6 @@ priv fn app9_world_scene_for_session(
         }
     }
     app9_apply_session_tooltip(set, mut scene, session)
-    app9_apply_session_death_screen(set, mut scene, session, view_w, view_h)
     app9_apply_session_world_map(set, mut scene, session)
     scene
 }

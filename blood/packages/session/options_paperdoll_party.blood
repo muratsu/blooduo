@@ -2244,67 +2244,142 @@ pub fn ses_paperdoll_update_selected_from_control(mut s: Session, ctrl: u64) {
 }
 
 pub fn ses_paperdoll_mouse_move(mut s: Session, x: i32, y: i32) {
+    // Hover/selection is resolved from the current pointer on every update (and
+    // immediately by `Session.ui_mouse_move`), mirroring ClassicUO where the
+    // world hit test runs during each DrawWorld rather than only on pointer moves.
     s.extras.selected_object.mouse_x = x
     s.extras.selected_object.mouse_y = y
-    if s.p5.ui.mouse_over is .Some(ctrl) {
-        let found: Option<u64> = .None
-        if ctrl < s.p5.ui.controls.len() && !s.p5.ui.controls[ctrl].is_disposed {
-            let local = s.p5.ui.controls[ctrl].local_serial.to_u64()
-            if local != 0 && s.state.world.get_item(local) is .Some(_) {
-                found = .Some(local)
-            }
-        }
-        s.extras.world_hover_pending = false
-        s.extras.selected_object.object_serial = found
-        // Refresh paperdolls while a held item may show a preview or when hover changes.
-        if s.state.cursor.item_hold.is_enabled() {
-            ses3_refresh_all_paperdolls(mut s)
-        }
-        return
-    }
-    if s.p5.ui.mouse_over is .None && s.phase == .InGame {
-        // Defer the world hit test until the next tick's Draw equivalent so
-        // tooltip/highlight state matches ClassicUO's one-update camera lag.
-        s.extras.world_hover_pending = true
-        s.extras.world_hover_x = x
-        s.extras.world_hover_y = y
-        return
-    }
     s.extras.world_hover_pending = false
-    s.extras.selected_object.object_serial = .None
-    if s.state.cursor.item_hold.is_enabled() {
-        ses3_refresh_all_paperdolls(mut s)
+}
+
+priv fn ses3_control_hover_serial(s: Session, ctrl: u64) -> Option<u64> {
+    if ctrl >= s.p5.ui.controls.len() {
+        return .None
     }
+    let c = s.p5.ui.controls[ctrl]
+    if c.is_disposed || !c.is_visible {
+        return .None
+    }
+    // Container item controls and PaperDoll equipment expose their entity
+    // through the control tooltip; prefer that so a rebuilt control keeps its
+    // serial even if local_serial was not copied.
+    if c.tooltip is .Some(data) && data.kind == .Entity {
+        let serial = data.entity.to_u64()
+        if s.state.world.get_item(serial) is .Some(_)
+            || s.state.world.get_mobile(serial) is .Some(_)
+        {
+            return .Some(serial)
+        }
+    }
+    let local = c.local_serial.to_u64()
+    if local != 0
+        && (s.state.world.get_item(local) is .Some(_)
+            || s.state.world.get_mobile(local) is .Some(_))
+    {
+        return .Some(local)
+    }
+    // HealthBarGump children have no serial; ClassicUO's HealthBar OnMouseOver
+    // selects the entity carried by the owning HealthBar gump.
+    let cur = ctrl
+    let guard: i32 = 0
+    while cur < s.p5.ui.controls.len() && guard < 32 {
+        let cc = s.p5.ui.controls[cur]
+        if cc.kind == .Gump && cc.gump_type == .HealthBar {
+            let serial = cc.local_serial.to_u64()
+            if serial != 0
+                && (s.state.world.get_item(serial) is .Some(_)
+                    || s.state.world.get_mobile(serial) is .Some(_))
+            {
+                return .Some(serial)
+            }
+            break
+        }
+        if cc.parent is .Some(p) {
+            if p == s.p5.ui.root { break }
+            cur = p
+        } else {
+            break
+        }
+    }
+    .None
 }
 
 pub fn ses_apply_pending_world_hover(mut s: Session) {
-    if !s.extras.world_hover_pending {
-        return
-    }
     s.extras.world_hover_pending = false
-    let x = s.extras.world_hover_x
-    let y = s.extras.world_hover_y
-    if s.phase != .InGame || s.p5.ui.mouse_over is .Some(_) {
+    let x = s.p5.ui.mouse_position.x
+    let y = s.p5.ui.mouse_position.y
+    let prev_serial = s.extras.selected_object.object_serial
+    let prev_x = s.extras.selected_object.mouse_x
+    let prev_y = s.extras.selected_object.mouse_y
+    s.extras.selected_object.mouse_x = x
+    s.extras.selected_object.mouse_y = y
+    if s.phase != .InGame {
+        let _ = Session.update_tooltip(mut s, s.now_ms.to_u64())
         return
     }
-    let found: Option<u64> = .None
-    if s.world_hit_test(x, y) is .Some(hit) {
-        if hit.serial != 0 && !hit.is_ground {
-            if s.state.world.get_item(hit.serial) is .Some(_) || s.state.world.get_mobile(hit.serial) is .Some(_) {
-                found = .Some(hit.serial)
+    // UIManager.Update resolves MouseOverControl every frame. Re-resolve when a
+    // gump/item control disappeared or appeared under a stationary pointer
+    // (container refresh, gump close) while UI is not capturing/dragging.
+    if s.p5.ui.capture is .None && s.p5.ui.dragging is .None {
+        let hit = s.p5.ui.hit_test(x, y)
+        if hit != s.p5.ui.mouse_over {
+            s.p5.ui.mouse_move(x, y)
+        }
+    }
+    let over = s.p5.ui.mouse_over
+    if over is .Some(ctrl) {
+        s.extras.selected_object.object_serial = ses3_control_hover_serial(s, ctrl)
+    } else {
+        let world_ok = s.p5.ui.capture is .None
+            && s.p5.ui.dragging is .None
+            && !s.ui_manager.is_dragging
+            && !s.ui_manager.is_modal_open
+            && (x >= 0 && y >= 0)
+            && (s.p5.ui.client_width <= 0 || x < s.p5.ui.client_width)
+            && (s.p5.ui.client_height <= 0 || y < s.p5.ui.client_height)
+        if !world_ok {
+            s.extras.selected_object.object_serial = .None
+        } else if s.death_screen_active() {
+            // ClassicUO GameScene.Draw returns before DrawWorld while the death
+            // screen is active, so world hover/SelectedObject is not
+            // re-evaluated; leaving/re-entering the world resumes normal hover
+            // and re-arms the tooltip delay on the first post-death selection.
+        } else {
+            let found: Option<u64> = .None
+            // Prefer the live entity/mobile state for hover selection so items
+            // that appeared or moved this tick are picked before the next
+            // render exchanges its pick frame.
+            let saved_pick_width = s.world_picks.width
+            s.world_picks.width = 0u32
+            let live_hit = s.world_hit_test(x, y)
+            s.world_picks.width = saved_pick_width
+            if live_hit is .Some(hit) {
+                if hit.serial != 0 && !hit.is_ground {
+                    if s.state.world.get_item(hit.serial) is .Some(_)
+                        || s.state.world.get_mobile(hit.serial) is .Some(_)
+                    {
+                        found = .Some(hit.serial)
+                    }
+                }
+            }
+            s.extras.selected_object.object_serial = found
+            if found is .None {
+                if s.extras.delayed_click.is_enabled && s.extras.delayed_click.last_mouse_x != x {
+                    // keep the pending click until its timer expires
+                }
             }
         }
     }
-    s.extras.selected_object.object_serial = found
-    if found is .None {
-        if s.extras.delayed_click.is_enabled && s.extras.delayed_click.last_mouse_x != x {
-            // keep the pending click until its timer expires
-        }
-    }
     // Refresh paperdolls while a held item may show a preview or when hover changes.
-    if s.state.cursor.item_hold.is_enabled() {
+    if s.state.cursor.item_hold.is_enabled()
+        && (prev_serial != s.extras.selected_object.object_serial
+            || prev_x != x || prev_y != y)
+    {
         ses3_refresh_all_paperdolls(mut s)
     }
+    // ClassicUO draws the tooltip after DrawWorld in the same frame, so the
+    // controller must see this tick's selection and re-arm its delay here.
+    let _ = Session.update_tooltip(mut s, s.now_ms.to_u64())
 }
 
 pub fn ses_paperdoll_entry(s: Session, gump: u64, target: u64) -> Option<classicuo.ui.PaperDollEquipmentEntry> {

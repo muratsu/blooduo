@@ -61,6 +61,48 @@ class LaboratoryTests(unittest.TestCase):
         frames[1]["events"] = [{"step": 0, "op": "pointer_move"}]
         self.assertFalse(lab.needs_pre_input_image(frames, 0, [149, 0], 1))
 
+    def test_trace_rotation_stays_well_below_row_limit(self):
+        self.assertLess(lab.TRACE_ROTATE_ROWS, lab.TRACE_ROW_LIMIT)
+        self.assertLessEqual(lab.TRACE_ROTATE_ROWS, 1024)
+        self.assertFalse(lab.trace_rotation_needed(0, 2000))
+        self.assertFalse(lab.trace_rotation_needed(100))
+        self.assertTrue(lab.trace_rotation_needed(lab.TRACE_ROTATE_ROWS))
+        self.assertTrue(lab.trace_rotation_needed(400, 200))
+        self.assertFalse(lab.trace_rotation_needed(400, 10))
+        self.assertEqual(lab.trace_frame_projection([0, 1, 0], []), 2)
+        self.assertEqual(
+            lab.trace_frame_projection([13, 17], [{"op": "pointer_down"}]),
+            8,
+        )
+        stable_state = {
+            "held": False,
+            "targeting": False,
+            "target": {"active": False},
+        }
+        stable_obs = {"held_item": None, "dragging": None, "target_cursor": None}
+        self.assertTrue(lab.trace_stable(stable_obs, stable_state))
+        self.assertTrue(
+            lab.trace_stable(
+                stable_obs | {"target_cursor": 0}, stable_state
+            )
+        )
+        for field, value in (
+            ("held", True),
+            ("targeting", True),
+            ("target", {"active": True}),
+        ):
+            self.assertFalse(
+                lab.trace_stable(stable_obs, stable_state | {field: value})
+            )
+        for field, value in (
+            ("held_item", {"serial": 1}),
+            ("dragging", 7),
+            ("target_cursor", 3),
+        ):
+            self.assertFalse(
+                lab.trace_stable(stable_obs | {field: value}, stable_state)
+            )
+
     def test_reject_invalid_capture(self):
         for field, value in (
             ("steps", [1]),

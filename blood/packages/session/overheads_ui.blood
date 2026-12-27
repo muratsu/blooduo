@@ -61,6 +61,40 @@ priv fn oh_mobile_mounted(s: Session, m: classicuo.world.WorldMobile) -> bool {
     false
 }
 
+/// ClassicUO `Arts.GetRealArtBounds(Graphic).Height`: bounds of non-transparent
+/// pixels (`maxY - minY`) in the decoded static art. Item overhead/name anchors
+/// use this, not the full texture height.
+priv fn oh_real_art_bounds_height(s: Session, graphic: u16) -> i32 {
+    if s.dataset is .Some(ds) {
+        let info = ds.art_static(graphic.to_u64())
+        if !info.is_empty() && info.width() > 0u64 && info.height() > 0u64 {
+            let w = info.width()
+            let h = info.height()
+            let pixels = info.pixels()
+            let min_y: u64 = h
+            let max_y: u64 = 0
+            let has_pixel = false
+            let i: u64 = 0
+            while i < pixels.len() {
+                if pixels[i] != 0u32 {
+                    let y = i / w
+                    if y < min_y { min_y = y }
+                    if !has_pixel || y > max_y { max_y = y }
+                    has_pixel = true
+                }
+                i += 1u64
+            }
+            if has_pixel && max_y >= min_y {
+                return (max_y - min_y).to_i32()
+            }
+        }
+    }
+    if s.art_size(graphic, false) is .Some(size) {
+        return size.1
+    }
+    0
+}
+
 pub fn ses_overhead_mobile_snapshot(
     s: Session,
     serial: u32,
@@ -92,8 +126,9 @@ pub fn ses_overhead_mobile_snapshot(
     e.z = m.z.to_i32()
     e.distance = oh_distance(s, m.x.to_i32(), m.y.to_i32())
     let (rx, ry) = oh_screen_anchor(s, m.x.to_i32(), m.y.to_i32(), m.z.to_i32())
-    e.real_screen_x = rx
-    e.real_screen_y = ry
+    // NameOverheadGump.AddToRenderLists adds +22 to RealScreenPosition.
+    e.real_screen_x = rx - 22
+    e.real_screen_y = ry - 22
     e.offset_x = 0.0f32
     e.offset_y = 0.0f32
     e.offset_z = 0.0f32
@@ -166,11 +201,10 @@ pub fn ses_overhead_item_snapshot(
     e.z = it.z.to_i32()
     e.distance = oh_distance(s, it.x.to_i32(), it.y.to_i32())
     let (rx, ry) = oh_screen_anchor(s, it.x.to_i32(), it.y.to_i32(), it.z.to_i32())
-    e.real_screen_x = rx
-    e.real_screen_y = ry
-    if s.art_size(it.graphic, false) is .Some(size) {
-        e.art_bounds_height = size.1
-    }
+    // NameOverheadGump.AddToRenderLists adds +22 to RealScreenPosition.
+    e.real_screen_x = rx - 22
+    e.real_screen_y = ry - 22
+    e.art_bounds_height = oh_real_art_bounds_height(s, it.graphic)
     e.object_handles_status = status
     .Some(e)
 }
@@ -612,22 +646,7 @@ pub fn ses_overhead_refresh_name(mut s: Session, serial: u32, name: str) {
 
 priv fn oh_health_bar_entity(s: Session, serial: u32) -> Option<classicuo.gumps.HealthBarEntity> {
     if classicuo.game.is_mobile(serial) {
-        if s.state.world.mobiles.get_cloned(serial.to_u64()) is .Some(m) {
-            let e = classicuo.gumps.HealthBarEntity.new(serial, m.name.clone())
-            e.is_destroyed = m.is_destroyed
-            e.hits = m.hits
-            e.hits_max = m.hits_max
-            e.is_mobile = true
-            e.notoriety_flag = m.notoriety
-            e.is_dead = m.is_dead
-            e.in_war_mode = m.in_war_mode
-            e.is_renamable = m.is_renamable
-            e.is_player = s.state.world.player_serial == .Some(serial.to_u64())
-            if s.state.mobile_extras.get_cloned(serial) is .Some(extra) {
-                e.is_poisoned = extra.is_sa_poisoned
-            }
-            return .Some(e)
-        }
+        return ses_hud_health_entity(s, serial.to_u64())
     }
     if s.state.world.items.get_cloned(serial.to_u64()) is .Some(it) {
         let e = classicuo.gumps.HealthBarEntity.new(serial, "")
@@ -1080,6 +1099,70 @@ priv fn oh_text_width(s: Session, font: u8, text: str, unicode: bool) -> i32 {
     text.len().to_i32() * OVERHEAD_TEXT_CHAR_WIDTH
 }
 
+/// Mirrors MessageManager.CreateMessage + RenderedText wrapping for long overhead
+/// text: when GetWidth exceeds 200 px, width becomes GetWidthEx(200), then the
+/// text is wrapped again at that width and rendered with the resulting line breaks.
+priv fn oh_wrap_overhead_text(
+    s: Session,
+    font: u8,
+    text: str,
+    unicode: bool,
+    max_width: i32,
+) -> (str, i32, i32, i64) {
+    let wrapped = text.clone()
+    let out_w: i32 = 0
+    let out_h: i32 = 0
+    let line_count: i64 = 0
+    if s.dataset is .Some(ds) {
+        if ds.fonts_view() is .Some(fonts) {
+            let flags = classicuo.assets.UOFONT_BLACK_BORDER
+            let mut_max: i64 = 0
+            if unicode {
+                mut_max = fonts.get_width_ex_unicode(font, text, max_width.to_i64(), .Left, flags)
+            } else {
+                mut_max = fonts.get_width_ex_ascii(font, text, max_width.to_i64(), .Left, flags)
+            }
+            if mut_max <= 0 {
+                mut_max = max_width.to_i64()
+            }
+            let info_opt = if unicode {
+                fonts.get_info_unicode_plain_read(font, text, .Left, flags, mut_max)
+            } else {
+                fonts.get_info_ascii(font, text, .Left, flags, mut_max)
+            }
+            if info_opt is .Some(info) {
+                let lines_arr = info.lines()
+                let count = lines_arr.len().to_i64()
+                if count > 0 {
+                    let built = ""
+                    let total_h: i64 = 0
+                    for li in 0..lines_arr.len() {
+                        let line = lines_arr[li]
+                        if li > 0 {
+                            built.push("\n")
+                        }
+                        let line_text = ""
+                        for it in line.data() {
+                            let ch = it.item()
+                            if ch >= 32u32 {
+                                line_text.push_scalar(ch)
+                            }
+                        }
+                        built.push(line_text.trim_end())
+                        total_h += line.max_height()
+                    }
+                    wrapped = built
+                    // RenderedText.Width = wrapped width + 4.
+                    out_w = (mut_max + 4i64).to_i32()
+                    out_h = (total_h + if unicode { 4i64 } else { 0i64 }).to_i32()
+                    line_count = count
+                }
+            }
+        }
+    }
+    (wrapped, out_w, out_h, line_count)
+}
+
 priv fn oh_text_object_from_message(
     mut s: Session,
     parent: Option<u64>,
@@ -1105,8 +1188,22 @@ priv fn oh_text_object_from_message(
         mut_lines = ((raw_width + OVERHEAD_MAX_TEXT_WIDTH - 1) / OVERHEAD_MAX_TEXT_WIDTH).to_i64()
         if mut_lines < 1 { mut_lines = 1 }
     }
+    let mut_text = text.clone()
+    let wrapped_w: i32 = 0
+    let wrapped_h: i32 = 0
+    let wrapped_lines: i64 = 0
+    if raw_width > OVERHEAD_MAX_TEXT_WIDTH && OVERHEAD_MAX_TEXT_WIDTH > 0 {
+        let res = oh_wrap_overhead_text(s, mut_font, text, mut_unicode, OVERHEAD_MAX_TEXT_WIDTH)
+        if res.3 > 0 {
+            mut_text = res.0.clone()
+            wrapped_w = res.1
+            wrapped_h = res.2
+            wrapped_lines = res.3
+        }
+    }
+    let ttl_lines = if wrapped_lines > 0 { wrapped_lines } else { mut_lines }
     let ttl = classicuo.game.calculate_time_to_live(
-        mut_lines,
+        ttl_lines,
         s.profile.speech_delay.to_i32(),
         s.profile.scale_speech_delay,
         s.now_ms,
@@ -1122,8 +1219,11 @@ priv fn oh_text_object_from_message(
     obj.y = s.p5.ui.mouse_position.y
     obj.rendered_present = true
     obj.rendered_width = if width < 1 { 1 } else { width }
-    obj.rendered_height = (mut_lines * OVERHEAD_TEXT_LINE_HEIGHT.to_i64()).to_i32()
-    if s.dataset is .Some(ds) {
+    obj.rendered_height = (ttl_lines * OVERHEAD_TEXT_LINE_HEIGHT.to_i64()).to_i32()
+    if wrapped_lines > 0 && wrapped_w > 0 && wrapped_h > 0 {
+        obj.rendered_width = wrapped_w
+        obj.rendered_height = wrapped_h
+    } else if s.dataset is .Some(ds) {
         let metrics = if mut_unicode { ds.unicode_text_metrics(mut_font, text) } else { ds.ascii_text_metrics(mut_font, text) }
         if raw_width <= OVERHEAD_MAX_TEXT_WIDTH {
             if metrics.0 > 0 {
@@ -1140,7 +1240,7 @@ priv fn oh_text_object_from_message(
     obj.rendered_destroyed = false
     obj.created_seq = s.world_text_sequence
     s.world_text_sequence += 1u64
-    obj.text = text.clone()
+    obj.text = mut_text
     obj.font = mut_font
     obj.unicode = mut_unicode
     .Some(obj)
@@ -1477,7 +1577,6 @@ priv fn oh_cache_body_height(mut s: Session, serial: u64) {
 }
 
 priv fn oh_text_anchor_for_serial(s: Session, key: u64) -> Option<(i32, i32)> {
-    let extra_y: i32 = if classicuo.game.is_item(key.to_u32()) { 22 } else { 44 }
     if s.state.world.mobiles.get_cloned(key) is .Some(m) {
         let (rx, ry) = oh_screen_anchor(s, m.x.to_i32(), m.y.to_i32(), m.z.to_i32())
         // oh_screen_anchor already returns the tile center.
@@ -1487,8 +1586,10 @@ priv fn oh_text_anchor_for_serial(s: Session, key: u64) -> Option<(i32, i32)> {
     }
     if s.state.world.items.get_cloned(key) is .Some(it) {
         let (rx, ry) = oh_screen_anchor(s, it.x.to_i32(), it.y.to_i32(), it.z.to_i32())
-        let art_half = if s.art_size(it.graphic, false) is .Some(size) { size.1 >> 1 } else { 0 }
-        return .Some((rx + 22, ry - art_half + extra_y))
+        // Item.UpdateTextCoordsV cancels RealScreenPosition's -22 with +22 and
+        // centers vertically on the real (non-transparent) art bounds height.
+        let bounds_half = oh_real_art_bounds_height(s, it.graphic) >> 1
+        return .Some((rx, ry - bounds_half))
     }
     .None
 }

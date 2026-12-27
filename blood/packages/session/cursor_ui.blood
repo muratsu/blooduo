@@ -168,30 +168,98 @@ priv fn ses_draw_held_item(s: Session, mut tree: classicuo.ui.Ui) {
     tree.controls[id].accept_mouse_input = false
     tree.controls[id].can_move = false
     if hold.has_alpha { tree.controls[id].alpha = 0.6f32 }
-    if hold.is_fixed_position { return }
-    // Match the exact destination check used by mouse-up. The badge also
-    // distinguishes the two states by shape for red/green color blindness.
-    let valid = s.item_drop_target(mouse.x, mouse.y) is .Some(_)
-    let bx = x + 12
-    let by = y + 10
-    ses_overlay_line(mut tree, bx, by, 13, 13, 0xE0101010)
-    let tint: u32 = if valid { 0xFF69E88B } else { 0xFF595EFF }
-    ses_overlay_line(mut tree, bx + 2, by + 5, 9, 3, tint)
-    if valid { ses_overlay_line(mut tree, bx + 5, by + 2, 3, 9, tint) }
 }
 
-priv fn ses_draw_target(s: Session, mut tree: classicuo.ui.Ui) {
+/// ClassicUO's targeting cursor feedback is `GameCursor`'s `Aura(30)` texture
+/// (`GameCursor.Draw`): a 60x60 radial white-opacity disc centered at the
+/// pointer and shifted up 5px, hue-translated by `TargetType`. Blood's native
+/// window cursor still draws the cursor art itself; this presentation layer
+/// covers the screenshot/headless path where only the scene is captured.
+pub fn ses_target_aura_pixels(s: Session, hue: u16) -> Vec<u32> {
+    let radius = classicuo.world.TARGET_CURSOR_AURA_RADIUS
+    let size = radius * 2
+    let out = Vec.with_capacity(size.to_u64() * size.to_u64())
+    for y in 0..size {
+        for x in 0..size {
+            let p = classicuo.game.aura_pixel(radius, x, y)
+            let alpha = (std.f32.clamp(p.a, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+            if alpha == 0u8 {
+                out.push(0u32)
+                continue
+            }
+            // ShaderHueTranslator samples the hue LUT with the texture's grey
+            // channel (Color.White * opacity, so r == opacity) and picks the
+            // gradient column for that value. hue 0 uses raw white shading.
+            let gray = alpha.to_f32() / 255.0f32
+            let index = (gray * 32.0f32).to_i32()
+            if index < 0 { index = 0 }
+            if index > 31 { index = 31 }
+            let r = alpha
+            let g = alpha
+            let b = alpha
+            if hue != 0 {
+                if s.dataset is .Some(ds) {
+                    if ds.hue_gradient_rgba(hue, index.to_u8()) is .Some(rgba) {
+                        r = rgba[0]
+                        g = rgba[1]
+                        b = rgba[2]
+                    }
+                }
+            }
+            out.push(
+                (alpha.to_u32() << 24)
+                    | (b.to_u32() << 16)
+                    | (g.to_u32() << 8)
+                    | r.to_u32(),
+            )
+        }
+    }
+    out
+}
+
+/// Placement and premultiplied RGBA pixels for the targeting cursor aura when
+/// `Session.presentation_ui` would add it. Exposed so overlay compositing can
+/// mirror ClassicUO's UI-render-target alpha behavior for the aura layer.
+pub struct TargetAuraOverlay {
+    pub left: i32
+    pub top: i32
+    pub size: i32
+    pub pixels: Vec<u32>
+}
+
+pub fn Session.target_aura_overlay(s: Session) -> Option<TargetAuraOverlay> {
+    if s.phase != .InGame { return .None }
+    if !s.state.world.target.is_targeting { return .None }
+    if !s.profile.aura_on_mouse { return .None }
+    let mouse = s.p5.ui.mouse_position
+    let radius = classicuo.world.TARGET_CURSOR_AURA_RADIUS
+    let hue = classicuo.world.target_cursor_aura_hue(s.state.world.target.targeting_type)
+    .Some(TargetAuraOverlay {
+        left: mouse.x - radius,
+        top: mouse.y - radius + classicuo.world.TARGET_CURSOR_AURA_Y_BUMP,
+        size: radius * 2,
+        pixels: ses_target_aura_pixels(s, hue),
+    })
+}
+
+priv fn ses_draw_target_aura(s: Session, mut tree: classicuo.ui.Ui) {
+    if !s.profile.aura_on_mouse { return }
     let mouse = tree.mouse_position
-    let color: u32 = match s.state.world.target.targeting_type {
-        .Harmful => 0xFF5050FF,
-        .Beneficial => 0xFF72EC82,
-        _ => 0xFF9CE9FF,
-    }
-    // Preserve the center and native cursor hot spot.
-    for d in [-16i32, 10i32] {
-        ses_overlay_line(mut tree, mouse.x + d, mouse.y - 1, 7, 2, color)
-        ses_overlay_line(mut tree, mouse.x - 1, mouse.y + d, 2, 7, color)
-    }
+    let radius = classicuo.world.TARGET_CURSOR_AURA_RADIUS
+    let size = radius * 2
+    let hue = classicuo.world.target_cursor_aura_hue(s.state.world.target.targeting_type)
+    let pixels = ses_target_aura_pixels(s, hue)
+    let left = mouse.x - radius
+    let top = mouse.y - radius + classicuo.world.TARGET_CURSOR_AURA_Y_BUMP
+    let id = tree.new_bitmap_pic(tree.root, left, top, size, size)
+    let _ = tree.set_bitmap_pixels(id, size, size, pixels)
+    tree.controls[id].accept_mouse_input = false
+    tree.controls[id].can_move = false
+    tree.controls[id].is_visible = true
+}
+
+priv fn ses_draw_target_range(s: Session, mut tree: classicuo.ui.Ui) {
+    let mouse = tree.mouse_position
     if !s.profile.show_target_range_indicator || s.p5.ui.hit_test(mouse.x, mouse.y) is .Some(_) {
         return
     }
@@ -206,8 +274,11 @@ pub fn Session.presentation_ui(s: Session) -> classicuo.ui.Ui {
     let tree = s.ui_tree()
     if s.phase != .InGame { return tree }
     if s.game.is_selection_active { ses_draw_bar_selection(s, mut tree) }
+    if s.state.world.target.is_targeting {
+        ses_draw_target_aura(s, mut tree)
+        ses_draw_target_range(s, mut tree)
+    }
     ses_draw_overlay_tooltip(s, mut tree)
     if s.state.cursor.item_hold.is_enabled() { ses_draw_held_item(s, mut tree) }
-    if s.state.world.target.is_targeting { ses_draw_target(s, mut tree) }
     tree
 }

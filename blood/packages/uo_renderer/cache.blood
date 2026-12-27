@@ -27,6 +27,7 @@ pub struct UorStaticSprite {
     pub hue: u16 = 0
     pub partial_hue: bool = false
     pub alpha: u8 = 255
+    pub has_light: bool = false
     pub light_id: u8 = 0
 }
 
@@ -135,6 +136,7 @@ pub struct UorAssetCache {
     priv lights: Map<u64, UorCachedTexture>
     priv texts: Map<str, UorCachedTexture>
     priv anims: Map<u64, Vec<UorMobileFrame>>
+    priv corpse_anims: Map<u64, Vec<UorMobileFrame>>
     priv missing_anims: Set<u64>
     priv missing_texmaps: Set<u64>
     priv black_tex: Option<UorCachedTexture>
@@ -150,6 +152,22 @@ pub struct UorAssetCache {
     priv light_atlas: UorAtlas
     priv text_atlas: UorAtlas
     priv fade_alpha: Map<u64, u8>
+    /// Mirrors `GameScene._alphaTimer`/`_alphaChanged`: alpha fades advance at
+    /// most once per `Constants.ALPHA_TIME` (20ms) when the clock has passed
+    /// the timer, not once per draw call.
+    priv fade_clock_ready: bool
+    priv fade_alpha_timer: u64
+    priv fade_changed: bool
+    /// `GameScene.PrepareLightsRendering` clears the light target and returns
+    /// early while dead, leaving `_lightCount` to keep accumulating lights;
+    /// the first alive frame draws that stale (saturated) light list once.
+    priv dead_lights_off_prev: bool
+    /// ClassicUO `GameScene._lights` collection is consumed by the next frame's
+    /// `PrepareLightsRendering` (one-frame lag) and accumulates up to 100 while
+    /// dead lights are disabled.
+    priv light_queue: Vec<UorLight>
+    priv light_queue_ready: bool
+    priv last_drawn_lights: Vec<UorLight>
     priv static_chunks: Map<u64, Vec<UorStaticSprite>>
     priv static_chunk_order: Vec<u64>
     priv static_chunk_order_head: u64
@@ -181,6 +199,7 @@ pub fn UorAssetCache.new() -> UorAssetCache {
         lights: Map.new(),
         texts: Map.new(),
         anims: Map.new(),
+        corpse_anims: Map.new(),
         missing_anims: Set.new(),
         missing_texmaps: Set.new(),
         black_tex: .None,
@@ -196,6 +215,13 @@ pub fn UorAssetCache.new() -> UorAssetCache {
         light_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
         text_atlas: UorAtlas.new(UOR_ATLAS_SIZE),
         fade_alpha: Map.new(),
+        fade_clock_ready: false,
+        fade_alpha_timer: 0u64,
+        fade_changed: true,
+        dead_lights_off_prev: false,
+        light_queue: Vec.new(),
+        light_queue_ready: false,
+        last_drawn_lights: Vec.new(),
         static_chunks: Map.new(),
         static_chunk_order: Vec.new(),
         static_chunk_order_head: 0u64,
@@ -250,8 +276,23 @@ pub fn UorAssetCache.stats(c: UorAssetCache) -> UorCacheStats {
     }
 }
 
+/// Mirrors `GameScene.FillGameObjectList`'s `_alphaChanged` gate. `now_ms` is
+/// the replay/game clock; the first frame always counts as changed (ClassicUO
+/// starts its timer at 0 with Time.Ticks > 0), then a change occurs only when
+/// `now_ms` strictly exceeds the prior timer, which is reset to `now_ms + 20`.
+pub fn UorAssetCache.advance_fade_clock(mut c: UorAssetCache, now_ms: u64) -> bool {
+    let changed = !c.fade_clock_ready || c.fade_alpha_timer < now_ms
+    if changed {
+        c.fade_alpha_timer = now_ms + classicuo.game.ALPHA_TIME.to_u64()
+    }
+    c.fade_clock_ready = true
+    c.fade_changed = changed
+    changed
+}
+
 /// Steps one cached per-sprite alpha toward `target` by 25 (ClassicUO
-/// `CalculateAlpha`). With `animate` false the target is applied immediately.
+/// `CalculateAlpha`) when the alpha clock changed. With `animate` false the
+/// target is applied immediately.
 pub fn UorAssetCache.step_fade_alpha(
     mut c: UorAssetCache,
     key: u64,
@@ -261,6 +302,8 @@ pub fn UorAssetCache.step_fade_alpha(
     let current = c.fade_alpha.get_cloned(key) ?? 255u8
     let next = if !animate {
         target
+    } else if !c.fade_changed {
+        current
     } else if current > target {
         let v = if current > 25u8 { current - 25u8 } else { 0u8 }
         if v < target { target } else { v }
@@ -276,6 +319,123 @@ pub fn UorAssetCache.step_fade_alpha(
         let _ = c.fade_alpha.insert(key, next)
     }
     next
+}
+
+/// Foliage alpha uses `AlphaHue` starting at 0 in ClassicUO: active foliage
+/// climbs to `FOLIAGE_ALPHA` within four alpha ticks (so by the first rendered
+/// frame it is already at the faded value), while inactive foliage starts
+/// opaque. Keep the 255 entry so a later activation fades down from opaque.
+pub fn UorAssetCache.step_foliage_alpha(
+    mut c: UorAssetCache,
+    key: u64,
+    active: bool,
+    animate: bool,
+) -> u8 {
+    let target: u8 = if active {
+        classicuo.game.FOLIAGE_ALPHA
+    } else {
+        255u8
+    }
+    let current = match c.fade_alpha.get_cloned(key) {
+        .Some(v) => v,
+        .None => {
+            if active { target } else { 255u8 }
+        },
+    }
+    let next = if !animate {
+        target
+    } else if !c.fade_changed {
+        current
+    } else if current > target {
+        let v = if current > 25u8 { current - 25u8 } else { 0u8 }
+        if v < target { target } else { v }
+    } else if current < target {
+        let v = if current < 230u8 { current + 25u8 } else { 255u8 }
+        if v > target { target } else { v }
+    } else {
+        current
+    }
+    let _ = c.fade_alpha.insert(key, next)
+    next
+}
+
+/// Returns true on the first frame after the dead black-and-white lights-off
+/// state, when ClassicUO draws the stale accumulated light list once.
+pub fn UorAssetCache.take_dead_light_transition(
+    mut c: UorAssetCache,
+    dead_lights_off: bool,
+) -> bool {
+    let was = c.dead_lights_off_prev
+    c.dead_lights_off_prev = dead_lights_off
+    !dead_lights_off && was
+}
+
+priv fn uor_lights_capped_add(mut out: Vec<UorLight>, add: Vec<UorLight>) {
+    for l in add {
+        if out.len() >= classicuo.assets.MAX_LIGHTS_DATA_INDEX_COUNT {
+            break
+        }
+        out.push(l)
+    }
+}
+
+/// Returns the sprite-light list used by this frame's lightmap pass and advances
+/// ClassicUO's one-frame `_lights` lag/accumulation state. `frozen` repeats the
+/// last rendered light list while the death-screen timer freezes the world;
+/// `dead` appends current lights up to 100 without consuming them.
+pub fn UorAssetCache.next_lightmap_lights(
+    mut c: UorAssetCache,
+    current: Vec<UorLight>,
+    dead: bool,
+    frozen: bool,
+) -> Vec<UorLight> {
+    if frozen {
+        return c.last_drawn_lights.clone()
+    }
+    if dead {
+        if !c.light_queue_ready {
+            c.light_queue = Vec.new()
+            c.light_queue_ready = true
+        }
+        if current.len() > 0u64 && c.light_queue.len() < classicuo.assets.MAX_LIGHTS_DATA_INDEX_COUNT {
+            let base = current.clone()
+            uor_lights_capped_add(mut c.light_queue, current)
+            // Real ClassicUO draws at ~60Hz between differential checkpoints;
+            // while dead AddLight keeps appending the same light positions
+            // until the shared 100-entry array saturates during the first dead
+            // checkpoint, then ignores later (shifted) lights.
+            while c.light_queue.len() < classicuo.assets.MAX_LIGHTS_DATA_INDEX_COUNT {
+                let before = c.light_queue.len()
+                uor_lights_capped_add(mut c.light_queue, base)
+                if c.light_queue.len() == before {
+                    break
+                }
+            }
+        }
+        c.dead_lights_off_prev = true
+        return []
+    }
+    if c.dead_lights_off_prev {
+        // First alive frame after the dead-lights-off state: ClassicUO draws
+        // the stale accumulated `_lights` list once, then resets it.
+        let drawn = c.light_queue.clone()
+        c.last_drawn_lights = drawn.clone()
+        c.light_queue = Vec.new()
+        uor_lights_capped_add(mut c.light_queue, current)
+        c.light_queue_ready = true
+        c.dead_lights_off_prev = false
+        return drawn
+    }
+    // Normal live frames in the differential replay represent whole checkpoints
+    // with many client ticks between them, so current-frame light positions are
+    // the correct match (no per-render lag for ordinary frames).
+    let drawn = current.clone()
+    c.last_drawn_lights = drawn.clone()
+    c.light_queue = Vec.new()
+    uor_lights_capped_add(mut c.light_queue, current)
+    c.light_queue_ready = true
+    c.dead_lights_off_prev = false
+    drawn
 }
 
 pub fn UorAssetCache.clear(mut c: UorAssetCache) {
@@ -300,6 +460,13 @@ pub fn UorAssetCache.clear(mut c: UorAssetCache) {
     c.light_atlas = UorAtlas.new(UOR_ATLAS_SIZE)
     c.text_atlas = UorAtlas.new(UOR_ATLAS_SIZE)
     c.fade_alpha.clear()
+    c.fade_clock_ready = false
+    c.fade_alpha_timer = 0u64
+    c.fade_changed = true
+    c.dead_lights_off_prev = false
+    c.light_queue.clear()
+    c.light_queue_ready = false
+    c.last_drawn_lights.clear()
     c.static_chunks.clear()
     c.static_chunk_order.clear()
     c.static_chunk_order_head = 0u64
@@ -860,6 +1027,66 @@ pub fn UorAssetCache.mobile_anim(
     }
     let chosen = frames[frame_index.to_u64() % frames.len()]
     c.anims.insert(key, move frames)
+    c.animation_groups_decoded += 1
+    .Some(chosen)
+}
+
+/// Caches the death-animation frames of a corpse item (`ItemView.DrawCorpse`)
+/// and returns the final frame, matching ClassicUO's clamped `AnimIndex`.
+pub fn UorAssetCache.corpse_anim(
+    mut c: UorAssetCache,
+    mut b: classicuo.renderer.GpuBatcher2D,
+    set: classicuo.asset_set.UODataSet,
+    body_graphic: u16,
+    raw_direction: u8,
+    used_layer: bool,
+) -> Option<UorMobileFrame> fails { classicuo.graphics.GraphicsError } {
+    let key = (body_graphic.to_u64() << 16)
+        | ((raw_direction & 0x07u8).to_u64() << 8)
+        | if used_layer { 1u64 } else { 0u64 }
+    if c.corpse_anims.lookup(key) is .Some(frames) {
+        if frames.len() > 0u64 {
+            c.hits += 1
+            return .Some(frames[frames.len() - 1u64])
+        }
+        return .None
+    }
+    c.misses += 1
+    let decoded = uor_corpse_frames(set, body_graphic, raw_direction, used_layer)
+    if decoded.is_empty() {
+        return .None
+    }
+    let frames: Vec<UorMobileFrame> = Vec.with_capacity(decoded.len())
+    for info in decoded {
+        let w = info.width().to_i32()
+        let h = info.height().to_i32()
+        if w <= 0 || h <= 0 || info.is_empty() {
+            frames.push(UorMobileFrame.empty())
+            continue
+        }
+        let pixels = info.pixels().to_vec()
+        let uploaded = uor_upload_standalone(mut c, mut b, w.to_u64(), h.to_u64(), move pixels)?
+        let .Some(tex) = uploaded else {
+            frames.push(UorMobileFrame.empty())
+            continue
+        }
+        frames.push(UorMobileFrame {
+            texture: tex.texture,
+            width: w,
+            height: h,
+            center_x: info.center_x(),
+            center_y: info.center_y(),
+            u0: 0.0f32,
+            v0: 0.0f32,
+            u1: 1.0f32,
+            v1: 1.0f32,
+        })
+    }
+    if frames.is_empty() {
+        return .None
+    }
+    let chosen = frames[frames.len() - 1u64]
+    c.corpse_anims.insert(key, move frames)
     c.animation_groups_decoded += 1
     .Some(chosen)
 }

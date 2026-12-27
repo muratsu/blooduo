@@ -29,6 +29,7 @@ priv struct UorSprite {
     alpha: u8
     order: i64
     entity_index: i64
+    has_light: bool
     light_id: u8
     off_x: i32
     off_y: i32
@@ -40,6 +41,9 @@ priv struct UorSprite {
     effect_blend: classicuo.game.GraphicEffectBlendMode
     /// False for active foliage that ClassicUO's CheckMouseSelection excludes.
     selectable: bool
+    /// Synthetic draw operation carrying only the static shadow quad at
+    /// `CalculateDepthZ() + 0.25` (sprites draw at `+0.5`).
+    shadow_only: bool
 }
 
 pub fn uor_sprite_order(x: i32, y: i32, z: i32, seq: u64) -> i64 {
@@ -96,20 +100,53 @@ priv fn uor_tile_data_from_static(tile: classicuo.assets.StaticTiles) -> classic
     }
 }
 
+priv fn uor_season_has_art(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+) -> bool {
+    let index = classicuo.assets.MAX_LAND_DATA_INDEX_COUNT + graphic.to_u64()
+    match set.art_entry(index) {
+        .Some(entry) => classicuo.io.UOFileIndex.is_valid(entry),
+        .None => false,
+    }
+}
+
 priv fn uor_season_static_graphic(
+    set: classicuo.asset_set.UODataSet,
     table: classicuo.game.SeasonTable,
     season: classicuo.game.Season,
     graphic: u16,
+    seasonal_graphics: bool,
 ) -> u16 {
     let normal = classicuo.game.season_default_graphic(table, season, graphic)
+    if !seasonal_graphics {
+        return if normal != 0 { normal } else { graphic }
+    }
     let alternate = classicuo.game.season_variant(season, graphic, normal)
-    if alternate != graphic && alternate != normal && alternate != 0 {
+    if alternate == normal || alternate == graphic {
         return alternate
     }
-    if normal != 0 {
-        return normal
+    let alt_tile = set.static_tile(alternate.to_u64())
+    let cur_tile = set.static_tile(graphic.to_u64())
+    let in_tiles = alt_tile is .Some(_) && cur_tile is .Some(_)
+    let same_impassable = if in_tiles {
+        let alt_imp = match alt_tile {
+            .Some(t) => t.is_impassable(),
+            .None => false,
+        }
+        let cur_imp = match cur_tile {
+            .Some(t) => t.is_impassable(),
+            .None => false,
+        }
+        alt_imp == cur_imp
+    } else {
+        false
     }
-    graphic
+    let has_art = uor_season_has_art(set, alternate)
+    if !in_tiles || !same_impassable || !has_art {
+        return if graphic == 0x0C9E { graphic } else if normal != 0 { normal } else { graphic }
+    }
+    if alternate != 0 { alternate } else if normal != 0 { normal } else { graphic }
 }
 
 priv fn uor_foliage_state(
@@ -148,21 +185,219 @@ priv fn uor_foliage_state(
     (false, partial, alpha)
 }
 
-priv fn uor_static_light_id(
+priv fn uor_light_graphic_override(graphic: u16) -> bool {
+    (graphic >= 0x3E02u16 && graphic <= 0x3E0Bu16)
+        || (graphic >= 0x3914u16 && graphic <= 0x3929u16)
+        || graphic == 0x0B1Du16
+}
+
+/// Static/Multi/MultiPart `ItemData.IsLight` sources: `AddLight` uses the tile
+/// `Layer` as light bitmap ID (or the special light-graphic override ID 2).
+/// Returns `(has_light, id)`; ID 0 can be a valid light bitmap for items.
+priv fn uor_static_light(
     set: classicuo.asset_set.UODataSet,
     graphic: u16,
-    from_item: bool,
-) -> u8 {
+) -> (bool, u8) {
     if set.static_tile(graphic.to_u64()) is .Some(tile) {
         if tile.is_light() {
-            let raw = if from_item { tile.light_index() } else { tile.layer().to_u16() }
-            let lid = if raw == 0 { tile.light_index() } else { raw }
-            if lid > 0 && lid <= 255 {
-                return lid.to_u8()
+            if uor_light_graphic_override(graphic) {
+                return (true, 2u8)
             }
+            return (true, tile.layer())
         }
     }
-    0u8
+    (false, 0u8)
+}
+
+/// `ItemView.Draw` registers lights when `ItemData.IsLight` or the graphic is in
+/// the special light ranges. `AddLight` then takes `item.LightID` (packet
+/// `direction`) for the item itself, so ID 0 is a real `light.mul` entry.
+priv fn uor_item_light(
+    set: classicuo.asset_set.UODataSet,
+    graphic: u16,
+    packet_light_id: u8,
+) -> (bool, u8) {
+    if uor_light_graphic_override(graphic) {
+        return (true, 2u8)
+    }
+    if set.static_tile(graphic.to_u64()) is .Some(tile) {
+        if tile.is_light() {
+            return (true, packet_light_id)
+        }
+    }
+    (false, 0u8)
+}
+
+/// Mirrors `GameScene.AddLight`'s post-ID color resolution: colored lights only
+/// remap IDs above 200 (to ID 1); LightColors only overrides the hue, never the
+/// light bitmap ID. Blood's `colored_light_rgb` table is indexed by the base
+/// hue (ClassicUO increments `Color` and its shader subtracts one, netting the
+/// same table row), so the stored color stays un-incremented.
+priv fn uor_resolve_light(
+    scene: UorScene,
+    graphic: u16,
+    id_in: u8,
+) -> (u8, u16, bool) {
+    let id = id_in.to_u16()
+    let mut_lid = id
+    let mut_color: u16 = 0
+    if scene.use_colored_lights {
+        if id > 200u16 {
+            mut_color = id - 200u16
+            mut_lid = 1u16
+        }
+        if classicuo.game.get_hue(graphic) is .Some(c) {
+            mut_color = c
+        }
+    }
+    (mut_lid.to_u8(), mut_color, false)
+}
+
+/// Static/Multi tile occluder test used by `GameScene.AddLight`: an opaque
+/// Static/Multi at `(x+1, y+1)` with `source_z + 5 <= z < max_z` suppresses the
+/// light. Items, mobiles, lands and transparent statics never occlude.
+priv fn uor_tile_static_occludes(
+    set: classicuo.asset_set.UODataSet,
+    scene: UorScene,
+    tx: i32,
+    ty: i32,
+    z: i32,
+    max_z: i32,
+) -> bool {
+    let tile_x = ((tx % 8) + 8) % 8
+    let tile_y = ((ty % 8) + 8) % 8
+    for sb in set.map_statics_at(scene.camera.map, tx.to_i64(), ty.to_i64()) {
+        if sb.x().to_i32() != tile_x || sb.y().to_i32() != tile_y {
+            continue
+        }
+        let color = sb.color()
+        if color == 0 || color == 0xFFFF {
+            continue
+        }
+        let sz = sb.z().to_i32()
+        if sz >= z && sz < max_z {
+            if set.static_tile(color.to_u64()) is .Some(tile) {
+                if tile.is_transparent() {
+                    continue
+                }
+            }
+            return true
+        }
+    }
+    for e in scene.entities {
+        match e.kind {
+            .Multi => {
+                let check_multi = false
+                if e.x == tx && e.y == ty {
+                    if set.static_tile(e.graphic.to_u64()) is .Some(tile) {
+                        if !tile.is_transparent() && e.z.to_i32() >= z && e.z.to_i32() < max_z {
+                            check_multi = true
+                        }
+                    } else if e.z.to_i32() >= z && e.z.to_i32() < max_z {
+                        check_multi = true
+                    }
+                }
+                if check_multi {
+                    return true
+                }
+                for part in set.multi(e.graphic.to_u64()) {
+                    if !part.is_visible() {
+                        continue
+                    }
+                    if e.x + part.x().to_i32() != tx || e.y + part.y().to_i32() != ty {
+                        continue
+                    }
+                    let color = part.id()
+                    if color == 0 || color == 0xFFFF {
+                        continue
+                    }
+                    let pz = e.z.to_i32() + part.z().to_i32()
+                    if pz < z || pz >= max_z {
+                        continue
+                    }
+                    if set.static_tile(color.to_u64()) is .Some(tile) {
+                        if tile.is_transparent() {
+                            continue
+                        }
+                    }
+                    return true
+                }
+            }
+            .HousePart => {
+                if e.x != tx || e.y != ty {
+                    continue
+                }
+                let ez = e.z.to_i32()
+                if ez < z || ez >= max_z {
+                    continue
+                }
+                if set.static_tile(e.graphic.to_u64()) is .Some(tile) {
+                    if tile.is_transparent() {
+                        continue
+                    }
+                }
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn uor_light_occluded(
+    set: classicuo.asset_set.UODataSet,
+    scene: UorScene,
+    x: i32,
+    y: i32,
+    source_z: i32,
+    max_z: i32,
+) -> bool {
+    uor_tile_static_occludes(set, scene, x + 1, y + 1, source_z + 5, max_z)
+}
+
+priv fn uor_emit_light(
+    set: classicuo.asset_set.UODataSet,
+    scene: UorScene,
+    graphic: u16,
+    has_light: bool,
+    id_in: u8,
+    x: i32,
+    y: i32,
+    z: i32,
+    lx: i32,
+    ly: i32,
+    max_z: i32,
+    mut lights: Vec<UorLight>,
+) {
+    if !has_light {
+        return
+    }
+    if uor_light_occluded(set, scene, x, y, z, max_z) {
+        return
+    }
+    let (lid, lcolor, is_hue) = uor_resolve_light(scene, graphic, id_in)
+    if lid >= 100u8 {
+        return
+    }
+    lights.push(UorLight {
+        id: lid,
+        color: lcolor,
+        is_hue,
+        x: lx,
+        y: ly,
+        alpha: 255,
+    })
+}
+
+/// `GameObject.CanBeDrawn` graphics that are always rejected before drawing.
+priv fn uor_graphic_always_hidden(graphic: u16) -> bool {
+    graphic == 0x0001u16
+        || graphic == 0x21BCu16
+        || graphic == 0xA1FEu16
+        || graphic == 0xA1FFu16
+        || graphic == 0xA200u16
+        || graphic == 0xA201u16
+        || (graphic >= 0x2198u16 && graphic <= 0x21A4u16)
 }
 
 priv fn uor_is_tree_graphic(scene: UorScene, graphic: u16) -> bool {
@@ -276,6 +511,7 @@ priv fn uor_push_sprite(
     alpha: u8,
     entity_index: i64 = -1,
     light_id: u8 = 0,
+    has_light: bool = false,
     off_x: i32 = 0,
     off_y: i32 = 0,
     off_z: i32 = 0,
@@ -297,6 +533,7 @@ priv fn uor_push_sprite(
         alpha,
         order,
         entity_index,
+        has_light,
         light_id,
         off_x,
         off_y,
@@ -307,6 +544,7 @@ priv fn uor_push_sprite(
         effect_angle,
         effect_blend,
         selectable: true,
+        shadow_only: false,
     })
 }
 
@@ -371,6 +609,7 @@ priv fn uor_push_static_sprite(mut sprites: Vec<UorSprite>, s: UorStaticSprite) 
         s.alpha,
         -1,
         s.light_id,
+        s.has_light,
     )
 }
 
@@ -386,6 +625,7 @@ priv fn uor_sprite_placeholder() -> UorSprite {
         alpha: 255u8,
         order: 0i64,
         entity_index: -1i64,
+        has_light: false,
         light_id: 0u8,
         off_x: 0,
         off_y: 0,
@@ -396,6 +636,7 @@ priv fn uor_sprite_placeholder() -> UorSprite {
         effect_angle: 0.0f32,
         effect_blend: .Normal,
         selectable: true,
+        shadow_only: false,
     }
 }
 
@@ -442,16 +683,18 @@ priv fn uor_collect_map_statics(
                 let statics = set.map_statics(scene.camera.map, block_index)
                 for sb in statics {
                     let color = sb.color()
-                    if color == 0 || color == 0xFFFF {
+                    if color == 0 || color == 0xFFFF || uor_graphic_always_hidden(color) {
                         continue
                     }
                     let wx = bx * 8 + sb.x().to_i32()
                     let wy = by * 8 + sb.y().to_i32()
-                    let graphic = if scene.use_seasonal_graphics {
-                        uor_season_static_graphic(table, scene.season, color)
-                    } else {
-                        color
-                    }
+                    let graphic = uor_season_static_graphic(
+                        set,
+                        table,
+                        scene.season,
+                        color,
+                        scene.use_seasonal_graphics,
+                    )
                     let z = sb.z().to_i32()
                     if uor_static_is_hidden_roof(set, scene, graphic, z) {
                         continue
@@ -483,7 +726,7 @@ priv fn uor_collect_map_statics(
                     if alpha == 0u8 {
                         continue
                     }
-                    let light_id = uor_static_light_id(set, graphic, false)
+                    let (has_light, light_id) = uor_static_light(set, graphic)
                     let cached_s = UorStaticSprite {
                         x: wx,
                         y: wy,
@@ -493,6 +736,7 @@ priv fn uor_collect_map_statics(
                         hue: sb.hue(),
                         partial_hue: partial,
                         alpha,
+                        has_light,
                         light_id,
                     }
                     built.push(cached_s)
@@ -535,14 +779,16 @@ priv fn uor_collect_entities(
                     let wy = entity.y + part.y().to_i32()
                     let wz = entity.z.to_i32() + part.z().to_i32()
                     let color = part.id()
-                    if color == 0 || color == 0xFFFF {
+                    if color == 0 || color == 0xFFFF || uor_graphic_always_hidden(color) {
                         continue
                     }
-                    let graphic = if scene.use_seasonal_graphics {
-                        uor_season_static_graphic(table, scene.season, color)
-                    } else {
-                        color
-                    }
+                    let graphic = uor_season_static_graphic(
+                        set,
+                        table,
+                        scene.season,
+                        color,
+                        scene.use_seasonal_graphics,
+                    )
                     if uor_static_is_hidden_roof(set, scene, graphic, wz) {
                         continue
                     }
@@ -564,7 +810,7 @@ priv fn uor_collect_entities(
                     if alpha == 0u8 {
                         continue
                     }
-                    let light_id = uor_static_light_id(set, graphic, false)
+                    let (has_light, light_id) = uor_static_light(set, graphic)
                     uor_push_sprite(
                         mut sprites,
                         .MultiPart,
@@ -578,6 +824,7 @@ priv fn uor_collect_entities(
                         alpha,
                         ei.to_i64(),
                         light_id,
+                        has_light,
                         entity.off_x.to_i32(),
                         entity.off_y.to_i32(),
                         entity.off_z.to_i32(),
@@ -599,18 +846,34 @@ priv fn uor_collect_entities(
                     entity.alpha,
                     ei.to_i64(),
                     0,
+                    false,
                     entity.off_x.to_i32(),
                     entity.off_y.to_i32(),
                     entity.off_z.to_i32(),
                 )
             }
             .Item => {
+                if uor_graphic_always_hidden(entity.graphic) {
+                    continue
+                }
                 if scene.tree_to_stumps
                     && set.static_tile(entity.graphic.to_u64()) is .Some(t)
                     && t.is_foliage()
                     && !t.is_multi_movable()
                 {
                     continue
+                }
+                // Like map statics in ClassicUO's depth-tested chunk mesh, ground
+                // items below the local terrain surface (e.g. a rising chest at
+                // negative Z) are occluded by the land and must not draw over it.
+                if scene.draw_land
+                    && set.map_cell_at(scene.camera.map, entity.x.to_i64(), entity.y.to_i64()) is .Some(cell)
+                {
+                    if uor_static_priority_z(set, entity.graphic.to_u64(), entity.z.to_i32())
+                        <= cell.z().to_i32() - 2
+                    {
+                        continue
+                    }
                 }
                 let state = uor_foliage_state(set, scene, entity.graphic)
                 if state.0 {
@@ -622,7 +885,7 @@ priv fn uor_collect_entities(
                 if alpha == 0u8 {
                     continue
                 }
-                let light_id = uor_static_light_id(set, entity.graphic, true)
+                let (has_light, light_id) = uor_item_light(set, entity.graphic, entity.light_id)
                 uor_push_sprite(
                     mut sprites,
                     .Item,
@@ -636,6 +899,7 @@ priv fn uor_collect_entities(
                     alpha,
                     ei.to_i64(),
                     light_id,
+                    has_light,
                     entity.off_x.to_i32(),
                     entity.off_y.to_i32(),
                     entity.off_z.to_i32(),
@@ -647,11 +911,17 @@ priv fn uor_collect_entities(
                 {
                     continue
                 }
-                let mut_graphic = entity.graphic
-                if scene.use_seasonal_graphics {
-                    mut_graphic = uor_season_static_graphic(table, scene.season, mut_graphic)
-                }
+                let mut_graphic = uor_season_static_graphic(
+                    set,
+                    table,
+                    scene.season,
+                    entity.graphic,
+                    scene.use_seasonal_graphics,
+                )
                 let wz = entity.z.to_i32()
+                if uor_graphic_always_hidden(mut_graphic) {
+                    continue
+                }
                 if uor_static_is_hidden_roof(set, scene, mut_graphic, wz) {
                     continue
                 }
@@ -676,7 +946,7 @@ priv fn uor_collect_entities(
                 if alpha == 0u8 {
                     continue
                 }
-                let light_id = uor_static_light_id(set, mut_graphic, false)
+                let (has_light, light_id) = uor_static_light(set, mut_graphic)
                 uor_push_sprite(
                     mut sprites,
                     .MultiPart,
@@ -690,6 +960,7 @@ priv fn uor_collect_entities(
                     alpha,
                     ei.to_i64(),
                     light_id,
+                    has_light,
                     entity.off_x.to_i32(),
                     entity.off_y.to_i32(),
                     entity.off_z.to_i32(),
@@ -710,6 +981,7 @@ priv fn uor_collect_entities(
                     entity.alpha,
                     ei.to_i64(),
                     0u8,
+                    false,
                     0,
                     0,
                     0,
@@ -865,6 +1137,13 @@ priv fn uor_draw_land_layer(
     let batch = UorQuadBatch.new()
     let min_sum = range.min_x + range.min_y
     let max_sum = range.max_x + range.max_y
+    // LandView applies DEAD_RANGE_COLOR to both stretched texmap land and IX
+    // art land when the player is dead under the black-and-white effect.
+    let land_hue: u16 = if scene.player_dead && scene.enable_black_white_effect {
+        classicuo.game.DEAD_RANGE_COLOR.to_u16()
+    } else {
+        0u16
+    }
     let sum = min_sum
     while sum <= max_sum {
         let x0 = std.num.max(range.min_x, sum - range.max_y)
@@ -876,10 +1155,12 @@ priv fn uor_draw_land_layer(
             if set.map_cell_at(scene.camera.map, x.to_i64(), y.to_i64()) is .Some(cell) {
                 if true {
                     let raw_id: u16 = cell.tile_id() & 0x3FFF
-                    let graphic = raw_id
-                    if scene.use_seasonal_graphics {
-                        graphic = classicuo.game.season_land_graphic(table, scene.season, raw_id)
-                    }
+                    let mut_graphic = classicuo.game.season_land_graphic(
+                        table,
+                        scene.season,
+                        raw_id,
+                    )
+                    let graphic = if mut_graphic != 0 { mut_graphic } else { raw_id }
                     if graphic > 2 {
                         let z = cell.z().to_i32()
                         let (tx, ty) = tile_center(scene.camera, vw, vh, x, y, z)
@@ -912,7 +1193,7 @@ priv fn uor_draw_land_layer(
                                     let tex_opt = cache.texmap(mut batcher, set, tex_id.to_u64())?
                                     if tex_opt is .Some(tex) {
                                         let zoom = scene.camera.zoom
-                                        let hv = land_hue_vector(0, true)
+                                        let hv = land_hue_vector(land_hue, true)
                                         let source = classicuo.renderer.Rect {
                                             x: tex.src_x,
                                             y: tex.src_y,
@@ -920,11 +1201,11 @@ priv fn uor_draw_land_layer(
                                             height: tex.height.to_i32(),
                                         }
                                         let base_pos_y = (ty - half).to_f32() + (z * 4).to_f32() * zoom
-                                        // IsometricWorld.fx shifts clip coordinates by half an inverse
-                                        // viewport dimension, a quarter pixel after viewport mapping.
+                                        // IsometricWorld.fx's global -0.25px vertex shift is applied by the
+                                        // backend shader/rasterizer, so geometry stays unshifted here.
                                         let land_pos = classicuo.renderer.Vec2 {
-                                            x: (tx - half).to_f32() - 0.25f32,
-                                            y: base_pos_y - 0.25f32,
+                                            x: (tx - half).to_f32(),
+                                            y: base_pos_y,
                                         }
                                         let offs = mut_off0
                                         let ntop = mut_ntop
@@ -946,10 +1227,14 @@ priv fn uor_draw_land_layer(
                                         )
                                         uor_scale_land(mut vtx, land_pos, zoom)
                                         let pz = uor_land_priority_z(z, offs)
+                                        // Occluder picking tests pixel centers against the shader-shifted
+                                        // geometry, so preserve the -0.25px viewport offset here.
                                         uor_index_land(
                                             mut terrain, sum * 100 + pz + 127, true,
-                                            vtx.position0.x, vtx.position0.y, vtx.position1.x, vtx.position1.y,
-                                            vtx.position3.x, vtx.position3.y, vtx.position2.x, vtx.position2.y,
+                                            vtx.position0.x - 0.25f32, vtx.position0.y - 0.25f32,
+                                            vtx.position1.x - 0.25f32, vtx.position1.y - 0.25f32,
+                                            vtx.position3.x - 0.25f32, vtx.position3.y - 0.25f32,
+                                            vtx.position2.x - 0.25f32, vtx.position2.y - 0.25f32,
                                         )
                                         batch.push(mut batcher, tex.texture, classicuo.renderer.sprite_quad_from_pntc(vtx))?
                                         if wet && scene.animated_water {
@@ -988,15 +1273,19 @@ priv fn uor_draw_land_layer(
                                     let sx = tx - half
                                     let sy = ty - half
                                     let size = (UOR_TILE_HEIGHT.to_f32() * scene.camera.zoom).to_i32()
-                                    let left = sx.to_f32() - 0.25f32
-                                    let top = sy.to_f32() - 0.25f32
+                                    let left = sx.to_f32()
+                                    let top = sy.to_f32()
                                     let mid = size.to_f32() * 0.5f32
+                                    let shifted_left = left - 0.25f32
+                                    let shifted_top = top - 0.25f32
                                     uor_index_land(
                                         mut terrain, sum * 100 + z - 2 + 127, false,
-                                        left + mid, top, left + size.to_f32(), top + mid,
-                                        left + mid, top + size.to_f32(), left, top + mid,
+                                        shifted_left + mid, shifted_top,
+                                        shifted_left + size.to_f32(), shifted_top + mid,
+                                        shifted_left + mid, shifted_top + size.to_f32(),
+                                        shifted_left, shifted_top + mid,
                                     )
-                                    let hp = classicuo.renderer.hue_params_of_vec3(land_hue_vector(0, false))
+                                    let hp = classicuo.renderer.hue_params_of_vec3(land_hue_vector(land_hue, false))
                                     batch.push(
                                         mut batcher,
                                         tex.texture,
@@ -1219,6 +1508,105 @@ priv fn uor_draw_mobile_frame(
     stats
 }
 
+/// ClassicUO `ItemView.DrawCorpse`: corpse items (graphic 0x2006) render the
+/// final frame of the dead body's death animation, not static art 0x2006.
+priv fn uor_draw_corpse_entity(
+    set: classicuo.asset_set.UODataSet,
+    mut batcher: classicuo.renderer.GpuBatcher2D,
+    mut cache: UorAssetCache,
+    scene: UorScene,
+    entity: UorEntity,
+    sp: UorSprite,
+    vw: u32,
+    vh: u32,
+    mut stats: UorFrameStats,
+) -> UorFrameStats fails { classicuo.graphics.GraphicsError } {
+    if entity.amount == 0u16 {
+        return stats
+    }
+    let raw = entity.direction
+    let used_layer = (raw & 0x80u8) != 0
+    let dir_raw = raw & 0x07u8
+    let frame_opt = cache.corpse_anim(
+        mut batcher,
+        set,
+        entity.amount,
+        dir_raw,
+        used_layer,
+    )?
+    let .Some(frame) = frame_opt else {
+        return stats
+    }
+    let dead = scene.player_dead && scene.enable_black_white_effect
+    // DrawLayer's dead branch passes DEAD_RANGE_COLOR + 1 into GetHueVector
+    // (which subtracts one), unlike the normal dead sprite paths that pass
+    // DEAD_RANGE_COLOR directly.
+    let hue = if dead {
+        (classicuo.game.DEAD_RANGE_COLOR + 1).to_u16()
+    } else {
+        sp.hue
+    }
+    let partial = if dead { false } else { sp.partial_hue }
+    stats = uor_draw_mobile_frame(
+        mut batcher,
+        frame,
+        scene.camera,
+        vw,
+        vh,
+        sp.x,
+        sp.y,
+        sp.z,
+        dir_raw,
+        hue,
+        sp.alpha,
+        partial,
+        false,
+        0,
+        sp.off_x,
+        sp.off_y,
+        sp.off_z,
+        mut stats,
+    )?
+    stats.items_drawn += 1
+    stats.sprites_total += 1
+    stats
+}
+
+priv fn uor_mobile_frame_visible(
+    frame: UorMobileFrame,
+    camera: UorCamera,
+    vw: u32,
+    vh: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    direction: u8,
+    extra_y: i32,
+    off_x: i32,
+    off_y: i32,
+    off_z: i32,
+) -> bool {
+    if !frame.is_valid() {
+        return false
+    }
+    let zoom = camera.zoom
+    let (cx, cy) = tile_center(camera, vw, vh, x, y, z)
+    let (_, mirror) = uor_anim_direction(direction)
+    let fw = (frame.width.to_f32() * zoom).to_i32()
+    let fh = (frame.height.to_f32() * zoom).to_i32()
+    let fcx = (frame.center_x.to_f32() * zoom).to_i32()
+    let fcy = (frame.center_y.to_f32() * zoom).to_i32()
+    let sx_off = (off_x.to_f32() * zoom).to_i32()
+    let sy_off = (off_y.to_f32() * zoom).to_i32()
+    let sz_off = (off_z.to_f32() * zoom).to_i32()
+    let extra = (extra_y.to_f32() * zoom).to_i32()
+    let dest_x = cx - if mirror { fw - fcx } else { fcx } + sx_off
+    let dest_y = cy - (3.0f32 * zoom).to_i32() - fh - fcy + extra + sy_off - sz_off
+    let dw = if fw > 0 { fw } else { 1 }
+    let dh = if fh > 0 { fh } else { 1 }
+    rect_visible(dest_x, dest_y, dw, dh, vw, vh, 8)
+}
+
 priv fn uor_draw_mobile_entity(
     set: classicuo.asset_set.UODataSet,
     mut batcher: classicuo.renderer.GpuBatcher2D,
@@ -1230,6 +1618,8 @@ priv fn uor_draw_mobile_entity(
     vh: u32,
     override_hue: u16,
     mut stats: UorFrameStats,
+    mut extra_lights: Vec<UorLight>,
+    max_z: i32,
 ) -> UorFrameStats fails { classicuo.graphics.GraphicsError } {
     let zoom = scene.camera.zoom
     let base_action = entity.anim_group
@@ -1472,12 +1862,13 @@ priv fn uor_draw_mobile_entity(
                 true,
             )?
             if layer_frame_opt is .Some(lframe) {
+                // MobileView.DrawInternal: `hue = entity?.Hue ?? owner.Hue`; for
+                // an equipped item entity is non-null, so item hue 0 stays 0
+                // (unhued equipment) instead of inheriting the mobile's body hue.
                 let lhue_direct = if override_hue != 0u16 {
                     override_hue
-                } else if layer.hue != 0 {
-                    layer.hue
                 } else {
-                    entity.hue
+                    layer.hue
                 }
                 let lhue = if lhue_direct != 0 {
                     lhue_direct
@@ -1491,7 +1882,7 @@ priv fn uor_draw_mobile_entity(
                 } else if lhue_direct == 0 && converted && conv_color != 0 {
                     false
                 } else {
-                    layer.partial_hue || (layer.hue == 0 && body_partial)
+                    layer.partial_hue
                 }
                 stats = uor_draw_mobile_frame(
                     mut batcher,
@@ -1514,6 +1905,67 @@ priv fn uor_draw_mobile_entity(
                     mut stats,
                 )?
                 stats.layers_drawn += 1
+                if scene.draw_lights && tile.is_light() && uor_mobile_frame_visible(
+                    lframe,
+                    scene.camera,
+                    vw,
+                    vh,
+                    sp.x,
+                    sp.y,
+                    sp.z,
+                    entity.direction,
+                    mount_y,
+                    sp.off_x,
+                    sp.off_y,
+                    sp.off_z,
+                ) {
+                    let lid_in = if uor_light_graphic_override(layer.graphic) {
+                        2u8
+                    } else {
+                        tile.light_index().to_u8()
+                    }
+                    let (bx, by) = tile_center(scene.camera, vw, vh, sp.x, sp.y, sp.z)
+                    let lx = bx + sp.off_x
+                    let ly = by - 3 + sp.off_y - sp.off_z
+                    let mut_dx: i32 = 0
+                    let mut_dy: i32 = 0
+                    match classicuo.game.Direction.from_code(entity.direction) {
+                        .Some(.Right) => {
+                            mut_dx = 22
+                            mut_dy = 33
+                        }
+                        .Some(.East) => {
+                            mut_dx = 22
+                            mut_dy = 55
+                        }
+                        .Some(.Down) => {
+                            mut_dy = 55
+                        }
+                        .Some(.South) => {
+                            mut_dx = -22
+                            mut_dy = 55
+                        }
+                        .Some(.Left) => {
+                            mut_dx = -22
+                            mut_dy = 33
+                        }
+                        _ => {}
+                    }
+                    uor_emit_light(
+                        set,
+                        scene,
+                        layer.graphic,
+                        true,
+                        lid_in,
+                        sp.x,
+                        sp.y,
+                        sp.z,
+                        lx + mut_dx,
+                        ly + mut_dy,
+                        max_z,
+                        mut extra_lights,
+                    )
+                }
             }
         }
     }
@@ -1683,8 +2135,8 @@ priv fn uor_land_occluder_contains(q: UorLandOccluder, px: f32, py: f32) -> bool
     let c3 = (q.x0 - q.x3) * (py - q.y3) - (q.y0 - q.y3) * (px - q.x3)
     if q.stretched {
         // GPU top-left fill rule: pixel centers exactly on a slope +1 diamond
-        // edge (where the -0.25 shader shift makes c == 0) are not covered by
-        // the stretched land mesh, so they must not occlude statics.
+        // edge (where the global -0.25px vertex shift makes c == 0) are not
+        // covered by the stretched land mesh, so they must not occlude statics.
         return (c0 > 0.0f32 && c1 > 0.0f32 && c2 > 0.0f32 && c3 > 0.0f32)
             || (c0 < 0.0f32 && c1 < 0.0f32 && c2 < 0.0f32 && c3 < 0.0f32)
     }
@@ -1722,6 +2174,25 @@ priv fn uor_collect_land_occluders(
     }
 }
 
+priv fn uor_sprite_draws_static_shadow(
+    set: classicuo.asset_set.UODataSet,
+    scene: UorScene,
+    sp: UorSprite,
+) -> bool {
+    if !scene.shadows_enabled || !scene.shadows_statics || scene.camera.zoom != 1.0f32 {
+        return false
+    }
+    if sp.layer != .MapStatic {
+        return false
+    }
+    if set.static_tile(sp.graphic.to_u64()) is .Some(tile) {
+        return uor_is_tree_graphic(scene, sp.graphic)
+            || tile.is_foliage()
+            || classicuo.game.is_rock(sp.graphic)
+    }
+    false
+}
+
 priv fn uor_draw_sprites(
     terrain: UorLandIndex,
     set: classicuo.asset_set.UODataSet,
@@ -1731,6 +2202,8 @@ priv fn uor_draw_sprites(
     mut sprites: Vec<UorSprite>,
     mut picks: UorPickFrame,
     mut stats: UorFrameStats,
+    mut extra_lights: Vec<UorLight>,
+    max_z: i32,
 ) -> UorFrameStats fails { classicuo.graphics.GraphicsError } {
     let occluders: Vec<UorLandOccluder> = Vec.new()
     let sorted = true
@@ -1747,6 +2220,32 @@ priv fn uor_draw_sprites(
     } else {
         sprites.sort_by { a, b => a.order.cmp(b.order) }
         stats.sprite_sort_runs += 1u64
+    }
+    // Splice tree/foliage/rock shadow quads into the depth stream at
+    // `CalculateDepthZ() + 0.25` (sprite art is drawn at `+0.5`). `order` encodes
+    // depth in 0.01 units per 100000, so 0.25 is 2,500,000.
+    let has_shadows = false
+    for sp in sprites {
+        if sp.layer == .MapStatic && uor_sprite_draws_static_shadow(set, scene, sp) {
+            has_shadows = true
+            break
+        }
+    }
+    if has_shadows {
+        let original_len = sprites.len()
+        for i in 0..original_len {
+            let sp = sprites[i]
+            if uor_sprite_draws_static_shadow(set, scene, sp) {
+                sprites.push(UorSprite {
+                    order: sp.order - 2_500_000i64,
+                    has_light: false,
+                    selectable: false,
+                    shadow_only: true,
+                    ..sp
+                })
+            }
+        }
+        sprites.sort_by { a, b => a.order.cmp(b.order) }
     }
     let vw = batcher.width()
     let vh = batcher.height()
@@ -1801,8 +2300,32 @@ priv fn uor_draw_sprites(
                 vh,
                 if vis_override { vis_hue } else { scene.entities[ei].mobile_override_hue },
                 mut stats,
+                mut extra_lights,
+                max_z,
             )?
             continue
+        }
+        if sp_eff.layer == .Item && sp_eff.graphic == 0x2006u16
+            && sp_eff.entity_index >= 0
+            && sp_eff.entity_index.to_u64() < scene.entities.len()
+        {
+            let ei = sp_eff.entity_index.to_u64()
+            let corpse_entity = scene.entities[ei]
+            if corpse_entity.amount != 0u16 {
+                batch.flush(mut batcher)?
+                stats = uor_draw_corpse_entity(
+                    set,
+                    mut batcher,
+                    mut cache,
+                    scene,
+                    corpse_entity,
+                    sp_eff,
+                    vw,
+                    vh,
+                    mut stats,
+                )?
+                continue
+            }
         }
         let draw_graphic = uor_effective_graphic(scene, sp_eff)
         let art_opt = cache.art_static(mut batcher, set, draw_graphic.to_u64())?
@@ -1843,8 +2366,147 @@ priv fn uor_draw_sprites(
                 continue
             }
         }
+        if sp_eff.has_light && scene.draw_lights {
+            let (lcx, lcy) = tile_center(scene.camera, vw, vh, sp_eff.x, sp_eff.y, sp_eff.z)
+            let mut_lx = lcx
+            let mut_ly = lcy
+            if sp_eff.layer == .MultiPart {
+                // MultiView applies its Offset before AddLight's +22,+22.
+                mut_lx += sp_eff.off_x
+                mut_ly += sp_eff.off_y - sp_eff.off_z
+            }
+            uor_emit_light(
+                set,
+                scene,
+                sp_eff.graphic,
+                sp_eff.has_light,
+                sp_eff.light_id,
+                sp_eff.x,
+                sp_eff.y,
+                sp_eff.z,
+                mut_lx,
+                mut_ly,
+                max_z,
+                mut extra_lights,
+            )
+        }
         if !rect_visible(dest.0, dest.1, dw, dh, vw, vh, 8) {
             stats.sprites_culled += 1
+            continue
+        }
+        if sp_eff.shadow_only {
+            batch.flush(mut batcher)?
+            // Shadow quads are depth-tested against the chunk-mesh land in
+            // ClassicUO. Normalized depth keys use `.order / 100000`; land
+            // occluders store the same score. Shadow depth is sprite depth
+            // minus 0.25 (25 score units) after dropping the shared +0.5.
+            let shadow_score = (sp_eff.order / 100000i64).to_i32()
+            let sw = w.to_f32()
+            let sh = h.to_f32() * 0.5f32
+            let sx = dest.0.to_f32()
+            let sy = dest.1.to_f32()
+            let translated_y = sy + sh - 10.0f32
+            let bx0 = sx.floor().to_i32()
+            let bx1 = (sx + sw + sh).ceil().to_i32()
+            let by0 = translated_y.floor().to_i32()
+            let by1 = (translated_y + sh).ceil().to_i32()
+            uor_collect_land_occluders(
+                terrain,
+                shadow_score,
+                bx0,
+                by0,
+                bx1 - bx0 + 1,
+                by1 - by0 + 1,
+                mut occluders,
+            )
+            if occluders.len() == 0u64 {
+                batcher.draw_shadow(
+                    tex.texture,
+                    classicuo.renderer.Vec2 { x: sx, y: sy },
+                    classicuo.renderer.Rect {
+                        x: tex.src_x,
+                        y: tex.src_y,
+                        width: w,
+                        height: h,
+                    },
+                    tex.page_w.to_i32(),
+                    tex.page_h.to_i32(),
+                    false,
+                    0.0f32,
+                )?
+            } else {
+                let su0 = (tex.src_x.to_f32() + 0.5f32) / tex.page_w.to_f32()
+                let sv0 = (tex.src_y.to_f32() + 0.5f32) / tex.page_h.to_f32()
+                let su1 = (tex.src_x.to_f32() + w.to_f32() - 0.5f32) / tex.page_w.to_f32()
+                let sv1 = (tex.src_y.to_f32() + h.to_f32() - 0.5f32) / tex.page_h.to_f32()
+                let du = su1 - su0
+                let dv = sv1 - sv0
+                let shadow_hp = classicuo.graphics.HueParams {
+                    hue: 0.0f32,
+                    shader: classicuo.graphics.SHADER_SHADOW,
+                    alpha: 1.0f32,
+                }
+                let y_start = std.num.max(0, by0)
+                let y_end = std.num.min(vh.to_i32(), by1)
+                let y = y_start
+                while y < y_end {
+                    let py = y.to_f32() + 0.5f32
+                    let fy = (py - translated_y) / sh
+                    if fy >= 0.0f32 && fy <= 1.0f32 {
+                        let left = sx + (sh * (1.0f32 - fy))
+                        let right = left + sw
+                        let x_start = std.num.max(0, std.f32.floor(left).to_i32())
+                        let x_end = std.num.min(vw.to_i32(), std.f32.ceil(right).to_i32())
+                        let x = x_start
+                        while x < x_end {
+                            while x < x_end {
+                                let px = x.to_f32() + 0.5f32
+                                let inside = px >= left && px <= right
+                                if !inside || uor_point_occluded(occluders, px, py) {
+                                    x += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            if x >= x_end {
+                                break
+                            }
+                            let run_start = x
+                            while x < x_end {
+                                let px = x.to_f32() + 0.5f32
+                                let inside = px >= left && px <= right
+                                if inside && !uor_point_occluded(occluders, px, py) {
+                                    x += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            let run_end = x
+                            let u_l = su0 + (((run_start.to_f32() - left) / sw) * du)
+                            let u_r = su0 + (((run_end.to_f32() - left) / sw) * du)
+                            let v_t = sv0 + ((((y.to_f32() - translated_y) / sh)) * dv)
+                            let v_b = sv0 + ((((y + 1i32).to_f32() - translated_y) / sh) * dv)
+                            batch.push(
+                                mut batcher,
+                                tex.texture,
+                                classicuo.graphics.SpriteQuad.axis_aligned(
+                                    run_start.to_f32(),
+                                    y.to_f32(),
+                                    (run_end - run_start).to_f32(),
+                                    1.0f32,
+                                    u_l,
+                                    v_t,
+                                    u_r,
+                                    v_b,
+                                    shadow_hp,
+                                ),
+                            )?
+                        }
+                    }
+                    y += 1
+                }
+            }
+            stats.shadows_drawn += 1
             continue
         }
         let pick_index = picks.sprites.len()
@@ -1930,28 +2592,6 @@ priv fn uor_draw_sprites(
             stats.effects_drawn += 1
         } else {
             let hp = hue_params(sp_eff.hue, alpha, UorHueOptions { partial: sp_eff.partial_hue, ..UorHueOptions.none() })
-            if sp_eff.layer == .MapStatic && scene.shadows_enabled && scene.shadows_statics && zoom == 1.0f32 {
-                if set.static_tile(sp_eff.graphic.to_u64()) is .Some(tile) {
-                    if uor_is_tree_graphic(scene, sp_eff.graphic) || tile.is_foliage() || classicuo.game.is_rock(sp_eff.graphic) {
-                        batch.flush(mut batcher)?
-                        batcher.draw_shadow(
-                            tex.texture,
-                            classicuo.renderer.Vec2 { x: dest.0.to_f32(), y: dest.1.to_f32() },
-                            classicuo.renderer.Rect {
-                                x: tex.src_x,
-                                y: tex.src_y,
-                                width: w,
-                                height: h,
-                            },
-                            tex.page_w.to_i32(),
-                            tex.page_h.to_i32(),
-                            false,
-                            0.0f32,
-                        )?
-                        stats.shadows_drawn += 1
-                    }
-                }
-            }
             let mut_clipped = false
             // ChunkMesh.IsStaticExcludedFromMesh: trees, foliage, rocks, animated
             // and internal statics/multi parts are drawn outside the depth-tested
@@ -3134,10 +3774,9 @@ priv fn uor_apply_active_foliage(
     i = 0
     while i < count {
         if foliage[i] {
-            let target_alpha: u8 = if active[i] { classicuo.game.FOLIAGE_ALPHA } else { 255u8 }
             let sp = sprites[i]
             let key = uor_fade_key(scene, sp) ^ 0x5D5D_5D5D_5D5D_5D5Du64
-            let alpha = cache.step_fade_alpha(key, target_alpha, scene.use_objects_fading)
+            let alpha = cache.step_foliage_alpha(key, active[i], scene.use_objects_fading)
             sprites[i].alpha = alpha
             if active[i] && sp.layer != .Item {
                 sprites[i].selectable = false
@@ -3252,16 +3891,15 @@ priv fn uor_render_scene(
     let range = cull_tile_range(scene.camera, vw, vh, map_w, map_h)
     let table = if scene.season_table is .Some(t) {
         t
-    } else if scene.use_seasonal_graphics {
-        classicuo.game.parse_seasons_text(classicuo.game.default_seasons_text())
     } else {
-        classicuo.game.SeasonTable.new()
+        classicuo.game.parse_seasons_text(classicuo.game.default_seasons_text())
     }
     cache.prepare_static_chunks(
         uor_dataset_cache_key(set),
         scene.camera.map,
         scene.map_revision,
     )
+    let _ = cache.advance_fade_clock(scene.animation_time_ms)
     let terrain = UorLandIndex {}
     stats = uor_draw_land_layer(mut terrain, set, mut batcher, mut cache, scene, range, table, mut stats)?
     let sprites: Vec<UorSprite> = []
@@ -3332,80 +3970,47 @@ priv fn uor_render_scene(
     }
     uor_apply_active_foliage(mut cache, mut sprites, set, scene, vw, vh, dz.max_z)
     let extra_lights: Vec<UorLight> = Vec.new()
-    if scene.draw_lights {
-        for sp in sprites {
-            if sp.light_id > 0 {
-                let (lx, ly) = tile_center(scene.camera, vw, vh, sp.x, sp.y, sp.z)
-                let cid = sp.light_id.to_u16()
-                let lid = sp.light_id
-                let color: u16 = 0
-                if scene.use_colored_lights {
-                    if cid > 200u16 {
-                        color = cid - 200u16
-                        lid = 1u8
-                    }
-                    if classicuo.game.get_hue(sp.graphic) is .Some(c) {
-                        color = c
-                        lid = 1u8
-                    }
-                }
-                extra_lights.push(UorLight {
-                    id: lid,
-                    color,
-                    is_hue: false,
-                    x: lx,
-                    y: ly,
-                    alpha: 255,
-                })
-            }
-            if sp.layer == .Mobile && sp.entity_index >= 0 && sp.entity_index.to_u64() < scene.entities.len() {
-                let entity = scene.entities[sp.entity_index.to_u64()]
-                for layer in entity.layers {
-                    if set.static_tile(layer.graphic.to_u64()) is .Some(tile) {
-                        if tile.is_light() {
-                            let lid = tile.light_index()
-                            if lid > 0 && lid <= 255 {
-                                let (lx, ly) = tile_center(scene.camera, vw, vh, sp.x, sp.y, sp.z)
-                                let color: u16 = 0
-                                if scene.use_colored_lights {
-                                    if classicuo.game.get_hue(layer.graphic) is .Some(c) {
-                                        color = c
-                                    }
-                                }
-                                extra_lights.push(UorLight {
-                                    id: lid.to_u8(),
-                                    color,
-                                    is_hue: false,
-                                    x: lx,
-                                    y: ly,
-                                    alpha: 255,
-                                })
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     stats = uor_draw_auras(mut batcher, mut cache, scene, mut stats)?
     picks.sprites.clear()
     picks.hidden.clear()
     picks.camera = scene.camera
     picks.width = vw
     picks.height = vh
-    stats = uor_draw_sprites(terrain, set, mut batcher, mut cache, scene, mut sprites, mut picks, mut stats)?
+    stats = uor_draw_sprites(terrain, set, mut batcher, mut cache, scene, mut sprites, mut picks, mut stats, mut extra_lights, dz.max_z)?
+    // ClassicUO PrepareLightsRendering clears the light target and returns
+    // before drawing lights while dead under EnableBlackWhiteEffect, leaving
+    // the world at full brightness with the dead grayscale hue only. _lights
+    // is collected one frame behind and accumulates while dead.
+    let dead_lights_off = scene.player_dead && scene.enable_black_white_effect
     if scene.use_lights {
-        if !(scene.ambient_light >= 0.999f32 && !scene.draw_lights) {
+        if !dead_lights_off && !(scene.ambient_light >= 0.999f32 && !scene.draw_lights) {
+            let lagged = cache.next_lightmap_lights(
+                extra_lights,
+                false,
+                scene.world_frozen,
+            )
             stats = uor_draw_lightmap_pass(
                 set,
                 mut batcher,
                 mut cache,
                 scene,
-                extra_lights,
+                lagged,
                 mut stats,
             )?
+        } else if dead_lights_off {
+            let _ = cache.next_lightmap_lights(
+                extra_lights,
+                true,
+                scene.world_frozen,
+            )
+        } else if scene.world_frozen {
+            let _ = cache.next_lightmap_lights(
+                extra_lights,
+                false,
+                true,
+            )
         }
-    } else if scene.draw_lights {
+    } else if !dead_lights_off && scene.draw_lights {
         stats = uor_draw_lights(set, mut batcher, mut cache, scene, extra_lights, mut stats)?
     }
     stats = uor_draw_weather(mut batcher, mut cache, scene, mut stats)?

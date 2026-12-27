@@ -162,6 +162,34 @@ priv fn app9_test_dataset() -> classicuo.asset_set.UODataSet needs { std.sys.Fs 
     classicuo.asset_set.UODataSet.load(opts)
 }
 
+priv fn app9_test_dataset_with_body_def() -> classicuo.asset_set.UODataSet needs { std.sys.Fs } {
+    let opts = classicuo.asset_set.AssetSetOptions.new()
+    opts.version = classicuo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    opts.add_preload("tiledata.mul", app9_test_tiledata())
+    let (art_mul, art_idx) = app9_test_art_archive()
+    opts.add_preload("art.mul", art_mul)
+    opts.add_preload("artidx.mul", art_idx)
+    let (map_mul, staidx, statics) = app9_test_map_archive()
+    opts.add_preload("map0.mul", map_mul)
+    opts.add_preload("staidx0.mul", staidx)
+    opts.add_preload("statics0.mul", statics)
+    opts.add_preload("fonts.mul", app9_test_fonts())
+    opts.add_preload("hues.mul", app9_test_hues())
+    let (gump_mul, gump_idx) = app9_test_gump_archive()
+    opts.add_preload("gumpart.mul", gump_mul)
+    opts.add_preload("gumpidx.mul", gump_idx)
+    opts.add_preload(
+        "Body.def",
+        std.bytes.of_str("98 {225} 1643\n23 {225} 2305\n"),
+    )
+    opts.add_preload(
+        "mobtypes.txt",
+        std.bytes.of_str("98 ANIMAL 20\n225 ANIMAL 0\n23 ANIMAL 20\n"),
+    )
+    classicuo.asset_set.UODataSet.load(opts)
+}
+
 priv fn app8_test_attach_world(
     mut rt: App8LiveRuntime,
     width: u32,
@@ -936,7 +964,7 @@ test "world stage applies map changed destroyed events and live dataset revision
     }
 }
 
-test "world stage renders session death screen overlay text" {
+test "world stage delays dead-world desaturation and omits death screen overlay" {
     provide { std.sys.MemFs } {
         let set = app9_test_dataset()
         let session = classicuo.session.Session.new(classicuo.configuration.Settings.new())
@@ -966,33 +994,28 @@ test "world stage renders session death screen overlay text" {
             120u32,
             false,
         )
-        if scene.death_screen is .Some(overlay) {
-            assert overlay.visible
-            assert overlay.text == "You are dead."
-            assert overlay.font == 0u8
-            assert overlay.hue == 0xFFFFu16
-            assert overlay.y == 60
-        } else {
-            assert false
-        }
-        let stage = App9WorldStage.new(set, 160u32, 120u32)
+        assert scene.death_screen is .None
+        assert !scene.player_dead
+        assert scene.enable_black_white_effect
+        let stage = App9WorldStage.new(set.clone(), 160u32, 120u32)
         let rendered = stage.render_session(session)?
-        assert rendered.1.death_screens_drawn == 1u64
-        let saw_text = false
-        let yy = 55i32
-        while yy < 70 && !saw_text {
-            let xx = 50i32
-            while xx < 110 && !saw_text {
-                if rendered.0.pixel(xx.to_u32(), yy.to_u32()) is .Some(p) {
-                    if p[0] > 180u8 && p[1] > 180u8 && p[2] > 180u8 {
-                        saw_text = true
-                    }
-                }
-                xx += 1
-            }
-            yy += 1
-        }
-        assert saw_text
+        assert rendered.1.death_screens_drawn == 0u64
+
+        let _ = session.tick(1600.0f32)
+        assert !session.death_screen_active()
+        let scene2 = app9_world_scene_for_session(
+            set,
+            .None,
+            session,
+            session.render_season(),
+            session.render_season(),
+            1.0f32,
+            160u32,
+            120u32,
+            false,
+        )
+        assert scene2.death_screen is .None
+        assert scene2.player_dead
     }
 }
 
@@ -1635,7 +1658,7 @@ test "live scene hides statics added by loaded vegetation override" {
         session.set_dataset(set.clone())
         assert session.load_vegetation_text("10\n") == 1u64
         let _ = session.tick(16.0f32)
-        let stage = App9WorldStage.new(set, 160u32, 120u32)
+        let stage = App9WorldStage.new(set.clone(), 160u32, 120u32)
         let rendered = stage.render_session(session)?
         assert rendered.1.statics_drawn == 0u64
         // The fixture's blue static (graphic 10) at tile (3,3) is hidden.
@@ -1646,3 +1669,102 @@ test "live scene hides statics added by loaded vegetation override" {
         }
     }
 }
+
+test "world stage applies Body.def hue only when mobile hue is zero" {
+    provide { std.sys.MemFs } {
+        let set = app9_test_dataset_with_body_def()
+        let session = classicuo.session.Session.new(classicuo.configuration.Settings.new())
+        let player_serial: u32 = 0x1122_3344
+        assert app9_we_stage_login(mut session, player_serial)
+        for spec in [
+            (0x44u64, 98u16, 0u16),
+            (0x45u64, 23u16, 0u16),
+            (0x46u64, 98u16, 33770u16),
+        ] {
+            let mob = classicuo.world.WorldMobile.new(spec.0)
+            mob.graphic = spec.1
+            mob.hue = spec.2
+            mob.x = 3500u16
+            mob.y = 2572u16
+            let _ = session.state.world.add_mobile(mob)
+        }
+        session.set_dataset(set.clone())
+        session.resize(320, 240)
+        let _ = session.drain_events()
+        let scene = app9_world_scene_for_session(
+            set,
+            .None,
+            session,
+            session.render_season(),
+            session.render_season(),
+            1.0f32,
+            320u32,
+            240u32,
+            false,
+        )
+        let saw_44 = false
+        let saw_45 = false
+        let saw_46 = false
+        for e in scene.entities {
+            if e.kind is .Mobile && e.serial == 0x44u64 {
+                assert e.hue == 1643u16
+                saw_44 = true
+            } else if e.kind is .Mobile && e.serial == 0x45u64 {
+                assert e.hue == 2305u16
+                saw_45 = true
+            } else if e.kind is .Mobile && e.serial == 0x46u64 {
+                assert e.hue == 33770u16
+                saw_46 = true
+            }
+        }
+        assert saw_44 && saw_45 && saw_46
+    }
+}
+
+test "world stage renders system chat backlog beyond six lines" {
+    provide { std.sys.MemFs } {
+        let set = app9_test_dataset()
+        let session = classicuo.session.Session.new(classicuo.configuration.Settings.new())
+        let player_serial: u32 = 0x1122_3344
+        assert app9_we_stage_login(mut session, player_serial)
+        session.set_dataset(set.clone())
+        session.resize(320, 240)
+        let _ = session.drain_events()
+        for i in 0..10u64 {
+            let notice: Vec<u8> = []
+            notice.push_u32_be(0xFFFF_FFFF)
+            notice.push_u16_be(0)
+            notice.push_byte(1)
+            notice.push_u16_be(0x0044)
+            notice.push_u16_be(3)
+            app9_we_pad_ascii(mut notice, "System", 30)
+            notice.push_str("Backlog line ${i}")
+            assert app9_we_inject(mut session, 0x1C, notice) == 1
+        }
+        let _ = session.tick(16.0f32)
+        assert session.system_chat_entries().len() == 10u64
+        let scene = app9_world_scene_for_session(
+            set,
+            .None,
+            session,
+            session.render_season(),
+            session.render_season(),
+            1.0f32,
+            320u32,
+            240u32,
+            false,
+        )
+        let saw_first = false
+        let saw_last = false
+        for t in scene.texts {
+            if t.text == "Backlog line 0" {
+                saw_first = true
+            }
+            if t.text == "Backlog line 9" {
+                saw_last = true
+            }
+        }
+        assert saw_first && saw_last
+    }
+}
+
