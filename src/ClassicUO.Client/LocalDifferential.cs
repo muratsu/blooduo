@@ -42,6 +42,7 @@ namespace ClassicUO
         private static string failure;
         private static long bytes;
         private static bool finished, buttonChanged;
+        private static bool saveUiLayer;
         private static readonly List<uint> steps = new();
         private static uint lastUpdate;
         private static Dictionary<string, object> lastState;
@@ -414,13 +415,13 @@ namespace ClassicUO
             return pixels;
         }
 
-        private static void SavePixels(GameController game, Color[] pixels, int w, int h, int frame)
+        private static void SavePixels(GameController game, Color[] pixels, int w, int h, int frame, string suffix = ".png")
         {
             if (pixels == null || w <= 0 || h <= 0) return;
             var device = game.GraphicsDevice;
             using var texture = new Texture2D(device, w, h);
             texture.SetData(pixels);
-            using var file = File.Create(Path.Combine(folder, $"{frame}.png"));
+            using var file = File.Create(Path.Combine(folder, $"{frame}{suffix}"));
             texture.SaveAsPng(file, w, h);
         }
 
@@ -428,6 +429,16 @@ namespace ClassicUO
         {
             var pixels = ReadPixels(game, out int w, out int h);
             SavePixels(game, pixels, w, h, frame);
+            if (saveUiLayer)
+            {
+                var ui = game.DiffUiRenderTarget();
+                if (ui != null && ui.Width > 0 && ui.Height > 0)
+                {
+                    var uiPixels = new Color[ui.Width * ui.Height];
+                    ui.GetData(uiPixels);
+                    SavePixels(game, uiPixels, ui.Width, ui.Height, frame, ".ui.png");
+                }
+            }
         }
 
         private static string GetString(Dictionary<string, object> entry, string key, string fallback = "")
@@ -1826,6 +1837,7 @@ namespace ClassicUO
         {
             Local = true;
             Offline = _args.Contains("--local-replay");
+            saveUiLayer = _args.Contains("--local-ui-layer");
             folder = ArgValue("--output");
             rolesPath = ArgValue("--local-roles");
             identities.Clear();

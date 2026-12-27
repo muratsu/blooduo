@@ -6,6 +6,7 @@
 using ClassicUO.Game.Managers;
 using ClassicUO.Input;
 using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
 using System;
 using System.Text.Json;
 using static SDL3.SDL;
@@ -80,6 +81,11 @@ namespace ClassicUO
                 }
             }
             HandleSdlEvent(new IntPtr(1), &input);
+        }
+
+        internal RenderTarget2D DiffUiRenderTarget()
+        {
+            return _renderTargets?.UiRenderTarget;
         }
 
         internal void DiffAdvance(uint deltaMs, bool draw)

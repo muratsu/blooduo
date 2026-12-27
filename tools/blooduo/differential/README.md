@@ -34,6 +34,37 @@ ClassicUO client checkpoint-by-checkpoint. Inputs are canonical v1 bundles
 owned by `tools/blooduo/recording/`; this package only adds the reader/runner,
 equivalence preconditions, comparator, reports and the test-only C# harness.
 
+## Synthetic gump parity
+
+`gump_parity.py` isolates gump visuals from the world. It sends the same
+synthetic `0xB0` server gump packet to the offline ClassicUO replay harness and
+to a headless BloodUO debug session, captures only each client's UI layer, and
+compares the gump bounds (with a 4px margin) into cropped side-by-side images
+and a JSON/HTML report. No shard, account, recording, or login is required.
+
+```sh
+python3 tools/blooduo/differential/gump_parity.py --list
+python3 tools/blooduo/differential/gump_parity.py
+python3 tools/blooduo/differential/gump_parity.py --case basic-panel --output /tmp/gump-parity
+```
+
+Built-in cases cover resize-pic panels, tiled gump pictures with `checkertrans`,
+and text/cropped-text/button/checkbox controls. `--layout-file cases.json` adds
+custom cases: either a single case object or `{"cases": {"name": {...}}}` with
+`layout` (list of ClassicUO command strings without braces), optional `lines`,
+`x`, `y`, `sender`, `serial`, and `description`. Brace delimiters are added when
+sending the packet, which is required by ClassicUO's parser.
+
+Both capture at 640x480 to match the test-only ClassicUO local replay window.
+The default channel threshold of 1 ignores single-level (1/255) alpha rounding
+in transparency masks; use `--threshold 0` for exact comparisons. Text entry
+focus/caret parity is not part of the static built-in cases yet.
+
+Output defaults to `.local-differential/gump-parity/` (ignored by Git) with
+`report.html`, `report.json`, full UI layers, crops, diffs, and side-by-side
+previews per case. The script rebuilds `bin/Differential/net10.0/cuo.dll` when
+the test-only C# harness sources change; pass `--rebuild` to force it.
+
 ## Layout
 
 - `bundle.py`: canonical v1 bundle reader/writer, fixture digest, validation
@@ -53,6 +84,8 @@ equivalence preconditions, comparator, reports and the test-only C# harness.
   paired crop comparison through `tools/blooduo/commands.py compare`.
 - `cli.py`: local commands.
 - `sample-report/`: mock-labelled seeded wrong-target report.
+- `gump_parity.py`: offline synthetic gump layout/UI-layer snapshots comparing
+  ClassicUO and BloodUO, with built-in and JSON-defined cases.
 - `native/`: macOS setup and C# harness build notes.
 
 ## Commands
@@ -92,6 +125,10 @@ No RunUO server or shard account is needed.
 - `src/ClassicUO.Client/DiffHarness.cs`: reads canonical manifest/timeline,
   drives frames/draws, applies synthetic server events, translates captured
   sends into semantic actions and writes `metadata.json`/`observations.jsonl`.
+- `src/ClassicUO.Client/LocalDifferential.cs`: offline replay; `--local-ui-layer`
+  also saves `<frame>.ui.png` from the UI render target for gump parity.
+- `src/ClassicUO.Client/GameController.DiffHarness.cs`: test-only access to the
+  UI render target (`DiffUiRenderTarget`).
 
 ## Real run results on this Mac
 

@@ -61,6 +61,24 @@ This command uses the Blood compiler or its cached client, Python 3.11+, Pillow,
 
 For a second Mac, copy the recording's `manifest.json`, `validated.json`, `capture/frames.jsonl` and referenced `capture/*.png` into the same relative directory under `.local-differential/captures/<name>/`. Use a trusted private transfer. Leave server files, passwords, logs and earlier reports behind. Install the same assets locally. The manifest checks the client version, viewport, tiledata and capture file digests. It does not fingerprint the entire asset installation or authenticate untrusted recordings.
 
+### Synthetic gump parity without a recording
+
+To compare gump rendering alone, without ModernUO, an account, or a saved
+recording, use the synthetic layout harness. It feeds the same `0xB0` gump
+packet to the offline ClassicUO UI layer and to a headless BloodUO session, then
+crops both captures to the gump bounds and reports any changed pixels:
+
+```sh
+python3 tools/blooduo/differential/gump_parity.py --list
+python3 tools/blooduo/differential/gump_parity.py --case basic-panel
+```
+
+Built-in cases cover panels, tiled semi-transparent gump art with
+`checkertrans`, and text/control rendering. Add your own layouts with
+`--layout-file cases.json`; outputs stay under `.local-differential/gump-parity/`.
+See the [differential README](../../tools/blooduo/differential/README.md#synthetic-gump-parity)
+for the schema and options.
+
 ## Reading results
 
 Each execution writes a separate directory under `.local-differential/captures/<name>/`.
