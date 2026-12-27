@@ -902,6 +902,7 @@ pub fn ses_paperdoll_open_gump(
         can_lift,
         initial_war_mode: war_mode,
     }
+    let base_dims = s.paperdoll_base_dims(serial.to_u32() == player_serial)
     let state = classicuo.gumps.PaperDollGump.new(
         mut s.p5.ui,
         s.p5.ui.root,
@@ -911,14 +912,16 @@ pub fn ses_paperdoll_open_gump(
         s.version,
         s.p5.features.clone(),
         s.profile.clone(),
+        base_dims.0,
+        base_dims.1,
     )
     let gid = state.gump
     s.p5.ui.controls[gid].local_serial = 0
     s.p5.ui.controls[gid].server_serial = serial.to_u32()
     s.p5.ui.controls[gid].x = x
     s.p5.ui.controls[gid].y = y
-    s.p5.ui.controls[gid].width = 257
-    s.p5.ui.controls[gid].height = 300
+    s.p5.ui.controls[gid].width = state.base_width
+    s.p5.ui.controls[gid].height = state.base_height
     s.p5.ui.controls[gid].can_move = true
     s.p5.ui.controls[gid].can_close_with_right_click = true
     s.p5.ui.controls[gid].invalidate_contents = true
@@ -2189,6 +2192,17 @@ pub fn Session.world_hit_test(s: Session, x: i32, y: i32) -> Option<SessionWorld
 }
 
 priv fn ses_world_left_click(mut s: Session, x: i32, y: i32) {
+    let t0 = s.state.world.target
+    if t0.is_targeting && s.overhead_text_at(x, y) is .Some((owner, _seq)) {
+        if owner != 0u64 {
+            let _ = s.request_action(.TargetObject {
+                serial: owner,
+                cursor_id: t0.target_cursor_id,
+                target_type: t0.targeting_type,
+            })
+            return
+        }
+    }
     let .Some(hit) = s.world_hit_test(x, y) else { return }
     if ses_house_world_click(mut s, hit.x, hit.y, hit.z.to_i32(), hit.serial) {
         return
@@ -2312,6 +2326,80 @@ pub fn Session.held_item(s: Session) -> Option<classicuo.game.ItemHold> {
 }
 
 /// Inspect the same proposed destination used on mouse-up. No packets are sent.
+/// `ContainerGump.OnMouseUp` container-relative drop coordinate transform:
+/// centers the held sprite on the pointer, applies relative-drag offset, clamps
+/// against the scaled container bounds, then unscales to container-local units.
+priv fn ui10_container_drop_coords(
+    s: Session,
+    gump: u64,
+    x: i32,
+    y: i32,
+) -> (i32, i32) {
+    let lx = x
+    let ly = y
+    if s.container_states.get_cloned(gump) is .Some(state) {
+        let scale = if state.scale > 0.0f32 { state.scale } else { 1.0f32 }
+        if state.is_chessboard {
+            ly += 20
+        }
+        let rect = state.data.bounds()
+        let bx = (rect.x.to_f32() * scale).to_i32()
+        let by = (rect.y.to_f32() * scale).to_i32()
+        let bw = (rect.w.to_f32() * scale).to_i32()
+        let bh = ((rect.h + (if state.is_chessboard { 20 } else { 0 })).to_f32() * scale).to_i32()
+        let hold = s.state.cursor.item_hold
+        let tw: i32 = 0
+        let th: i32 = 0
+        let has_tex = false
+        if state.is_chessboard || state.is_backgammon_board {
+            let gid = (hold.displayed_graphic.to_i32() - classicuo.game.ITEM_GUMP_TEXTURE_OFFSET).to_u16()
+            if s.gump_art_dims(gid) is .Some(dims) {
+                tw = dims.0
+                th = dims.1
+                has_tex = tw > 0 && th > 0
+            }
+        } else if s.dataset is .Some(ds) {
+            let info = ds.art_static(hold.displayed_graphic.to_u64())
+            if !info.is_empty() && info.width() > 0u64 && info.height() > 0u64 {
+                tw = info.width().to_i32()
+                th = info.height().to_i32()
+                has_tex = true
+            }
+        } else if s.art_size(hold.displayed_graphic, false) is .Some(dims) {
+            tw = dims.0
+            th = dims.1
+            has_tex = tw > 0 && th > 0
+        }
+        if has_tex {
+            if s.profile.scale_items_inside_containers {
+                tw = (tw.to_f32() * scale).to_i32()
+                th = (th.to_f32() * scale).to_i32()
+            }
+            if s.profile.relative_drag_and_drop_items {
+                lx += hold.mouse_offset.x
+                ly += hold.mouse_offset.y
+            }
+            lx -= tw >> 1
+            ly -= th >> 1
+            if lx + tw > bw {
+                lx = bw - tw
+            }
+            if ly + th > bh {
+                ly = bh - th
+            }
+        }
+        if lx < bx {
+            lx = bx
+        }
+        if ly < by {
+            ly = by
+        }
+        lx = (lx.to_f32() / scale).to_i32()
+        ly = (ly.to_f32() / scale).to_i32()
+    }
+    (lx, ly)
+}
+
 pub fn Session.item_drop_target(s: Session, x: i32, y: i32) -> Option<SessionDropTarget> {
     // A cancelled press releases outside the client. Never project that
     // sentinel onto a world tile or send a drop packet for it.
@@ -2351,11 +2439,12 @@ pub fn Session.item_drop_target(s: Session, x: i32, y: i32) -> Option<SessionDro
             }
             let gx = s.p5.ui.screen_x(gump)
             let gy = s.p5.ui.screen_y(gump)
-            let lx = x - gx
-            let ly = y - gy
-            if lx < 0 { lx = 0 }
-            if ly < 0 { ly = 0 }
-            return .Some(SessionDropTarget { serial: container_serial, x: lx.to_u16(), y: ly.to_u16() })
+            let (lx, ly) = ui10_container_drop_coords(s, gump, x - gx, y - gy)
+            return .Some(SessionDropTarget {
+                serial: container_serial,
+                x: if lx < 0 { 0u16 } else { lx.to_u16() },
+                y: if ly < 0 { 0u16 } else { ly.to_u16() },
+            })
         }
         if gtype == .PaperDoll {
             let player_serial = s.state.world.player_serial ?? s.p5.ui.controls[gump].server_serial.to_u64()
@@ -2866,6 +2955,13 @@ priv fn ui10_route_mouse_double_click(
         // The first click closed a server gump; do not leak the second click to
         // the world entity behind it.
         s.ui10_last_mouse_down_ui = false
+        return true
+    }
+    if s.overhead_text_at(x, y) is .Some((owner, _seq)) {
+        s.extras.delayed_click.clear()
+        if owner != 0u64 {
+            let _ = s.request_action(.DoubleClick { serial: owner })
+        }
         return true
     }
     let .Some(hit) = s.world_hit_test(x, y) else { return false }

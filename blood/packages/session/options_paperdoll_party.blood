@@ -102,6 +102,8 @@ pub struct SessionUiExtras {
     pub world_hover_pending: bool,
     pub world_hover_x: i32,
     pub world_hover_y: i32,
+    /// `created_seq` of the overhead TextObject currently under the pointer.
+    pub selected_overhead_seq: Option<u64>,
 }
 
 pub fn SessionUiExtras.new() -> SessionUiExtras {
@@ -128,6 +130,7 @@ pub fn SessionUiExtras.new() -> SessionUiExtras {
         world_hover_pending: false,
         world_hover_x: 0,
         world_hover_y: 0,
+        selected_overhead_seq: .None,
     }
 }
 
@@ -2314,9 +2317,11 @@ pub fn ses_apply_pending_world_hover(mut s: Session) {
     s.extras.selected_object.mouse_x = x
     s.extras.selected_object.mouse_y = y
     if s.phase != .InGame {
+        s.extras.selected_overhead_seq = .None
         let _ = Session.update_tooltip(mut s, s.now_ms.to_u64())
         return
     }
+    s.extras.selected_overhead_seq = .None
     // UIManager.Update resolves MouseOverControl every frame. Re-resolve when a
     // gump/item control disappeared or appeared under a stationary pointer
     // (container refresh, gump close) while UI is not capturing/dragging.
@@ -2346,19 +2351,27 @@ pub fn ses_apply_pending_world_hover(mut s: Session) {
             // and re-arms the tooltip delay on the first post-death selection.
         } else {
             let found: Option<u64> = .None
-            // Prefer the live entity/mobile state for hover selection so items
-            // that appeared or moved this tick are picked before the next
-            // render exchanges its pick frame.
-            let saved_pick_width = s.world_picks.width
-            s.world_picks.width = 0u32
-            let live_hit = s.world_hit_test(x, y)
-            s.world_picks.width = saved_pick_width
-            if live_hit is .Some(hit) {
-                if hit.serial != 0 && !hit.is_ground {
-                    if s.state.world.get_item(hit.serial) is .Some(_)
-                        || s.state.world.get_mobile(hit.serial) is .Some(_)
-                    {
-                        found = .Some(hit.serial)
+            // Overhead TextObjects are drawn after world entities and overwrite
+            // SelectedObject.Object while hovered; they have no entity tooltip
+            // highlight, but own the pending double-click target.
+            if s.overhead_text_at(x, y) is .Some((owner, seq)) {
+                s.extras.selected_overhead_seq = .Some(seq)
+                let _ = owner
+            } else {
+                // Prefer the live entity/mobile state for hover selection so items
+                // that appeared or moved this tick are picked before the next
+                // render exchanges its pick frame.
+                let saved_pick_width = s.world_picks.width
+                s.world_picks.width = 0u32
+                let live_hit = s.world_hit_test(x, y)
+                s.world_picks.width = saved_pick_width
+                if live_hit is .Some(hit) {
+                    if hit.serial != 0 && !hit.is_ground {
+                        if s.state.world.get_item(hit.serial) is .Some(_)
+                            || s.state.world.get_mobile(hit.serial) is .Some(_)
+                        {
+                            found = .Some(hit.serial)
+                        }
                     }
                 }
             }
@@ -2550,6 +2563,7 @@ pub fn ses_paperdoll_mouse_exit(mut s: Session, target: u64) {
     if s.paperdoll_states.get_cloned(gump) is .None {
         return
     }
+    let fallback_dims = s.paperdoll_base_dims(true)
     let state = s.paperdoll_states.get_cloned(gump) ?? classicuo.gumps.PaperDollGump.new(
         mut s.p5.ui,
         s.p5.ui.root,
@@ -2559,6 +2573,8 @@ pub fn ses_paperdoll_mouse_exit(mut s: Session, target: u64) {
         0,
         s.p5.features.clone(),
         s.profile.clone(),
+        fallback_dims.0,
+        fallback_dims.1,
     )
     let should_clear = false
     let over_opt = s.p5.ui.mouse_over
@@ -2654,6 +2670,39 @@ pub fn ses_paperdoll_update_interactable(
             }
             s.p5.ui.controls[ctrl].width = mut_w
             s.p5.ui.controls[ctrl].height = mut_h
+            // ClassicUO GumpPic.Contains uses Gump.PixelCheck on the layer art,
+            // so transparent pixels of later full-canvas overlays (backpack)
+            // do not steal clicks from equipment underneath.
+            if s.dataset is .Some(ds) {
+                if ds.gump(g.to_u64()) is .Some(info) && !info.is_empty() {
+                    let src = info.pixels()
+                    let mask: Vec<u8> = Vec.with_capacity(src.len())
+                    for p in src {
+                        mask.push(if p != 0u32 { 1u8 } else { 0u8 })
+                    }
+                    let _ = s.p5.ui.set_gump_pic_hit_mask(
+                        ctrl,
+                        info.width().to_i32(),
+                        info.height().to_i32(),
+                        move mask,
+                    )
+                } else {
+                    let info = ds.art_static(g.to_u64())
+                    if !info.is_empty() {
+                        let src = info.pixels()
+                        let mask: Vec<u8> = Vec.with_capacity(src.len())
+                        for p in src {
+                            mask.push(if p != 0u32 { 1u8 } else { 0u8 })
+                        }
+                        let _ = s.p5.ui.set_gump_pic_hit_mask(
+                            ctrl,
+                            info.width().to_i32(),
+                            info.height().to_i32(),
+                            move mask,
+                        )
+                    }
+                }
+            }
         }
     }
     let _ = s.extras.paperdoll_interactables.insert(gump, pd)
@@ -2716,6 +2765,7 @@ pub fn ses_paperdoll_update_ui(mut s: Session, gump: u64) {
     if s.paperdoll_states.get_cloned(gump) is .None {
         return
     }
+    let fallback_dims = s.paperdoll_base_dims(false)
     let state = s.paperdoll_states.get_cloned(gump) ?? classicuo.gumps.PaperDollGump.new(
         mut s.p5.ui,
         s.p5.ui.root,
@@ -2725,6 +2775,8 @@ pub fn ses_paperdoll_update_ui(mut s: Session, gump: u64) {
         0,
         s.p5.features.clone(),
         s.profile.clone(),
+        fallback_dims.0,
+        fallback_dims.1,
     )
     let serial = state.local_serial.to_u64()
     let stored = s.ctx2.ui.paperdolls.get_cloned(serial)
@@ -2751,10 +2803,10 @@ pub fn ses_paperdoll_update_ui(mut s: Session, gump: u64) {
     )
     ses_paperdoll_update_interactable(mut s, gump, state, pd_mobile)
     if s.p5.ui.controls[gump].width <= 0 {
-        s.p5.ui.controls[gump].width = 260
+        s.p5.ui.controls[gump].width = state.base_width
     }
     if s.p5.ui.controls[gump].height <= 0 {
-        s.p5.ui.controls[gump].height = 300
+        s.p5.ui.controls[gump].height = state.base_height
     }
     s.p5.ui.gump_set_in_screen(gump, 0, 0, s.p5.ui.client_width, s.p5.ui.client_height)
     let _ = s.paperdoll_states.insert(gump, state);
