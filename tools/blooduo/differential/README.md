@@ -49,7 +49,9 @@ python3 tools/blooduo/differential/gump_parity.py --case basic-panel --output /t
 ```
 
 Built-in cases cover resize-pic panels, tiled gump pictures with `checkertrans`,
-and text/cropped-text/button/checkbox controls. `--layout-file cases.json` adds
+text/cropped-text/button/checkbox controls, gump/art sprites with hues and
+pic-in-pic sub-rectangles, button tile art, HTML runs, radio groups/pages, and
+focused/empty text entries. `--layout-file cases.json` adds
 custom cases: either a single case object or `{"cases": {"name": {...}}}` with
 `layout` (list of ClassicUO command strings without braces), optional `lines`,
 `x`, `y`, `sender`, `serial`, and `description`. Brace delimiters are added when
@@ -58,7 +60,7 @@ sending the packet, which is required by ClassicUO's parser.
 Both capture at 640x480 to match the test-only ClassicUO local replay window.
 The default channel threshold of 1 ignores single-level (1/255) alpha rounding
 in transparency masks; use `--threshold 0` for exact comparisons. Text entry
-focus/caret parity is not part of the static built-in cases yet.
+focus/caret rendering is covered by the built-in text-entry cases.
 
 Output defaults to `.local-differential/gump-parity/` (ignored by Git) with
 `report.html`, `report.json`, full UI layers, crops, diffs, and side-by-side
