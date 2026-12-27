@@ -128,7 +128,8 @@ No RunUO server or shard account is needed.
   drives frames/draws, applies synthetic server events, translates captured
   sends into semantic actions and writes `metadata.json`/`observations.jsonl`.
 - `src/ClassicUO.Client/LocalDifferential.cs`: offline replay; `--local-ui-layer`
-  also saves `<frame>.ui.png` from the UI render target for gump parity.
+  also saves `<frame>.ui.png` from the UI render target for gump parity. Replay
+  rows with no world player are captured too, which allows login-screen frames.
 - `src/ClassicUO.Client/GameController.DiffHarness.cs`: test-only access to the
   UI render target (`DiffUiRenderTarget`).
 

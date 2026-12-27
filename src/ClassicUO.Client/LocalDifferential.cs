@@ -1754,6 +1754,7 @@ namespace ClassicUO
             Time.Ticks = 1000;
             var outputRows = new List<Dictionary<string, object>>();
             Dictionary<string, object> previousState = null;
+            bool capturedLogin = false;
             foreach (var line in File.ReadLines(source))
             {
                 using var doc = JsonDocument.Parse(line);
@@ -1799,8 +1800,31 @@ namespace ClassicUO
                         game.DiffAdvance(stepMs, i == clock.GetArrayLength() - 1);
                 }
                 if (pending) throw new InvalidDataException("Unconsumed frame input");
-                identities["player"] = world.Player.Serial;
                 bool image = row.GetProperty("image").GetBoolean();
+                if (world.Player == null)
+                {
+                    // Login-screen replay has no world player; capture the
+                    // screen/UI layers without building a world state row.
+                    if (image)
+                    {
+                        Screenshot(game, index);
+                        capturedLogin = true;
+                    }
+                    var loginSteps = row.GetProperty("steps").EnumerateArray().Select(v => v.GetUInt32()).ToList();
+                    var loginRow = MakeRow(
+                        index, image, 0, loginSteps,
+                        new List<object>(), new List<object>(actions), new Dictionary<string, object>(), false,
+                        new List<string>(), new List<Dictionary<string, object>>(), null, null);
+                    if (row.TryGetProperty("delta", out var loginDelta) && loginDelta.ValueKind == JsonValueKind.Number)
+                        loginRow["delta"] = loginDelta.GetInt64();
+                    outputRows.Add(loginRow);
+                    previousState = null;
+                    actions.Clear();
+                    NetClient.DiffCapturedSends.Clear();
+                    index++;
+                    continue;
+                }
+                identities["player"] = world.Player.Serial;
                 if (image) Screenshot(game, index);
                 var state = State(game);
                 var manual = new List<string>();
@@ -1830,7 +1854,7 @@ namespace ClassicUO
             {
                 writer.WriteLine(JsonSerializer.Serialize(row));
             }
-            finished = index > 0 && game.Scene is GameScene;
+            finished = index > 0 && (game.Scene is GameScene || capturedLogin);
         }
 
         private static bool LocalRun(GameController game)
