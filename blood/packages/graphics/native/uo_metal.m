@@ -242,6 +242,33 @@ int64_t uo_metal_window_apply_standard_chrome(uint64_t host) {
     }
 }
 
+// Sets the client/content area to `w_pt x h_pt` logical points. The pinned
+// `pkg/ui` shell sizes titled windows by frame height (`setFrame:`) because its
+// own windows use full-size content views; after Blood applies standard macOS
+// chrome the frame also contains the titlebar. Resizing the content rect here
+// keeps the game's logical viewport identical to the actual input coordinate
+// space, so pointer events and rendered content stay 1:1 on every display scale.
+int64_t uo_metal_window_set_content_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
+    (void)host;
+    if (![NSThread isMainThread] || w_pt < 1u || h_pt < 1u) return 0;
+    @autoreleasepool {
+        NSWindow *win = uo_metal_find_window();
+        if (!win) return 0;
+        if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0;
+        NSRect old_frame = win.frame;
+        NSRect target_content = NSMakeRect(0.0, 0.0, (CGFloat)w_pt, (CGFloat)h_pt);
+        NSRect new_frame = [win frameRectForContentRect:target_content];
+        if (new_frame.size.width < 16.0) new_frame.size.width = 16.0;
+        if (new_frame.size.height < 16.0) new_frame.size.height = 16.0;
+        CGFloat top_y = old_frame.origin.y + old_frame.size.height;
+        new_frame.origin.x = old_frame.origin.x;
+        new_frame.origin.y = top_y - new_frame.size.height;
+        [CATransaction setDisableActions:YES];
+        [win setFrame:new_frame display:NO];
+        return 1;
+    }
+}
+
 int64_t uo_metal_window_set_borderless(uint64_t host, uint64_t borderless) {
     (void)host;
     if (![NSThread isMainThread]) return 0;

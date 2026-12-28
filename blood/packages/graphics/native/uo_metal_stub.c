@@ -19,6 +19,9 @@ int64_t uo_metal_window_apply_standard_chrome(uint64_t host) { (void)host; retur
 int64_t uo_metal_window_set_borderless(uint64_t host, uint64_t borderless) {
     (void)host; (void)borderless; return 0;
 }
+int64_t uo_metal_window_set_content_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
+    (void)host; (void)w_pt; (void)h_pt; return 0;
+}
 int64_t uo_metal_window_maximize(uint64_t host) { (void)host; return 0; }
 int64_t uo_metal_window_restore(uint64_t host) { (void)host; return 0; }
 int64_t uo_metal_window_set_fullscreen(uint64_t host, uint64_t fullscreen) {
