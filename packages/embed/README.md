@@ -1,7 +1,7 @@
 # blooduo.embed
 
 Headless Blood port of [FileEmbed](https://github.com/NFH/FileEmbed)'s file-embedding core
-(C# source generator under `external/FileEmbed`). The package keeps FileEmbed's
+(C# source generator under `reference/ClassicUO/external/FileEmbed`). The package keeps FileEmbed's
 validation rules, diagnostics, UTF-8 literal rules, hint-name mapping and byte payload
 semantics, and adds the pieces a headless Blood runtime needs: deterministic file
 discovery/globbing/filtering, a binary container writer/reader, and Blood byte-table /
@@ -51,7 +51,7 @@ Encoding preserves input order and rejects empty paths, duplicate ids and oversi
 fields. Decoding rejects bad magic, unsupported versions, truncation, invalid UTF-8
 paths, duplicate ids and trailing bytes.
 
-## Mapping from `external/FileEmbed`
+## Mapping from `reference/ClassicUO/external/FileEmbed`
 
 | C# source | Blood mapping |
 |---|---|

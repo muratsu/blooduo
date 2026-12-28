@@ -28,7 +28,7 @@ def selected(paths, changed):
         if path in paths:
             continue
         try:
-            packages.add(path.relative_to(ROOT / "blood/packages").parts[0])
+            packages.add(path.relative_to(ROOT / "packages").parts[0])
         except ValueError:
             return paths
     plans = []
@@ -52,7 +52,7 @@ def suite(path, jobs=1, watch=False):
     def scan():
         return {
             p: p.stat().st_mtime_ns
-            for p in files(path) + list((ROOT / "blood/packages").rglob("*.blood"))
+            for p in files(path) + list((ROOT / "packages").rglob("*.blood"))
         }
 
     previous = {}

@@ -15,7 +15,7 @@ python3 tests/automation/native_smoke.py "$BLOODUO_DATA_DIR"
 
 - [Fixture audit](../../tools/blooduo/fixture_audit.py) checks advertised actions. [Commands](../../tools/blooduo/commands.py) and the [automation guide](../../tools/blooduo/README.md) cover picking, snapshots, screenshots, masks and image comparison.
 - [Client tests](../../tests/automation/test_client.py) include health-bar dragging, targeting and cancellation. [Native smoke](../../tests/automation/native_smoke.py) demonstrates isolating a dragged item from its badge.
-- Trace visible geometry through [picking](../../blood/packages/uo_renderer/picking.blood), [health drag](../../blood/packages/session/health_drag.blood), [cursor UI](../../blood/packages/session/cursor_ui.blood) and [debug capture](../../blood/packages/app/debug.blood).
+- Trace visible geometry through [picking](../../packages/uo_renderer/picking.blood), [health drag](../../packages/session/health_drag.blood), [cursor UI](../../packages/session/cursor_ui.blood) and [debug capture](../../packages/app/debug.blood).
 
 Own `tools/blooduo/audits/` and `tests/polish/audits/`. Use the existing offline driver and a private scenario adapter for the example. Coordinate runtime changes separately if an observation is missing. The [ClassicUO comparison](classicuo-differential-testing.md) can later supply additional review evidence.
 

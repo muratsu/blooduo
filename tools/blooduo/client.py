@@ -91,7 +91,7 @@ def sessions():
 
 def build(blood, log):
     """One executable per workspace, rebuilt if Blood or a source input changed."""
-    workspace = ROOT / "blood"
+    workspace = ROOT
     folder = private(HOME / ("build-" + digest(str(workspace))))
     binary = folder / "blooduo"
     with (folder / "build.lock").open("a+") as lock:
@@ -477,7 +477,7 @@ def enrich(obs, session):
             clip=clip,
             actionable=actionable,
             actions=actions,
-            source="blood/packages/" + source,
+            source="packages/" + source,
         )
         if not actionable:
             n["reason"] = (

@@ -11,13 +11,13 @@ Use the checked-out C# source as the reference. Record both revisions and any lo
 
 ```sh
 dotnet --info
-dotnet build src/ClassicUO.Client/ClassicUO.Client.csproj -c Debug
+dotnet build reference/ClassicUO/src/ClassicUO.Client/ClassicUO.Client.csproj -c Debug
 tools/blooduo/blooduo test tests/automation/container.json
 ```
 
-- Inspect [GameController](../../src/ClassicUO.Client/GameController.cs), [Time](../../src/ClassicUO.Client/Time.cs), [UIManager](../../src/ClassicUO.Client/Game/Managers/UIManager.cs) and [TargetManager](../../src/ClassicUO.Client/Game/Managers/TargetManager.cs) for frame timing, selection and input routing.
-- Inspect [PacketHandlers](../../src/ClassicUO.Client/Network/PacketHandlers.cs) and [NetClient](../../src/ClassicUO.Client/Network/NetClient.cs) for synthetic state setup and outbound observation.
-- On Blood, start with [fixtures](../../tools/blooduo/fixtures.py), [debug observations](../../blood/packages/app/debug.blood) and the [client tests](../../tests/automation/test_client.py).
+- Inspect [GameController](../../reference/ClassicUO/src/ClassicUO.Client/GameController.cs), [Time](../../reference/ClassicUO/src/ClassicUO.Client/Time.cs), [UIManager](../../reference/ClassicUO/src/ClassicUO.Client/Game/Managers/UIManager.cs) and [TargetManager](../../reference/ClassicUO/src/ClassicUO.Client/Game/Managers/TargetManager.cs) for frame timing, selection and input routing.
+- Inspect [PacketHandlers](../../reference/ClassicUO/src/ClassicUO.Client/Network/PacketHandlers.cs) and [NetClient](../../reference/ClassicUO/src/ClassicUO.Client/Network/NetClient.cs) for synthetic state setup and outbound observation.
+- On Blood, start with [fixtures](../../tools/blooduo/fixtures.py), [debug observations](../../packages/app/debug.blood) and the [client tests](../../tests/automation/test_client.py).
 
 Own `tools/blooduo/differential/`, `tests/polish/differential/` and any test-only C# harness. Keep production networking and normal launch behavior unchanged. The [visual audits](visual-interaction-audits.md) can run independently. Use a local reader for the example until the shared reader lands.
 

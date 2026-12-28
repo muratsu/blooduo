@@ -13,7 +13,7 @@ tools/blooduo/blooduo test tests/automation/container.json
 
 - [tape.py](../../tools/blooduo/tape.py) and [scenario.py](../../tools/blooduo/scenario.py) already record offline commands, resolve references and check fingerprints. Keep their existing files readable.
 - [fixtures.py](../../tools/blooduo/fixtures.py) supplies synthetic starting states. Start with `world`.
-- [live.blood](../../blood/packages/app/live.blood) and [interactive.blood](../../blood/packages/app/interactive.blood) show event delivery. Follow [flush_input](../../blood/packages/session/flows.blood) and [session processing](../../blood/packages/session/session.blood) for packet dispatch, clock updates and outgoing actions.
+- [live.blood](../../packages/app/live.blood) and [interactive.blood](../../packages/app/interactive.blood) show event delivery. Follow [flush_input](../../packages/session/flows.blood) and [session processing](../../packages/session/session.blood) for packet dispatch, clock updates and outgoing actions.
 
 Own `tools/blooduo/recording/`, `tests/polish/recording/` and the minimal runtime hooks needed for recording. Publish the v1 reader, validator and example bundle here. The [reference runner](classicuo-differential-testing.md) and [audit runner](visual-interaction-audits.md) are separate projects. Avoid shared CLI edits during parallel work.
 

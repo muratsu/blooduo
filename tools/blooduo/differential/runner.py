@@ -35,7 +35,7 @@ DOTNET_CANDIDATES = (
 )
 BUILD_ARGS = [
     "build",
-    "src/ClassicUO.Client/ClassicUO.Client.csproj",
+    "reference/ClassicUO/src/ClassicUO.Client/ClassicUO.Client.csproj",
     "-c",
     "Debug",
     "-p:BloodUoDiffHarness=true",
@@ -149,7 +149,7 @@ def run_native_case(case_dir, out_dir, *, data_dir=None, dotnet: str | None = No
         }
         (out / "native-blocked.json").write_text(json.dumps(blocker, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         return blocker
-    exe = ROOT / "bin" / "Debug" / "net10.0" / "cuo.dll"
+    exe = ROOT / "reference/ClassicUO/bin" / "Debug" / "net10.0" / "cuo.dll"
     if not exe.is_file():
         blocker = {
             "version": 1,

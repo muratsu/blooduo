@@ -151,7 +151,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_native_sdk_launch_and_stream(self):
         root = self._tmp / "fake-root"
-        assembly = root / "bin/Debug/net10.0/cuo.dll"
+        assembly = root / "reference/ClassicUO/bin/Debug/net10.0/cuo.dll"
         assembly.parent.mkdir(parents=True, exist_ok=True)
         assembly.touch()
         out = self._tmp / "native-success"

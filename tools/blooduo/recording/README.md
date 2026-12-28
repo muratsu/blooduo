@@ -149,15 +149,15 @@ with `INCOMPATIBLE_PROTOCOL`, `INCOMPATIBLE_CLIENT_VERSION`,
 Minimal passive hooks are default off and only observe after the explicit
 opt-in debug request:
 
-- `blood/packages/session/recording.blood`: bounded 2048-row in-memory trace,
+- `packages/session/recording.blood`: bounded 2048-row in-memory trace,
   allowlisted row builder, typed incoming packet decode, semantic outgoing
   decode, high-water/dropped counters and reason codes.
-- `blood/packages/session/session.blood`: adds `SessionRecording` state, hooks
+- `packages/session/session.blood`: adds `SessionRecording` state, hooks
   `feed_bytes` and `drain_outgoing`.
-- `blood/packages/session/ultima_live_fs.blood`: hooks `feed_bytes_fs`.
-- `blood/packages/session/flows.blood`: records clock advances, mapped inputs
+- `packages/session/ultima_live_fs.blood`: hooks `feed_bytes_fs`.
+- `packages/session/flows.blood`: records clock advances, mapped inputs
   and flush boundaries in processing order.
-- `blood/packages/app/debug.blood`: adds `record_begin`, `record_end`,
+- `packages/app/debug.blood`: adds `record_begin`, `record_end`,
   `record_drain`, `queue` and `queue_packet` requests plus a `recording`
   observation report; these do not tick the clock in paused offline replay.
 

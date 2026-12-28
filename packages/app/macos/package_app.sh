@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BLOOD_WS="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-REPO_ROOT="$(cd "$BLOOD_WS/.." && pwd)"
+REPO_ROOT="$BLOOD_WS"
 APP_NAME="BloodUO"
 BUNDLE_ID="com.blooduo.app"
 VERSION="0.1.0"

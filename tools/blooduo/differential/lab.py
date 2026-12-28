@@ -25,7 +25,7 @@ TOOLS = ROOT / "tools/blooduo"
 sys.path.insert(0, str(TOOLS))
 VERSION = "7.0.118.46"
 DOTNET = Path.home() / ".dotnet/dotnet"
-DLL = ROOT / "bin/Differential/net10.0/cuo.dll"
+DLL = ROOT / "reference/ClassicUO/bin/Differential/net10.0/cuo.dll"
 
 
 def classic(
@@ -1075,7 +1075,7 @@ def main():
             [
                 DOTNET,
                 "build",
-                "src/ClassicUO.Client",
+                "reference/ClassicUO/src/ClassicUO.Client",
                 "-c",
                 "Debug",
                 "-p:BloodUoDiffHarness=true",

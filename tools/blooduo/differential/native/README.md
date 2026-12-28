@@ -25,7 +25,7 @@ NATIVE
 ```
 
 The runner builds with `-p:BloodUoDiffHarness=true` and launches
-`dotnet bin/Debug/net10.0/cuo.dll`. It passes the bundle client version,
+`dotnet reference/ClassicUO/bin/Debug/net10.0/cuo.dll`. It passes the bundle client version,
 local data path and a fresh temporary settings and profile directory.
 The test build enables JSON reflection and replaces the x86-64 plugin bridge
 with inactive callbacks. Regular builds keep their original plugin support.

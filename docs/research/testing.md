@@ -15,7 +15,7 @@ Reject time travel, restoration and transport injection on live connections. Kee
 
 ## M1 — Control the client end to end
 
-Start from the existing [loopback interactive test](../../blood/packages/app/interactive_tests.blood#L512). Use a test account, deterministic server responses and a known gump with an observable reply. Run the same external command sequence without OS input or desktop capture.
+Start from the existing [loopback interactive test](../../packages/app/interactive_tests.blood#L512). Use a test account, deterministic server responses and a known gump with an observable reply. Run the same external command sequence without OS input or desktop capture.
 
 1. Start the client and attach by explicit session ID. Verify mode, backend, data source, viewport and protocol capabilities.
 2. Inspect login. Verify all fields, image buttons, checkboxes and popup controls have useful roles, names, bounds and supported actions.
@@ -106,4 +106,4 @@ Start with rebuild and replay. Investigate resource reload only for assets whose
 
 ## Validation during implementation
 
-Run blood check and blood test from the Blood workspace after source edits per [the workspace instructions](../../blood/AGENTS.md). Add protocol contract tests, a headless end-to-end suite and separate native smoke tests. Record which runs used a real data set, which used fixtures and which require Metal. Keep generated screenshots, local profiles and recordings outside tracked source unless explicitly reviewed as sanitized fixtures.
+Run blood check and blood test from the Blood workspace after source edits per [the workspace instructions](../../AGENTS.md). Add protocol contract tests, a headless end-to-end suite and separate native smoke tests. Record which runs used a real data set, which used fixtures and which require Metal. Keep generated screenshots, local profiles and recordings outside tracked source unless explicitly reviewed as sanitized fixtures.

@@ -720,7 +720,7 @@ class Playtest(unittest.TestCase):
         self.assertIn("missing name", [r["issue"] for r in execute(c, "audit", {})])
 
     def test_control_role_coverage(self):
-        types = (TOOLS.parents[1] / "blood/packages/ui/types.blood").read_text()
+        types = (TOOLS.parents[1] / "packages/ui/types.blood").read_text()
         body = types.split("pub enum ControlKind {", 1)[1].split("}", 1)[0]
         self.assertEqual(set(re.findall(r"^\s*(\w+)\s*$", body, re.M)), set(ROLES))
         c = self.c

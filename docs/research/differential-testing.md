@@ -156,7 +156,7 @@ python3 tools/blooduo/differential/lab.py smoke
 
 The [setup script](../../tools/blooduo/differential/setup-mac.sh) initializes submodules, installs Homebrew dependencies and prepares SDKs. ClassicUO uses .NET 10 under `~/.dotnet`. ModernUO uses .NET 11 under `.local-differential/dotnet`. The [server launcher](../../tools/blooduo/differential/modernuo.py) pins [ModernUO ad44b97](https://github.com/modernuo/ModernUO/tree/ad44b97a5866980a979b342c2ddaefdfcaf0e074). Its version calculation needs Git history. Server sources, builds, configuration and world data stay local.
 
-After editing the harness, run `python3 tools/blooduo/differential/lab.py setup` to rebuild. The test client lives in `bin/Differential/net10.0`. The ordinary client build has no capture hooks. The lab uses client version 7.0.118.46, isolated settings and profiles, and no assistant plugins.
+After editing the harness, run `python3 tools/blooduo/differential/lab.py setup` to rebuild. The test client lives in `reference/ClassicUO/bin/Differential/net10.0`. The ordinary client build has no capture hooks. The lab uses client version 7.0.118.46, isolated settings and profiles, and no assistant plugins.
 
 ModernUO binds only to `127.0.0.1:25934`. The ping service and external address detection are disabled. First boot accepts the server's default expansion and maps and declines owner account creation. The launcher checks the listener and configured asset path before startup. If startup fails, inspect `.local-differential/server.log`. For a client error inspect the run's `classic.log`. Correct the cause before recording under a fresh name.
 

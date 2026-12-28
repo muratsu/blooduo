@@ -26,12 +26,11 @@ If applicable, add screenshots to help explain your problem.
 **Shard**
  - Name of the shard:
 
-**Information (please complete the following information):**
- - OS: [e.g. win7, win10, win10.17134] (just run `ver` in a command prompt) (for linux-distros `cat /etc/lsb-release`)
- - ClassicUO Version: (can be fetched from the login screen)
- - [ ] Using DEV Version?
- - Launcher: [classicuo_launcher, uof launcher, ...]
+**Environment**
+ - macOS version and Mac model
+ - BloodUO version or Git commit
+ - Blood toolchain version (`blood --version`)
+ - Game data version and screen resolution
+ - Number of clients running
 
-**Additional context**
- - How many clients do you run in parallel: 
- - Screen Resolution: [e.g. 1920x1080]
+Remove credentials and private server information from logs and screenshots.

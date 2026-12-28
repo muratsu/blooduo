@@ -1,14 +1,32 @@
-This is a Blood workspace (`workspace.blood` lists member packages).
+# Working on BloodUO
+
+BloodUO is a native macOS client written in Blood. The repository root is the
+Blood workspace. Run commands here. See [README.md](README.md) for setup and
+[packages/README.md](packages/README.md) for the client architecture.
+
+## Where to work
+
+- Implement client changes in `packages/`. Start at `packages/app/main.blood`
+  for startup and the frame loop. Keep gameplay, rendering, audio and protocol
+  changes in their owning packages, with regression tests alongside the code.
+  Check for package-specific `AGENTS.md` instructions.
+- Keep the macOS client independent of the C# build and its submodules.
+  `reference/ClassicUO/` is a behavioral reference for source comparisons
+  and differential testing. Change it only for explicit reference or harness work.
+  See [reference setup](reference/ClassicUO/README.md) for optional dependencies.
+- Automation lives in `tools/blooduo/`. Its Python tests and scenarios live in
+  `tests/automation/` and `tests/polish/`. Keep private recordings under
+  `.local-differential/`. Never commit game data or credentials.
+- `workspace.blood` discovers `packages/*`. On a fresh checkout run
+  `blood pkg fetch` to obtain the packages pinned in `package.lock`.
+
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 ## Testing the app
 
-Unless stated otherwise run commands from `blood/`:
-
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-cd blood
 blood check --all-errors
 ```
 
@@ -21,7 +39,7 @@ blood test -k "substring of one test name"
 blood test 'blooduo.app.exact test name'
 ```
 
-Use the full `blood test` as the finish gate. GPU/rendering tests skip gracefully only when no
+Run the full `blood test` before finishing Blood changes. GPU/rendering tests skip gracefully only when no
 Metal device exists; test `provide { ... }` blocks must include `blooduo.graphics.NativeMetal`
 when exercising Metal world, UI, login or perf-overlay paths. App tests use in-memory/preloaded
 `UODataSet` fixtures (`app9_test_dataset`) and never depend on a developer's UO install.
@@ -53,7 +71,7 @@ Verify generated PNGs are real PNG data with the requested dimensions (for examp
 
 ### Interactive window/headless smoke
 
-Default launch is now windowed interactive play at 1280x800 with no implicit deadline. For
+Default launch opens an interactive window with no implicit deadline. For
 bounded smoke runs pass `--frames` (and `--headless` for CI/offscreen):
 
 ```sh
@@ -78,10 +96,11 @@ put them in tracked command lines. `--no-encryption` is only for servers that re
 
 ### Automation harness
 
-The end-to-end automation launcher lives in `tools/blooduo` (see `tools/blooduo/README.md`).
-From the repository root:
+The [automation launcher](tools/blooduo/README.md) needs Python 3.11+, Pillow and
+a local game installation. Set the asset directory before running the offline tests.
 
 ```sh
+export BLOODUO_DATA_DIR="$HOME/Downloads/Ultima Online Classic"
 tools/blooduo/blooduo launch
 tools/blooduo/blooduo fixture gump
 tools/blooduo/blooduo observe --annotate --output /tmp/game.png
@@ -91,7 +110,7 @@ python3 tests/automation/test_regression.py
 tools/blooduo/blooduo suite tests/automation --jobs 3
 ```
 
-Add `--window --data-dir "$DATA"` to `launch` for a native window. Automation runs stay
+Add `--window` to `launch` for a native window. Automation runs stay
 offscreen by default via the private debug mailbox.
 
 ### What the app test suites cover

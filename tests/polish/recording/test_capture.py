@@ -53,7 +53,7 @@ class InjectingClient:
                 node["name"] = s["node_name"]
                 node["value"] = s["text"]
                 node["tooltip"] = s["tooltip"]
-                node["source"] = f"blood/packages/{s['path']}.blood"
+                node["source"] = f"packages/{s['path']}.blood"
         if "journal" in obs and isinstance(obs["journal"], list):
             obs["journal"] = [s["journal"]]
         if "packet_log_path" in obs:

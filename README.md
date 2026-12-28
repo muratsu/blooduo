@@ -6,7 +6,7 @@
 
 BloodUO is an open-source Ultima Online client for **macOS**, built by rewriting [ClassicUO](https://github.com/ClassicUO/ClassicUO) in [Blood](https://github.com/anomalyco/blood). The conversion covers the entire client, from reading the first map tile to logging into a shard and playing in the world.
 
-The client uses AppKit for its window, Metal for graphics, and Core Audio for sound. You can build and run it without .NET, FNA, SDL, or the original ClassicUO submodules. The [Blood workspace](blood/) uses packages from the Blood toolchain and native macOS frameworks.
+The client uses AppKit for its window, Metal for graphics, and Core Audio for sound. You can build and run it without .NET, FNA, SDL, or the original ClassicUO submodules. The [Blood workspace](workspace.blood) uses packages from the Blood toolchain and native macOS frameworks.
 
 **macOS is the only supported platform today.** Windows, Linux, and browser builds are not yet supported.
 
@@ -14,17 +14,17 @@ The client uses AppKit for its window, Metal for graphics, and Core Audio for so
 
 You’ll need a Metal-capable Mac, Apple’s Command Line Tools, and the [Blood toolchain](https://github.com/anomalyco/blood). This checkout has been tested with Blood 0.0.20.
 
-From the repository root, run a quick check without game files or a server.
+From the repository root, fetch the pinned Blood packages once, then run a quick check without game files or a server.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-cd blood
+blood pkg fetch
 blood run blooduo.app.main -- --self-check
 ```
 
 Look for `self-check: ok`. This exercises packet handling, world updates, and UI events without opening a window.
 
-To play, point `DATA` at your legally obtained Ultima Online Classic installation containing the map and art files. Run the remaining commands from `blood/`. Replace `127.0.0.1:2593` with the address of a shard that allows custom clients.
+To play, point `DATA` at your legally obtained Ultima Online Classic installation containing the map and art files. Replace `127.0.0.1:2593` with the address of a shard that allows custom clients.
 
 ```sh
 DATA="$HOME/Downloads/Ultima Online Classic"
@@ -32,7 +32,7 @@ blood run blooduo.app.main -- --data-dir "$DATA" --interactive \
   --connect 127.0.0.1:2593 --audio-backend coreaudio
 ```
 
-Enter your credentials in the login window. If your shard requires a specific protocol version, pass `--client-version VERSION`. See the [app guide](blood/packages/app/README.md) for settings, profiles, and launch options.
+Enter your credentials in the login window. If your shard requires a specific protocol version, pass `--client-version VERSION`. See the [app guide](packages/app/README.md) for settings, profiles, and launch options.
 
 You can also explore the game’s windows and dialogs, known as *gumps*, offline. Use the left and right arrow keys to browse them.
 
@@ -50,10 +50,9 @@ blood run blooduo.app.main -- --data-dir "$DATA" --playground
 
 ## Development
 
-Start with the [Blood package guide](blood/README.md). The original C# source in [src/](src/) remains available for comparing behavior. All active client development happens in [blood/packages/](blood/packages/).
+Start with the [Blood package guide](packages/README.md). The active client lives in [packages/](packages/). The [ClassicUO reference](reference/ClassicUO/) is only needed for source comparisons and differential tests. A normal checkout works without initializing submodules.
 
 ```sh
-# From blood/
 blood check --all-errors
 blood test
 ```

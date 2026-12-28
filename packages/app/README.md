@@ -30,7 +30,7 @@ transport encryption, `blooduo.session.Session` packet/login/game flows, and ren
   for the login form submit; auto-login and `--create-character` fast paths remain for
   non-interactive `--live`.
 - `--playground` — offline interactive gump playground: stages a demo world without login,
-  shows a black backdrop and cycles every ported gump under `blood/packages/gumps` using the
+  shows a black backdrop and cycles every ported gump under `packages/gumps` using the
   Prev/Next shell buttons or Left/Right arrow keys. Each gump opens centered with representative
   sample state and uses the normal input routing.
 - `--profile PATH`, `--settings PATH`, `--username`, `--password`, `--ip`, `--port`, `--fps`,
@@ -100,14 +100,14 @@ matching toolchain, but the script warns and does not notarize it).
 ```sh
 # from the repository root; needs ~/.blood/bin on PATH
 export PATH="$HOME/.blood/bin:$PATH"
-blood/packages/app/macos/package_app.sh --version 0.1.0
+packages/app/macos/package_app.sh --version 0.1.0
 # -> dist/BloodUO.app; pass --binary PATH to package an already-built executable
 
 # Developer ID signing + notarization (Gatekeeper-ready distribution)
 export CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
 xcrun notarytool store-credentials BloodUO-notary \
   --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
-NOTARY_PROFILE=BloodUO-notary blood/packages/app/macos/package_app.sh \
+NOTARY_PROFILE=BloodUO-notary packages/app/macos/package_app.sh \
   --sign "$CODESIGN_IDENTITY" --notarize
 ```
 

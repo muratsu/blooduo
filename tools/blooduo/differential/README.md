@@ -64,7 +64,7 @@ focus/caret rendering is covered by the built-in text-entry cases.
 
 Output defaults to `.local-differential/gump-parity/` (ignored by Git) with
 `report.html`, `report.json`, full UI layers, crops, diffs, and side-by-side
-previews per case. The script rebuilds `bin/Differential/net10.0/cuo.dll` when
+previews per case. The script rebuilds `reference/ClassicUO/bin/Differential/net10.0/cuo.dll` when
 the test-only C# harness sources change; pass `--rebuild` to force it.
 
 ## Layout
@@ -115,22 +115,22 @@ No RunUO server or shard account is needed.
 
 ## Test-only C# changes (inert unless `-p:BloodUoDiffHarness=true`)
 
-- `src/ClassicUO.Client/ClassicUO.Client.csproj`: conditional
+- `reference/ClassicUO/src/ClassicUO.Client/ClassicUO.Client.csproj`: conditional
   `BLOODUO_DIFF_HARNESS` define when `BloodUoDiffHarness=true`.
-- `src/ClassicUO.Client/Main.cs`, `Client.cs`: guarded `Configure(args)` and
+- `reference/ClassicUO/src/ClassicUO.Client/Main.cs`, `Client.cs`: guarded `Configure(args)` and
   `TryRun(Game)` hook before `Game.Run()`.
-- `src/ClassicUO.Client/GameController.cs`: class made `partial`; guarded
+- `reference/ClassicUO/src/ClassicUO.Client/GameController.cs`: class made `partial`; guarded
   hooks in `GameController.DiffHarness.cs` control clock advance and feed
   pointer events into `UIManager`/`Scene`.
-- `src/ClassicUO.Client/Network/NetClient.cs`: guarded pre-encryption send
+- `reference/ClassicUO/src/ClassicUO.Client/Network/NetClient.cs`: guarded pre-encryption send
   capture list (`DiffCapturedSends`). No production transport behavior changes.
-- `src/ClassicUO.Client/DiffHarness.cs`: reads canonical manifest/timeline,
+- `reference/ClassicUO/src/ClassicUO.Client/DiffHarness.cs`: reads canonical manifest/timeline,
   drives frames/draws, applies synthetic server events, translates captured
   sends into semantic actions and writes `metadata.json`/`observations.jsonl`.
-- `src/ClassicUO.Client/LocalDifferential.cs`: offline replay; `--local-ui-layer`
+- `reference/ClassicUO/src/ClassicUO.Client/LocalDifferential.cs`: offline replay; `--local-ui-layer`
   also saves `<frame>.ui.png` from the UI render target for gump parity. Replay
   rows with no world player are captured too, which allows login-screen frames.
-- `src/ClassicUO.Client/GameController.DiffHarness.cs`: test-only access to the
+- `reference/ClassicUO/src/ClassicUO.Client/GameController.DiffHarness.cs`: test-only access to the
   UI render target (`DiffUiRenderTarget`).
 
 ## Real run results on this Mac

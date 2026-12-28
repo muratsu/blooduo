@@ -34,7 +34,7 @@ Hardware-dependent measurements (long windowed Metal/Retina/ProMotion/8-hour ses
 
 Use an optimized ARM64 build with real game data. Record the commit, compiler version, Mac model, macOS version, power mode, display refresh rate, window size in points, drawable size in pixels, FPS cap and active audio backend. Keep these fixed for comparisons.
 
-Verify that the [window loop](../../blood/packages/app/live.blood#L2755) logs `gpu: native Metal world renderer active` and stays on Metal in game. Omit `--record` because it bypasses GPU setup. Disable automation layer capture during timing runs because it can [read the world back to the CPU](../../blood/packages/app/live.blood#L2097). Check screenshots in separate runs.
+Verify that the [window loop](../../packages/app/live.blood#L2755) logs `gpu: native Metal world renderer active` and stays on Metal in game. Omit `--record` because it bypasses GPU setup. Disable automation layer capture during timing runs because it can [read the world back to the CPU](../../packages/app/live.blood#L2097). Check screenshots in separate runs.
 
 Add a toggleable overlay and export the same counters for automated tests. Use Instruments signposts around input, simulation, world preparation, UI rasterization, upload, Metal encoding and presentation. Measure GPU execution separately from CPU submission.
 
@@ -45,17 +45,17 @@ Add a toggleable overlay and export the same counters for automated tests. Use I
 
 ## 2. Keep game time independent of FPS
 
-The [live loop](../../blood/packages/app/live.blood#L1892) passes `1000 / configured FPS` to the session on every frame. The [session clock](../../blood/packages/session/flows.blood#L370) converts that value to whole milliseconds before adding it to `now_ms`.
+The [live loop](../../packages/app/live.blood#L1892) passes `1000 / configured FPS` to the session on every frame. The [session clock](../../packages/session/flows.blood#L370) converts that value to whole milliseconds before adding it to `now_ms`.
 
-At a 60 FPS cap, each tick credits 16 ms. Even at 60 actual FPS the clock advances only 960 ms per second. At 30 actual FPS it advances 480 ms. The same clock drives UI updates, lifecycle actions, world updates and movement logic. [Inactive pacing](../../blood/packages/app/live.blood#L2456) can stretch the gap between frames to 217 ms.
+At a 60 FPS cap, each tick credits 16 ms. Even at 60 actual FPS the clock advances only 960 ms per second. At 30 actual FPS it advances 480 ms. The same clock drives UI updates, lifecycle actions, world updates and movement logic. [Inactive pacing](../../packages/app/live.blood#L2456) can stretch the gap between frames to 217 ms.
 
-Use monotonic elapsed time for live deadlines and carry fractional time across ticks. Give simulation a bounded catch-up budget after stalls, interpolate movement for presentation and handle sleep or resume explicitly. Keep deterministic stepping for offline fixtures. Once timing is independent, evaluate display-synchronized presentation against the current [sleep-based pacing](../../blood/packages/app/live.blood#L2444).
+Use monotonic elapsed time for live deadlines and carry fractional time across ticks. Give simulation a bounded catch-up budget after stalls, interpolate movement for presentation and handle sleep or resume explicitly. Keep deterministic stepping for offline fixtures. Once timing is independent, evaluate display-synchronized presentation against the current [sleep-based pacing](../../packages/app/live.blood#L2444).
 
 **Acceptance test.** Replay the same timed walk and effect sequence at 30, 60 and 120 FPS. Inject a stall, change focus and restore the window. Compare elapsed game time, movement, effect expiry and ping scheduling against the same reference clock. Verify that resume never produces a burst of stale movement commands.
 
 ## 3. Fix audio production and retention
 
-The [live audio pump](../../blood/packages/app/live.blood#L1903) requests 512 audio frames per game tick. The [adapter](../../blood/packages/app/audio.blood#L304) uses [44,100 Hz stereo](../../blood/packages/audio_engine/types.blood#L28).
+The [live audio pump](../../packages/app/live.blood#L1903) requests 512 audio frames per game tick. The [adapter](../../packages/app/audio.blood#L304) uses [44,100 Hz stereo](../../packages/audio_engine/types.blood#L28).
 
 | Actual game FPS | Audio frames produced per second | Difference from 44,100 |
 | ---: | ---: | ---: |
@@ -63,23 +63,23 @@ The [live audio pump](../../blood/packages/app/live.blood#L1903) requests 512 au
 | 60 | 30,720 | −13,380 |
 | 120 | 61,440 | +17,340 |
 
-The [default backend](../../blood/packages/app/audio.blood#L115) is memory. Each [memory write](../../blood/packages/audio_engine/backend.blood#L75) appends PCM to a continuous buffer and stores a second copy as a chunk. At 60 ticks per second, 512 frames × 4 bytes × 2 copies × 60 × 3,600 yields **843.75 MiB per hour** of retained sample data if all writes succeed. This excludes allocator overhead and includes mixed silence.
+The [default backend](../../packages/app/audio.blood#L115) is memory. Each [memory write](../../packages/audio_engine/backend.blood#L75) appends PCM to a continuous buffer and stores a second copy as a chunk. At 60 ticks per second, 512 frames × 4 bytes × 2 copies × 60 × 3,600 yields **843.75 MiB per hour** of retained sample data if all writes succeed. This excludes allocator overhead and includes mixed silence.
 
 Prefer CoreAudio for interactive Mac sessions. Feed a bounded ring buffer according to device consumption, independently of rendering. If native output fails, report the fallback and discard or bound live samples. Keep full PCM capture available for explicit tests and exports.
 
-**Acceptance test.** Play continuously at each FPS cap, minimize the window and force a native device failure. Check that the live buffer stays bounded, playback remains continuous while enabled, and [callback underruns](../../blood/packages/audio_engine/native.blood#L105) and dropped writes stay at zero during normal playback.
+**Acceptance test.** Play continuously at each FPS cap, minimize the window and force a native device failure. Check that the live buffer stays bounded, playback remains continuous while enabled, and [callback underruns](../../packages/audio_engine/native.blood#L105) and dropped writes stay at zero during normal playback.
 
 ## 4. Optimize the measured rendering costs
 
 | Area | Evidence | First experiment |
 | --- | --- | --- |
-| Metal draws | [Triangle submission](../../blood/packages/graphics/native/uo_metal.m#L949) creates a vertex buffer per call. | Reuse a ring of buffers with completion tracking. Compare allocations and CPU encoding time before increasing batch size. |
-| Interactive UI | The client [renders a software overlay](../../blood/packages/app/interactive.blood#L1433) and [uploads or replaces the image](../../blood/packages/graphics/ui_window.blood#L214). | Reuse unchanged overlays, then update dirty regions. Measure with zero, five and twenty open gumps. |
-| World | The renderer [sorts sprites](../../blood/packages/uo_renderer/render.blood#L1307) and [clones and sorts gumps](../../blood/packages/uo_renderer/render.blood#L1886). | Measure sorting, allocation, decode time and cache misses on a fixed route before changing data structures. |
+| Metal draws | [Triangle submission](../../packages/graphics/native/uo_metal.m#L949) creates a vertex buffer per call. | Reuse a ring of buffers with completion tracking. Compare allocations and CPU encoding time before increasing batch size. |
+| Interactive UI | The client [renders a software overlay](../../packages/app/interactive.blood#L1433) and [uploads or replaces the image](../../packages/graphics/ui_window.blood#L214). | Reuse unchanged overlays, then update dirty regions. Measure with zero, five and twenty open gumps. |
+| World | The renderer [sorts sprites](../../packages/uo_renderer/render.blood#L1307) and [clones and sorts gumps](../../packages/uo_renderer/render.blood#L1886). | Measure sorting, allocation, decode time and cache misses on a fixed route before changing data structures. |
 
 A full 2560 × 1440 RGBA overlay contains 14.06 MiB. Replacing it 120 times per second represents 1.65 GiB/s of pixel data. Actual memory traffic depends on the upload implementation. If caching leaves UI work over budget, move gumps, glyphs, cursors and tooltips to Metal in stages. Compare blending, layering, clipping and hit testing against software output.
 
-If traversal dominates, cache static terrain and building geometry by map chunk. Keep mobiles, equipment, spell effects and lighting dynamic. Prefetch nearby chunks, bound cache memory and invalidate changed map data. Preserve painter order when batching and keep [GPU readback deferred](../../blood/packages/graphics/native/uo_metal.m#L739).
+If traversal dominates, cache static terrain and building geometry by map chunk. Keep mobiles, equipment, spell effects and lighting dynamic. Prefetch nearby chunks, bound cache memory and invalidate changed map data. Preserve painter order when batching and keep [GPU readback deferred](../../packages/graphics/native/uo_metal.m#L739).
 
 ## 5. Native gameplay regression suite
 

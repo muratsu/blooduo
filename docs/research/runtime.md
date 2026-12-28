@@ -6,16 +6,16 @@
 
 | Existing Blood code | Change to plan |
 | --- | --- |
-| [App entry](../../blood/packages/app/main.blood) and [CLI pipeline](../../blood/packages/app/pipeline.blood) | Parse debug configuration alongside current options. Keep existing launch modes and exit codes working. |
-| [Interactive loops](../../blood/packages/app/interactive.blood) | Share a command pump between app11_live_run_headless and app11_live_run_window. Reuse login scaling, event routing and overlay creation. |
-| [Live runtime](../../blood/packages/app/live.blood) | Queue input through app8_live_apply_event. Publish frame observations during execution. Preserve app8_live_finish and existing shutdown recording behavior. |
-| [Login UI](../../blood/packages/login_ui/login_ui.blood) and [builders](../../blood/packages/login_ui/build.blood) | Inspect LoginUi.ui before entering the world. Attach semantic keys when constructing controls. |
-| [Session UI](../../blood/packages/session/ui.blood) | Reuse UiControlSnapshot, Session.ui_snapshot, ui_hit_test, world_hit_test and the player and entity accessors. Export selected fields only. |
-| [UI model](../../blood/packages/ui/types.blood) and [drawing](../../blood/packages/ui_renderer/render.blood) | Match actual control kinds, pages, draw order and clipping. Preserve logical parentage for composite controls. |
-| [World stage](../../blood/packages/app/world.blood), [world renderer](../../blood/packages/uo_renderer/render.blood) and [Metal backend](../../blood/packages/graphics/metal_backend.blood) | Expose requested readback through the renderer and stage. Pair the result with the exact overlay used for presentation. |
-| [Interactive tests](../../blood/packages/app/interactive_tests.blood) | Extend the existing loopback, click, resize, popup, headless and PNG cases with the external protocol. |
+| [App entry](../../packages/app/main.blood) and [CLI pipeline](../../packages/app/pipeline.blood) | Parse debug configuration alongside current options. Keep existing launch modes and exit codes working. |
+| [Interactive loops](../../packages/app/interactive.blood) | Share a command pump between app11_live_run_headless and app11_live_run_window. Reuse login scaling, event routing and overlay creation. |
+| [Live runtime](../../packages/app/live.blood) | Queue input through app8_live_apply_event. Publish frame observations during execution. Preserve app8_live_finish and existing shutdown recording behavior. |
+| [Login UI](../../packages/login_ui/login_ui.blood) and [builders](../../packages/login_ui/build.blood) | Inspect LoginUi.ui before entering the world. Attach semantic keys when constructing controls. |
+| [Session UI](../../packages/session/ui.blood) | Reuse UiControlSnapshot, Session.ui_snapshot, ui_hit_test, world_hit_test and the player and entity accessors. Export selected fields only. |
+| [UI model](../../packages/ui/types.blood) and [drawing](../../packages/ui_renderer/render.blood) | Match actual control kinds, pages, draw order and clipping. Preserve logical parentage for composite controls. |
+| [World stage](../../packages/app/world.blood), [world renderer](../../packages/uo_renderer/render.blood) and [Metal backend](../../packages/graphics/metal_backend.blood) | Expose requested readback through the renderer and stage. Pair the result with the exact overlay used for presentation. |
+| [Interactive tests](../../packages/app/interactive_tests.blood) | Extend the existing loopback, click, resize, popup, headless and PNG cases with the external protocol. |
 
-Keep protocol types, selectors, projections, request validation and comparison logic in a proposed blood/packages/automation package. Wire concrete runtime access in blood/packages/app/debug.blood. The app owns mutable session, renderer and transport state. Avoid importing the app back into automation. Register new Blood packages in [workspace.blood](../../blood/workspace.blood).
+Keep protocol types, selectors, projections, request validation and comparison logic in a proposed packages/automation package. Wire concrete runtime access in packages/app/debug.blood. The app owns mutable session, renderer and transport state. Avoid importing the app back into automation. Register new Blood packages in [workspace.blood](../../workspace.blood).
 
 Place the CLI and MCP adapter under tools/blooduo, with fixtures and scenarios under tests/automation. Choose the adapter language after measuring startup time and checking local packaging support. A long-lived connection should be available to avoid starting a process for every command.
 
@@ -24,7 +24,6 @@ Place the CLI and MCP adapter under tools/blooduo, with fixtures and scenarios u
 The first manual trial can reuse the existing command with a proposed debug flag. Start in the Blood workspace and obtain secrets from a protected local profile or enter them through the UI.
 
 ```sh
-cd blood
 blood run blooduo.app.main -- \
   --interactive --window --debug-server \
   --connect play.aut2a.com.au:2593 \

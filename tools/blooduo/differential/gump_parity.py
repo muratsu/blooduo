@@ -34,7 +34,7 @@ if str(RECORDING) not in sys.path:
 DEFAULT_VERSION = "7.0.118.46"
 DEFAULT_WIDTH = 640
 DEFAULT_HEIGHT = 480
-DLL = ROOT / "bin/Differential/net10.0/cuo.dll"
+DLL = ROOT / "reference/ClassicUO/bin/Differential/net10.0/cuo.dll"
 DOTNET_CANDIDATES = (
     str(Path.home() / ".dotnet/dotnet"),
     "/usr/local/share/dotnet/dotnet",
@@ -178,8 +178,8 @@ def find_dotnet() -> str:
 
 def ensure_classic_binary(dotnet: str, rebuild: bool = False) -> None:
     sources = [
-        ROOT / "src/ClassicUO.Client/LocalDifferential.cs",
-        ROOT / "src/ClassicUO.Client/GameController.DiffHarness.cs",
+        ROOT / "reference/ClassicUO/src/ClassicUO.Client/LocalDifferential.cs",
+        ROOT / "reference/ClassicUO/src/ClassicUO.Client/GameController.DiffHarness.cs",
     ]
     stale = not DLL.is_file()
     if not stale:
@@ -193,7 +193,7 @@ def ensure_classic_binary(dotnet: str, rebuild: bool = False) -> None:
         [
             dotnet,
             "build",
-            "src/ClassicUO.Client",
+            "reference/ClassicUO/src/ClassicUO.Client",
             "-c",
             "Debug",
             "-p:BloodUoDiffHarness=true",
