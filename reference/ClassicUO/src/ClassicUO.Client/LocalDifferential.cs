@@ -1974,6 +1974,12 @@ namespace ClassicUO
                     gump.ChangePage(page);
                     break;
                 }
+                case "tipnoticegump":
+                {
+                    RequirePlayer();
+                    UIManager.Add(new TipNoticeGump(world, 0x1234, 0, "Welcome to the gump playground!") { X = x, Y = y });
+                    break;
+                }
                 case "paperdollgump":
                 {
                     RequirePlayer();
