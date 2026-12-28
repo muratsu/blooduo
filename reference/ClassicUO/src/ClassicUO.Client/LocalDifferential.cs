@@ -262,6 +262,92 @@ namespace ClassicUO
             return entries;
         }
 
+        private const int MaxGumpControlDepth = 16;
+        private const int MaxGumpControlNodes = 1000;
+
+        private static List<Dictionary<string, object>> ObserveGumps(out int healthBars)
+        {
+            healthBars = 0;
+            var gumps = new List<Dictionary<string, object>>();
+            foreach (Gump g in UIManager.Gumps)
+            {
+                if (g == null || g.IsDisposed) continue;
+                string gumpType = g.GumpType.ToString();
+                if (g is BaseHealthBarGump) healthBars++;
+                if (!g.IsVisible) continue;
+                if (gumpType == "Debug") continue;
+                uint server = g.ServerSerial;
+                uint local = g.LocalSerial;
+                uint identity = server != 0 && server != 0xFFFFFFFF ? server : local;
+                gumps.Add(new Dictionary<string, object>
+                {
+                    ["gump_type"] = gumpType,
+                    ["type"] = g.GetType().Name,
+                    ["serial"] = AliasOrNull(identity, identities),
+                    ["x"] = g.X,
+                    ["y"] = g.Y,
+                    ["w"] = g.Width,
+                    ["h"] = g.Height,
+                    ["children"] = ObserveGumpChildren(g)
+                });
+            }
+            SortedObservations(gumps, "serial", "gump_type", "x", "y", "w", "h");
+            return gumps;
+        }
+
+        private static List<Dictionary<string, object>> ObserveGumpChildren(Gump gump)
+        {
+            var nodes = new List<Dictionary<string, object>>();
+            if (gump?.Children == null) return nodes;
+            var seen = new HashSet<Control> { gump };
+            int remaining = MaxGumpControlNodes;
+            foreach (Control child in gump.Children)
+            {
+                if (remaining <= 0) break;
+                if (child == null || child.IsDisposed) continue;
+                if (!seen.Add(child)) continue;
+                nodes.Add(ObserveControlTree(child, 0, seen, ref remaining));
+            }
+            return nodes;
+        }
+
+        private static Dictionary<string, object> ObserveControlTree(
+            Control control, int depth, HashSet<Control> seen, ref int remaining)
+        {
+            remaining--;
+            var node = new Dictionary<string, object>
+            {
+                ["type"] = control.GetType().Name,
+                ["x"] = control.ScreenCoordinateX,
+                ["y"] = control.ScreenCoordinateY,
+                ["w"] = control.Width,
+                ["h"] = control.Height,
+                ["local_x"] = control.X,
+                ["local_y"] = control.Y,
+                ["visible"] = control.IsVisible,
+                ["enabled"] = control.IsEnabled,
+                ["page"] = control.Page,
+                ["active_page"] = control.Parent != null ? control.Parent.ActivePage : control.ActivePage
+            };
+            if (control.Tooltip is string tooltip) node["tooltip"] = tooltip;
+            if (control is Button button) node["button_id"] = button.ButtonID;
+            if (control.LocalSerial != 0) node["local_serial"] = control.LocalSerial;
+            if (control.ServerSerial != 0) node["server_serial"] = control.ServerSerial;
+            var children = new List<Dictionary<string, object>>();
+            if (depth + 1 < MaxGumpControlDepth && control.Children != null)
+            {
+                foreach (Control child in control.Children)
+                {
+                    if (remaining <= 0) break;
+                    if (child == null || child.IsDisposed) continue;
+                    if (!seen.Add(child)) continue;
+                    children.Add(ObserveControlTree(child, depth + 1, seen, ref remaining));
+                }
+            }
+            node["children"] = children;
+            return node;
+        }
+
         private static Dictionary<string, object> State(GameController game)
         {
             var world = game.UO.World;
@@ -275,30 +361,7 @@ namespace ClassicUO
             int pointerX = Math.Clamp(Mouse.Position.X, 0, width - 1);
             int pointerY = Math.Clamp(Mouse.Position.Y, 0, height - 1);
 
-            int healthBars = 0;
-            var gumps = new List<Dictionary<string, object>>();
-            foreach (Gump g in UIManager.Gumps)
-            {
-                if (g == null || g.IsDisposed) continue;
-                string gumpType = g.GumpType.ToString();
-                if (g is BaseHealthBarGump && !g.IsDisposed) healthBars++;
-                if (!g.IsVisible) continue;
-                if (gumpType == "Debug") continue;
-                uint server = g.ServerSerial;
-                uint local = g.LocalSerial;
-                uint identity = server != 0 && server != 0xFFFFFFFF ? server : local;
-                if (gumpType == "None" && server == 0 && local == 0) continue;
-                gumps.Add(new Dictionary<string, object>
-                {
-                    ["gump_type"] = gumpType,
-                    ["serial"] = AliasOrNull(identity, identities),
-                    ["x"] = g.X,
-                    ["y"] = g.Y,
-                    ["w"] = g.Width,
-                    ["h"] = g.Height
-                });
-            }
-            SortedObservations(gumps, "serial", "gump_type", "x", "y", "w", "h");
+            var gumps = ObserveGumps(out int healthBars);
 
             var mobiles = new List<Dictionary<string, object>>();
             bool playerSeen = false;
@@ -1741,6 +1804,171 @@ namespace ClassicUO
             hasLastState = true;
         }
 
+        private static void EquipDemoItem(
+            World world, PlayerMobile player, uint serial, ushort graphic, Layer layer, ushort hue, ushort amount)
+        {
+            Item item = world.GetOrCreateItem(serial);
+            // GetOrCreateItem replaces destroyed entries, so the item is live.
+            world.RemoveItemFromContainer(item);
+            item.Graphic = graphic;
+            item.Layer = layer;
+            item.Hue = hue;
+            item.Amount = amount;
+            item.Container = player.Serial;
+            item.X = 0;
+            item.Y = 0;
+            item.Z = 0;
+            player.PushToBack(item);
+        }
+
+        private static void ApplyDemoPlayer(GameController game)
+        {
+            var world = game.UO.World ?? throw new InvalidOperationException("Missing world for demo_player");
+            var player = world.Player ?? throw new InvalidOperationException("Missing player for demo_player");
+
+            player.Name = "Playground Hero";
+            player.Graphic = 0x0190;
+            player.Hits = 85;
+            player.HitsMax = 100;
+            player.HitsPercentage = 85;
+            player.Strength = 85;
+            player.Dexterity = 70;
+            player.Intelligence = 60;
+            player.Stamina = 70;
+            player.StaminaMax = 100;
+            player.Mana = 55;
+            player.ManaMax = 100;
+            player.Gold = 1234;
+            player.PhysicalResistance = 12;
+            player.Weight = 42;
+            player.WeightMax = 400;
+            player.StatsCap = 225;
+            player.Luck = 64;
+            player.DamageMin = 5;
+            player.DamageMax = 9;
+            player.TithingPoints = 420;
+            player.NotorietyFlag = NotorietyFlag.Innocent;
+            player.IsFemale = false;
+            player.StrLock = Lock.Up;
+            player.DexLock = Lock.Up;
+            player.IntLock = Lock.Up;
+            player.Followers = 0;
+            player.FollowersMax = 0;
+            player.PrimaryAbility = Ability.ArmorIgnore;
+            player.SecondaryAbility = Ability.DoubleStrike;
+
+            // Match Blood's Playground demo defaults for fields it does not set.
+            player.ColdResistance = 0;
+            player.DamageIncrease = 0;
+            player.DeathScreenTimer = 0;
+            player.DefenseChanceIncrease = 0;
+            player.DexterityIncrease = 0;
+            player.EnergyResistance = 0;
+            player.EnhancePotions = 0;
+            player.FasterCasting = 0;
+            player.FasterCastRecovery = 0;
+            player.FireResistance = 0;
+            player.HitChanceIncrease = 0;
+            player.HitPointsIncrease = 0;
+            player.HitPointsRegeneration = 0;
+            player.IntelligenceIncrease = 0;
+            player.LowerManaCost = 0;
+            player.LowerReagentCost = 0;
+            player.ManaIncrease = 0;
+            player.ManaRegeneration = 0;
+            player.MaxColdResistence = 0;
+            player.MaxDefenseChanceIncrease = 0;
+            player.MaxEnergyResistence = 0;
+            player.MaxFireResistence = 0;
+            player.MaxHitPointsIncrease = 0;
+            player.MaxManaIncrease = 0;
+            player.MaxPhysicResistence = 0;
+            player.MaxPoisonResistence = 0;
+            player.MaxStaminaIncrease = 0;
+            player.PoisonResistance = 0;
+            player.ReflectPhysicalDamage = 0;
+            player.SpellDamageIncrease = 0;
+            player.StaminaIncrease = 0;
+            player.StaminaRegeneration = 0;
+            player.StrengthIncrease = 0;
+            player.SwingSpeedIncrease = 0;
+
+            EquipDemoItem(world, player, 0x40000001u, 0x0E75, Layer.Backpack, 0, 1);
+            EquipDemoItem(world, player, 0x40000004u, 0x140A, Layer.Helmet, 0, 1);
+            EquipDemoItem(world, player, 0x40000005u, 0x0F5E, Layer.OneHanded, 0x0481, 1);
+            EquipDemoItem(world, player, 0x40000006u, 0x1F03, Layer.Robe, 0, 1);
+
+            UIManager.GetGump<PaperDollGump>(player.Serial)?.RequestUpdateContents();
+        }
+
+        private static void ApplyReplayCommand(GameController game, string command, JsonElement row)
+        {
+            command = (command ?? "").Trim();
+            if (command.Length == 0)
+                throw new InvalidOperationException("Missing replay command");
+            if (string.Equals(command, "demo_player", StringComparison.OrdinalIgnoreCase))
+            {
+                ApplyDemoPlayer(game);
+                return;
+            }
+            if (!string.Equals(command, "open_gump", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Unknown replay command '{command}'");
+
+            string name = (JsonString(row, "name") ?? "").Trim();
+            if (name.Length == 0)
+                throw new InvalidOperationException("Missing open_gump name");
+            int x = JsonInt(row, "x", 120);
+            int y = JsonInt(row, "y", 100);
+            int page = JsonInt(row, "page", 0);
+            var world = game.UO.World ?? throw new InvalidOperationException("Missing world for open_gump");
+            void RequirePlayer()
+            {
+                if (world.Player == null)
+                    throw new InvalidOperationException($"Missing player for open_gump '{name}'");
+            }
+
+            switch (name.ToLowerInvariant())
+            {
+                case "standardskillsgump":
+                {
+                    RequirePlayer();
+                    var gump = new StandardSkillsGump(world) { X = x, Y = y };
+                    UIManager.Add(gump);
+                    break;
+                }
+                case "skillgumpadvanced":
+                {
+                    RequirePlayer();
+                    var gump = new SkillGumpAdvanced(world) { X = x, Y = y };
+                    UIManager.Add(gump);
+                    break;
+                }
+                case "statusgump":
+                {
+                    RequirePlayer();
+                    var gump = StatusGumpBase.AddStatusGump(world, x, y);
+                    UIManager.Add(gump);
+                    break;
+                }
+                case "optionsgump":
+                {
+                    var gump = new OptionsGump(world) { X = x, Y = y };
+                    UIManager.Add(gump);
+                    gump.ChangePage(page);
+                    break;
+                }
+                case "paperdollgump":
+                {
+                    RequirePlayer();
+                    var gump = new PaperDollGump(world, world.Player.Serial, true) { X = x, Y = y };
+                    UIManager.Add(gump);
+                    break;
+                }
+                default:
+                    throw new InvalidOperationException($"Unknown open_gump name '{name}'");
+            }
+        }
+
         private static void Replay(GameController game, string source)
         {
             game.RunOneFrame();
@@ -1778,7 +2006,11 @@ namespace ClassicUO
                     while (pending && stream.Current.GetProperty("step").GetInt32() == i)
                     {
                         var e = stream.Current;
-                        if (e.TryGetProperty("packet", out var packet))
+                        if (e.TryGetProperty("command", out var command))
+                        {
+                            ApplyReplayCommand(game, JsonString(e, "command"), e);
+                        }
+                        else if (e.TryGetProperty("packet", out var packet))
                             PacketHandlers.Handler.Append(Convert.FromHexString(packet.GetString()), false);
                         else
                         {
@@ -1811,9 +2043,13 @@ namespace ClassicUO
                         capturedLogin = true;
                     }
                     var loginSteps = row.GetProperty("steps").EnumerateArray().Select(v => v.GetUInt32()).ToList();
+                    var loginState = new Dictionary<string, object>
+                    {
+                        ["gumps"] = ObserveGumps(out _)
+                    };
                     var loginRow = MakeRow(
                         index, image, 0, loginSteps,
-                        new List<object>(), new List<object>(actions), new Dictionary<string, object>(), false,
+                        new List<object>(), new List<object>(actions), loginState, false,
                         new List<string>(), new List<Dictionary<string, object>>(), null, null);
                     if (row.TryGetProperty("delta", out var loginDelta) && loginDelta.ValueKind == JsonValueKind.Number)
                         loginRow["delta"] = loginDelta.GetInt64();
