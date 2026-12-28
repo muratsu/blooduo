@@ -683,6 +683,145 @@ priv fn ses_apply_game_events_split(mut s: Session) -> bool {
     s.extras.split_menu is .Some(_)
 }
 
+priv fn opp_test_padded_static_entry(
+    width: u64,
+    height: u64,
+    rx: u64,
+    ry: u64,
+    rw: u64,
+    rh: u64,
+    color: u16,
+) -> (Vec<u8>, u64) {
+    let row_bytes = 4u64 + rw * 2u64 + 4u64
+    let table_bytes = height * 2u64
+    let runs = Vec.zeroed_u8(table_bytes + height * row_bytes)
+    let y: u64 = 0
+    while y < height {
+        runs.put_u16_le(y * 2u64, (y * (row_bytes / 2u64)).to_u16())
+        let row = table_bytes + y * row_bytes
+        if y >= ry && y < ry + rh {
+            runs.put_u16_le(row, rx.to_u16())
+            runs.put_u16_le(row + 2u64, rw.to_u16())
+            let x: u64 = 0
+            while x < rw {
+                runs.put_u16_le(row + 4u64 + x * 2u64, color)
+                x += 1u64
+            }
+        }
+        y += 1u64
+    }
+    let entry: Vec<u8> = []
+    entry.push_u32_le(0)
+    entry.push_u16_le(width.to_u16())
+    entry.push_u16_le(height.to_u16())
+    entry.push_bytes(runs)
+    (entry, runs.len())
+}
+
+priv fn opp_test_paperdoll_dataset() -> blooduo.asset_set.UODataSet needs { std.sys.Fs } {
+    let graphic: u64 = 0x1415
+    let (entry, runs_len) = opp_test_padded_static_entry(12, 10, 3, 2, 6, 5, 0x7C00)
+    let idx = Vec.zeroed_u8((0x4000u64 + graphic + 1u64) * 12u64)
+    let base = (0x4000u64 + graphic) * 12u64
+    idx.put_u32_le(base, 0)
+    idx.put_u32_le(base + 4u64, runs_len.to_u32())
+
+    let land_bytes = 512u64 * blooduo.assets.OLD_LAND_GROUP_SIZE
+    let tiledata = Vec.zeroed_u8(
+        land_bytes
+            + (graphic / 32u64 + 1u64) * blooduo.assets.OLD_STATIC_GROUP_SIZE,
+    )
+    let sbase = land_bytes
+        + (graphic / 32u64) * blooduo.assets.OLD_STATIC_GROUP_SIZE
+        + 4u64
+        + (graphic % 32u64) * 37u64
+    tiledata.put_u32_le(sbase, blooduo.assets.TILE_FLAG_PARTIAL_HUE.to_u32())
+
+    let opts = blooduo.asset_set.AssetSetOptions.new()
+    opts.version = blooduo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    opts.add_preload("tiledata.mul", tiledata)
+    opts.add_preload("art.mul", entry)
+    opts.add_preload("artidx.mul", idx)
+    blooduo.asset_set.UODataSet.load(opts)
+}
+
+test "paperdoll equipment slot snapshot carries displayed graphic item data and art bounds" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(blooduo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        s.set_dataset(opp_test_paperdoll_dataset())
+        s.resize(640, 480)
+        let _ = s.drain_outgoing()
+        let _ = s.drain_events()
+        let gid = ses_paperdoll_open_gump(mut s, 0x1122_3344, true, 100, 100)
+        let _ = s.tick(16.0f32)
+        assert s.paperdoll_states.get_cloned(gid) is .Some(_)
+
+        let helmet = blooduo.world.WorldItem.new(0x4000_0200)
+        helmet.graphic = 0x1415
+        helmet.layer = .Helmet
+        helmet.hue = 0x0444
+        helmet.container = 0x1122_3344
+        let _ = s.state.world.items.insert(0x4000_0200, helmet)
+        if s.state.world.mobiles.get_cloned(0x1122_3344) is .Some(m) {
+            m.children.push(0x4000_0200)
+            let _ = s.state.world.mobiles.insert(0x1122_3344, m)
+        } else {
+            assert false
+        }
+        s.p5.ui.controls[gid].invalidate_contents = true
+        let _ = s.tick(16.0f32)
+        assert s.paperdoll_states.get_cloned(gid) is .Some(_)
+        if s.paperdoll_states.get_cloned(gid) is .Some(pd) {
+            let (snapshot, pd_mobile) = ses3_paperdoll_mobile_snapshot(s, pd)
+            assert snapshot.ingame
+            assert pd_mobile.items.len() == 1 && pd_mobile.items[0].is_partial_hue
+            let saw_helmet = false
+            for it in snapshot.items {
+                if it.serial == 0x4000_0200 {
+                    saw_helmet = true
+                    assert it.graphic == 0x1415 && it.displayed_graphic == 0x1415
+                    assert it.hue == 0x0444 && it.is_partial_hue
+                    // Padded 12x10 art has pixels at x=3..8, y=2..6; Classic
+                    // bounds use max-min = 5x4 starting at (3,2).
+                    assert it.art_bounds_x == 3 && it.art_bounds_y == 2
+                    assert it.art_bounds_width == 5 && it.art_bounds_height == 4
+                }
+            }
+            assert saw_helmet
+            let slot = pd.slots[0]
+            assert slot.layer is .Helmet && slot.local_serial == 0x4000_0200
+            assert slot.item_source_x == 3 && slot.item_source_y == 2
+            assert slot.item_source_width == 5 && slot.item_source_height == 4
+            assert slot.item_original_width == 5 && slot.item_original_height == 4
+            assert slot.item_offset_x == 7 && slot.item_offset_y == 7
+            assert slot.item_can_pick_up && !slot.item_highlight_on_mouse_over
+            assert s.p5.ui.controls[slot.control].tooltip is .None
+            if slot.item_gump is .Some(icon) {
+                let c = s.p5.ui.controls[icon]
+                assert c.kind == .GumpPic && c.width == 18 && c.height == 18 && c.x == 0 && c.y == 0
+                assert c.local_serial == 0x4000_0200
+                assert c.gump_pic.graphic == 0x1415 && c.gump_pic.hue == 0x0444
+                assert c.gump_pic.is_partial_hue && c.gump_pic.prefer_art
+                assert !c.gump_pic.highlight_on_mouse_over && c.gump_pic.can_pick_up
+                assert c.gump_pic.source_x == 3 && c.gump_pic.source_y == 2
+                assert c.gump_pic.source_width == 5 && c.gump_pic.source_height == 4
+                if c.tooltip is .Some(tip) {
+                    assert tip.kind == .Entity && tip.entity == 0x4000_0200u32
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            assert pd.slots[1].item_gump is .None
+        } else {
+            assert false
+        }
+    }
+}
+
 test "paperdoll action buttons use native width and are fully clickable" {
     let s = Session.new(blooduo.configuration.Settings.new())
     assert ses_stage_login(mut s, 0x1122_3344)
