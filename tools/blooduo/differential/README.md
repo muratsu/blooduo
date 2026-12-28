@@ -92,6 +92,11 @@ and ordered `setup` actions:
 - `click` / `hover` with absolute viewport `x`/`y`;
 - `scroll_gump` / `scroll` with coordinates, `button` (`up`/`down`), and `count`.
 
+Optional `masks` ([x, y, w, h] viewport rectangles) exclude documented
+intentional differences such as the BloodUO Options watermark branding; masks
+are recorded in the report. ClassicUO replay also hides its default top bar and
+system chat HUD so the UI layer matches the BloodUO playground setup.
+
 `region` is the target gump bounds by default; bounds must match exactly or the
 case fails. `threshold` defaults to 1 (ignores 1/255 alpha rounding) and
 `allow_pixels` defaults to 0. The output directory (default

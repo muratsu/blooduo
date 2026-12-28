@@ -1901,11 +1901,28 @@ namespace ClassicUO
             UIManager.GetGump<PaperDollGump>(player.Serial)?.RequestUpdateContents();
         }
 
+        private static void HideWorldHud(GameController game)
+        {
+            // BloodUO's offline gump playground disables the Classic topbar and
+            // does not create WorldViewportGump/SystemChatControl. Normalize the
+            // reference UI layer the same way for native-gump parity captures.
+            if (ProfileManager.CurrentProfile != null)
+                ProfileManager.CurrentProfile.TopbarGumpIsDisabled = true;
+            var topbar = UIManager.GetGump<TopBarGump>();
+            if (topbar != null) topbar.IsVisible = false;
+            if (UIManager.SystemChat != null) UIManager.SystemChat.IsVisible = false;
+        }
+
         private static void ApplyReplayCommand(GameController game, string command, JsonElement row)
         {
             command = (command ?? "").Trim();
             if (command.Length == 0)
                 throw new InvalidOperationException("Missing replay command");
+            if (string.Equals(command, "hide_world_hud", StringComparison.OrdinalIgnoreCase))
+            {
+                HideWorldHud(game);
+                return;
+            }
             if (string.Equals(command, "demo_player", StringComparison.OrdinalIgnoreCase))
             {
                 ApplyDemoPlayer(game);

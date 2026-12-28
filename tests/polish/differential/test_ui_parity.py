@@ -43,6 +43,10 @@ class UiParityTests(unittest.TestCase):
             ui_parity.validate_case(
                 "bad", {"gump": "OptionsGump", "classic_packets": ["zz"]}
             )
+        with self.assertRaises(ValueError):
+            ui_parity.validate_case(
+                "bad", {"gump": "OptionsGump", "masks": [[0, 0, 0, 10]]}
+            )
 
     def test_load_cases_supports_list_and_rejects_duplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +104,10 @@ class UiParityTests(unittest.TestCase):
         self.assertEqual([row["index"] for row in frames], list(range(len(frames))))
         self.assertEqual(frames[0]["events"][0]["packet"], ui_parity.ENTER_WORLD.hex())
         commands = [e for e in frames[1]["events"] if "command" in e]
-        self.assertEqual([e["command"] for e in commands], ["demo_player", "open_gump"])
+        self.assertEqual(
+            [e["command"] for e in commands],
+            ["hide_world_hud", "demo_player", "open_gump"],
+        )
         self.assertEqual((commands[-1]["x"], commands[-1]["y"]), (120, 100))
         pointer_rows = [
             row
@@ -192,6 +199,38 @@ class UiParityTests(unittest.TestCase):
             self.assertEqual(row2["status"], "fail")
             self.assertFalse(row2["bounds_match"])
             self.assertIn("gump_bounds_mismatch", row2["reasons"])
+
+    def test_analyze_case_applies_viewport_masks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            case = ui_parity.validate_case(
+                "masked",
+                {
+                    "gump": "OptionsGump",
+                    "x": 10,
+                    "y": 20,
+                    "margin": 0,
+                    "threshold": 0,
+                    "masks": [[20, 25, 10, 10]],
+                },
+            )
+            case_dir = out / "masked"
+            case_dir.mkdir()
+            classic = Image.new("RGBA", (60, 80), (0, 0, 0, 0))
+            classic.paste((255, 0, 0, 255), (10, 20, 50, 60))
+            blood = Image.new("RGBA", (60, 80), (0, 0, 0, 0))
+            blood.paste((0, 255, 0, 255), (10, 20, 50, 60))
+            classic.save(case_dir / "c.png")
+            blood.save(case_dir / "b.png")
+            row = ui_parity.analyze_case(
+                case,
+                {"ui": case_dir / "c.png", "gump": [10, 20, 40, 40], "type": "OptionsGump", "gump_type": "None"},
+                {"ui": case_dir / "b.png", "gump": [10, 20, 40, 40], "type": "Gump", "gump_type": "None"},
+                out,
+            )
+            self.assertEqual(row["crop_pixels"], 1600)
+            self.assertEqual(row["changed_pixels"], 1500)
+            self.assertEqual(row["masks"], [[20, 25, 10, 10]])
 
     def test_report_escapes_html_and_records_blocked_cases(self):
         with tempfile.TemporaryDirectory() as tmp:

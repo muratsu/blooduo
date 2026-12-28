@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[3]
 DIFF = Path(__file__).resolve().parent
@@ -74,6 +74,7 @@ def validate_case(case_id: str, case: dict) -> dict:
         "classic_packets",
         "classic_commands",
         "setup",
+        "masks",
         "margin",
         "threshold",
         "allow_pixels",
@@ -127,6 +128,22 @@ def validate_case(case_id: str, case: dict) -> dict:
     if "open_gump" in normalized_commands:
         raise ValueError(f"case {case_id!r} cannot override open_gump")
 
+    masks = case.get("masks", [])
+    if not isinstance(masks, list) or len(masks) > 16:
+        raise ValueError(f"case {case_id!r} masks must be a list")
+    normalized_masks = []
+    for index, rect in enumerate(masks):
+        if (
+            not isinstance(rect, list)
+            or len(rect) != 4
+            or any(type(v) is not int for v in rect)
+            or min(rect[:2]) < 0
+            or rect[2] <= 0
+            or rect[3] <= 0
+        ):
+            raise ValueError(f"case {case_id!r} masks[{index}] must be [x, y, w, h]")
+        normalized_masks.append(list(rect))
+
     setup = case.get("setup", [])
     if not isinstance(setup, list) or len(setup) > 64:
         raise ValueError(f"case {case_id!r} setup must be a list")
@@ -176,6 +193,7 @@ def validate_case(case_id: str, case: dict) -> dict:
         "page": page,
         "classic_packets": normalized_packets,
         "classic_commands": normalized_commands,
+        "masks": normalized_masks,
         "setup": normalized_setup,
         "margin": margin,
         "threshold": threshold,
@@ -270,6 +288,7 @@ def classic_frames(case: dict) -> list[dict]:
         )
     )
     open_events = [{"step": 0, "packet": packet} for packet in case["classic_packets"]]
+    open_events.append({"step": 0, "command": "hide_world_hud"})
     open_events.extend(
         {"step": 0, "command": command} for command in case["classic_commands"]
     )
@@ -620,6 +639,19 @@ def analyze_case(case: dict, classic: dict, blood: dict, output: Path) -> dict:
     a_crop = a_full.crop(crop_rect)
     b_crop = b_full.crop(crop_rect)
     diff_crop, changed = gump_parity.diff_image(a_crop, b_crop, case["threshold"])
+    if case["masks"]:
+        draw = ImageDraw.Draw(diff_crop)
+        for mx, my, mw, mh in case["masks"]:
+            x0 = max(mx, crop_rect[0])
+            y0 = max(my, crop_rect[1])
+            x1 = min(mx + mw, crop_rect[2])
+            y1 = min(my + mh, crop_rect[3])
+            if x1 > x0 and y1 > y0:
+                draw.rectangle(
+                    (x0 - crop_rect[0], y0 - crop_rect[1], x1 - crop_rect[0] - 1, y1 - crop_rect[1] - 1),
+                    fill=0,
+                )
+        changed = diff_crop.width * diff_crop.height - diff_crop.histogram()[0]
     _, full_changed = gump_parity.diff_image(a_full, b_full, case["threshold"])
     crop_area = max(1, a_crop.width * a_crop.height)
 
@@ -650,6 +682,7 @@ def analyze_case(case: dict, classic: dict, blood: dict, output: Path) -> dict:
         "x": case["x"],
         "y": case["y"],
         "setup": case["setup"],
+        "masks": case["masks"],
         "status": "pass" if passed else "fail",
         "passed": passed,
         "reasons": reasons,
@@ -686,6 +719,7 @@ def blocked_result(case: dict, error: Exception) -> dict:
         "x": case.get("x", 0),
         "y": case.get("y", 0),
         "setup": case.get("setup", []),
+        "masks": case.get("masks", []),
         "status": "blocked",
         "passed": False,
         "reasons": ["blocked"],
@@ -751,9 +785,11 @@ def write_report(
                 f"classic: {row['classic_gump']}<br>blood: {row['blood_gump']}"
             )
             preview = f"<img src='{case_id}/side-by-side.png' alt='{case_id}'>"
+        masks = row.get("masks") or []
+        mask_note = f"<br>masks: {html.escape(str(masks))}" if masks else ""
         lines.append(
             f"<tr><td><code>{case_id}</code><br>{description}</td>"
-            f"<td class='{status}'>{status}</td><td>{detail}</td><td>{preview}</td></tr>"
+            f"<td class='{status}'>{status}</td><td>{detail}{mask_note}</td><td>{preview}</td></tr>"
         )
     lines.append("</table>")
     (output / "report.html").write_text("\n".join(lines) + "\n")
