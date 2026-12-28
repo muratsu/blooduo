@@ -79,6 +79,19 @@ Built-in cases cover panels, tiled semi-transparent gump art with
 See the [differential README](../../tools/blooduo/differential/README.md#synthetic-gump-parity)
 for the schema and options.
 
+For **client-native gump/UI states** (skills, status, paperdoll, options, etc.),
+use the companion runner and committed case catalog:
+
+```sh
+python3 tools/blooduo/differential/ui_parity.py --list
+python3 tools/blooduo/differential/ui_parity.py --case skills-trade-expanded
+```
+
+It opens the same native gump at explicit coordinates in both clients, applies
+the same pointer/scroll setup actions, and compares the UI-layer gump bounds
+plus margin. Outputs stay under `.local-differential/ui-parity/`. See
+[Native UI state parity](../../tools/blooduo/differential/README.md#native-ui-state-parity).
+
 ## Reading results
 
 Each execution writes a separate directory under `.local-differential/captures/<name>/`.

@@ -67,6 +67,46 @@ Output defaults to `.local-differential/gump-parity/` (ignored by Git) with
 previews per case. The script rebuilds `reference/ClassicUO/bin/Differential/net10.0/cuo.dll` when
 the test-only C# harness sources change; pass `--rebuild` to force it.
 
+## Native UI state parity
+
+`ui_parity.py` compares **client-native** gumps rather than server `0xB0`
+layouts. It opens the same gump at the same viewport position in both clients
+(ClassicUO through its test-only replay harness, BloodUO through the offline
+`--playground` debug session), applies the same pointer/scroll setup steps,
+captures only each UI layer, and compares the target gump bounds plus margin.
+
+```sh
+python3 tools/blooduo/differential/ui_parity.py --list
+python3 tools/blooduo/differential/ui_parity.py --validate-only
+python3 tools/blooduo/differential/ui_parity.py --case skills-trade-expanded
+python3 tools/blooduo/differential/ui_parity.py --output /tmp/ui-parity
+```
+
+Built-in cases live in `ui_cases.json`. Each case has an `id`, `gump` (the
+Blood playground catalogue key / Classic native gump name), explicit `x`/`y`,
+optional `page`, `classic_packets` (server packets needed to seed matching data
+in ClassicUO), `classic_commands` (test-only replay setup such as `demo_player`),
+and ordered `setup` actions:
+
+- `click_gump` / `hover_gump` with `dx`/`dy` relative to the gump top-left;
+- `click` / `hover` with absolute viewport `x`/`y`;
+- `scroll_gump` / `scroll` with coordinates, `button` (`up`/`down`), and `count`.
+
+`region` is the target gump bounds by default; bounds must match exactly or the
+case fails. `threshold` defaults to 1 (ignores 1/255 alpha rounding) and
+`allow_pixels` defaults to 0. The output directory (default
+`.local-differential/ui-parity/`) is git-ignored and contains `report.json`,
+`report.html`, `results.jsonl`, per-case UI layers, crops, diffs, and
+side-by-side previews. `--catalog FILE` loads an alternate or additional JSON
+catalog; invalid ids/fields are rejected before any client starts.
+
+Both clients are fixed at 640x480 logical pixels for native parity; use the
+headless path rather than a Retina windowed capture. Native gumps currently
+supported by the ClassicUO replay command are `StandardSkillsGump`,
+`SkillGumpAdvanced`, `StatusGump`, `OptionsGump`, and `PaperDollGump`; BloodUO's
+playground already covers its full catalogue, so extending the Classic switch
+(and adding cases) grows coverage incrementally.
+
 ## Layout
 
 - `bundle.py`: canonical v1 bundle reader/writer, fixture digest, validation
@@ -88,6 +128,8 @@ the test-only C# harness sources change; pass `--rebuild` to force it.
 - `sample-report/`: mock-labelled seeded wrong-target report.
 - `gump_parity.py`: offline synthetic gump layout/UI-layer snapshots comparing
   ClassicUO and BloodUO, with built-in and JSON-defined cases.
+- `ui_parity.py` + `ui_cases.json`: offline native gump/state parity runner and
+  case catalog (skills, status, paperdoll, options, etc.).
 - `native/`: macOS setup and C# harness build notes.
 
 ## Commands
