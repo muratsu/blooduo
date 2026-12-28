@@ -1,6 +1,6 @@
-# classicuo.app
+# BloodUO app (`blooduo.app`)
 
-Runnable end-to-end integration for the ClassicUO Blood port: CLI parsing/configuration,
+Runnable end-to-end integration for BloodUO: CLI parsing/configuration,
 headless simulation, real UO data loading, `classicuo.audio_engine` playback, `TcpNetClient`
 transport encryption, `classicuo.session.Session` packet/login/game flows, and rendering through
 `classicuo.uo_renderer.UorWorldRenderer`; rendering requires a usable UO data set (no synthetic placeholder frames).
@@ -16,7 +16,7 @@ transport encryption, `classicuo.session.Session` packet/login/game flows, and r
 - `--frames N`, `--output PATH` — frame count and PNG output path.
 - `--data-dir PATH` — load/inspect a UO installation (`UODataSet`); live and render pipelines use
   `UorWorldRenderer` when map+art are available.
-- `--client-version VERSION` — ClassicUO client version (default `7.0.0`); selects packet table,
+- `--client-version VERSION` — UO client version (default `7.0.0`); selects packet table,
   protocol flags, and the version-calibrated encryption scheme.
 - `--no-encryption` — force the plaintext transport path (including legacy protocol-0 versions).
 - Default launch starts the live interactive client in a native Metal window (1280×800, no
