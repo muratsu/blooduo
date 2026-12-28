@@ -1,12 +1,12 @@
-# classicuo.netio
+# blooduo.netio
 
-Real TCP and WebSocket client transports for the `classicuo.network` port, with
+Real TCP and WebSocket client transports for the `blooduo.network` port, with
 loopback helpers and drivers for `NetClient`, `TcpSocketWrapper` and
 `SocketStateModel`.
 
 ## Why a bridge?
 
-`classicuo.network.SocketAdapter` is a Blood `trait`. Blood traits are strictly pure
+`blooduo.network.SocketAdapter` is a Blood `trait`. Blood traits are strictly pure
 (they cannot declare `needs`), so an `impl SocketAdapter` cannot make OS socket calls.
 This package splits the layers:
 
@@ -15,7 +15,7 @@ This package splits the layers:
 - `StagedSocketAdapter` implements `SocketAdapter` purely, moving pre-staged bytes and
   connection outcomes.
 - `TcpNetClient` / `TcpSocketDriver` pump bytes between the real transport and the
-  staging adapter, driving the unmodified `classicuo.network` state machines.
+  staging adapter, driving the unmodified `blooduo.network` state machines.
 
 ## API
 

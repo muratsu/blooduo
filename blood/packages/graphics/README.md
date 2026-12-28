@@ -1,4 +1,4 @@
-# classicuo.graphics
+# blooduo.graphics
 
 Backend-neutral GPU/sprite presentation layer for the ClassicUO Blood port, plus two
 concrete backends and a real-window adapter:
@@ -84,8 +84,8 @@ the seam where a future Metal/Vulkan/D3D12/WebGPU driver plugs in.
 | `window_effects.blood` | `WindowEffect`, `WindowEffectLog`, `WindowDisplayInfo` and `WindowNativeState`/event projection. |
 | `native/uo_metal.m` / `native/uo_metal_stub.c` | Metal backend plus guarded macOS `NSWindow` state/borderless/zoom/fullscreen shim and non-Apple stubs. |
 | `png.blood` | Minimal deterministic PNG encoder (stored deflate, filter 0, RGBA8) for `SoftwareFrame`. |
-| `smoke.blood` | Runnable headless smoke app (`blood run classicuo.graphics.main`): sprite batch + triangle + render-target composite -> `classicuo_graphics_smoke.png`. |
-| `window_smoke.blood` | Real-window smoke (`classicuo.graphics.smoke_window.main`) over `UiWindowBackend`. |
+| `smoke.blood` | Runnable headless smoke app (`blood run blooduo.graphics.main`): sprite batch + triangle + render-target composite -> `blooduo_graphics_smoke.png`. |
+| `window_smoke.blood` | Real-window smoke (`blooduo.graphics.smoke_window.main`) over `UiWindowBackend`. |
 | `*_tests.blood` | Encoding/audit, software rasterizer, and window hook tests. |
 
 ## API sketch
@@ -182,7 +182,7 @@ pub fn main() -> u8 needs { ui.WindowHost } {
   encode/decode, resampling, FFT, mixing/mastering and QA; **no audio output
   device, stream playback or SDL dependency** (only WAV file I/O uses `.Fs`). It is
   suitable for mixing/resampling UO effects/music, but replacing SDL audio needs a
-  new native device package. The existing `classicuo.io.AudioDevice`/`MusicStream`
+  new native device package. The existing `blooduo.io.AudioDevice`/`MusicStream`
   traits and `MemoryAudioDevice` in `packages/io/audio_io.blood` are the seam.
 - **`packages/renderer`** (workspace) — Already ports pure Batcher2D geometry/UV/
   flush-run logic, `PositionNormalTextureColor4`, `ScissorStack`, hue translation,
@@ -195,7 +195,7 @@ pub fn main() -> u8 needs { ui.WindowHost } {
 
 ### FNA `GraphicsDevice` / `RenderTarget2D` / `Texture2D`
 
-| ClassicUO / FNA call | `classicuo.graphics` equivalent |
+| ClassicUO / FNA call | `blooduo.graphics` equivalent |
 | --- | --- |
 | `new Texture2D(device, w, h, false, SurfaceFormat.Color)` + `SetData` | `CommandEncoder.create_texture(w, h, pixels)` (or `create_texture_solid`) |
 | `texture.SetData(rect, data, ...)` | `CommandEncoder.update_texture(id, x, y, w, h, pixels)` |
@@ -216,7 +216,7 @@ pub fn main() -> u8 needs { ui.WindowHost } {
   directly to `SpriteQuad { v0..v3 }` of `SpriteVertex`; `Vec3 hue` becomes
   `HueParams { hue: x, shader: y.to_u8(), alpha: z }` via `HueParams.from_vector`.
   The ported `build_sprite_vertex`, `build_stretched_land_vertex`,
-  `build_shadow_vertex`, `translate_vertex` stay in `classicuo.renderer`; an adapter
+  `build_shadow_vertex`, `translate_vertex` stay in `blooduo.renderer`; an adapter
   converts their output to `SpriteVertex`/`SpriteQuad` (no cycle: renderer should
   depend on graphics, not vice versa).
 - `SetVertex`/`Draw`/`DrawTiled`/`DrawStretchedLand`/`DrawShadow` become
@@ -272,9 +272,9 @@ pub fn main() -> u8 needs { ui.WindowHost } {
 
 | C# / SDL surface | Mapping plan |
 | --- | --- |
-| `UOSound`/`UOMusic` data + `Sound` cache (`classicuo.renderer.sound`, `classicuo.io.audio_io`) | Keep pure models/traits; add native package implementing `classicuo.io.AudioDevice` (dynamic buffer stream / mixer) and `MusicStream` (MP3/ADPCM decode + streaming). |
+| `UOSound`/`UOMusic` data + `Sound` cache (`blooduo.renderer.sound`, `blooduo.io.audio_io`) | Keep pure models/traits; add native package implementing `blooduo.io.AudioDevice` (dynamic buffer stream / mixer) and `MusicStream` (MP3/ADPCM decode + streaming). |
 | `DynamicSoundEffectInstance` + SDL audio device | New FFI/native backend: CoreAudio/AudioToolbox on macOS, WASAPI/XAudio2 on Windows, ALSA/PulseAudio/PipeWire on Linux (or SDL3 audio via C `Link` if matching the existing SDL dependency). Feed PCM16/float buffers through a lock-free ring buffer on an audio callback thread. |
-| `MP3Stream`, UO effect decoding | Native/codec dependency (minimp3/dr_mp3 or platform codecs) or pure-Blood decoder; `classicuo.assets` already supplies raw sound bytes. |
+| `MP3Stream`, UO effect decoding | Native/codec dependency (minimp3/dr_mp3 or platform codecs) or pure-Blood decoder; `blooduo.assets` already supplies raw sound bytes. |
 | Mixing, resampling, volume/fades, format conversion | `pkg/audio` (polyphase resampler, WAV encode/decode, DSP, offline QA); no output device. |
 
 Still needs FFI/native packages: audio device + codec; Metal/Vulkan/D3D12/WebGPU
@@ -333,16 +333,16 @@ From the isolated workspace root (`a8`):
 blood test packages/graphics   # 12 tests: encoding/audit, software rasterizer, windows, PNG
 blood check packages/graphics
 blood lint packages/graphics   # 0 findings
-blood run classicuo.graphics.main   # from packages/graphics; writes classicuo_graphics_smoke.png
+blood run blooduo.graphics.main   # from packages/graphics; writes blooduo_graphics_smoke.png
 ```
 
-`window_smoke.blood` (`classicuo.graphics.smoke_window.main`) is compile-checked by
+`window_smoke.blood` (`blooduo.graphics.smoke_window.main`) is compile-checked by
 `blood check`; it opens a real `ui.Window` and requires a desktop session.
 
 ## Recommended next steps
 
-1. **Renderer adapter:** add a thin `classicuo.graphics.adapter` (or inside renderer)
-   converting `classicuo.renderer.PositionNormalTextureColor4` → `SpriteQuad`,
+1. **Renderer adapter:** add a thin `blooduo.graphics.adapter` (or inside renderer)
+   converting `blooduo.renderer.PositionNormalTextureColor4` → `SpriteQuad`,
    `DrawRun` → `draw_sprite_batch`, `ScissorStack` → encoder scissor, and
    `get_hue_vector` → `HueParams`; add `EffectUniforms` (world matrix, viewport,
    brightlight, circle-of-transparency radius) and `DrawIndexed`/mesh commands for
@@ -357,8 +357,8 @@ blood run classicuo.graphics.main   # from packages/graphics; writes classicuo_g
    layer), port `IsometricWorld.fx` to MSL/WGSL (using `pkg/shader` CPU reference for
    golden tests), then Vulkan/wgpu and D3D12. Keep `AuditBackend` + `SoftwareBackend`
    as CI oracles.
-4. **Audio backend:** create `classicuo.audio.native` implementing
-   `classicuo.io.AudioDevice`/`MusicStream` over CoreAudio/WASAPI/ALSA (or SDL3
+4. **Audio backend:** create `blooduo.audio.native` implementing
+   `blooduo.io.AudioDevice`/`MusicStream` over CoreAudio/WASAPI/ALSA (or SDL3
    audio FFI), add MP3/ADPCM decode and a ring-buffered mixer using `pkg/audio`
    resampling/format helpers; test headless with `MemoryAudioDevice` first.
 5. **UI/window polish:** map `HostEvent` keys to the ported SDL key codes, add

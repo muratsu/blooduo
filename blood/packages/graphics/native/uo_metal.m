@@ -1,4 +1,4 @@
-// macOS Metal offscreen renderer for `classicuo.graphics` (uo_metal_* C ABI).
+// macOS Metal offscreen renderer for `blooduo.graphics` (uo_metal_* C ABI).
 //
 // Self-contained: pans the backend-neutral command stream (driven by
 // `metal_backend.blood`) onto RGBA8Unorm Metal textures/render targets and

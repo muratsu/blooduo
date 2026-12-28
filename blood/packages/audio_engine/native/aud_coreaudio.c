@@ -1,4 +1,4 @@
-// Guarded native audio output shim for `classicuo.audio_engine`.
+// Guarded native audio output shim for `blooduo.audio_engine`.
 //
 // macOS: CoreAudio AudioQueue over 16-bit signed LE PCM. A C-only output
 // callback drains a ring buffer filled by `aud_native_write`; the callback

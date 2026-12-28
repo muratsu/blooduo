@@ -31,7 +31,7 @@ blood lint          # finish gate
 | `packages/bootstrap` | `src/ClassicUO.Bootstrap` | Started: bootstrap plugin host, library loader adapters, internal plugin/reflection model, startup/crash flow |
 | `packages/embed` | `external/FileEmbed` | Started: file discovery/globbing, CUOEMB01 embed format read/write, diagnostics, source/byte-table emission, resource payload helpers |
 | `packages/graphics` | FNA/renderer backend | GPU command encoder, software rasterizer, headless audit backend, `pkg/ui` window backend, PNG smoke output |
-| `packages/ui_renderer` | UI draw layer | Renders `classicuo.ui.Ui` control trees to `Renderer`/software frames with real gump/art textures or fallbacks, labels/fonts, controls, clipping, caching |
+| `packages/ui_renderer` | UI draw layer | Renders `blooduo.ui.Ui` control trees to `Renderer`/software frames with real gump/art textures or fallbacks, labels/fonts, controls, clipping, caching |
 | `packages/uo_renderer` | classic game scene renderer | Real asset-driven isometric world renderer: land/statics/art/gumps/text/texmaps/lights/hues/multis via `UODataSet` + GPU/software backend |
 | `packages/asset_set` | full UO data loading | Unified `UODataSet.load` for all ported asset decoders with verdata/art.def/override/loose-file handling and diagnostics |
 | `packages/audio_engine` | audio playback backend | PCM/WAV decode+encode, mixer/voices/fades/streaming, AudioDevice adapters, WAV file backend, macOS CoreAudio AudioQueue backend |
@@ -40,9 +40,9 @@ blood lint          # finish gate
 | `packages/session` | end-to-end client session | Unified dispatch for all 5 packet handler parts, UIManager/UODataSet hooks, login/character/container/party/chat/target/house/trade flows, UI tree snapshots/input/gump responses, frame tick, outgoing bytes/render commands |
 | `packages/app` | runnable integration | CLI app: `--self-check`, `--render-demo`/`--world-demo`, `--window`, `--live --connect`, and `--interactive` rendered login/character-selection/character-creation/in-game gump UI |
 | `packages/input` | `src/ClassicUO.Client/Input` | Started: keyboard/mouse event types and state, SDL key codes, KeysTranslator |
-| `packages/login_ui` | login/server/character/creation screens | Interactive `classicuo.ui` control-tree login flow: account/password, server list, character selection/delete, character creation, popup dialog, session action dispatch |
+| `packages/login_ui` | login/server/character/creation screens | Interactive `blooduo.ui` control-tree login flow: account/password, server list, character selection/delete, character creation, popup dialog, session action dispatch |
 | `packages/configuration` | `src/ClassicUO.Client/Configuration` | Started: Settings, Profile, ConfigurationResolver, ProfileManager, JSON point/rect converters |
-| `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core + GPU pipeline over `classicuo.graphics` (textures, batch2d, sprite fonts, mesh layer, renderer frame/present APIs) |
+| `packages/renderer` | `src/ClassicUO.Renderer` | Started: headless renderer core + GPU pipeline over `blooduo.graphics` (textures, batch2d, sprite fonts, mesh layer, renderer frame/present APIs) |
 | `packages/textedit` | `src/ClassicUO.Utility/StbTextedit` + book/text controls | Started: text editing state machine, BookDocument/BookPages, StbTextBox, LongTextBox |
 | `packages/ui` | `src/ClassicUO.Client/Game/UI` | Started: headless control tree, layout/hit testing/events, gump lifecycle, basic + remaining controls (ColorPickerBox, HtmlControl, HotkeyBox, HSliderBar, ContextMenu, MacroControl, ItemGump, PaperDollInteractable, etc.), scrollbars/scroll areas, combobox, tooltips |
 | `packages/uimanager` | `src/ClassicUO.Client/Game/Managers/UIManager.cs`, `TextRenderer.cs` | Started: gump registry/layering/routing/drag/focus and text renderer draw-order/hit-testing model |
@@ -50,12 +50,12 @@ blood lint          # finish gate
 
 ## Ported modules
 
-- `classicuo.utility`
+- `blooduo.utility`
   - `StringHelper`: CP1252 conversion, safe-char filtering, casing helpers, abbreviation formatting.
   - `HuesHelper`: BGRA/ARGB packing, 15-bit hue conversion, grayscale.
   - `UInt16Converter`: permissive decimal/hex/negative parsing.
   - `TextFileParser`: delimiter/comment/quote tokenizer across lines.
-- `classicuo.io`
+- `blooduo.io`
   - `StackDataReader`: bounds-checked numeric readers, ASCII/UTF-16/UTF-8 string decoding with the
     original fixed-length, null-termination and safe-char rules.
   - `StackDataWriter`: growable endian writer with seek/patch, zero padding, CP1252/UTF-16/UTF-8 text.

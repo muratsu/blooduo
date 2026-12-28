@@ -1,4 +1,4 @@
-# classicuo.embed
+# blooduo.embed
 
 Headless Blood port of [FileEmbed](https://github.com/NFH/FileEmbed)'s file-embedding core
 (C# source generator under `external/FileEmbed`). The package keeps FileEmbed's
@@ -22,7 +22,7 @@ No package dependencies; private helpers are prefixed `emb_`.
 - `emit.blood` — FileEmbed-compatible hint names (`EMBEDDED__<fileName>.g.cs`), duplicate
   suffix allocator, path-to-symbol mapping, UTF-8 literal eligibility/escaping, C#-compatible
   byte-array/value helpers and deterministic Blood source emission (`Vec<u8>` byte table).
-- `assets.blood` — helper for `classicuo.resources`' embedded asset payloads
+- `assets.blood` — helper for `blooduo.resources`' embedded asset payloads
   (`cuologo.png`, `game-background.png`): load named files from a root, build a table from
   in-memory bytes, and look up exact payloads by path/basename/id. New file only; the
   resources package is untouched.
@@ -64,7 +64,7 @@ paths, duplicate ids and trailing bytes.
 | `FileEmbed/LambdaComparer.cs` | Skipped: Roslyn incremental-pipeline cache equality comparer; deterministic sorting in discovery/emission provides stable output instead. |
 | `FileEmbed/Polyfills.cs` | Skipped: .NET Standard 2.0 polyfills. |
 | `FileEmbedTests/*`, `Snapshots/*` | Ported/expanded as `*_tests.blood`: exact payload round trips, nested/empty/binary/unicode paths, deterministic emission, UTF-8 literal rules, C# byte-array snapshot equivalents, all diagnostics/error cases, `MemFs` discovery and asset loading. |
-| `EmbedExample/Program.cs` | Mirrored by `assets.blood` (`load_classicuo_assets`, `asset_payload`, `cuo_logo_payload`, `background_image_payload`) for the resources package's GUI assets. |
+| `EmbedExample/Program.cs` | Mirrored by `assets.blood` (`load_blooduo_assets`, `asset_payload`, `cuo_logo_payload`, `background_image_payload`) for the resources package's GUI assets. |
 
 ### Skipped MSBuild / compile-time integration
 
@@ -101,7 +101,7 @@ let container = encode(entries)?          // deterministic CUOEMB01 bytes
 let table = decode(container)?            // exact payloads by path/id/name
 let artifacts = emit_artifacts(table.entries, "generated.assets")
 
-// classicuo.resources bridge:
-let assets = load_classicuo_assets("/project/Resources")?
+// blooduo.resources bridge:
+let assets = load_blooduo_assets("/project/Resources")?
 let logo = cuo_logo_payload(assets).unwrap_or([])
 ```

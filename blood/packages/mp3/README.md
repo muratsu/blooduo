@@ -1,4 +1,4 @@
-# classicuo.mp3
+# blooduo.mp3
 
 Port of the MP3Sharp (MPEG-1/2/2.5 Layer III) decoder needed for ClassicUO music.
 
@@ -14,7 +14,7 @@ Port of the MP3Sharp (MPEG-1/2/2.5 Layer III) decoder needed for ClassicUO music
 | `layer3.blood` | Layer III side info, scalefactors (MPEG-1/LSF), dequantization, joint stereo, reordering, antialias, hybrid IMDCT/overlap-add, output frame assembly. |
 | `decoder.blood` | Public `decode` / `try_decode` / `decode_pcm16`, `Audio`, seekable `PcmStream`, `Error`. |
 | `streaming.blood` | `StreamDecoder`: incremental frame-at-a-time MP3 decoder (`open`, `read`, `rewind`, `decoded_frames`, `is_eof`, `open_file`) that holds only one frame of pending PCM. |
-| `adapter.blood` | `Mp3MusicStream` / lazy `Mp3StreamingMusicStream` implementing `classicuo.io.MusicStream`, `open_streaming_file`, `decode_file` / `decode_file_pcm16` using `std.sys.Fs`. |
+| `adapter.blood` | `Mp3MusicStream` / lazy `Mp3StreamingMusicStream` implementing `blooduo.io.MusicStream`, `open_streaming_file`, `decode_file` / `decode_file_pcm16` using `std.sys.Fs`. |
 | `mp3_tests.blood` | Fixture, hash, stream, adapter, header/scanner and malformed/truncated tests. |
 | `fixtures/` | Small generated MP3 fixtures plus a 32-frame excerpt of MP3Sharp's `sample.mp3`, with reference PCM hashes obtained from MP3Sharp. |
 

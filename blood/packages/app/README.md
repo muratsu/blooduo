@@ -1,9 +1,9 @@
 # BloodUO app (`blooduo.app`)
 
 Runnable end-to-end integration for BloodUO: CLI parsing/configuration,
-headless simulation, real UO data loading, `classicuo.audio_engine` playback, `TcpNetClient`
-transport encryption, `classicuo.session.Session` packet/login/game flows, and rendering through
-`classicuo.uo_renderer.UorWorldRenderer`; rendering requires a usable UO data set (no synthetic placeholder frames).
+headless simulation, real UO data loading, `blooduo.audio_engine` playback, `TcpNetClient`
+transport encryption, `blooduo.session.Session` packet/login/game flows, and rendering through
+`blooduo.uo_renderer.UorWorldRenderer`; rendering requires a usable UO data set (no synthetic placeholder frames).
 
 ## Modes and flags
 
@@ -124,7 +124,7 @@ creates `~/Library/Application Support/BloodUO/` and migrates any legacy
 
 ### Audio (`audio.blood`)
 
-`AudioEngineAdapter` drives `classicuo.audio_engine.Mixer` over either the deterministic
+`AudioEngineAdapter` drives `blooduo.audio_engine.Mixer` over either the deterministic
 `MemoryAudioBackend` (default) or the guarded native backend (`CoreAudioBackend` on macOS,
 ALSA on Linux), selected with `--audio-backend memory|coreaudio|alsa|native|auto`,
 `settings.json` `"audio_backend"`, or the `CLASSICUO_AUDIO_BACKEND` / `BLOODUO_AUDIO_BACKEND`
@@ -147,7 +147,7 @@ Attaching a `UODataSet` wires real assets: `UODataSet.sound` / loose `Sounds/<id
 through `decode_uosound_wave` with the C# `UOSound.Delay` spam guard, and music config tracks
 resolve case-insensitive `Music/Digital` / `Music` `.mp3`/`.wav` files through `prepare_music` +
 WAV is decoded via `decode_music_bytes`; MP3 files are incrementally frame-decoded on demand.
-Dataset music plays through `classicuo.audio_engine.UOMusicPump`, streaming 0x8000-byte chunks
+Dataset music plays through `blooduo.audio_engine.UOMusicPump`, streaming 0x8000-byte chunks
 into a mixer stream voice
 with repeat-on-EOF and top-ups before each pump so long tracks loop without underrun. Without a
 data set the adapter keeps its deterministic synthesized tones for `SessionEvent.Sound`,
@@ -186,7 +186,7 @@ death-screen overlay pixels and journal/overhead scene composition.
 `App8LiveRuntime.width`/`height` stay logical points for layout, input, session
 viewport and `window_client_size_changed`. The runtime also tracks
 `backing_scale` and physical `surface_width`/`surface_height` (computed with
-`classicuo.graphics.surface_size`, always scale `1` for headless runs). Each
+`blooduo.graphics.surface_size`, always scale `1` for headless runs). Each
 windowed frame `app8_live_sync_window_environment` refreshes `WindowHostGeometry`
 from `window_display` plus `UiWindowBackend.pixel_size`, updates session DPI
 viewport/display environment, and synchronizes `GameController.display_scale`
@@ -224,12 +224,12 @@ flow, and audio event delivery.
 
 ### Interactive UI (`interactive.blood`)
 
-`--interactive` wraps the live runtime in `classicuo.login_ui.LoginUi`: the login,
+`--interactive` wraps the live runtime in `blooduo.login_ui.LoginUi`: the login,
 server-selection, character-selection and three-page character-creation screens share one
-`classicuo.ui.Ui` tree, synced every frame from `Session.login_info()`, `servers()`,
+`blooduo.ui.Ui` tree, synced every frame from `Session.login_info()`, `servers()`,
 `characters()`/`character_names()`, `cities()`, features and popup messages. Window mouse
 move/down/up/double-click/wheel/key/text events (including right, middle, Ctrl-click
-secondary and X1/X2 buttons mapped through `classicuo.input.MouseButtonType`) are hit-tested by `LoginUi` handlers and
+secondary and X1/X2 buttons mapped through `blooduo.input.MouseButtonType`) are hit-tested by `LoginUi` handlers and
 drained `LoginUiAction`s are applied through `LoginUi.apply_action`/`Session.request_action`
 (Connect, SelectServer, SelectCharacter, DeleteCharacter, StartCharacterCreation,
 CreateCharacter, Back, Quit, popup dismissal, settings/audio hooks). Resizes update both the
@@ -310,7 +310,7 @@ tick estimation, missed-tick math, no-display fallback, resize-forced redraws an
 ### Window options and native window state (`window_wiring.blood`)
 
 `AppWindowRuntime` translates controller/scene/option window changes into
-`classicuo.graphics.WindowEffect` logs and flushes them to `UiWindowBackend`.
+`blooduo.graphics.WindowEffect` logs and flushes them to `UiWindowBackend`.
 Borderless toggles now queue the native `SetBorderless` effect alongside the
 ClassicUO display-size/usable-position fallback; maximize/restore queue native
 `Maximize`/`Restore` (plus the logical-size fallback kept for headless hosts); fullscreen

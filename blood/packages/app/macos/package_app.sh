@@ -88,7 +88,7 @@ else
       fi
     fi
     echo "==> building $APP_NAME release binary with $BLOOD_BIN"
-    (cd "$BLOOD_WS" && "$BLOOD_BIN" build classicuo.app.main --release -o "$BINARY")
+    (cd "$BLOOD_WS" && "$BLOOD_BIN" build blooduo.app.main --release -o "$BINARY")
   fi
 fi
 

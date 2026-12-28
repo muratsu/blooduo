@@ -1,8 +1,8 @@
-# classicuo.ui_renderer
+# blooduo.ui_renderer
 
-Draws `classicuo.ui.Ui` control trees to a frame through the existing
-`classicuo.renderer.Renderer` / `GpuBatcher2D` / `CommandEncoder` command stream
-and `classicuo.graphics.SoftwareBackend`. It replaces ClassicUO's `AddToRenderLists`
+Draws `blooduo.ui.Ui` control trees to a frame through the existing
+`blooduo.renderer.Renderer` / `GpuBatcher2D` / `CommandEncoder` command stream
+and `blooduo.graphics.SoftwareBackend`. It replaces ClassicUO's `AddToRenderLists`
 draw lambdas for UI controls with a single deterministic tree walk.
 
 - Uses real gump/art textures from a `UiTextureProvider` (`UODataSet` or an
@@ -17,7 +17,7 @@ draw lambdas for UI controls with a single deterministic tree walk.
 
 | File | Responsibility |
 | --- | --- |
-| `package.blood` | Manifest (`classicuo.ui_renderer` v0.1.0) and deps. |
+| `package.blood` | Manifest (`blooduo.ui_renderer` v0.1.0) and deps. |
 | `types.blood` | `UiStyle`, `UiDrawOptions`, `UiDrawStats`, `UiTextureImage`, `UiTextureProvider`, `UiNoTextures`, `UiMemoryTextures`, `UODataSet` provider impl, fallback hue palette. |
 | `cache.blood` | `UiTextureCache` (gump/art/text/solid textures, negative misses) and `UiCachedTexture` / `UiTextureCacheStats`. |
 | `font.blood` | `GpuSpriteFont` text path and the fallback 5x7 bitmap font rasterizer/cache. |
@@ -154,7 +154,7 @@ draw_ui(mut renderer, ui, UiNoTextures.new())?
 
 ## Limitations
 
-- No native Metal/Vulkan/D3D backend: output goes through `classicuo.graphics`
+- No native Metal/Vulkan/D3D backend: output goes through `blooduo.graphics`
   commands and `SoftwareBackend` (or any future command sink).
 - `GpuSpriteFont` uses the text-hue shader; coloured text needs a hue LUT set on
   the renderer/software backend (without one glyphs render white/grayscale).

@@ -1,4 +1,4 @@
-// Native transport shims for classicuo.netio.
+// Native transport shims for blooduo.netio.
 //
 // ICMP echo (server selection probes): unprivileged SOCK_DGRAM IPPROTO_ICMP on
 // macOS and Linux; other platforms return guarded "unavailable" stubs so the

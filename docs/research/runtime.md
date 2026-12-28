@@ -25,7 +25,7 @@ The first manual trial can reuse the existing command with a proposed debug flag
 
 ```sh
 cd blood
-blood run classicuo.app.main -- \
+blood run blooduo.app.main -- \
   --interactive --window --debug-server \
   --connect play.aut2a.com.au:2593 \
   --data-dir "$HOME/Downloads/Ultima Online Classic" \

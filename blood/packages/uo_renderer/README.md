@@ -1,8 +1,8 @@
-# classicuo.uo_renderer
+# blooduo.uo_renderer
 
 Headless-real UO world renderer and scene composer for the Blood port. It connects decoded
-`classicuo.asset_set.UODataSet` data to the `classicuo.renderer.GpuBatcher2D` /
-`GpuTextureManager` command stream and the `classicuo.graphics` backends
+`blooduo.asset_set.UODataSet` data to the `blooduo.renderer.GpuBatcher2D` /
+`GpuTextureManager` command stream and the `blooduo.graphics` backends
 (`SoftwareBackend`, `AuditBackend`, future window backends).
 
 Everything is deterministic and CPU-verifiable; tests use synthetic preloaded UO byte images and
@@ -12,7 +12,7 @@ never read real UO data files.
 
 | File | Responsibility |
 | --- | --- |
-| `package.blood` | Package manifest (`classicuo.uo_renderer` v0.1.0) and workspace/Blood deps. |
+| `package.blood` | Package manifest (`blooduo.uo_renderer` v0.1.0) and workspace/Blood deps. |
 | `types.blood` | Public scene/camera/entity/HUD/light/cache/stats types and builders. |
 | `math.blood` | Isometric tile/static/mobile screen math, culling, hue vectors, `HueSampler0` LUT builder. |
 | `cache.blood` | Lazy decode + `GpuTextureManager` upload cache for art/land, art/static, gumps, texmaps, lights, text. |
@@ -84,19 +84,19 @@ to `map_block*`/`map_cell_at`/`map_statics*` and the world renderer.
   `(font, hue, flags, width, text)`; `build_hue_lut` converts `hues.mul` to the 512x1024
   `HueSampler0` RGBA LUT for `SoftwareBackend.set_hue_lut`.
 - **Tile data (`tiledata.mul`, `art.def` remap, `TileArt` flags)** — partial-hue flags and foliage
-  checks feed hue/animation; seasonal land/static mapping uses `classicuo.game` season tables.
+  checks feed hue/animation; seasonal land/static mapping uses `blooduo.game` season tables.
 - **Lights (`light.mul`/`lightidx.mul`)** — additive light sprites with `SHADER_LIGHTS`/`SHADER_HUED`
   hue vectors; `light` textures are cached like art.
 
 ## C# drawing paths replaced
 
-| ClassicUO C# path | `classicuo.uo_renderer` equivalent |
+| ClassicUO C# path | `blooduo.uo_renderer` equivalent |
 | --- | --- |
 | `GameScene.DrawWorld` / `FillGameObjectList` / `RenderLists.DrawRenderLists` object passes | `render_scene` land → map statics/multi/entities sorted by depth → lights → gumps → text. |
 | `GameScene.GetViewPort` (`winDrawOffsetX/Y`, tile/pixel ranges) + `GameObject.UpdateRealScreenPosition` | `UorCamera` + `tile_center`/`tile_screen`/`cull_tile_range`; `iso_base` matches `chunk_base_position`. |
 | `LandView.Draw` (`GetLand`, `SHADER_NONE`/`SHADER_HUED`, stretched `SHADER_LAND*`, texmap `DrawStretchedLand`) | `uor_draw_land_layer` with land art or texmap stretched quad, seasonal land graphic and foliage skip. |
 | `View.DrawStatic` / `StaticView.Draw` / `ItemView.Draw` (`GetArt`, `GetHueVector`, `DrawStaticAnimated` base quad) | `UorAssetCache.art_static` + `static_dest` + `hue_params`; items/statics/effects use static art placement. |
-| `GameEffectView.Draw` / `LightningEffectView.Draw` blend states | `UorEntity.effect_blend` + `uor_effect_blend_mode` map Normal/ScreenRed to alpha, Screen/ScreenMore to the One/One `_screenBlendState`, and Multiply/ScreenLess/NormalHalfTransparent/ShadowBlue to the matching `classicuo.graphics` blend states; lightning is forced additive. |
+| `GameEffectView.Draw` / `LightningEffectView.Draw` blend states | `UorEntity.effect_blend` + `uor_effect_blend_mode` map Normal/ScreenRed to alpha, Screen/ScreenMore to the One/One `_screenBlendState`, and Multiply/ScreenLess/NormalHalfTransparent/ShadowBlue to the matching `blooduo.graphics` blend states; lightning is forced additive. |
 | `MultiView.Draw` (`Multi` components from `multi.mul`) | `UorEntityKind.Multi` expansion into `.MultiPart` sprites. |
 | `MobileView.Draw` base body quad / `Animations.GetAnimationDimensions` anchor | `mobile_dest` + mobile art fallback (see gaps for layered animation). |
 | `GameScene.PrepareLightsRendering` light quads + additive blend | `uor_draw_lights` with cached `light.mul` textures, additive blend, `SHADER_LIGHTS`/`SHADER_HUED`. |
@@ -125,11 +125,11 @@ to `map_block*`/`map_cell_at`/`map_statics*` and the world renderer.
 - **HUD/UI integration**: gumps/texts are direct atlas-less quads here (no `UIManager` control tree,
   scroll areas, click/drag hit testing, scissor clipping or render-target compositing). The world
   tooltip overlay is rendered from a prebuilt `UorTooltip`; full UI trees still draw through
-  `classicuo.ui_renderer`. Text is baked with `generate_ascii`/Unicode fonts; tooltip HTML is
+  `blooduo.ui_renderer`. Text is baked with `generate_ascii`/Unicode fonts; tooltip HTML is
   parsed per tag (`<basefont>`/notoriety/item colors) and composed into glyph runs with the profile
   fallback hue for default-color text.
 - **GPU/backend**: no native Metal/Vulkan/D3D shader backend; renderer emits the existing
-  `classicuo.graphics` command stream and relies on `SoftwareBackend`/`AuditBackend`.
+  `blooduo.graphics` command stream and relies on `SoftwareBackend`/`AuditBackend`.
 - **Atlas packing**: each art/gump/texmap/light/text gets its own texture instead of packing into
   `TextureAtlas`/`SpriteFont` pages; fine for headless correctness, not yet batched into few draw
   calls.

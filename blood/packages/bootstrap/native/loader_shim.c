@@ -1,4 +1,4 @@
-// Platform native library loader for classicuo.bootstrap.
+// Platform native library loader for blooduo.bootstrap.
 //
 // Mirrors ClassicUO.Bootstrap/src/LibraryLoader.cs:
 // - Windows: LoadLibraryExW(name, NULL, LOAD_WITH_ALTERED_SEARCH_PATH),

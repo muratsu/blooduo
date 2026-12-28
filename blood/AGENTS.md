@@ -18,21 +18,21 @@ Fast package loop after app changes:
 blood test packages/app
 blood test packages/session packages/scenes packages/uo_renderer
 blood test -k "substring of one test name"
-blood test 'classicuo.app.exact test name'
+blood test 'blooduo.app.exact test name'
 ```
 
 Use the full `blood test` as the finish gate. GPU/rendering tests skip gracefully only when no
-Metal device exists; test `provide { ... }` blocks must include `classicuo.graphics.NativeMetal`
+Metal device exists; test `provide { ... }` blocks must include `blooduo.graphics.NativeMetal`
 when exercising Metal world, UI, login or perf-overlay paths. App tests use in-memory/preloaded
 `UODataSet` fixtures (`app9_test_dataset`) and never depend on a developer's UO install.
 
 ### Run the executable
 
-The entry point is `classicuo.app.main` (not `classicuo.app`):
+The entry point is `blooduo.app.main` (not `blooduo.app`):
 
 ```sh
-blood run classicuo.app.main -- --help
-blood run classicuo.app.main -- --self-check
+blood run blooduo.app.main -- --help
+blood run blooduo.app.main -- --self-check
 ```
 
 `--self-check` needs no UO data. Rendering modes require a usable UO data directory with map
@@ -40,11 +40,11 @@ and art files; for example `DATA="$HOME/Downloads/Ultima Online Classic"`:
 
 ```sh
 # Real Metal world renderer, headless PNG (one explicit readback):
-blood run classicuo.app.main -- --render-demo --headless --frames 2 \
+blood run blooduo.app.main -- --render-demo --headless --frames 2 \
   --width 320 --height 240 --data-dir "$DATA" --output /tmp/blooduo-demo.png
 
 # Real Metal window presentation, bounded for a smoke test:
-blood run classicuo.app.main -- --render-demo --window --frames 2 \
+blood run blooduo.app.main -- --render-demo --window --frames 2 \
   --data-dir "$DATA" --output /tmp/blooduo-window.png
 ```
 
@@ -58,11 +58,11 @@ bounded smoke runs pass `--frames` (and `--headless` for CI/offscreen):
 
 ```sh
 # Windowed interactive login screen (default window behavior; omit --window):
-blood run classicuo.app.main -- --offline --interactive --frames 2 \
+blood run blooduo.app.main -- --offline --interactive --frames 2 \
   --width 640 --height 480 --data-dir "$DATA"
 
 # Headless interactive login/UI recording (still Metal offscreen, not software):
-blood run classicuo.app.main -- --offline --interactive --headless --frames 2 \
+blood run blooduo.app.main -- --offline --interactive --headless --frames 2 \
   --width 640 --height 480 --data-dir "$DATA" --record /tmp/blooduo-login.png
 ```
 

@@ -1,8 +1,8 @@
-# classicuo.audio_engine
+# blooduo.audio_engine
 
 Headless/software audio playback engine and backend package for the ClassicUO Blood port.
-`package.blood` declares `classicuo.audio_engine` v0.1.0 with deps `classicuo.io`,
-`classicuo.assets`, `classicuo.utility` and a small FFI shim for guarded macOS CoreAudio output.
+`package.blood` declares `blooduo.audio_engine` v0.1.0 with deps `blooduo.io`,
+`blooduo.assets`, `blooduo.utility` and a small FFI shim for guarded macOS CoreAudio output.
 The Blood package `audio` was inspected with `blood pkg add audio --dry-run` (available in the
 package store, requires `caps: [.Fs]`); it is a synthesis/score/effects library, not needed for
 decoding or playback, so it is intentionally not a dependency.
@@ -13,12 +13,12 @@ decoding or playback, so it is intentionally not a dependency.
 | --- | --- |
 | `types.blood` | `PcmFormat` (mono/stereo, 16-bit LE output), `ClipId`/`VoiceId`, `PlaybackState`, `VoiceParams`, `WavError`, `BackendStatus`. |
 | `pcm.blood` | `PcmClip` normalized `f32` buffer, exact PCM16 LE round-trip (`/32768` decode, rounded `*32768` encode clamped to `[-32768,32767]`), PCM16 byte conversion, helpers. |
-| `wav.blood` | RIFF/WAVE decoder (PCM 8/16/24/32 and IEEE float32, mono/stereo), WAV encoder, `classicuo.assets.read_wave_samples` UO fast path (`decode_uo_wave`), raw PCM `UOSound.wave_buffer` decoding (`decode_uosound_wave`). |
-| `music.blood` | `decode_music_bytes`/`decode_music_file`: auto-detects WAV or MP3 (`classicuo.mp3`/MP3Sharp) and returns a `PcmClip` for music playback. |
-| `streaming.blood` | `UOMusicPump`: concrete UOMusic-style 0x8000-byte chunk pump over `PcmMusicStream` or lazy `classicuo.mp3.StreamDecoder` (`new_mp3`), with repeat-on-EOF, `pump_until` queue targets and clean close. |
+| `wav.blood` | RIFF/WAVE decoder (PCM 8/16/24/32 and IEEE float32, mono/stereo), WAV encoder, `blooduo.assets.read_wave_samples` UO fast path (`decode_uo_wave`), raw PCM `UOSound.wave_buffer` decoding (`decode_uosound_wave`). |
+| `music.blood` | `decode_music_bytes`/`decode_music_file`: auto-detects WAV or MP3 (`blooduo.mp3`/MP3Sharp) and returns a `PcmClip` for music playback. |
+| `streaming.blood` | `UOMusicPump`: concrete UOMusic-style 0x8000-byte chunk pump over `PcmMusicStream` or lazy `blooduo.mp3.StreamDecoder` (`new_mp3`), with repeat-on-EOF, `pump_until` queue targets and clean close. |
 | `mixer.blood` | `Mixer`: clip registry, generation-tagged voice slots, spam guard, priority/voice stealing, per-clip instance cap, distance/pan/volume/fade envelopes, looping clips, streaming buffers with underrun tracking, `mix_frames`/`mix_samples`/`mix_into`. |
 | `backend.blood` | Pure `AudioBackend` trait, `MemoryAudioBackend` (deterministic sink + write-limit fault injection), `WavFileBackend` (WAV render/save), `AudioEngine<B>` pump + backend-underun stats, `mix_to_wav`, `render_wav_file`. |
-| `device.blood` | `classicuo.io` adapters: `MixerAudioDevice` (`AudioDevice`), `WavMusicStream` and `PcmMusicStream` (`MusicStream`), `MusicStreamFeeder<S>` (`pump`, `pump_until`, `close`), `add_uosound_clip` / `play_uosound`. |
+| `device.blood` | `blooduo.io` adapters: `MixerAudioDevice` (`AudioDevice`), `WavMusicStream` and `PcmMusicStream` (`MusicStream`), `MusicStreamFeeder<S>` (`pump`, `pump_until`, `close`), `add_uosound_clip` / `play_uosound`. |
 | `native.blood` | Extern service `NativeCoreAudio`, `CoreAudioBackend` (inherent guarded API plus route/device queries and guarded `refresh_route`/`needs_restart`/`restart_native`), `CoreAudioEngine`, platform probe/error helpers, `native_backend_name` (`coreaudio`/`alsa`), `native_default_device_name`. |
 | `native/aud_coreaudio.c` | C shim: macOS AudioQueue output over 16-bit signed LE PCM with a C-only callback draining a ring buffer, CoreAudio route/device listeners, nominal-rate adaptation with linear resampling; Linux ALSA `default` PCM with non-blocking S16_LE writes and `snd_pcm_recover`; guarded stubs elsewhere. |
 | `audio_engine_tests.blood` | 37 deterministic tests: WAV formats/errors, volume/pan/distance/master, clamping/resampling, spam/priority/instances, looping, fades, pause/resume/stop/stale ids, streaming underrun/loop/feed, `UOMusicPump` chunk/loop/eof, backend lifecycle/engine controls, WAV file render/save, UOSound/UOMusic integration, CoreAudio guard and route/device/recovery API guards. |
@@ -47,10 +47,10 @@ decoding or playback, so it is intentionally not a dependency.
   `WavFileBackend` (`to_wav`, `save needs { std.sys.Fs }`), `AudioEngine<B>` (`new(move backend,
   format)`, `process(frames) -> accepted_bytes`, `close`, `backend_underruns`, `dropped_bytes`,
   `chunks_processed`).
-- **classicuo.io adapters:** `MixerAudioDevice` implements `classicuo.io.AudioDevice` over a
+- **blooduo.io adapters:** `MixerAudioDevice` implements `blooduo.io.AudioDevice` over a
   `Mixer` (submitted buffers become a streaming voice; `peek_mix(frames)` renders a read-only
   deterministic preview, `mix_frames` mutates); `WavMusicStream` / `PcmMusicStream` implement
-  `classicuo.io.MusicStream`; `MusicStreamFeeder<S>` pumps any `MusicStream` into a stream voice
+  `blooduo.io.MusicStream`; `MusicStreamFeeder<S>` pumps any `MusicStream` into a stream voice
   with optional repeat-on-EOF rewinding; `UOMusicPump` wraps a concrete `PcmMusicStream` feeder
   with `start`/`pump`/`stop`/`close` and chunk/eof/bytes counters.
 
@@ -62,7 +62,7 @@ decoding or playback, so it is intentionally not a dependency.
   use balance (`pan <= 0` keeps left, attenuates right). Mono output downmixes and ignores pan.
 - Distance attenuation matches ClassicUO `AudioManager.PlaySoundWithDistance`:
   `max(0, 1 - chebyshev(listener, voice) / (view_range + 1))`, 0 beyond range; uses
-  `classicuo.utility.distance`.
+  `blooduo.utility.distance`.
 - Priority: a full voice pool steals the lowest-priority oldest voice when the new priority is
   `>=` the victim's; lower priority is rejected. `max_instances` caps concurrent clip instances
   and lets higher priority steal the lowest-priority instance, otherwise rejects.

@@ -110,7 +110,7 @@ def build(blood, log):
             return str(binary)
         staging = folder / "next"
         result = subprocess.run(
-            [blood, "build", "classicuo.app.main", "--dev", "-o", str(staging)],
+            [blood, "build", "blooduo.app.main", "--dev", "-o", str(staging)],
             cwd=workspace,
             stdout=log,
             stderr=log,
