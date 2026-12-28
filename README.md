@@ -1,79 +1,67 @@
 <p align="center">
-    <img src="https://i.imgur.com/CgpwyIQ.png" width="190" height="200" >
+  <img src="docs/assets/blooduo.png" width="256" alt="BloodUO">
 </p>
 
-An open source implementation of the Ultima Online Classic Client.
+# BloodUO
 
-Individuals/hobbyists: support continued maintenance and development via the monthly Patreon:
-<br>&nbsp;&nbsp;[![Patreon](https://raw.githubusercontent.com/wiki/ocornut/imgui/web/patreon_02.png)](http://www.patreon.com/classicuo)
+BloodUO is an open-source Ultima Online client for **macOS**, built by rewriting [ClassicUO](https://github.com/ClassicUO/ClassicUO) in [Blood](https://github.com/anomalyco/blood). The conversion covers the entire client, from reading the first map tile to logging into a shard and playing in the world.
 
-Individuals/hobbyists: support continued maintenance and development via PayPal:
-<br>&nbsp;&nbsp;[![PayPal](https://www.paypalobjects.com/en_US/i/btn/btn_donate_LG.gif)](https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&hosted_button_id=9ZWJBY6MS99D8)
+The client uses AppKit for its window, Metal for graphics, and Core Audio for sound. You can build and run it without .NET, FNA, SDL, or the original ClassicUO submodules. The [Blood workspace](blood/) uses packages from the Blood toolchain and native macOS frameworks.
 
-<a href="https://discord.gg/VdyCpjQ">
-<img src="https://img.shields.io/discord/458277173208547350.svg?logo=discord"
-alt="chat on Discord"></a>
+**macOS is the only supported platform today.** Windows, Linux, and browser builds are not yet supported.
 
-[![GitHub Actions Status](https://github.com/ClassicUO/ClassicUO/workflows/Build-Test/badge.svg)](https://github.com/ClassicUO/ClassicUO/actions)
-[![GitHub Actions Status](https://github.com/ClassicUO/ClassicUO/workflows/Deploy/badge.svg)](https://github.com/ClassicUO/ClassicUO/actions)
+## Run BloodUO
 
-# Introduction
-ClassicUO is an open source implementation of the Ultima Online Classic Client. This client is intended to emulate all standard client versions and is primarily tested against Ultima Online free shards.
+You’ll need a Metal-capable Mac, Apple’s Command Line Tools, and the [Blood toolchain](https://github.com/anomalyco/blood). This checkout has been tested with Blood 0.0.20.
 
-The client is currently under heavy development but is functional. The code is based on the [FNA-XNA](https://fna-xna.github.io/) framework. C# is chosen because there is a large community of developers working on Ultima Online server emulators in C#, because FNA-XNA exists and seems reasonably suitable for creating this type of game.
+From the repository root, run a quick check without game files or a server.
 
-![screenshot_2020-07-06_12-29-02](https://user-images.githubusercontent.com/20810422/208747312-04f6782f-3dc8-4951-b0a0-73d2305bbfca.png)
-
-
-ClassicUO is natively cross platform and supports:
-* Browser [Chrome]
-* Windows [DirectX 11, OpenGL, Vulkan]
-* Linux   [OpenGL, Vulkan]
-* macOS   [Metal, OpenGL, MoltenVK]
-
-# Download & Play!
-| Platform | Link |
-| --- | --- |
-| Browser | [Play!](https://play.classicuo.org) |
-| Windows x64 | [Download](https://www.classicuo.eu/launcher/win-x64/ClassicUOLauncher-win-x64-release.zip) |
-| Linux x64 | [Download](https://www.classicuo.eu/launcher/linux-x64/ClassicUOLauncher-linux-x64-release.zip) |
-| macOS x64 | [Download](https://www.classicuo.eu/launcher/osx/ClassicUOLauncher-osx-x64-release.zip) |
-
-Or visit the [ClassicUO Website](https://www.classicuo.eu/)
-
-# How to generate a release build
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd blood
+blood run blooduo.app.main -- --self-check
 ```
-git clone --recursive https://github.com/ClassicUO/ClassicUO.git
-cd ClassicUO/scripts
-bash build-naot.sh
+
+Look for `self-check: ok`. This exercises packet handling, world updates, and UI events without opening a window.
+
+To play, point `DATA` at your legally obtained Ultima Online Classic installation containing the map and art files. Run the remaining commands from `blood/`. Replace `127.0.0.1:2593` with the address of a shard that allows custom clients.
+
+```sh
+DATA="$HOME/Downloads/Ultima Online Classic"
+blood run blooduo.app.main -- --data-dir "$DATA" --interactive \
+  --connect 127.0.0.1:2593 --audio-backend coreaudio
 ```
-Binaries available in `bin/dist` folder
-> [!WARNING] 
-> To execute .sh scripts on Windows, use Git Bash which can be installed with Git itself: https://git-scm.com/download/win
 
-# Contribute
-Everyone is welcome to contribute! The GitHub issues and project tracker are kept up to date with tasks that need work.
+Enter your credentials in the login window. If your shard requires a specific protocol version, pass `--client-version VERSION`. See the [app guide](blood/packages/app/README.md) for settings, profiles, and launch options.
 
-# Legal
-The code itself has been written using the following projects as a reference:
+You can also explore the game’s windows and dialogs, known as *gumps*, offline. Use the left and right arrow keys to browse them.
 
-* [OrionUO](https://github.com/hotride/orionuo)
-* [Razor](https://github.com/msturgill/razor)
-* [UltimaXNA](https://github.com/ZaneDubya/UltimaXNA)
-* [ServUO](https://github.com/servuo/servuo)
+```sh
+blood run blooduo.app.main -- --data-dir "$DATA" --playground
+```
 
-Backend:
-* [FNA](https://github.com/FNA-XNA/FNA)
+## Inside the rewrite
 
-This work is released under the BSD 4 license. This project does not distribute any copyrighted game assets. In order to run this client you'll need to legally obtain a copy of the Ultima Online Classic Client.
-Using a custom client to connect to official UO servers is strictly forbidden. We do not assume any responsibility of the usage of this client.
+- **Game data.** BloodUO reads MUL and UOP archives directly from your installation, including maps, terrain, art, animations, fonts, and sounds.
+- **Live play.** The Blood client handles TCP connections, login, server and character selection, packet processing, movement, and world updates.
+- **Interface.** The same input and rendering systems drive the login screens, paperdoll, inventory, skills, chat, and dialogs sent by the shard.
+- **Rendering and audio.** Metal draws the world and UI on separate layers. The Blood audio engine decodes and mixes sound effects and music for Core Audio playback.
+- **Testing.** The client can render offscreen, save frames as PNGs, and accept input through the [automation tools](tools/blooduo/README.md). This makes it possible to replay interactions and inspect the result without driving the macOS desktop.
 
-Ultima Online(R) © 2024 Electronic Arts Inc. All Rights Reserved.
+## Development
 
-# Code Signing Policy
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+Start with the [Blood package guide](blood/README.md). The original C# source in [src/](src/) remains available for comparing behavior. All active client development happens in [blood/packages/](blood/packages/).
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+```sh
+# From blood/
+blood check --all-errors
+blood test
+```
 
-People with direct push access:
-* [andreakarasho](https://github.com/andreakarasho)
+## Credits and license
+
+BloodUO builds on the work of the ClassicUO contributors. ClassicUO credits [OrionUO](https://github.com/hotride/orionuo), [Razor](https://github.com/msturgill/razor), [UltimaXNA](https://github.com/ZaneDubya/UltimaXNA), and [ServUO](https://github.com/servuo/servuo) as references.
+
+The source is distributed under the [BSD 2-Clause License](LICENSE.md). BloodUO does not distribute Ultima Online game assets. Do not use this client on official Ultima Online servers.
+
+Ultima Online® © Electronic Arts Inc. All rights reserved.
