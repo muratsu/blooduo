@@ -302,6 +302,11 @@ def classic_frames(case: dict) -> list[dict]:
             "page": case["page"],
         }
     )
+    # Park the pointer in the neutral top-left corner so the host OS cursor
+    # cannot leave a chance hover highlight on a button in cases without setup.
+    open_events.append(
+        {"step": 0, "op": "pointer_move", "x": 0, "y": 0, "button": "left"}
+    )
     rows.append(replay_row(open_events, steps=[50]))
     for step in case["setup"]:
         x, y = setup_point(case, step)
@@ -548,6 +553,7 @@ def run_blood(
                 y=case["y"],
                 value=0,
             )
+            out_obs = client.request("hover", x=0, y=0)
             for step in case["setup"]:
                 x, y = setup_point(case, step)
                 op = step["op"]

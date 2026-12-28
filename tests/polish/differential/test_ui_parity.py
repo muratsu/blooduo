@@ -109,6 +109,12 @@ class UiParityTests(unittest.TestCase):
             ["hide_world_hud", "demo_player", "open_gump"],
         )
         self.assertEqual((commands[-1]["x"], commands[-1]["y"]), (120, 100))
+        neutral = [
+            e for e in frames[1]["events"] if e.get("op") == "pointer_move"
+        ]
+        self.assertEqual(
+            neutral, [{"step": 0, "op": "pointer_move", "x": 0, "y": 0, "button": "left"}]
+        )
         pointer_rows = [
             row
             for row in frames
