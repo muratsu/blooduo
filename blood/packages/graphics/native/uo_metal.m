@@ -269,6 +269,40 @@ int64_t uo_metal_window_set_content_size(uint64_t host, uint32_t w_pt, uint32_t 
     }
 }
 
+// Toggles user edge-resizing while preserving standard frame/content geometry.
+// ClassicUO disables resizing on LoginScene and restores it for GameScene.
+int64_t uo_metal_window_set_resizable(uint64_t host, uint64_t resizable) {
+    (void)host;
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSWindow *win = uo_metal_find_window();
+        if (!win) return 0;
+        if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0;
+        BOOL want = resizable != 0u;
+        BOOL has = (win.styleMask & NSWindowStyleMaskResizable) != 0;
+        if (has != want) {
+            NSRect old_frame = win.frame;
+            NSRect old_content = [win contentRectForFrameRect:old_frame];
+            NSSize content_size = old_content.size;
+            if (content_size.width <= 0.0 || content_size.height <= 0.0) content_size = old_frame.size;
+            CGFloat top_y = old_frame.origin.y + old_frame.size.height;
+            NSWindowStyleMask mask = win.styleMask;
+            if (want) mask |= NSWindowStyleMaskResizable;
+            else mask &= ~NSWindowStyleMaskResizable;
+            [CATransaction setDisableActions:YES];
+            [win setStyleMask:mask];
+            [win setContentSize:content_size];
+            NSRect next_frame = win.frame;
+            CGFloat new_top = next_frame.origin.y + next_frame.size.height;
+            if (fabs((double)(new_top - top_y)) > 0.5) {
+                next_frame.origin.y = top_y - next_frame.size.height;
+                [win setFrameOrigin:next_frame.origin];
+            }
+        }
+        return 1;
+    }
+}
+
 int64_t uo_metal_window_set_borderless(uint64_t host, uint64_t borderless) {
     (void)host;
     if (![NSThread isMainThread]) return 0;

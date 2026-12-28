@@ -16,6 +16,9 @@ int64_t uo_metal_window_state(uint64_t host, int64_t *out, size_t out_len) {
     (void)host; (void)out; (void)out_len; return 0;
 }
 int64_t uo_metal_window_apply_standard_chrome(uint64_t host) { (void)host; return 0; }
+int64_t uo_metal_window_set_resizable(uint64_t host, uint64_t resizable) {
+    (void)host; (void)resizable; return 0;
+}
 int64_t uo_metal_window_set_borderless(uint64_t host, uint64_t borderless) {
     (void)host; (void)borderless; return 0;
 }
