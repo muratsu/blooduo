@@ -1,0 +1,189 @@
+// Regression tests for ClassicUO player skill metadata parity: the player's
+// skill names and active-use flags come from skills.mul (the dataset), not
+// from later 0x3A 0xFE skill definitions packets.
+
+namespace blooduo.session
+
+priv fn skm_skill_bytes(has_action: bool, name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(if has_action { 1 } else { 0 })
+    out.push_str(name)
+    out
+}
+
+priv fn skm_skill_names() -> (Vec<u8>, Vec<u8>) {
+    let mul: Vec<u8> = []
+    let idx: Vec<u8> = []
+    for i in 0..58u64 {
+        let name = if blooduo.assets.SkillEntry.hardcoded_name(i) is .Some(n) {
+            n
+        } else {
+            "Skill $i"
+        }
+        // Alchemy (0) is passive in this fixture; Anatomy (1) and Inscription (23) are active.
+        let has_action = i == 1u64 || i == 23u64
+        let entry = skm_skill_bytes(has_action, name)
+        let offset = mul.len().to_u32()
+        mul.push_bytes(entry)
+        idx.push_u32_le(offset)
+        idx.push_u32_le(entry.len().to_u32())
+        idx.push_u32_le(0)
+    }
+    (mul, idx)
+}
+
+priv fn skm_dataset() -> blooduo.asset_set.UODataSet needs { std.sys.Fs } {
+    let opts = blooduo.asset_set.AssetSetOptions.new()
+    opts.version = blooduo.utility.CV_6000
+    opts.maps_layouts = "64,32"
+    let (mul, idx) = skm_skill_names()
+    opts.add_preload("skills.mul", mul)
+    opts.add_preload("Skills.idx", idx)
+    let set = blooduo.asset_set.UODataSet.load(opts)
+    assert set.skills_loaded() && set.skills_count() == 58u64
+    if set.skill(0) is .Some(e0) {
+        assert e0.name() == "Alchemy" && !e0.has_action()
+    } else {
+        assert false
+    }
+    if set.skill(1) is .Some(e1) {
+        assert e1.name() == "Anatomy" && e1.has_action()
+    } else {
+        assert false
+    }
+    if set.skill(23) is .Some(e23) {
+        assert e23.name() == "Inscription" && e23.has_action()
+    } else {
+        assert false
+    }
+    set
+}
+
+test "skill metadata keeps dataset names and clickability over 0x3A definitions" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(blooduo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        s.set_dataset(skm_dataset())
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+
+        // Server 0xFE definitions would rename indices 0..2 and mark all three clickable.
+        let defs: Vec<u8> = Vec.new()
+        defs.push_byte(0xFE)
+        defs.push_u16_be(3)
+        defs.push_byte(1)
+        defs.push_byte(7)
+        defs.push_str("Alchemy")
+        defs.push_byte(1)
+        defs.push_byte(6)
+        defs.push_str("Magery")
+        defs.push_byte(1)
+        defs.push_byte(12)
+        defs.push_str("Swordsmanship")
+        assert ses_inject(mut s, 0x3A, defs) == 1
+        assert s.ctx2.skills.definitions.len() == 3u64
+        assert s.ctx2.skills.definitions[1].name == "Magery"
+        assert s.ctx2.skills.definitions[1].have_button
+
+        let infos = ses_skill_infos(s)
+        assert infos.len() == 58u64
+        assert infos[0].name == "Alchemy" && !infos[0].is_clickable
+        assert infos[1].name == "Anatomy" && infos[1].is_clickable
+        assert infos[2].name == "AnimalLore" && !infos[2].is_clickable
+        assert infos[23].name == "Inscription" && infos[23].is_clickable
+
+        // StandardSkillsGump consumes the same dataset-backed metadata.
+        let gid = ses_skills_open_gump(mut s, 50, 50)
+        assert gid != 0u64
+        let found0 = false
+        let found1 = false
+        let found23 = false
+        if s.skills_state is .Some(g) {
+            assert g.skills[0].name == "Alchemy" && !g.skills[0].is_clickable
+            assert g.skills[1].name == "Anatomy" && g.skills[1].is_clickable
+            assert g.skills[23].name == "Inscription" && g.skills[23].is_clickable
+            for gi in 0..g.group_controls.len() {
+                for item in g.group_controls[gi].skills {
+                    if item.skill_index == 0 {
+                        assert item.use_button_id.is_none()
+                        found0 = true
+                    }
+                    if item.skill_index == 1 {
+                        assert item.use_button_id.is_some()
+                        found1 = true
+                    }
+                    if item.skill_index == 23 {
+                        assert item.use_button_id.is_some()
+                        found23 = true
+                    }
+                }
+            }
+        } else {
+            assert false
+        }
+        assert found0 && found1 && found23
+
+        // Advanced skill gump info uses the same metadata.
+        let adv = ses_advanced_skills_infos(s)
+        assert adv[0].name == "Alchemy" && !adv[0].is_clickable
+        assert adv[1].name == "Anatomy" && adv[1].is_clickable
+        assert adv[2].name == "AnimalLore" && !adv[2].is_clickable
+        assert adv[23].name == "Inscription" && adv[23].is_clickable
+    }
+}
+
+test "skill metadata falls back to definitions and defaults unknown actions false" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(blooduo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let _ = s.drain_events()
+        let _ = s.drain_outgoing()
+
+        // No dataset: definitions are the best available metadata.
+        let defs: Vec<u8> = Vec.new()
+        defs.push_byte(0xFE)
+        defs.push_u16_be(2)
+        defs.push_byte(0)
+        defs.push_byte(7)
+        defs.push_str("Alchemy")
+        defs.push_byte(1)
+        defs.push_byte(6)
+        defs.push_str("Magery")
+        assert ses_inject(mut s, 0x3A, defs) == 1
+
+        let infos = ses_skill_infos(s)
+        assert infos[0].name == "Alchemy" && !infos[0].is_clickable
+        assert infos[1].name == "Magery" && infos[1].is_clickable
+        // Indices not described by definitions have no action info.
+        assert infos[2].name == "AnimalLore" && !infos[2].is_clickable
+        assert infos[57].name == "Throwing" && !infos[57].is_clickable
+    }
+}
+
+test "skill metadata keeps missing dataset entries non-clickable" {
+    provide { std.sys.MemFs } {
+        let s = Session.new(blooduo.configuration.Settings.new())
+        assert ses_stage_login(mut s, 0x1122_3344)
+        let opts = blooduo.asset_set.AssetSetOptions.new()
+        opts.version = blooduo.utility.CV_6000
+        opts.maps_layouts = "64,32"
+        let mul: Vec<u8> = []
+        let idx: Vec<u8> = []
+        let only = skm_skill_bytes(false, "Alchemy")
+        mul.push_bytes(only)
+        idx.push_u32_le(0)
+        idx.push_u32_le(only.len().to_u32())
+        idx.push_u32_le(0)
+        opts.add_preload("skills.mul", mul)
+        opts.add_preload("Skills.idx", idx)
+        let set = blooduo.asset_set.UODataSet.load(opts)
+        assert set.skills_loaded() && set.skills_count() == 1u64
+        s.set_dataset(set)
+        let _ = s.drain_events()
+
+        let infos = ses_skill_infos(s)
+        assert infos[0].name == "Alchemy" && !infos[0].is_clickable
+        // Missing from dataset and definitions: hardcoded name fallback, no action info.
+        assert infos[57].name == "Throwing" && !infos[57].is_clickable
+    }
+}
